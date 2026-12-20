@@ -1,0 +1,192 @@
+{% extends "base.html" %}
+{% from "_macros/status.html" import status_bar, status_tag, stat_item %}
+{% block title %}{{ _("Document coverage {year}", year=year) }} — {{ company }}{% endblock %}
+
+{% block content %}
+{# ── Page header ─────────────────────────────────────────── #}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ _("Extras · Coverage") }}</div>
+    <h1>{{ _("Document coverage") }}</h1>
+    <div class="subtitle">{{ company }} · {{ _("FY {year}", year=year) }} · {{ _("everything still missing a supporting document") }}</div>
+  </div>
+  <div class="page-actions">
+    <a href="/dashboard/coverage.xlsx?year={{ year }}" class="btn-ghost" download>{{ _("Export to Excel") }}</a>
+  </div>
+</div>
+
+{# ── Stat strip ──────────────────────────────────────────── #}
+<div class="stat-strip" style="grid-template-columns: repeat(4, 1fr)">
+  {{ stat_item(_("TX gaps"), tx_gaps | length, _("booked, need a document"), 'var(--bad)' if tx_gaps else 'var(--ok)') }}
+  {{ stat_item(_("Doc gaps"), doc_gaps | length, _("invoices not fully matched"), 'var(--warn)' if doc_gaps else 'var(--ok)') }}
+  {{ stat_item(_("N/A overrides"), na_txs | length, _("per-transaction exemptions")) }}
+  {{ stat_item(_("Exempt accounts"), exempt_accounts | length, _("doc_required = 0 with activity")) }}
+</div>
+
+{# ── a) TX-side gaps ─────────────────────────────────────── #}
+<div style="padding: 20px 32px 0">
+  <div class="report-section-title" style="margin-bottom:8px">
+    <span>{{ _("Transactions missing a document") }} (<span id="tx-gaps-count">{{ tx_gaps | length }}</span>)</span>
+  </div>
+  <div class="text-muted" style="margin-bottom:8px;font-size:12px">
+    {{ _("Booked bank transactions of {year} whose contra account requires a document (status Undocumented or Partial — same derivation as the bank page).", year=year) }}
+  </div>
+  <table class="ledger-table">
+    <thead>
+      <tr>
+        <th style="width:4px"></th>
+        <th>{{ _("Date") }}</th>
+        <th>{{ _("Counterparty") }}</th>
+        <th class="right">{{ _("Amount") }}</th>
+        <th>{{ _("Account") }}</th>
+        <th>{{ _("Status") }}</th>
+        <th></th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for tx in tx_gaps %}
+      {% set status_key = 'partial' if tx.doc_status == 'Partial' else 'undocumented' %}
+      <tr>
+        {{ status_bar(status_key) }}
+        <td class="cell-ident">{{ tx.tx_date }}</td>
+        <td>{{ tx.counterparty_name or '—' }}</td>
+        <td class="amount {% if tx.amount >= zero %}positive{% endif %}">{{ tx.amount | euros }}&nbsp;{{ tx.currency | currency_symbol }}</td>
+        <td style="font-size:12px"><span class="cell-ident">{{ tx.target_account.code }}</span> {{ tx.target_account.label }}</td>
+        <td>{{ status_tag(status_key, _("Partial") if status_key == 'partial' else _("Undocumented")) }}</td>
+        <td><a href="/dashboard/bank/{{ tx.id }}?year={{ year }}">{{ _("Open →") }}</a></td>
+      </tr>
+      {% endfor %}
+      {% if not tx_gaps %}
+      <tr><td colspan="7" style="text-align:center;color:var(--ok);padding:2rem">{{ _("Every booked transaction that needs a document has one.") }}</td></tr>
+      {% endif %}
+    </tbody>
+  </table>
+</div>
+
+{# ── b) Doc-side gaps ────────────────────────────────────── #}
+<div style="padding: 20px 32px 0">
+  <div class="report-section-title" style="margin-bottom:8px">
+    <span>{{ _("Invoices not fully matched") }} (<span id="doc-gaps-count">{{ doc_gaps | length }}</span>)</span>
+  </div>
+  <div class="text-muted" style="margin-bottom:8px;font-size:12px">
+    {{ _("Non-void invoices (and assimilated) dated {year} with an unallocated remainder across allocations and direct entry links — same derivation as the Documents page.", year=year) }}
+  </div>
+  <table class="ledger-table">
+    <thead>
+      <tr>
+        <th style="width:4px"></th>
+        <th>{{ _("Date") }}</th>
+        <th>{{ _("Supplier / Customer") }}</th>
+        <th>{{ _("Type") }}</th>
+        <th class="right">{{ _("Amount") }}</th>
+        <th class="right">{{ _("Allocated") }}</th>
+        <th class="right">{{ _("Remaining") }}</th>
+        <th></th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for d in doc_gaps %}
+      {% set status_key = 'partial' if d.status == 'partial' else 'unmatched' %}
+      <tr>
+        {{ status_bar(status_key) }}
+        <td class="cell-ident">{{ d.document_date }}</td>
+        <td>{{ d.supplier_or_customer or '—' }}</td>
+        <td style="font-size:12px">{{ d.document_type }}</td>
+        <td class="amount">{{ d.amount_incl_vat | euros }}&nbsp;{{ d.currency | currency_symbol }}</td>
+        <td class="amount">{{ d.allocated | euros }}</td>
+        <td class="amount" style="font-weight:600">{{ d.remaining | euros }}</td>
+        <td><a href="/dashboard/document/{{ d.id }}?year={{ year }}">{{ _("Open →") }}</a></td>
+      </tr>
+      {% endfor %}
+      {% if not doc_gaps %}
+      <tr><td colspan="8" style="text-align:center;color:var(--ok);padding:2rem">{{ _("Every invoice of the year is fully matched.") }}</td></tr>
+      {% endif %}
+    </tbody>
+  </table>
+</div>
+
+{# ── c) N/A registry ─────────────────────────────────────── #}
+<div style="padding: 20px 32px 0">
+  <div class="report-section-title" style="margin-bottom:8px">
+    <span>{{ _("N/A registry — per-transaction overrides") }} (<span id="na-tx-count">{{ na_txs | length }}</span>)</span>
+  </div>
+  <div class="text-muted" style="margin-bottom:8px;font-size:12px">
+    {{ _("Transactions of {year} flagged <code>doc_not_required</code>, with the latest audit-log justification for the flag when one exists.", year=year) }}
+  </div>
+  <table class="ledger-table">
+    <thead>
+      <tr>
+        <th>{{ _("Date") }}</th>
+        <th>{{ _("Counterparty") }}</th>
+        <th class="right">{{ _("Amount") }}</th>
+        <th>{{ _("Account") }}</th>
+        <th>{{ _("Reason") }}</th>
+        <th></th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for tx in na_txs %}
+      <tr>
+        <td class="cell-ident">{{ tx.tx_date }}</td>
+        <td>{{ tx.counterparty_name or '—' }}</td>
+        <td class="amount {% if tx.amount >= zero %}positive{% endif %}">{{ tx.amount | euros }}&nbsp;{{ tx.currency | currency_symbol }}</td>
+        <td style="font-size:12px">{% if tx.target_account %}<span class="cell-ident">{{ tx.target_account.code }}</span> {{ tx.target_account.label }}{% else %}—{% endif %}</td>
+        <td style="font-size:12px">
+          {% if tx.audit %}
+            {% if tx.audit.reason %}{{ tx.audit.reason }} — {% endif %}<span class="cell-muted">{{ tx.audit.username }} · {{ tx.audit.created_at }}</span>
+          {% else %}
+            <span class="text-bad">{{ _("No audit-log justification") }}</span>
+          {% endif %}
+        </td>
+        <td><a href="/dashboard/bank/{{ tx.id }}?year={{ year }}">{{ _("Open →") }}</a></td>
+      </tr>
+      {% endfor %}
+      {% if not na_txs %}
+      <tr><td colspan="6" style="text-align:center;color:var(--ink-3);padding:2rem">{{ _("No per-transaction exemptions this year.") }}</td></tr>
+      {% endif %}
+    </tbody>
+  </table>
+</div>
+
+<div style="padding: 20px 32px 40px">
+  <div class="report-section-title" style="margin-bottom:8px">
+    <span>{{ _("N/A registry — account-level exemptions with activity") }} (<span id="exempt-accounts-count">{{ exempt_accounts | length }}</span>)</span>
+  </div>
+  <div class="text-muted" style="margin-bottom:8px;font-size:12px">
+    {{ _("Accounts with <code>doc_required = 0</code> that received booked bank transactions in {year}.", year=year) }}
+    {{ _("Class 1, 3-5 accounts need no document beyond the bank statement by chart-of-accounts default (settlements, tax payments, internal transfers).") }}
+  </div>
+  <table class="ledger-table">
+    <thead>
+      <tr>
+        <th>{{ _("Account") }}</th>
+        <th>{{ _("Label") }}</th>
+        <th class="right">{{ _("Txns") }}</th>
+        <th class="right">{{ _("Total (abs)") }}</th>
+        <th>{{ _("Reason") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for acc in exempt_accounts %}
+      <tr>
+        <td class="cell-ident">{{ acc.code }}</td>
+        <td>{{ acc.label }}</td>
+        <td class="amount" style="font-size:13px">{{ acc.tx_count }}</td>
+        <td class="amount">{{ acc.total_abs | euros }}</td>
+        <td style="font-size:12px">
+          {% if acc.audit %}
+            {% if acc.audit.reason %}{{ acc.audit.reason }} — {% endif %}<span class="cell-muted">{{ acc.audit.username }} · {{ acc.audit.created_at }}</span>
+          {% else %}
+            <span class="cell-muted">{{ _("Chart-of-accounts default (doc_required = 0)") }}</span>
+          {% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+      {% if not exempt_accounts %}
+      <tr><td colspan="5" style="text-align:center;color:var(--ink-3);padding:2rem">{{ _("No doc-exempt accounts saw bank activity this year.") }}</td></tr>
+      {% endif %}
+    </tbody>
+  </table>
+</div>
+
+{% endblock %}

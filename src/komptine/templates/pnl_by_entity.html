@@ -1,0 +1,107 @@
+{% extends "base.html" %}
+{% block title %}{{ _("Income Statement by Entity {year}", year=year) }} — {{ company }}{% endblock %}
+
+{% block content %}
+{# ── Page header ─────────────────────────────────────────── #}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ _("Close", ctx="closing") }} · {{ _("Annual accounts") }}</div>
+    <h1>{{ _("Income statement by entity") }}</h1>
+    <div class="subtitle">{{ company }} · {% if fy_start %}{{ _("{start} to {end}", start=fy_start, end=year ~ '-12-31') }}{% else %}{{ year }}-12-31{% endif %} · {{ _("net of VAT, sorted by impact") }}</div>
+  </div>
+  <div class="page-actions">
+    <div class="tab-switcher">
+      {# The YEAR, never the resolved date — see pnl.html. #}
+      <a href="/dashboard/pnl?year={{ year }}{% if fy_start_year %}&fy_start={{ fy_start_year }}{% endif %}" class="pill">{{ _("By account") }}</a>
+      <span class="pill is-active">{{ _("By entity") }}</span>
+    </div>
+    <span style="width:1px;background:var(--rule);margin:0 4px;align-self:stretch"></span>
+    <a href="/dashboard/pnl-by-entity?year=all" class="btn-ghost">{{ _("All years") }}</a>
+  </div>
+</div>
+
+{# ── Hero strip ──────────────────────────────────────────── #}
+<div class="hero-strip" style="grid-template-columns: repeat(3, auto); max-width: 640px">
+  <div class="hero-strip-item">
+    <div class="eyebrow">{{ _("Income (attributed)") }}</div>
+    <div class="hero-strip-value text-ok">{{ report.entity_income | euros }}&nbsp;€</div>
+    <div class="hero-strip-sub">{{ _("Classes 7x, net of VAT") }}</div>
+  </div>
+  <div class="hero-strip-item">
+    <div class="eyebrow">{{ _("Expenses (attributed)") }}</div>
+    <div class="hero-strip-value">{{ report.entity_expense | euros }}&nbsp;€</div>
+    <div class="hero-strip-sub">{{ _("Classes 6x, net of VAT") }}</div>
+  </div>
+  <div class="hero-strip-item {% if report.net_result >= zero %}is-highlight{% endif %}">
+    <div class="eyebrow">{{ _("Net result for the period") }}</div>
+    <div class="hero-strip-value is-bold {% if report.net_result >= zero %}text-ok{% else %}text-bad{% endif %}">
+      {{ report.net_result | euros }}&nbsp;€
+    </div>
+    <div class="hero-strip-sub">{{ _("After derived items & tax") }}</div>
+  </div>
+</div>
+
+{# ── Entity table ────────────────────────────────────────── #}
+<div style="padding: 24px 32px 40px; max-width: 760px">
+  <div class="report-section-title">
+    <span>{{ _("Net contribution by entity") }}</span>
+    <span class="subtotal num {% if report.entity_net >= zero %}text-ok{% endif %}">{{ report.entity_net | euros }}&nbsp;€</span>
+  </div>
+  <table class="vat-grid" style="margin-top:4px">
+    <thead>
+      <tr>
+        <th style="text-align:left">{{ _("Entity") }}</th>
+        <th class="grid-amount" style="width:120px">{{ _("Income") }}</th>
+        <th class="grid-amount" style="width:120px">{{ _("Expense") }}</th>
+        <th class="grid-amount" style="width:120px">{{ _("Net") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in report.rows %}
+      <tr>
+        <td class="{% if row.entity_id %}has-value{% else %}zero{% endif %}">
+          {% if row.entity_id %}
+          <a href="/dashboard/entity/{{ row.entity_id }}" style="color:inherit;text-decoration:none">{{ row.entity_name }}</a>
+          {% else %}<span style="font-style:italic">{{ row.entity_name }}</span>{% endif %}
+        </td>
+        <td class="grid-amount {% if row.income != zero %}has-value text-ok{% else %}zero{% endif %}">
+          {% if row.income == zero %}—{% else %}{{ row.income | euros }}{% endif %}
+        </td>
+        <td class="grid-amount {% if row.expense != zero %}has-value{% else %}zero{% endif %}">
+          {% if row.expense == zero %}—{% else %}{{ row.expense | euros }}{% endif %}
+        </td>
+        <td class="grid-amount has-value {% if row.net >= zero %}text-ok{% else %}text-bad{% endif %}" style="font-weight:600">
+          {{ row.net | euros }}
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="4" class="zero" style="font-style:italic">{{ _("No entity-attributed entries in this period.") }}</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  {# ── Reconciliation to P&L net result ──────────────────── #}
+  <div style="margin-top:20px;display:flex;justify-content:space-between;align-items:baseline;padding:8px 0;border-top:1px solid var(--rule)">
+    <div><span class="eyebrow">{{ _("Subtotal — entity-attributed net") }}</span></div>
+    <div class="num" style="width:120px;text-align:right;font-weight:600">{{ report.entity_net | euros }}&nbsp;€</div>
+  </div>
+  {% if report.derived_adjustment != zero %}
+  <div style="margin-top:4px;display:flex;justify-content:space-between;align-items:baseline;padding:4px 0;color:var(--ink-2);font-size:13px">
+    <div>{{ _("Derived items without an entity (depreciation, FX, tax provision)") }}</div>
+    <div class="num" style="width:120px;text-align:right">{{ report.derived_adjustment | euros }}&nbsp;€</div>
+  </div>
+  {% endif %}
+
+  <div class="income-final" style="margin-top:28px">
+    <div>
+      <div class="eyebrow">9904 — {{ _("Net result for the period") }}</div>
+      <div style="font-family:var(--font-serif);font-size:16px;margin-top:2px;font-style:italic;color:var(--ink-2)">
+        {{ _("Reconciles to the income statement") }}
+      </div>
+    </div>
+    <div class="final-amount {% if report.net_result >= zero %}text-ok{% else %}text-bad{% endif %}">
+      {{ report.net_result | euros }}&nbsp;€
+    </div>
+  </div>
+</div>
+{% endblock %}

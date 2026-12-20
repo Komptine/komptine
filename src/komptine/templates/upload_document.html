@@ -1,0 +1,534 @@
+{% extends "base.html" %}
+{% block title %}{{ _("Upload Document") }} — {{ company }}{% endblock %}
+
+{% block content %}
+{# ── Page header ─────────────────────────────────────────── #}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ _("Capture") }} · {{ _("Import") }}</div>
+    <h1>{{ _("Upload document") }}</h1>
+    <div class="subtitle">{{ _("PDF, JPG, or PNG — parsed by AI") }}</div>
+  </div>
+  <div class="page-actions">
+    <div class="tab-switcher">
+      <span class="pill is-active">{{ _("New document") }}</span>
+      <a href="/dashboard/documents/bulk-upload" class="pill">{{ _("Bulk upload files") }}</a>
+    </div>
+    <span style="width:1px;background:var(--rule);margin:0 4px;align-self:stretch"></span>
+    <a href="/dashboard/documents?year={{ year }}" class="btn-ghost">&larr; {{ _("Back to documents") }}</a>
+  </div>
+</div>
+
+<div style="padding: 20px 32px 40px; max-width: 800px">
+
+{# ── Step indicators ─────────────────────────────────────── #}
+<div style="display:flex;gap:16px;margin-bottom:20px;font-size:12px">
+  <span class="step active" id="step-ind-1" style="padding:4px 10px;border:1px solid var(--rule);border-radius:var(--radius)">1. {{ _("Upload file") }}</span>
+  <span class="step" id="step-ind-2" style="padding:4px 10px;border:1px solid var(--rule);border-radius:var(--radius);color:var(--ink-3)">2. {{ _("Review & edit") }}</span>
+  <span class="step" id="step-ind-3" style="padding:4px 10px;border:1px solid var(--rule);border-radius:var(--radius);color:var(--ink-3)">3. {{ _("Done") }}</span>
+</div>
+
+<!-- Step 1: File upload -->
+<div id="step-1">
+    <div class="dropzone" id="dropzone" style="border:2px dashed var(--rule);border-radius:var(--radius);padding:32px;text-align:center;cursor:pointer;background:var(--paper-alt)">
+        <div style="font-weight:500">{{ _("Drop a file here or click to select") }}</div>
+        <div style="font-size:11px;margin-top:4px;color:var(--ink-3)">{{ _("PDF, JPG, or PNG — max 10 MB") }}</div>
+        <div class="file-info" id="file-info" style="display:none;margin-top:8px;font-family:var(--font-mono);font-size:12px;color:var(--ink-2)"></div>
+        <input type="file" id="file-input" accept=".pdf,.jpg,.jpeg,.png" style="display:none">
+    </div>
+    <div style="margin-top:12px">
+        <button class="btn-primary" id="parse-btn" disabled>{{ _("Parse with AI") }}</button>
+        <span id="parse-status" style="margin-left:8px;font-size:12px"></span>
+    </div>
+    <div id="parse-info" style="display:none;margin-top:8px;padding:10px 14px;border:1px solid var(--accent);border-radius:var(--radius);background:var(--accent-soft,rgba(59,130,246,0.08));font-size:12px;color:var(--ink-2)"></div>
+    <div id="parse-warnings" style="margin-top:6px;color:var(--warn);font-size:12px"></div>
+</div>
+
+<!-- Step 2: Review & edit -->
+<div id="step-2" style="display:none">
+    <div id="file-link" style="display:none;margin-bottom:12px;font-size:12px">
+        <a id="file-link-a" href="#" target="_blank" rel="noopener" style="color:var(--accent);text-decoration:underline">{{ _("Open original file ↗") }}</a>
+    </div>
+    <div id="entity-status" style="margin-bottom:12px;font-size:12px"></div>
+
+    <div class="form-grid" id="doc-form" style="display:grid;grid-template-columns:1fr 1fr;gap:12px 16px">
+        <div class="form-group">
+            <label for="f-doc-type" style="font-size:11px;color:var(--ink-3);text-transform:uppercase;letter-spacing:0.06em;display:block;margin-bottom:4px">{{ _("Document type") }}</label>
+            <select id="f-doc-type" style="width:100%;padding:6px 8px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;background:var(--paper);color:var(--ink)">
+                <option value="purchase_invoice">{{ _("Purchase invoice") }}</option>
+                <option value="sale_invoice">{{ _("Sale invoice") }}</option>
+                <option value="credit_note_purchase_reversal">{{ _("Credit note (purchase reversal)") }}</option>
+                <option value="credit_note_sale_reversal">{{ _("Credit note (sale reversal)") }}</option>
+                <option value="tax_govt">{{ _("Tax/Govt") }}</option>
+                <option value="receipt">{{ _("Receipt") }}</option>
+                <option value="other">{{ _("Other") }}</option>
+            </select>
+        </div>
+        <div class="form-group">
+            <label for="f-entity" style="font-size:11px;color:var(--ink-3);text-transform:uppercase;letter-spacing:0.06em;display:block;margin-bottom:4px">{{ _("Link to entity") }}</label>
+            <select id="f-entity" style="width:100%;padding:6px 8px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;background:var(--paper);color:var(--ink)">
+                <option value="">{{ _("(auto — create new if no match)") }}</option>
+            </select>
+        </div>
+        <div class="form-group">
+            <label for="f-currency" style="font-size:11px;color:var(--ink-3);text-transform:uppercase;letter-spacing:0.06em;display:block;margin-bottom:4px">{{ _("Currency") }}</label>
+            <input type="text" id="f-currency" value="EUR" style="width:100%;padding:6px 8px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;background:transparent;color:var(--ink)">
+        </div>
+        <div class="form-group">
+            <label for="f-supplier" style="font-size:11px;color:var(--ink-3);text-transform:uppercase;letter-spacing:0.06em;display:block;margin-bottom:4px">{{ _("Supplier / Customer") }}</label>
+            <input type="text" id="f-supplier" required style="width:100%;padding:6px 8px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;background:transparent;color:var(--ink)">
+        </div>
+        <div class="form-group">
+            <label for="f-doc-number" style="font-size:11px;color:var(--ink-3);text-transform:uppercase;letter-spacing:0.06em;display:block;margin-bottom:4px">{{ _("Document number") }}</label>
+            <input type="text" id="f-doc-number" style="width:100%;padding:6px 8px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;background:transparent;color:var(--ink);font-family:var(--font-mono)">
+        </div>
+        <div class="form-group">
+            <label for="f-doc-date" style="font-size:11px;color:var(--ink-3);text-transform:uppercase;letter-spacing:0.06em;display:block;margin-bottom:4px">{{ _("Document date") }}</label>
+            <input type="text" id="f-doc-date" required placeholder="{{ _("YYYY-MM-DD") }}" pattern="\d{4}-\d{2}-\d{2}" style="width:100%;padding:6px 8px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;background:transparent;color:var(--ink);font-family:var(--font-mono)">
+        </div>
+        <div class="form-group">
+            <label for="f-due-date" style="font-size:11px;color:var(--ink-3);text-transform:uppercase;letter-spacing:0.06em;display:block;margin-bottom:4px">{{ _("Due date") }}</label>
+            <input type="text" id="f-due-date" placeholder="{{ _("YYYY-MM-DD") }}" pattern="\d{4}-\d{2}-\d{2}" style="width:100%;padding:6px 8px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;background:transparent;color:var(--ink);font-family:var(--font-mono)">
+        </div>
+        <div class="form-group">
+            <label for="f-excl-vat" style="font-size:11px;color:var(--ink-3);text-transform:uppercase;letter-spacing:0.06em;display:block;margin-bottom:4px">{{ _("Amount excl. VAT") }}</label>
+            <input type="text" id="f-excl-vat" required style="width:100%;padding:6px 8px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;background:transparent;color:var(--ink);font-family:var(--font-serif)">
+        </div>
+        <div class="form-group">
+            <label for="f-vat" style="font-size:11px;color:var(--ink-3);text-transform:uppercase;letter-spacing:0.06em;display:block;margin-bottom:4px">{{ _("VAT amount") }}</label>
+            <input type="text" id="f-vat" required style="width:100%;padding:6px 8px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;background:transparent;color:var(--ink);font-family:var(--font-serif)">
+        </div>
+        <div class="form-group">
+            <label for="f-incl-vat" style="font-size:11px;color:var(--ink-3);text-transform:uppercase;letter-spacing:0.06em;display:block;margin-bottom:4px">{{ _("Amount incl. VAT") }}</label>
+            <input type="text" id="f-incl-vat" required style="width:100%;padding:6px 8px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;background:transparent;color:var(--ink);font-family:var(--font-serif)">
+        </div>
+        <div class="form-group">
+            <label for="f-supplier-vat" style="font-size:11px;color:var(--ink-3);text-transform:uppercase;letter-spacing:0.06em;display:block;margin-bottom:4px">{{ _("Supplier VAT number") }}</label>
+            <input type="text" id="f-supplier-vat" placeholder="BE0123.456.789" style="width:100%;padding:6px 8px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;background:transparent;color:var(--ink);font-family:var(--font-mono)">
+        </div>
+        <div class="form-group">
+            <label for="f-country" style="font-size:11px;color:var(--ink-3);text-transform:uppercase;letter-spacing:0.06em;display:block;margin-bottom:4px">{{ _("Supplier country") }}</label>
+            <input type="text" id="f-country" placeholder="BE" maxlength="2" style="width:100%;padding:6px 8px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;background:transparent;color:var(--ink)">
+        </div>
+        <div class="form-group">
+            <label for="f-struct-comm" style="font-size:11px;color:var(--ink-3);text-transform:uppercase;letter-spacing:0.06em;display:block;margin-bottom:4px">{{ _("Structured communication") }}</label>
+            <input type="text" id="f-struct-comm" placeholder="+++NNN/NNNN/NNNNN+++" style="width:100%;padding:6px 8px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;background:transparent;color:var(--ink);font-family:var(--font-mono)">
+        </div>
+        <div class="form-group">
+            <label for="f-payment-ref" style="font-size:11px;color:var(--ink-3);text-transform:uppercase;letter-spacing:0.06em;display:block;margin-bottom:4px">{{ _("Payment reference") }}</label>
+            <input type="text" id="f-payment-ref" style="width:100%;padding:6px 8px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;background:transparent;color:var(--ink)">
+        </div>
+        <div class="form-group" style="grid-column:1/-1">
+            <label for="f-description" style="font-size:11px;color:var(--ink-3);text-transform:uppercase;letter-spacing:0.06em;display:block;margin-bottom:4px">{{ _("Description") }}</label>
+            <textarea id="f-description" rows="2" style="width:100%;padding:6px 8px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;background:transparent;color:var(--ink);font-family:var(--font-sans)"></textarea>
+        </div>
+        <div class="form-group" style="grid-column:1/-1">
+            <label for="f-notes" style="font-size:11px;color:var(--ink-3);text-transform:uppercase;letter-spacing:0.06em;display:block;margin-bottom:4px">{{ _("Notes") }}</label>
+            <textarea id="f-notes" rows="2" style="width:100%;padding:6px 8px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;background:transparent;color:var(--ink);font-family:var(--font-sans)"></textarea>
+        </div>
+    </div>
+
+    <div class="report-section-title" style="margin-top:16px;margin-bottom:8px"><span>{{ _("VAT lines") }}</span></div>
+    <table class="ledger-table" style="max-width:700px">
+        <thead>
+            <tr><th>{{ _("Rate") }}</th><th>{{ _("Base amount") }}</th><th>{{ _("VAT amount") }}</th><th>{{ _("Grid code") }}</th><th></th></tr>
+        </thead>
+        <tbody id="vat-lines-body"></tbody>
+    </table>
+    <button class="btn-ghost" type="button" id="add-vat-line" style="margin-top:6px;font-size:11px;padding:4px 10px">+ {{ _("Add VAT line") }}</button>
+    <div style="color:var(--ink-3);font-size:11px;margin-top:6px;max-width:700px">
+        {{ _("Autoliquidation grids: 86 = intra-EU goods, 88 = intra-EU services, 87 = other reverse charge, 45 = co-contractor.") }}
+        {{ _("All three (86/87/88) are treated identically for VAT computation — the distinction only affects reporting lines.") }}
+    </div>
+
+    <div id="validation-warning" style="color:var(--bad);font-size:12px;margin-top:8px"></div>
+
+    <div style="margin-top:16px;display:flex;gap:8px;align-items:center">
+        <button class="btn-primary" id="submit-btn">{{ _("Submit document") }}</button>
+        <button class="btn-ghost" id="back-btn">{{ _("Back") }}</button>
+        <span id="submit-status" style="font-size:12px;margin-left:8px"></span>
+    </div>
+</div>
+
+<!-- Step 3: Result -->
+<div id="step-3" style="display:none"></div>
+
+</div>
+
+<script>
+(function() {
+    var T = {
+        parsingAI: {{ _("Parsing document with AI…") | tojson }},
+        httpError: {{ _("{status} from {url} — {text}", status="{status}", url="{url}", text="{text}") | tojson }},
+        tooLarge: {{ _("File too large (max 10 MB).") | tojson }},
+        unsupported: {{ _("Unsupported file type.") | tojson }},
+        parseFailed: {{ _("Parsing failed.") | tojson }},
+        processError: {{ _("Error processing response: {error}", error="{error}") | tojson }},
+        parsingWait: {{ _("Parsing document… this may take a few seconds") | tojson }},
+        networkErrorDot: {{ _("Network error.") | tojson }},
+        networkError: {{ _("Network error") | tojson }},
+        loadingParse: {{ _("Loading parse data…") | tojson }},
+        noParseData: {{ _("No parse data found (status {status})", status="{status}") | tojson }},
+        errorMsg: {{ _("Error: {error}", error="{error}") | tojson }},
+        timedOut: {{ _("Request timed out (90s). Try again or check server logs.") | tojson }},
+        autoEntity: {{ _("(auto — create new if no match)") | tojson }},
+        willLink: {{ _("Will link to: {entity}", entity="{entity}") | tojson }},
+        willLinkVia: {{ _("Will link to: {entity} (via {match})", entity="{entity}", match="{match}") | tojson }},
+        newEntityOnSubmit: {{ _("New entity will be created on submit") | tojson }},
+        none: {{ _("(none)") | tojson }},
+        grids: {
+            '81': {{ _("Goods") | tojson }},
+            '82': {{ _("Services") | tojson }},
+            '83': {{ _("Capex") | tojson }},
+            '86': {{ _("Intra-EU goods") | tojson }},
+            '87': {{ _("Other rev. charge") | tojson }},
+            '88': {{ _("Intra-EU svc.") | tojson }},
+            '01': {{ _("Sales 6%") | tojson }},
+            '02': {{ _("Sales 12%") | tojson }},
+            '03': {{ _("Sales 21%") | tojson }},
+            '45': {{ _("Co-contractor") | tojson }},
+            '46': {{ _("Intra-EU / exempt") | tojson }},
+            '47': {{ _("Other exempt") | tojson }},
+            'TAX': {{ _("Taxes / levies") | tojson }},
+            'OTHER': {{ _("Non-VAT") | tojson }},
+            'WRITEOFF': {{ _("Write-off") | tojson }}
+        },
+        linesMismatch: {{ _("Warning: VAT lines total ({lines}) ≠ incl ({incl})", lines="{lines}", incl="{incl}") | tojson }},
+        sumMismatch: {{ _("Warning: excl + VAT ({sum}) ≠ incl ({incl})", sum="{sum}", incl="{incl}") | tojson }},
+        submitting: {{ _("Submitting…") | tojson }},
+        entityCreated: {{ _("New entity created: {entity}", entity="{entity}") | tojson }},
+        entityLinked: {{ _("Linked to entity: {entity}", entity="{entity}") | tojson }},
+        docCreated: {{ _("Document created successfully.") | tojson }},
+        viewDoc: {{ _("View document →") | tojson }},
+        failedDot: {{ _("Failed.") | tojson }}
+    };
+    // Loading overlay + error helper (not inherited from base_ledger)
+    var _overlay = document.createElement('div');
+    _overlay.style.cssText = 'display:none;position:fixed;inset:0;background:rgba(0,0,0,.18);z-index:9999;align-items:center;justify-content:center';
+    _overlay.innerHTML = '<div style="background:var(--paper);padding:18px 28px;border-radius:var(--radius);font-size:13px;box-shadow:0 2px 12px rgba(0,0,0,.12)">' + escHtml(T.parsingAI) + '</div>';
+    document.body.appendChild(_overlay);
+    function showLoading() { _overlay.style.display = 'flex'; }
+    function hideLoading() { _overlay.style.display = 'none'; }
+    function apiError(body, fallback) {
+        if (!body) return fallback;
+        if (typeof body === 'string') return body;
+        var d = body.detail || body.message;
+        if (!d) return fallback;
+        if (typeof d === 'string') return d;
+        if (Array.isArray(d)) return d.map(function(e) { return typeof e === 'string' ? e : (e.msg || JSON.stringify(e)); }).join('; ');
+        return JSON.stringify(d);
+    }
+    function escapeHtml(s) {
+        return escHtml(s);  // quote-safe, single quotes included (base_ledger.html)
+    }
+    // Turn "(id: XXX)" / "(document: XXX)" in an error message into a clickable
+    // link to the existing document, so the user can open it directly.
+    function linkifyDocIds(msg) {
+        return escapeHtml(msg).replace(/\((id|document): ([^)]+)\)/g, function(_m, label, id) {
+            var docId = id.trim();
+            var href = '/dashboard/document/' + encodeURIComponent(docId);
+            return '(' + label + ': <a href="' + href + '" target="_blank" rel="noopener" style="color:var(--accent);text-decoration:underline">' + escapeHtml(docId) + '</a>)';
+        });
+    }
+    function safeJson(resp) {
+        var ct = (resp.headers.get('content-type') || '');
+        if (ct.indexOf('json') !== -1) {
+            return resp.json().then(function(data) { return {ok: resp.ok, data: data}; });
+        }
+        return resp.text().then(function(text) {
+            return {ok: false, data: {detail: T.httpError.replace('{status}', resp.status).replace('{url}', resp.url).replace('{text}', text.substring(0, 300))}};
+        });
+    }
+
+    var selectedFile = null;
+    var parseResult = null;
+
+    var dropzone = document.getElementById('dropzone');
+    var fileInput = document.getElementById('file-input');
+    var fileInfo = document.getElementById('file-info');
+    var parseBtn = document.getElementById('parse-btn');
+    var parseStatus = document.getElementById('parse-status');
+    var parseWarnings = document.getElementById('parse-warnings');
+
+    dropzone.addEventListener('click', function() { fileInput.click(); });
+    dropzone.addEventListener('dragover', function(e) { e.preventDefault(); dropzone.style.borderColor = 'var(--accent)'; });
+    dropzone.addEventListener('dragleave', function() { dropzone.style.borderColor = 'var(--rule)'; });
+    dropzone.addEventListener('drop', function(e) {
+        e.preventDefault(); dropzone.style.borderColor = 'var(--rule)';
+        if (e.dataTransfer.files.length) selectFile(e.dataTransfer.files[0]);
+    });
+    fileInput.addEventListener('change', function() { if (fileInput.files.length) selectFile(fileInput.files[0]); });
+
+    function selectFile(f) {
+        if (f.size > 10 * 1024 * 1024) { parseStatus.textContent = T.tooLarge; parseStatus.style.color = 'var(--bad)'; return; }
+        var ext = f.name.split('.').pop().toLowerCase();
+        if (['pdf', 'jpg', 'jpeg', 'png'].indexOf(ext) === -1) { parseStatus.textContent = T.unsupported; parseStatus.style.color = 'var(--bad)'; return; }
+        selectedFile = f;
+        fileInfo.style.display = 'block';
+        fileInfo.textContent = f.name + ' (' + (f.size / 1024).toFixed(1) + ' KB)';
+        parseBtn.disabled = false;
+        parseStatus.textContent = '';
+    }
+
+    function handleParseResponse(r) {
+        hideLoading();
+        if (!r.ok) { parseStatus.innerHTML = linkifyDocIds(apiError(r.data, T.parseFailed)); parseStatus.style.color = 'var(--bad)'; parseBtn.disabled = false; return; }
+        try {
+            parseResult = r.data; parseStatus.textContent = '';
+            if (r.data.warnings && r.data.warnings.length) {
+                var infoMsgs = [], warnMsgs = [];
+                r.data.warnings.forEach(function(w) {
+                    if (w.indexOf('already uploaded') !== -1) infoMsgs.push(w);
+                    else warnMsgs.push(w);
+                });
+                var infoDiv = document.getElementById('parse-info');
+                if (infoMsgs.length) { infoDiv.textContent = infoMsgs.join(' '); infoDiv.style.display = 'block'; }
+                if (warnMsgs.length) parseWarnings.textContent = warnMsgs.join(' ');
+            }
+            var fid = urlFileId || r.data.file_md5;
+            if (fid) {
+                document.getElementById('file-link-a').href = '/files/' + encodeURIComponent(fid);
+                document.getElementById('file-link').style.display = 'block';
+            }
+            populateForm(r.data.parsed, r.data.entity_match); showStep(2);
+        } catch (err) {
+            parseStatus.textContent = T.processError.replace('{error}', err.message);
+            parseStatus.style.color = 'var(--bad)';
+            console.error('handleParseResponse error:', err);
+        }
+    }
+
+    var urlParams = new URLSearchParams(window.location.search);
+    var urlFileId = urlParams.get('file_id');
+    var useExistingParse = urlParams.get('use_existing_parse') === '1';
+
+    parseBtn.addEventListener('click', function() {
+        if (!selectedFile) return;
+        parseBtn.disabled = true;
+        parseStatus.textContent = T.parsingWait;
+        parseStatus.style.color = 'var(--ink-3)';
+        parseWarnings.textContent = '';
+        document.getElementById('parse-info').style.display = 'none';
+        showLoading();
+        var fd = new FormData(); fd.append('file', selectedFile);
+        fetch('/documents/parse', { method: 'POST', body: fd })
+        .then(safeJson)
+        .then(handleParseResponse)
+        .catch(function() { hideLoading(); parseStatus.textContent = T.networkErrorDot; parseStatus.style.color = 'var(--bad)'; parseBtn.disabled = false; });
+    });
+
+    // If file_id is provided, hide the dropzone and show appropriate status
+    if (urlFileId) {
+        document.getElementById('dropzone').style.display = 'none';
+        parseBtn.style.display = 'none';
+        parseStatus.textContent = useExistingParse ? T.loadingParse : T.parsingAI;
+        parseStatus.style.color = 'var(--ink-3)';
+        var fileLink = document.getElementById('file-link');
+        document.getElementById('file-link-a').href = '/files/' + encodeURIComponent(urlFileId);
+        fileLink.style.display = 'block';
+    }
+
+    // Auto-trigger parse/load deferred via setTimeout so that showLoading
+    // (defined in base_ledger.html script, which runs after this block)
+    // is available.
+    if (urlFileId) {
+        setTimeout(function() {
+            showLoading();
+            if (useExistingParse) {
+                fetch('/files/' + encodeURIComponent(urlFileId) + '/parse-data')
+                  .then(function(resp) {
+                    if (!resp.ok && resp.headers.get('content-length') === '0') {
+                      return {ok: false, data: {detail: T.noParseData.replace('{status}', resp.status)}};
+                    }
+                    return safeJson(resp);
+                  })
+                  .then(handleParseResponse)
+                  .catch(function(err) { hideLoading(); parseStatus.textContent = T.errorMsg.replace('{error}', err.message || T.networkError); parseStatus.style.color = 'var(--bad)'; });
+            } else {
+                var controller = new AbortController();
+                var abortTimer = setTimeout(function() { controller.abort(); }, 90000);
+                fetch('/files/' + encodeURIComponent(urlFileId) + '/parse', {method: 'POST', signal: controller.signal})
+                  .then(function(resp) {
+                    clearTimeout(abortTimer);
+                    return safeJson(resp);
+                  })
+                  .then(handleParseResponse)
+                  .catch(function(err) {
+                    clearTimeout(abortTimer);
+                    hideLoading();
+                    var msg = err.name === 'AbortError' ? T.timedOut : (err.message || T.networkError);
+                    parseStatus.textContent = T.errorMsg.replace('{error}', msg);
+                    parseStatus.style.color = 'var(--bad)';
+                  });
+            }
+        }, 0);
+    }
+
+    function populateForm(p, entityMatch) {
+        document.getElementById('f-doc-type').value = p.document_type || 'purchase_invoice';
+        document.getElementById('f-supplier').value = p.supplier_or_customer || '';
+        document.getElementById('f-doc-number').value = p.document_number || '';
+        document.getElementById('f-doc-date').value = p.document_date || '';
+        document.getElementById('f-due-date').value = p.due_date || '';
+        document.getElementById('f-excl-vat').value = p.amount_excl_vat || '';
+        document.getElementById('f-vat').value = p.vat_amount || '';
+        document.getElementById('f-incl-vat').value = p.amount_incl_vat || '';
+        document.getElementById('f-currency').value = p.currency || 'EUR';
+        document.getElementById('f-supplier-vat').value = p.supplier_vat || '';
+        document.getElementById('f-country').value = p.supplier_country_code || '';
+        document.getElementById('f-struct-comm').value = p.structured_comm || '';
+        document.getElementById('f-payment-ref').value = p.payment_reference || '';
+        document.getElementById('f-description').value = p.description || '';
+        document.getElementById('f-notes').value = '';
+        loadEntities(entityMatch);
+        var tbody = document.getElementById('vat-lines-body'); tbody.innerHTML = '';
+        if (p.vat_lines && p.vat_lines.length) p.vat_lines.forEach(function(vl) { addVatLineRow(vl); });
+    }
+
+    function loadEntities(entityMatch) {
+        var sel = document.getElementById('f-entity');
+        var es = document.getElementById('entity-status');
+        fetch('/entities').then(function(r) { return r.json(); }).then(function(entities) {
+            sel.innerHTML = '<option value="">' + escHtml(T.autoEntity) + '</option>';
+            entities.sort(function(a, b) { return a.name.localeCompare(b.name); });
+            entities.forEach(function(e) { var o = document.createElement('option'); o.value = e.id; o.textContent = e.name + (e.vat_number ? ' (' + e.vat_number + ')' : ''); sel.appendChild(o); });
+            if (entityMatch) sel.value = String(entityMatch.entity_id);
+            updateEntityStatus(entityMatch);
+        }).catch(function() { updateEntityStatus(entityMatch); });
+        sel.addEventListener('change', function() {
+            if (sel.value) { es.innerHTML = '<span style="color:var(--ok);font-size:12px">' + escHtml(T.willLink.replace('{entity}', sel.options[sel.selectedIndex].textContent)) + '</span>'; }
+            else { es.innerHTML = '<span style="color:var(--warn);font-size:12px">' + escHtml(T.newEntityOnSubmit) + '</span>'; }
+        });
+    }
+
+    function updateEntityStatus(entityMatch) {
+        var es = document.getElementById('entity-status');
+        var sel = document.getElementById('f-entity');
+        if (sel.value) { var name = sel.options[sel.selectedIndex].textContent; var text = entityMatch ? T.willLinkVia.replace('{match}', entityMatch.match_type).replace('{entity}', name) : T.willLink.replace('{entity}', name); es.innerHTML = '<span style="color:var(--ok);font-size:12px">' + escHtml(text) + '</span>'; }
+        else { es.innerHTML = '<span style="color:var(--warn);font-size:12px">' + escHtml(T.newEntityOnSubmit) + '</span>'; }
+    }
+
+    function addVatLineRow(vl) {
+        var tbody = document.getElementById('vat-lines-body');
+        var tr = document.createElement('tr'); vl = vl || {};
+        tr.innerHTML =
+            '<td><select class="vl-rate" style="padding:4px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;background:var(--paper)">' +
+                '<option value="0.21"' + (vl.vat_rate === '0.21' ? ' selected' : '') + '>21%</option>' +
+                '<option value="0.12"' + (vl.vat_rate === '0.12' ? ' selected' : '') + '>12%</option>' +
+                '<option value="0.06"' + (vl.vat_rate === '0.06' ? ' selected' : '') + '>6%</option>' +
+                '<option value="0.00"' + (vl.vat_rate === '0.00' ? ' selected' : '') + '>0%</option></select></td>' +
+            '<td><input type="text" class="vl-base" value="' + escHtml(vl.base_amount || '') + '" style="width:100px;padding:4px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;font-family:var(--font-serif);background:transparent;color:var(--ink)"></td>' +
+            '<td><input type="text" class="vl-vat" value="' + escHtml(vl.vat_amount || '') + '" style="width:100px;padding:4px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;font-family:var(--font-serif);background:transparent;color:var(--ink)">' +
+            '<span class="vl-delta" style="display:none;font-size:10px;margin-left:4px"></span></td>' +
+            '<td><select class="vl-grid" style="padding:4px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;background:var(--paper)">' +
+                '<option value="">' + escHtml(T.none) + '</option>' +
+                '<option value="81"' + (vl.vat_grid_code === '81' ? ' selected' : '') + '>81 — ' + escHtml(T.grids['81']) + '</option>' +
+                '<option value="82"' + (vl.vat_grid_code === '82' ? ' selected' : '') + '>82 — ' + escHtml(T.grids['82']) + '</option>' +
+                '<option value="83"' + (vl.vat_grid_code === '83' ? ' selected' : '') + '>83 — ' + escHtml(T.grids['83']) + '</option>' +
+                '<option value="86"' + (vl.vat_grid_code === '86' ? ' selected' : '') + '>86 — ' + escHtml(T.grids['86']) + '</option>' +
+                '<option value="87"' + (vl.vat_grid_code === '87' ? ' selected' : '') + '>87 — ' + escHtml(T.grids['87']) + '</option>' +
+                '<option value="88"' + (vl.vat_grid_code === '88' ? ' selected' : '') + '>88 — ' + escHtml(T.grids['88']) + '</option>' +
+                '<option value="01"' + (vl.vat_grid_code === '01' ? ' selected' : '') + '>01 — ' + escHtml(T.grids['01']) + '</option>' +
+                '<option value="02"' + (vl.vat_grid_code === '02' ? ' selected' : '') + '>02 — ' + escHtml(T.grids['02']) + '</option>' +
+                '<option value="03"' + (vl.vat_grid_code === '03' ? ' selected' : '') + '>03 — ' + escHtml(T.grids['03']) + '</option>' +
+                '<option value="45"' + (vl.vat_grid_code === '45' ? ' selected' : '') + '>45 — ' + escHtml(T.grids['45']) + '</option>' +
+                '<option value="46"' + (vl.vat_grid_code === '46' ? ' selected' : '') + '>46 — ' + escHtml(T.grids['46']) + '</option>' +
+                '<option value="47"' + (vl.vat_grid_code === '47' ? ' selected' : '') + '>47 — ' + escHtml(T.grids['47']) + '</option>' +
+                '<option value="TAX"' + (vl.vat_grid_code === 'TAX' ? ' selected' : '') + '>TAX — ' + escHtml(T.grids['TAX']) + '</option>' +
+                '<option value="OTHER"' + (vl.vat_grid_code === 'OTHER' ? ' selected' : '') + '>OTHER — ' + escHtml(T.grids['OTHER']) + '</option>' +
+                '<option value="WRITEOFF"' + (vl.vat_grid_code === 'WRITEOFF' ? ' selected' : '') + '>WRITEOFF — ' + escHtml(T.grids['WRITEOFF']) + '</option></select></td>' +
+            '<td><button type="button" class="btn-danger" style="font-size:10px;padding:2px 6px" onclick="this.closest(\'tr\').remove(); validateAmounts()">×</button></td>';
+        var rs = tr.querySelector('.vl-rate'), bi = tr.querySelector('.vl-base'), vi = tr.querySelector('.vl-vat'), ds = tr.querySelector('.vl-delta');
+        function showDelta() {
+            var r = parseFloat(rs.value), b = parseFloat(bi.value), v = parseFloat(vi.value);
+            if (isNaN(r) || isNaN(b) || isNaN(v) || r === 0) { ds.style.display = 'none'; validateAmounts(); return; }
+            var expected = Math.round(b * r * 100) / 100, diff = Math.round((v - expected) * 100) / 100;
+            if (diff === 0) { ds.style.display = 'none'; }
+            else { ds.style.display = 'inline'; ds.style.color = Math.abs(diff) > 1 ? 'var(--bad)' : 'var(--warn)'; ds.textContent = 'Δ ' + (diff > 0 ? '+' : '') + diff.toFixed(2); }
+            validateAmounts();
+        }
+        function recalc() { var r = parseFloat(rs.value), b = parseFloat(bi.value); if (!isNaN(r) && !isNaN(b)) vi.value = (b * r).toFixed(2); showDelta(); }
+        rs.addEventListener('change', recalc); bi.addEventListener('input', recalc);
+        vi.addEventListener('input', showDelta);
+        showDelta();
+        tbody.appendChild(tr);
+    }
+    document.getElementById('add-vat-line').addEventListener('click', function() { addVatLineRow({}); });
+
+    function validateAmounts() {
+        var incl = parseFloat(document.getElementById('f-incl-vat').value);
+        var warn = document.getElementById('validation-warning');
+        if (isNaN(incl)) { warn.textContent = ''; return; }
+        var rows = document.querySelectorAll('#vat-lines-body tr');
+        if (rows.length > 0) {
+            var linesTotal = 0;
+            rows.forEach(function(tr) {
+                var b = parseFloat(tr.querySelector('.vl-base').value) || 0;
+                var v = parseFloat(tr.querySelector('.vl-vat').value) || 0;
+                linesTotal += b + v;
+            });
+            if (Math.abs(linesTotal - incl) > 0.02) { warn.textContent = T.linesMismatch.replace('{lines}', linesTotal.toFixed(2)).replace('{incl}', incl.toFixed(2)); return; }
+        } else {
+            var excl = parseFloat(document.getElementById('f-excl-vat').value), vat = parseFloat(document.getElementById('f-vat').value);
+            if (!isNaN(excl) && !isNaN(vat) && Math.abs((excl + vat) - incl) > 0.02) { warn.textContent = T.sumMismatch.replace('{sum}', (excl + vat).toFixed(2)).replace('{incl}', incl.toFixed(2)); return; }
+        }
+        warn.textContent = '';
+    }
+    ['f-excl-vat', 'f-vat', 'f-incl-vat'].forEach(function(id) { document.getElementById(id).addEventListener('input', validateAmounts); });
+
+    document.getElementById('submit-btn').addEventListener('click', function() {
+        var btn = this, status = document.getElementById('submit-status');
+        btn.disabled = true; status.textContent = T.submitting; status.style.color = 'var(--ink-3)';
+        var vatLines = [];
+        document.querySelectorAll('#vat-lines-body tr').forEach(function(tr) {
+            vatLines.push({ vat_rate: tr.querySelector('.vl-rate').value, base_amount: tr.querySelector('.vl-base').value, vat_amount: tr.querySelector('.vl-vat').value, vat_grid_code: tr.querySelector('.vl-grid').value || null });
+        });
+        var fd = new FormData();
+        if (urlFileId) fd.append('file_id', urlFileId);
+        else fd.append('file', selectedFile);
+        fd.append('document_type', document.getElementById('f-doc-type').value);
+        fd.append('supplier_or_customer', document.getElementById('f-supplier').value);
+        fd.append('document_number', document.getElementById('f-doc-number').value);
+        fd.append('document_date', document.getElementById('f-doc-date').value);
+        fd.append('amount_excl_vat', document.getElementById('f-excl-vat').value);
+        fd.append('vat_amount', document.getElementById('f-vat').value);
+        fd.append('amount_incl_vat', document.getElementById('f-incl-vat').value);
+        fd.append('currency', document.getElementById('f-currency').value);
+        var v; if (v = document.getElementById('f-due-date').value) fd.append('due_date', v);
+        if (v = document.getElementById('f-description').value) fd.append('description', v);
+        if (v = document.getElementById('f-notes').value) fd.append('notes', v);
+        if (v = document.getElementById('f-supplier-vat').value) fd.append('supplier_vat', v);
+        if (v = document.getElementById('f-country').value) fd.append('supplier_country_code', v);
+        if (v = document.getElementById('f-struct-comm').value) fd.append('structured_comm', v);
+        if (v = document.getElementById('f-payment-ref').value) fd.append('payment_reference', v);
+        fd.append('vat_lines_json', JSON.stringify(vatLines));
+        if (v = document.getElementById('f-entity').value) fd.append('entity_id', v);
+        fetch('/documents', { method: 'POST', body: fd })
+        .then(safeJson)
+        .then(function(r) {
+            status.textContent = '';
+            if (r.ok) {
+                var entityNote = (r.data.entity_created ? T.entityCreated : T.entityLinked).replace('{entity}', r.data.entity_name);
+                document.getElementById('step-3').innerHTML = '<div style="padding:20px;border:1px solid var(--ok);border-radius:var(--radius);background:var(--ok-soft)"><strong style="color:var(--ok)">' + escHtml(T.docCreated) + '</strong><br><span style="font-size:12px;color:var(--ink-2)">' + escHtml(entityNote) + '</span><br><br><a href="/dashboard/document/' + encodeURIComponent(r.data.document_id) + '" class="btn-primary" style="font-size:12px">' + escHtml(T.viewDoc) + '</a></div>';
+                showStep(3);
+            } else { status.textContent = apiError(r.data, T.failedDot); status.style.color = 'var(--bad)'; btn.disabled = false; }
+        })
+        .catch(function() { status.textContent = T.networkErrorDot; status.style.color = 'var(--bad)'; btn.disabled = false; });
+    });
+
+    document.getElementById('back-btn').addEventListener('click', function() { showStep(1); parseBtn.disabled = false; });
+
+    function showStep(n) {
+        document.getElementById('step-1').style.display = n === 1 ? '' : 'none';
+        document.getElementById('step-2').style.display = n === 2 ? '' : 'none';
+        document.getElementById('step-3').style.display = n === 3 ? '' : 'none';
+        for (var i = 1; i <= 3; i++) {
+            var ind = document.getElementById('step-ind-' + i);
+            ind.style.color = i <= n ? 'var(--ink)' : 'var(--ink-3)';
+            ind.style.borderColor = i <= n ? 'var(--ink)' : 'var(--rule)';
+            ind.style.fontWeight = i === n ? '600' : '400';
+        }
+    }
+})();
+</script>
+{% endblock %}

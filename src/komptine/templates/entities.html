@@ -1,0 +1,761 @@
+{% extends "base.html" %}
+{% from "_macros/status.html" import stat_item %}
+{% block title %}{{ _("Entities") }} — {{ company }}{% endblock %}
+
+{% block content %}
+{# ── Page header ─────────────────────────────────────────── #}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ _("Reconcile") }} · {{ _("Entities") }}</div>
+    <h1>{{ _("Entities") }}</h1>
+    <div class="subtitle">{% if entities | length == 1 %}{{ _("1 registered entity") }}{% else %}{{ _("{n} registered entities", n=entities | length) }}{% endif %}</div>
+  </div>
+  <div style="display:flex;gap:8px;align-items:center">
+    <a href="/dashboard/entities/suggest-vat" class="btn-ghost">{{ _("Suggest VAT numbers") }}</a>
+    <button class="btn-ghost" onclick="checkStructCommConflicts(this)">{{ _("Check conflicts (struct comm)") }}</button>
+    <a href="/export/entities.xlsx" class="btn-ghost" download>{{ _("Export Excel") }}</a>
+  </div>
+</div>
+
+{# ── Stat strip ──────────────────────────────────────────── #}
+<div class="stat-strip" style="grid-template-columns: repeat(4, 1fr)">
+  {{ stat_item(_("Total entities"), stats.total) }}
+  {{ stat_item(_("Total aliases"), stats.total_aliases) }}
+  {{ stat_item(_("Unmapped names"), stats.unmapped_bank + stats.unmapped_docs, _("need alias"), 'var(--bad)' if (stats.unmapped_bank + stats.unmapped_docs) > 0 else '') }}
+  {{ stat_item(_("Unregistered IBANs"), stats.unmatched_ibans, _("need registration"), 'var(--warn)' if stats.unmatched_ibans > 0 else '') }}
+</div>
+
+{% if iban_conflicts %}
+{# ── IBAN conflicts (highest priority) ──────────────────── #}
+<div style="padding: 0 32px 40px">
+  <div class="report-section-title" style="margin-bottom:4px">
+    <span style="color:var(--bad)">{{ _("IBAN conflicts ({n})", n=iban_conflicts | length) }}</span>
+  </div>
+  <p style="font-size:12px;color:var(--ink-3);margin:0 0 12px">
+    {{ _("These bank transactions have an IBAN registered to a different entity than the one currently assigned.") }}
+    {{ _("The IBAN-based entity should usually win — reassign the transaction or fix the IBAN registration.") }}
+  </p>
+  <table class="ledger-table">
+    <thead>
+      <tr>
+        <th>{{ _("Tx ID") }}</th>
+        <th>IBAN</th>
+        <th>{{ _("Assigned entity") }}</th>
+        <th>{{ _("IBAN says") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for c in iban_conflicts %}
+      <tr>
+        <td class="cell-ident">
+          <a href="/dashboard/bank/{{ c.tx_id }}" style="color:inherit">{{ c.tx_id }}</a>
+        </td>
+        <td class="cell-ident" style="font-size:11px">{{ c.counterparty_account }}</td>
+        <td>
+          <a href="/dashboard/entity/{{ c.assigned_entity_id }}" style="color:inherit">{{ c.assigned_entity_name }}</a>
+        </td>
+        <td>
+          <a href="/dashboard/entity/{{ c.iban_entity_id }}" style="color:var(--warn);font-weight:500">{{ c.iban_entity_name }}</a>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+
+{% if shared_ibans %}
+{# ── Shared IBANs (multi-entity) ──────────────────────────── #}
+<div style="padding: 0 32px 40px">
+  <div class="report-section-title" style="margin-bottom:4px">
+    <span style="color:var(--bad)">{{ _("Shared IBANs ({n})", n=shared_ibans | length) }}</span>
+  </div>
+  <p style="font-size:12px;color:var(--ink-3);margin:0 0 12px">
+    {{ _("These IBANs are registered to more than one entity.") }} {{ _("Each IBAN should belong to exactly one entity — remove the incorrect registration.") }}
+  </p>
+  <table class="ledger-table">
+    <thead>
+      <tr>
+        <th>IBAN</th>
+        <th>{{ _("Entities") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for iban, ents in shared_ibans.items() %}
+      <tr>
+        <td class="cell-ident" style="font-size:12px;font-family:var(--font-mono)">{{ iban }}</td>
+        <td>
+          {% for ent in ents %}
+            <a href="/dashboard/entity/{{ ent.entity_id }}" style="color:inherit">{{ ent.entity_name }}</a>{% if not loop.last %}, {% endif %}
+          {% endfor %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+
+{% if unmatched_ibans %}
+{# ── Unregistered IBANs ─────────────────────────────────── #}
+<div style="padding: 0 32px 40px">
+  <div class="report-section-title" style="margin-bottom:4px">
+    <span>{{ _("Unregistered IBANs ({n})", n=unmatched_ibans | length) }}</span>
+  </div>
+  <p style="font-size:12px;color:var(--ink-3);margin:0 0 12px">
+    {{ _("These IBANs appear on bank transactions but are not registered to any entity.") }}
+    {{ _("Registering them enables automatic entity matching for future imports.") }}
+    {% if unmatched_ibans | selectattr('entity_id') | list %}
+    {{ _("Rows that already have a linked entity can be registered with one click.") }}
+    {% endif %}
+  </p>
+  <table class="ledger-table">
+    <thead>
+      <tr>
+        <th>IBAN</th>
+        <th>{{ _("Counterparty name") }}</th>
+        <th class="right">{{ _("Txns") }}</th>
+        <th>{{ _("Linked entity") }}</th>
+        <th style="width:120px">{{ _("Action") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for u in unmatched_ibans %}
+      <tr data-iban-row="{{ loop.index0 }}">
+        <td class="cell-ident" style="font-size:12px;font-family:var(--font-mono)">{{ u.iban }}</td>
+        <td>{{ u.counterparty_name or '' }}</td>
+        <td class="amount" style="font-size:13px">{{ u.tx_count }}</td>
+        <td>
+          {% if u.entity_id %}
+            <a href="/dashboard/entity/{{ u.entity_id }}" style="color:inherit">{{ u.entity_name }}</a>
+          {% else %}
+            <span style="color:var(--ink-3)">—</span>
+          {% endif %}
+        </td>
+        <td>
+          {% if u.entity_id %}
+            <button class="btn-ghost" style="font-size:11px;padding:3px 8px"
+                    data-iban="{{ u.iban }}"
+                    onclick="registerIban(this.dataset.iban, {{ u.entity_id }}, this)">
+              {{ _("Register", ctx="action") }}
+            </button>
+          {% else %}
+            <span style="font-size:11px;color:var(--ink-3)">{{ _("needs entity first") }}</span>
+          {% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+
+{% if unmapped_bank or unmapped_docs %}
+{# ── Unmapped names ──────────────────────────────────────── #}
+<div style="padding: 0 32px 40px">
+  <div class="report-section-title" style="margin-bottom:4px">
+    <span>{{ _("Unmapped names") }}</span>
+  </div>
+  <p style="font-size:12px;color:var(--ink-3);margin:0 0 12px">
+    {{ _("These names appear on bank transactions or documents but don't match any entity alias.") }}
+    {{ _("Pick an existing entity from the dropdown to create an alias, or type a new name to create a new entity.") }}
+  </p>
+  <div style="display:flex;gap:32px;flex-wrap:wrap">
+    {% if unmapped_bank %}
+    <div style="flex:1;min-width:380px">
+      <div class="eyebrow" style="margin-bottom:8px">{{ _("Bank counterparties ({n})", n=unmapped_bank | length) }}</div>
+      <table class="ledger-table" style="font-size:12.5px">
+        <thead>
+          <tr>
+            <th class="right" style="width:50px">{{ _("Txns") }}</th>
+            <th>{{ _("Counterparty name") }}</th>
+            <th style="width:240px">{{ _("Map to entity") }}</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for item in unmapped_bank %}
+          <tr data-unmapped-row>
+            <td class="amount" style="font-size:12px">{{ item.tx_count }}</td>
+            <td style="font-weight:500">{{ item.name }}</td>
+            <td>
+              <div style="display:flex;gap:4px;align-items:center">
+                <select class="entity-map-select" data-name="{{ item.name }}" data-source="bank"
+                        style="font-size:11px;padding:2px 4px;flex:1;border:1px solid var(--rule);border-radius:var(--radius);background:var(--paper);color:var(--ink)">
+                  <option value="">{{ _("— pick entity —") }}</option>
+                  <option value="__new__">{{ _("+ Create new entity") }}</option>
+                  {% for e in entity_options %}
+                  <option value="{{ e.id }}">{{ e.name }}</option>
+                  {% endfor %}
+                </select>
+                <button class="btn-ghost" style="font-size:11px;padding:3px 8px;white-space:nowrap"
+                        onclick="mapName(this)">{{ _("Map") }}</button>
+              </div>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+    {% if unmapped_docs %}
+    <div style="flex:1;min-width:380px">
+      <div class="eyebrow" style="margin-bottom:8px">{{ _("Document suppliers/customers ({n})", n=unmapped_docs | length) }}</div>
+      <table class="ledger-table" style="font-size:12.5px">
+        <thead>
+          <tr>
+            <th>{{ _("Supplier / customer name") }}</th>
+            <th style="width:240px">{{ _("Map to entity") }}</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for name in unmapped_docs %}
+          <tr data-unmapped-row>
+            <td style="font-weight:500">{{ name }}</td>
+            <td>
+              <div style="display:flex;gap:4px;align-items:center">
+                <select class="entity-map-select" data-name="{{ name }}" data-source="document"
+                        style="font-size:11px;padding:2px 4px;flex:1;border:1px solid var(--rule);border-radius:var(--radius);background:var(--paper);color:var(--ink)">
+                  <option value="">{{ _("— pick entity —") }}</option>
+                  <option value="__new__">{{ _("+ Create new entity") }}</option>
+                  {% for e in entity_options %}
+                  <option value="{{ e.id }}">{{ e.name }}</option>
+                  {% endfor %}
+                </select>
+                <button class="btn-ghost" style="font-size:11px;padding:3px 8px;white-space:nowrap"
+                        onclick="mapName(this)">{{ _("Map") }}</button>
+              </div>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+  </div>
+</div>
+{% endif %}
+
+{# ── Filter bar ──────────────────────────────────────────── #}
+{% if entities %}
+<div class="filter-bar">
+  <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;color:var(--ink-2)">
+    <input type="checkbox" id="multi-alias-only" onchange="filterEntities()">
+    {{ _("Only multi-alias entities") }}
+  </label>
+  <span class="filter-sep"></span>
+  <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;color:var(--ink-2)">
+    <input type="checkbox" id="hide-no-bank-tx" onchange="filterEntities()">
+    {{ _("Hide entities with no docs or bank entries") }}
+  </label>
+  <span class="filter-sep"></span>
+  <input type="text" id="entity-search" class="filter-search" placeholder="{{ _("Search name, alias, VAT, IBAN…") }}">
+  <span class="filter-sep"></span>
+  <button class="btn-ghost" id="toggle-panels" style="font-size:12px;padding:4px 10px" onclick="toggleAllPanels()">{{ _("Expand all") }}</button>
+  <span class="filter-sep"></span>
+  <button class="btn-ghost" id="btn-merge" style="font-size:12px;padding:4px 10px" disabled onclick="mergeSelected()">{{ _("Merge selected") }}</button>
+  <button class="btn-ghost" id="btn-delete" style="font-size:12px;padding:4px 10px;color:var(--bad)" disabled onclick="deleteSelected()">{{ _("Delete selected") }}</button>
+  <span id="selection-count" style="font-size:12px;color:var(--ink-3)"></span>
+</div>
+{% endif %}
+
+{# ── Entities grouped by category ────────────────────────── #}
+<div style="padding: 0 32px 40px">
+{% if entities %}
+  {# ── Macro for entity table rows ─────────────────────────── #}
+  {% macro entity_thead() %}
+      <colgroup>
+        <col style="width:30px">
+        <col style="width:40px">
+        <col style="width:auto">
+        <col style="width:80px">
+        <col style="width:120px">
+        <col style="width:140px">
+        <col style="width:180px">
+        <col style="width:60px">
+        <col style="width:60px">
+        <col style="width:auto">
+      </colgroup>
+      <thead>
+        <tr>
+          <th style="text-align:center"><input type="checkbox" class="select-all-cb" onchange="toggleSelectAll(this)"></th>
+          <th>{{ _("ID") }}</th>
+          <th>{{ _("Name") }}</th>
+          <th>{{ _("Type") }}</th>
+          <th>{{ _("Category") }}</th>
+          <th>{{ _("VAT") }}</th>
+          <th>{{ _("IBANs") }}</th>
+          <th class="right">{{ _("Bank") }}</th>
+          <th class="right">{{ _("Docs") }}</th>
+          <th>{{ _("Aliases") }}</th>
+        </tr>
+      </thead>
+  {% endmacro %}
+
+  {% macro entity_row(e, cat_name='') %}
+        <tr class="clickable" data-entity-id="{{ e.id }}" data-alias-count="{{ e.aliases | length }}" data-bank-tx-count="{{ e.bank_tx_count }}" data-doc-count="{{ e.doc_count }}" data-category="{{ cat_name }}"
+            data-search-text="{{ e.id }} {{ e.name | lower }} {{ e.aliases | join(' ') | lower }} {{ e.vat_numbers | join(' ') | lower }} {{ e.ibans | join(' ') | lower }} {{ (e.category or '') | lower }}">
+          <td style="text-align:center" onclick="event.stopPropagation()">
+            <input type="checkbox" class="entity-cb" value="{{ e.id }}" data-bank="{{ e.bank_tx_count }}" data-docs="{{ e.doc_count }}" onchange="updateSelection()">
+          </td>
+          <td class="cell-ident">{{ e.id }}</td>
+          <td style="font-weight:500;word-break:break-word">
+            <a href="/dashboard/entity/{{ e.id }}" style="color:inherit;text-decoration:none">{{ e.name }}</a>{% if e.id == own_entity_id %} <span style="font-size:11px;color:var(--ink-3);font-weight:400">{{ _("(this company)") }}</span>{% endif %}
+          </td>
+          <td class="cell-muted">{{ e.entity_type }}</td>
+          <td onclick="event.stopPropagation()">
+            <select class="category-select" data-entity-id="{{ e.id }}"
+                    onchange="changeCategory(this)"
+                    style="font-size:11px;padding:2px 4px;width:100%;border:1px solid var(--rule);border-radius:var(--radius);background:var(--paper);color:var(--ink)">
+              <option value="">—</option>
+              {% for cat in all_categories %}
+              <option value="{{ cat }}" {{ 'selected' if cat == e.category }}>{{ cat }}</option>
+              {% endfor %}
+            </select>
+          </td>
+          <td class="cell-ident" style="font-size:11px;font-family:var(--font-mono)">
+            {% for v in e.vat_numbers %}
+            <div>{{ v | format_vat }}</div>
+            {% endfor %}
+          </td>
+          <td class="cell-ident" style="font-size:11px;font-family:var(--font-mono)">
+            {% for iban in e.ibans %}
+            <div>{{ iban }}</div>
+            {% endfor %}
+          </td>
+          <td class="amount" style="font-size:13px">{{ e.bank_tx_count }}</td>
+          <td class="amount" style="font-size:13px">{{ e.doc_count }}</td>
+          <td style="max-width:0">
+            <div style="display:flex;flex-wrap:wrap;gap:2px">
+              {% for a in e.aliases %}
+              <span style="padding:1px 6px;border:1px solid var(--rule);border-radius:2px;font-size:11px;color:var(--ink-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%">{{ a }}</span>
+              {% endfor %}
+            </div>
+          </td>
+        </tr>
+  {% endmacro %}
+
+  {# ── Uncategorized (collapsible, open by default) ────────── #}
+  {% if uncategorized %}
+  <details class="category-panel" open>
+    <summary style="cursor:pointer;padding:8px 12px;background:var(--bg-2);border:1px solid var(--rule);border-radius:4px;font-size:13px;font-weight:500;color:var(--ink-1);user-select:none">
+      {{ _("No category") }} <span style="color:var(--ink-3);font-weight:400">({{ uncategorized | length }})</span>
+    </summary>
+    <table class="ledger-table" id="entities-table" style="margin-top:4px;table-layout:fixed;width:100%">
+      {{ entity_thead() }}
+      <tbody>
+        {% for e in uncategorized %}
+        {{ entity_row(e) }}
+        {% endfor %}
+      </tbody>
+    </table>
+  </details>
+  {% endif %}
+
+  {# ── Category panels (collapsed by default) ────────────── #}
+  {% if categories %}
+  {% for cat_name, cat_entities in categories.items() %}
+  <details class="category-panel" style="margin-top:8px">
+    <summary style="cursor:pointer;padding:8px 12px;background:var(--bg-2);border:1px solid var(--rule);border-radius:4px;font-size:13px;font-weight:500;color:var(--ink-1);user-select:none">
+      {{ cat_name }} <span style="color:var(--ink-3);font-weight:400">({{ cat_entities | length }})</span>
+    </summary>
+    <table class="ledger-table" style="margin-top:4px;table-layout:fixed;width:100%">
+      {{ entity_thead() }}
+      <tbody>
+        {% for e in cat_entities %}
+        {{ entity_row(e, cat_name) }}
+        {% endfor %}
+      </tbody>
+    </table>
+  </details>
+  {% endfor %}
+  {% endif %}
+{% else %}
+  <p style="color:var(--ink-3);padding:2rem;text-align:center">{{ _("No entities found.") }}</p>
+{% endif %}
+</div>
+{% endblock %}
+
+{% block extra_scripts %}
+<script>
+const T = {
+    unknownError: {{ _("Unknown error") | tojson }},
+    expandAll: {{ _("Expand all") | tojson }},
+    collapseAll: {{ _("Collapse all") | tojson }},
+    failed: {{ _("Failed") | tojson }},
+    done: {{ _("Done") | tojson }},
+    doneLinked: {{ _("Done ({n} linked)", n="{n}") | tojson }},
+    register: {{ _("Register", ctx="action") | tojson }},
+    error: {{ _("Error: {error}", error="{error}") | tojson }},
+    pickEntityFirst: {{ _("Pick an entity first.") | tojson }},
+    createFailed: {{ _("Failed to create entity") | tojson }},
+    map: {{ _("Map") | tojson }},
+    selected: {{ _("{n} selected", n="{n}") | tojson }},
+    selectTwo: {{ _("Select at least 2 entities to merge.") | tojson }},
+    survivor: {{ _("SURVIVOR") | tojson }},
+    willBeDeleted: {{ _("WILL BE DELETED") | tojson }},
+    counts: {{ _("({bank} bank txs, {docs} docs)", bank="{bank}", docs="{docs}") | tojson }},
+    mergeTitle: {{ _("Entity merge — confirmation required") | tojson }},
+    mergeMoves: {{ _("All aliases, VAT numbers, IBANs, bank transactions, documents, and rules from the deleted entities will be moved to the survivor.") | tojson }},
+    cannotUndo: {{ _("This cannot be undone.") | tojson }},
+    cancel: {{ _("Cancel") | tojson }},
+    mergeInto: {{ _("Merge {n} into #{target}", n="{n}", target="{target}") | tojson }},
+    mergeFailedFor: {{ _("Merge failed for #{id}", id="{id}") | tojson }},
+    deleteN: {{ _("Delete {n} entity/ies?", n="{n}") | tojson }},
+    linkedWarning: {{ _("WARNING — these entities have linked records:") | tojson }},
+    unlinkNote: {{ _("Deleting will unlink them (set entity_id to NULL).") | tojson }},
+    deleteFailed: {{ _("Delete failed") | tojson }},
+    checking: {{ _("Checking…") | tojson }},
+    checkFailed: {{ _("Check failed") | tojson }},
+    checkConflicts: {{ _("Check conflicts (struct comm)") | tojson }},
+    noConflicts: {{ _("No structured communication conflicts found.") | tojson }},
+    foundConflicts: {{ _("Found {n} conflict(s):", n="{n}") | tojson }},
+    bankNames: {{ _("Bank: {names}", names="{names}") | tojson }},
+    docNames: {{ _("Docs: {names}", names="{names}") | tojson }}
+};
+/* Fills a message's {name} placeholders in one pass (a value is never read as a pattern). */
+function fmtMsg(msg, vals) {
+    return msg.replace(/\{(\w+)\}/g, function(m, k) { return Object.prototype.hasOwnProperty.call(vals, k) ? String(vals[k]) : m; });
+}
+function escapeHtml(s) {
+    return escHtml(s);  // quote-safe: it also lands in attributes (base_ledger.html)
+}
+function apiError(body, fallback) {
+    var d = body && body.detail;
+    if (!d) return fallback || T.unknownError;
+    if (typeof d === 'string') return d;
+    if (Array.isArray(d)) return d.map(function(v) { return v.msg || JSON.stringify(v); }).join('; ');
+    return JSON.stringify(d);
+}
+
+function filterEntities() {
+    var multiAlias = document.getElementById('multi-alias-only').checked;
+    var hideNoBankTx = document.getElementById('hide-no-bank-tx').checked;
+    var searchInput = document.getElementById('entity-search');
+    var q = searchInput ? searchInput.value.trim().toLowerCase() : '';
+    sessionStorage.setItem('{{ name_slug() }}_entities_state', JSON.stringify({
+        q: searchInput ? searchInput.value.trim() : '',
+        multiAlias: multiAlias,
+        hideNoBankTx: hideNoBankTx
+    }));
+    var rows = document.querySelectorAll('tr[data-alias-count]');
+    for (var i = 0; i < rows.length; i++) {
+        var aliasCount = parseInt(rows[i].getAttribute('data-alias-count'), 10);
+        var bankTxCount = parseInt(rows[i].getAttribute('data-bank-tx-count'), 10);
+        var docCount = parseInt(rows[i].getAttribute('data-doc-count'), 10);
+        var text = rows[i].getAttribute('data-search-text') || '';
+        var hidden = (multiAlias && aliasCount < 2) ||
+                     (hideNoBankTx && bankTxCount === 0 && docCount === 0) ||
+                     (q && text.indexOf(q) === -1);
+        rows[i].style.display = hidden ? 'none' : '';
+    }
+    /* Show/hide category panels based on whether any rows are visible */
+    var panels = document.querySelectorAll('.category-panel');
+    for (var j = 0; j < panels.length; j++) {
+        var visibleRows = panels[j].querySelectorAll('tr[data-alias-count]:not([style*="display: none"])');
+        panels[j].style.display = visibleRows.length === 0 ? 'none' : '';
+        if (q && visibleRows.length > 0) panels[j].open = true;
+    }
+}
+(function() {
+    var input = document.getElementById('entity-search');
+    if (!input) return;
+    var saved = sessionStorage.getItem('{{ name_slug() }}_entities_state');
+    if (saved) {
+        try {
+            var state = JSON.parse(saved);
+            if (state.q) input.value = state.q;
+            if (state.multiAlias) document.getElementById('multi-alias-only').checked = true;
+            if (state.hideNoBankTx) document.getElementById('hide-no-bank-tx').checked = true;
+        } catch(e) {}
+    }
+    input.addEventListener('input', function() { filterEntities(); });
+    if (input.value || document.getElementById('multi-alias-only').checked || document.getElementById('hide-no-bank-tx').checked) filterEntities();
+    clearSelection();
+})();
+
+function toggleAllPanels() {
+    var panels = document.querySelectorAll('.category-panel:not([style*="display: none"])');
+    var btn = document.getElementById('toggle-panels');
+    var allOpen = Array.prototype.every.call(panels, function(p) { return p.open; });
+    for (var i = 0; i < panels.length; i++) {
+        panels[i].open = !allOpen;
+    }
+    btn.textContent = allOpen ? T.expandAll : T.collapseAll;
+}
+
+function registerIban(iban, entityId, btn) {
+    btn.disabled = true;
+    btn.textContent = '…';
+    fetch('/entities/' + entityId + '/ibans', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({iban: iban})
+    }).then(function(resp) {
+        if (!resp.ok) return resp.json().then(function(e) { throw new Error(apiError(e, T.failed)); });
+        var row = btn.closest('tr');
+        row.style.opacity = '0.4';
+        btn.textContent = T.done;
+    }).catch(function(err) {
+        btn.disabled = false;
+        btn.textContent = T.register;
+        alert(fmtMsg(T.error, {error: err.message}));
+    });
+}
+
+function mapName(btn) {
+    var row = btn.closest('tr');
+    var sel = row.querySelector('.entity-map-select');
+    var name = sel.getAttribute('data-name');
+    var source = sel.getAttribute('data-source');
+    var entityId = sel.value;
+    if (!entityId) { alert(T.pickEntityFirst); return; }
+
+    btn.disabled = true;
+    btn.textContent = '…';
+    sel.disabled = true;
+
+    if (entityId === '__new__') {
+        /* Create entity first, then map */
+        fetch('/entities', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({name: name, entity_type: 'supplier'})
+        }).then(function(resp) {
+            if (!resp.ok) return resp.json().then(function(e) { throw new Error(apiError(e, T.createFailed)); });
+            return resp.json();
+        }).then(function(entity) {
+            return doMap(entity.id, name, source);
+        }).then(function(result) {
+            markMapped(row, btn, result);
+        }).catch(function(err) {
+            btn.disabled = false;
+            btn.textContent = T.map;
+            sel.disabled = false;
+            alert(fmtMsg(T.error, {error: err.message}));
+        });
+    } else {
+        doMap(parseInt(entityId, 10), name, source).then(function(result) {
+            markMapped(row, btn, result);
+        }).catch(function(err) {
+            btn.disabled = false;
+            btn.textContent = T.map;
+            sel.disabled = false;
+            alert(fmtMsg(T.error, {error: err.message}));
+        });
+    }
+}
+
+function doMap(entityId, name, source) {
+    return fetch('/entities/' + entityId + '/map-name', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({alias: name, source: source})
+    }).then(function(resp) {
+        if (!resp.ok) return resp.json().then(function(e) { throw new Error(apiError(e, T.failed)); });
+        return resp.json();
+    });
+}
+
+function markMapped(row, btn, result) {
+    row.style.opacity = '0.4';
+    var n = (result.bank_transactions_updated || 0) + (result.documents_updated || 0);
+    btn.textContent = n > 0 ? fmtMsg(T.doneLinked, {n: n}) : T.done;
+}
+
+/* ── Selection & bulk actions ───────────────────────────── */
+function getSelectedIds() {
+    var cbs = document.querySelectorAll('.entity-cb:checked');
+    var ids = [];
+    for (var i = 0; i < cbs.length; i++) ids.push(parseInt(cbs[i].value, 10));
+    return ids;
+}
+
+function clearSelection() {
+    var all = document.querySelectorAll('.entity-cb, .select-all-cb');
+    for (var i = 0; i < all.length; i++) all[i].checked = false;
+    updateSelection();
+}
+
+function updateSelection() {
+    var ids = getSelectedIds();
+    var n = ids.length;
+    document.getElementById('btn-merge').disabled = n < 2;
+    document.getElementById('btn-delete').disabled = n < 1;
+    var countEl = document.getElementById('selection-count');
+    countEl.textContent = n > 0 ? fmtMsg(T.selected, {n: n}) : '';
+}
+
+function toggleSelectAll(masterCb) {
+    var table = masterCb.closest('table');
+    var cbs = table.querySelectorAll('.entity-cb');
+    for (var i = 0; i < cbs.length; i++) {
+        var row = cbs[i].closest('tr');
+        if (row.style.display !== 'none') cbs[i].checked = masterCb.checked;
+    }
+    updateSelection();
+}
+
+function mergeSelected() {
+    var ids = getSelectedIds();
+    if (ids.length < 2) { alert(T.selectTwo); return; }
+    ids.sort(function(a, b) { return a - b; });
+    var target = ids[0];
+    var sources = ids.slice(1);
+
+    var cbs = document.querySelectorAll('.entity-cb:checked');
+    var entityInfo = {};
+    for (var i = 0; i < cbs.length; i++) {
+        var row = cbs[i].closest('tr');
+        var nameCell = row.querySelector('td:nth-child(3)');
+        var name = nameCell ? nameCell.textContent.trim() : '?';
+        var bank = parseInt(cbs[i].getAttribute('data-bank') || '0', 10);
+        var docs = parseInt(cbs[i].getAttribute('data-docs') || '0', 10);
+        entityInfo[parseInt(cbs[i].value)] = { name: name, bank: bank, docs: docs };
+    }
+
+    var targetInfo = entityInfo[target];
+    var listHtml = '<div style="margin:12px 0;max-height:260px;overflow-y:auto">';
+    listHtml += '<div style="padding:8px 10px;background:var(--bg-2);border:1px solid var(--ok);border-radius:4px;margin-bottom:8px">' +
+        '<span style="font-size:11px;color:var(--ok);font-weight:600">' + escHtml(T.survivor) + '</span><br>' +
+        '<strong>#' + target + ' — ' + escapeHtml(targetInfo.name) + '</strong>' +
+        ' <span style="font-size:11px;color:var(--ink-3)">' + escHtml(fmtMsg(T.counts, {bank: targetInfo.bank, docs: targetInfo.docs})) + '</span></div>';
+    for (var j = 0; j < sources.length; j++) {
+        var si = entityInfo[sources[j]];
+        listHtml += '<div style="padding:6px 10px;border:1px solid var(--bad);border-radius:4px;margin-bottom:4px;opacity:0.85">' +
+            '<span style="font-size:11px;color:var(--bad);font-weight:600">' + escHtml(T.willBeDeleted) + '</span><br>' +
+            '#' + sources[j] + ' — ' + escapeHtml(si.name) +
+            ' <span style="font-size:11px;color:var(--ink-3)">' + escHtml(fmtMsg(T.counts, {bank: si.bank, docs: si.docs})) + '</span></div>';
+    }
+    listHtml += '</div>';
+
+    var dialog = document.createElement('div');
+    dialog.style.cssText = 'position:fixed;inset:0;z-index:9999;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,0.5)';
+    dialog.innerHTML = '<div style="background:var(--bg-1);border:1px solid var(--border);border-radius:8px;padding:24px;max-width:480px;width:90%">' +
+        '<div class="eyebrow" style="margin-bottom:8px;color:var(--warn)">' + escHtml(T.mergeTitle) + '</div>' +
+        '<p style="font-size:13px;margin-bottom:4px">' + escHtml(T.mergeMoves) + ' <strong>' + escHtml(T.cannotUndo) + '</strong></p>' +
+        listHtml +
+        '<div style="display:flex;gap:8px;justify-content:flex-end">' +
+            '<button class="btn-ghost" data-action="cancel" style="font-size:12px">' + escHtml(T.cancel) + '</button>' +
+            '<button class="btn" data-action="confirm" style="font-size:12px;background:var(--bad);color:#fff;border-color:var(--bad)">' + escHtml(fmtMsg(T.mergeInto, {n: sources.length, target: target})) + '</button>' +
+        '</div></div>';
+    document.body.appendChild(dialog);
+
+    dialog.addEventListener('click', function(e) {
+        if (e.target === dialog) { document.body.removeChild(dialog); return; }
+        var btn = e.target.closest('[data-action]');
+        if (!btn) return;
+        document.body.removeChild(dialog);
+        if (btn.dataset.action === 'cancel') return;
+
+        var chain = Promise.resolve();
+        sources.forEach(function(src) {
+            chain = chain.then(function() {
+                return fetch('/entities/' + target + '/merge', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({source_id: src})
+                }).then(function(resp) {
+                    if (!resp.ok) return resp.json().then(function(e) { throw new Error(apiError(e, fmtMsg(T.mergeFailedFor, {id: src}))); });
+                    return resp.json();
+                });
+            });
+        });
+        chain.then(function() {
+            clearSelection();
+            location.reload();
+        }).catch(function(err) {
+            alert(fmtMsg(T.error, {error: err.message}));
+        });
+    });
+}
+
+function deleteSelected() {
+    var ids = getSelectedIds();
+    if (ids.length === 0) return;
+
+    /* Check for entities with linked data */
+    var cbs = document.querySelectorAll('.entity-cb:checked');
+    var warnings = [];
+    for (var i = 0; i < cbs.length; i++) {
+        var bank = parseInt(cbs[i].getAttribute('data-bank') || '0', 10);
+        var docs = parseInt(cbs[i].getAttribute('data-docs') || '0', 10);
+        if (bank > 0 || docs > 0) {
+            var row = cbs[i].closest('tr');
+            var nameCell = row.querySelector('td:nth-child(3)');
+            var name = nameCell ? nameCell.textContent.trim() : '#' + cbs[i].value;
+            warnings.push(name + ' ' + fmtMsg(T.counts, {bank: bank, docs: docs}));
+        }
+    }
+    var msg = fmtMsg(T.deleteN, {n: ids.length});
+    if (warnings.length > 0) {
+        msg += '\n\n' + T.linkedWarning + '\n• ' + warnings.join('\n• ');
+        msg += '\n\n' + T.unlinkNote;
+    }
+    if (!confirm(msg)) return;
+
+    fetch('/entities/bulk-delete', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({entity_ids: ids})
+    }).then(function(resp) {
+        if (!resp.ok) return resp.json().then(function(e) { throw new Error(apiError(e, T.deleteFailed)); });
+        return resp.json();
+    }).then(function() {
+        clearSelection();
+        location.reload();
+    }).catch(function(err) {
+        alert(fmtMsg(T.error, {error: err.message}));
+    });
+}
+
+function checkStructCommConflicts(btn) {
+    btn.disabled = true;
+    btn.textContent = T.checking;
+    fetch('/entities/structured-comm-conflicts')
+        .then(function(resp) {
+            if (!resp.ok) return resp.json().then(function(e) { throw new Error(apiError(e, T.checkFailed)); });
+            return resp.json();
+        })
+        .then(function(conflicts) {
+            btn.disabled = false;
+            btn.textContent = T.checkConflicts;
+            if (conflicts.length === 0) {
+                alert(T.noConflicts);
+                return;
+            }
+            var lines = [fmtMsg(T.foundConflicts, {n: conflicts.length}) + '\n'];
+            for (var i = 0; i < conflicts.length; i++) {
+                var c = conflicts[i];
+                var bankNames = c.bank_entities.map(function(e) { return e.name; }).join(', ');
+                var docNames = c.doc_entities.map(function(e) { return e.name; }).join(', ');
+                lines.push(c.structured_comm + '\n  ' + fmtMsg(T.bankNames, {names: bankNames}) + '\n  ' + fmtMsg(T.docNames, {names: docNames}));
+            }
+            alert(lines.join('\n\n'));
+        })
+        .catch(function(err) {
+            btn.disabled = false;
+            btn.textContent = T.checkConflicts;
+            alert(fmtMsg(T.error, {error: err.message}));
+        });
+}
+
+function changeCategory(sel) {
+    var entityId = sel.getAttribute('data-entity-id');
+    var category = sel.value || null;
+    sel.disabled = true;
+    fetch('/entities/' + entityId, {
+        method: 'PATCH',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({category: category})
+    }).then(function(resp) {
+        if (!resp.ok) return resp.json().then(function(e) { throw new Error(apiError(e, T.failed)); });
+        sel.disabled = false;
+        sel.style.borderColor = 'var(--ok)';
+        setTimeout(function() { sel.style.borderColor = ''; }, 1500);
+    }).catch(function(err) {
+        sel.disabled = false;
+        alert(fmtMsg(T.error, {error: err.message}));
+    });
+}
+</script>
+{% endblock %}

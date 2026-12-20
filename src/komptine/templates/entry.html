@@ -1,0 +1,529 @@
+{% extends "base.html" %}
+{% block title %}{{ _("Journal entry #{id}", id=entry.id) }} — {{ company }}{% endblock %}
+
+{% block content %}
+{# ── Page header ─────────────────────────────────────────── #}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ _("Close", ctx="closing") }} · {{ _("Journal") }} · {{ _("Entry") }}</div>
+    <h1>{{ _("Entry #{id}", id=entry.id) }}</h1>
+    <div class="subtitle">{{ entry.journal_code }} · {{ entry.entry_date }}</div>
+  </div>
+  <div class="page-actions">
+    <button id="btn-edit" class="btn-ghost" onclick="startEdit()">{{ _("Edit entry") }}</button>
+    <a href="/dashboard/journal?year={{ entry.entry_date[:4] }}" class="btn-ghost">&larr; {{ _("Back to journal") }}</a>
+  </div>
+</div>
+
+{# ── Read-only view ─────────────────────────────────────── #}
+<div id="view-mode">
+
+{# ── Metadata ────────────────────────────────────────────── #}
+<div style="padding: 20px 32px 0">
+  <table class="ledger-table" style="max-width:600px">
+    <tbody>
+      <tr>
+        <td style="width:180px;font-weight:500">{{ _("Date") }}</td>
+        <td class="cell-ident">{{ entry.entry_date }}</td>
+      </tr>
+      <tr>
+        <td style="font-weight:500">{{ _("Journal") }}</td>
+        <td>{{ entry.journal_code }}</td>
+      </tr>
+      <tr>
+        <td style="font-weight:500">{{ _("Description") }}</td>
+        <td>{{ entry.description }}</td>
+      </tr>
+      {% if tax_write_off_year %}
+      <tr>
+        <td style="font-weight:500">{{ _("Tax write-off") }}</td>
+        <td>
+          {{ _("Entry created by the assessed-tax register (fiscal year {year}) — <a href=\"/dashboard/enrolled-tax?year={year}\">see the register</a>.", year=tax_write_off_year) }}
+          {{ _("To be reversed from that register, not by editing the entry.") }}
+        </td>
+      </tr>
+      {% endif %}
+      {% if vat_write_off_year %}
+      <tr>
+        <td style="font-weight:500">{{ _("VAT write-off") }}</td>
+        <td>
+          {{ _("Entry created by the VAT write-off register (time bar {year}) — <a href=\"/dashboard/vat/reclamation\">see the refund claim page</a>.", year=vat_write_off_year) }}
+          {{ _("To be reversed from that page, not by editing the entry.") }}
+        </td>
+      </tr>
+      {% endif %}
+      {% if entry.bank_transaction_id %}
+      <tr>
+        <td style="font-weight:500">{{ _("Bank transaction") }}</td>
+        <td class="cell-ident">
+          <a href="/dashboard/bank/{{ entry.bank_transaction_id }}">#{{ entry.bank_transaction_id }}</a>
+        </td>
+      </tr>
+      {% endif %}
+    </tbody>
+  </table>
+</div>
+
+{# ── Lines ───────────────────────────────────────────────── #}
+<div style="padding: 20px 32px 0">
+  <div class="report-section-title" style="margin-bottom:8px">
+    <span>{{ _("Lines") }}</span>
+  </div>
+  <table class="ledger-table">
+    <thead>
+      <tr>
+        <th>{{ _("Account") }}</th>
+        <th>{{ _("Description") }}</th>
+        {% if has_fx %}
+        <th class="right">{{ _("Original amount") }}</th>
+        <th>{{ _("Currency") }}</th>
+        {% endif %}
+        <th class="right">{{ _("Debit") }}</th>
+        <th class="right">{{ _("Credit") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for line in lines %}
+      <tr>
+        <td>
+          <a href="/dashboard/ledger/{{ line.account_code }}?year={{ entry.entry_date[:4] }}" class="cell-ident" style="text-decoration:none">{{ line.account_code }}</a>
+          {% if line.account_label %}<span class="cell-muted"> — {{ line.account_label }}</span>{% endif %}
+        </td>
+        <td>{{ line.description }}{% if line.derived %} <span class="cell-muted">{{ _("(derived)") }}</span>{% endif %}</td>
+        {% if has_fx %}
+        <td class="amount">{% if line.original_amount %}{{ line.original_amount | euros_full }}{% endif %}</td>
+        <td class="cell-muted">{{ line.original_currency or '' }}</td>
+        {% endif %}
+        <td class="amount">{% if line.debit != zero %}{{ line.debit | euros_full }}{% endif %}</td>
+        <td class="amount">{% if line.credit != zero %}{{ line.credit | euros_full }}{% endif %}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+    <tfoot>
+      <tr class="total-row">
+        <td colspan="{{ 4 if has_fx else 2 }}"></td>
+        <td class="total-value">{{ total_debit | euros_full }}&nbsp;{{ entry_currency_symbol }}</td>
+        <td class="total-value">{{ total_credit | euros_full }}&nbsp;{{ entry_currency_symbol }}</td>
+      </tr>
+    </tfoot>
+  </table>
+</div>
+
+</div>{# /view-mode #}
+
+{# ── Edit form (hidden by default) ──────────────────────── #}
+<div id="edit-mode" style="display:none;padding:20px 32px 0">
+  <form id="edit-form" onsubmit="return submitEdit(event)">
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:16px;max-width:600px">
+      <div>
+        <label style="font-size:12px;color:var(--ink-3);display:block;margin-bottom:4px">{{ _("Date") }}</label>
+        <input type="date" id="ed-date" value="{{ entry.entry_date }}" required
+               style="width:100%;padding:6px 8px;border:1px solid var(--rule);border-radius:var(--radius);font-size:13px;background:var(--bg);color:var(--ink)">
+      </div>
+      <div>
+        <label style="font-size:12px;color:var(--ink-3);display:block;margin-bottom:4px">{{ _("Journal code") }}</label>
+        <select id="ed-journal" style="width:100%;padding:6px 8px;border:1px solid var(--rule);border-radius:var(--radius);font-size:13px;background:var(--bg);color:var(--ink)">
+          {% for jc in ["OD","ACH","VEN","FIN","OUV"] %}
+          <option value="{{ jc }}" {% if jc == entry.journal_code %}selected{% endif %}>{{ jc }}</option>
+          {% endfor %}
+        </select>
+      </div>
+    </div>
+    <div style="margin-bottom:16px;max-width:600px">
+      <label style="font-size:12px;color:var(--ink-3);display:block;margin-bottom:4px">{{ _("Description") }}</label>
+      <input type="text" id="ed-desc" value="{{ entry.description }}" required
+             style="width:100%;padding:6px 8px;border:1px solid var(--rule);border-radius:var(--radius);font-size:13px;background:var(--bg);color:var(--ink);box-sizing:border-box">
+    </div>
+
+    {# ── Editable lines table ── #}
+    <div style="margin-bottom:12px">
+      <label style="font-size:12px;color:var(--ink-3);display:block;margin-bottom:6px">{{ _("Lines (stored, not derived)") }}</label>
+      <table id="ed-lines-table" style="width:100%;border-collapse:collapse;font-size:13px">
+        <thead>
+          <tr style="border-bottom:1px solid var(--rule)">
+            <th style="text-align:left;padding:4px 6px;font-size:11px;color:var(--ink-3);font-weight:500">{{ _("Account") }}</th>
+            <th style="text-align:right;padding:4px 6px;font-size:11px;color:var(--ink-3);font-weight:500;width:120px">{{ _("Debit") }}</th>
+            <th style="text-align:right;padding:4px 6px;font-size:11px;color:var(--ink-3);font-weight:500;width:120px">{{ _("Credit") }}</th>
+            <th style="text-align:left;padding:4px 6px;font-size:11px;color:var(--ink-3);font-weight:500;width:90px">{{ _("Currency") }}</th>
+            <th style="width:32px"></th>
+          </tr>
+        </thead>
+        <tbody id="ed-lines-body"></tbody>
+        <tfoot>
+          <tr style="border-top:2px solid var(--rule)">
+            <td style="padding:6px;font-size:12px;font-weight:600;color:var(--ink-2)">{{ _("Totals") }}</td>
+            <td style="text-align:right;padding:6px;font-size:12px;font-weight:600" id="ed-total-debit">0.00</td>
+            <td style="text-align:right;padding:6px;font-size:12px;font-weight:600" id="ed-total-credit">0.00</td>
+            <td colspan="2" style="padding:6px">
+              <span id="ed-balance-badge" style="font-size:11px;padding:2px 8px;border-radius:10px"></span>
+            </td>
+          </tr>
+        </tfoot>
+      </table>
+    </div>
+
+    <div style="margin-bottom:20px">
+      <button type="button" class="btn-ghost" onclick="edAddLine()" style="font-size:12px">+ {{ _("Add line") }}</button>
+    </div>
+
+    <div style="display:flex;gap:8px;align-items:center;margin-bottom:32px">
+      <button type="submit" class="btn-primary" id="ed-submit-btn">{{ _("Save changes") }}</button>
+      <button type="button" class="btn-ghost" onclick="cancelEdit()">{{ _("Cancel") }}</button>
+      <span id="ed-msg" style="font-size:12px;margin-left:8px"></span>
+    </div>
+  </form>
+</div>
+
+{# ── Linked documents ────────────────────────────────────── #}
+<div style="padding: 20px 32px 40px">
+  <div class="report-section-title" style="margin-bottom:8px">
+    <span>{{ _("Linked documents") }}</span>
+    {% if not entry.bank_transaction_id %}
+    <button class="btn-ghost" style="font-size:12px;margin-left:12px" onclick="toggleLinkForm()">+ {{ _("Link document") }}</button>
+    {% endif %}
+  </div>
+
+  {% if documents %}
+  <table class="ledger-table">
+    <thead>
+      <tr>
+        <th>{{ _("Date") }}</th>
+        <th>{{ _("Supplier / Customer") }}</th>
+        <th>{{ _("Doc #") }}</th>
+        <th class="right">{{ _("Amount") }}</th>
+        {% if not entry.bank_transaction_id %}<th>{{ _("VAT date") }}</th>{% endif %}
+        <th>{{ _("ID") }}</th>
+        {% if not entry.bank_transaction_id %}<th></th>{% endif %}
+      </tr>
+    </thead>
+    <tbody>
+      {% for d in documents %}
+      <tr>
+        <td class="cell-ident">{{ d.doc_date }}</td>
+        <td style="font-weight:500">{{ d.supplier }}</td>
+        <td class="cell-ident">{{ d.doc_number }}</td>
+        <td class="amount">{{ d.amount | euros if d.amount else '—' }}&nbsp;{{ d.currency or '' }}</td>
+        {% if not entry.bank_transaction_id %}<td class="cell-ident">{{ d.vat_date or '' }}</td>{% endif %}
+        <td class="cell-ident" style="font-size:11px">
+          {% if deductions is defined and d.id in deductions %}
+          {% set detail = deductions[d.id] %}
+          <a class="status-tag" href="/dashboard/document/{{ d.id }}" title="{{ detail.label }}">{{ _("Tax VAT") }} · {{ detail.doc.state }}{% if detail.doc.claimed_period %} · {{ detail.doc.claimed_period }}{% endif %}{% if detail.doc.filed_on %} ({{ _("Filed on {date}", date=detail.doc.filed_on) }}){% endif %}{% if detail.write_off %} · {{ detail.write_off[1] | join(' / ') }}{% endif %}</a>
+          {% else %}
+          <a href="/dashboard/document/{{ d.id }}" style="color:var(--ink-2)">{{ d.id[:16] }}...</a>
+          {% endif %}
+        </td>
+        {% if not entry.bank_transaction_id %}
+        <td>
+          <button class="btn-ghost" style="font-size:11px;color:var(--red,#d32f2f);padding:2px 6px"
+                  onclick="unlinkDoc('{{ d.id }}')">{{ _("Unlink") }}</button>
+        </td>
+        {% endif %}
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% elif entry.bank_transaction_id %}
+  <p class="cell-muted" style="font-size:13px">{{ _("No documents linked.") }}</p>
+  {% else %}
+  <p class="cell-muted" style="font-size:13px">{{ _("No documents linked.") }} {{ _("Use the button above to link a document for VAT expansion.") }}</p>
+  {% endif %}
+
+  {% if not entry.bank_transaction_id %}
+  <div id="link-form" style="display:none;margin-top:16px;padding:16px;border:1px solid var(--rule);border-radius:var(--radius);max-width:500px">
+    <div style="margin-bottom:12px">
+      <label style="font-size:12px;color:var(--ink-3);display:block;margin-bottom:4px">{{ _("Document ID") }}</label>
+      <input type="text" id="link-doc-id" placeholder="{{ _("Paste document hash…") }}"
+             style="width:100%;padding:6px 8px;border:1px solid var(--rule);border-radius:var(--radius);font-size:13px;background:var(--bg);color:var(--ink);box-sizing:border-box">
+    </div>
+    <div style="margin-bottom:12px">
+      <label style="font-size:12px;color:var(--ink-3);display:block;margin-bottom:4px">{{ _("VAT date") }}</label>
+      <input type="date" id="link-vat-date" value="{{ entry.entry_date }}"
+             style="padding:6px 8px;border:1px solid var(--rule);border-radius:var(--radius);font-size:13px;background:var(--bg);color:var(--ink)">
+    </div>
+    <div style="display:flex;gap:8px;align-items:center">
+      <button class="btn-primary" onclick="linkDoc()">{{ _("Link") }}</button>
+      <button class="btn-ghost" onclick="toggleLinkForm()">{{ _("Cancel") }}</button>
+      <span id="link-msg" style="font-size:12px;margin-left:8px"></span>
+    </div>
+  </div>
+  {% endif %}
+</div>
+
+{% if not entry.bank_transaction_id %}
+<script>
+const TL = {
+  enterDocId: {{ _("Enter a document ID.") | tojson }},
+  enterVatDate: {{ _("Enter a VAT date.") | tojson }},
+  linking: {{ _("Linking…") | tojson }},
+  error: {{ _("Error") | tojson }},
+  networkError: {{ _("Network error.") | tojson }},
+  unlinkConfirm: {{ _("Unlink this document from the journal entry?") | tojson }},
+  unlinkWhy: {{ _("Why is the link wrong?") | tojson }},
+  reasonRequired: {{ _("A reason is required to unlink.") | tojson }},
+  unlinkError: {{ _("Error unlinking document.") | tojson }}
+};
+function toggleLinkForm() {
+  var f = document.getElementById('link-form');
+  f.style.display = f.style.display === 'none' ? '' : 'none';
+  document.getElementById('link-msg').textContent = '';
+}
+function linkDoc() {
+  var docId = document.getElementById('link-doc-id').value.trim();
+  var vatDate = document.getElementById('link-vat-date').value;
+  var msg = document.getElementById('link-msg');
+  if (!docId) { msg.textContent = TL.enterDocId; msg.style.color = 'var(--red)'; return; }
+  if (!vatDate) { msg.textContent = TL.enterVatDate; msg.style.color = 'var(--red)'; return; }
+  msg.textContent = TL.linking; msg.style.color = 'var(--ink-3)';
+  fetch('/journal/entries/{{ entry.id }}/link-document', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({document_id: docId, vat_date: vatDate})
+  }).then(function(r) { return r.json().then(function(b) { return {ok: r.ok, body: b}; }); })
+  .then(function(res) {
+    if (!res.ok) { msg.textContent = res.body.detail || TL.error; msg.style.color = 'var(--red)'; return; }
+    window.location.reload();
+  }).catch(function() { msg.textContent = TL.networkError; msg.style.color = 'var(--red)'; });
+}
+function unlinkDoc(docId) {
+  var reason = prompt(TL.unlinkConfirm + '\n\n' + TL.unlinkWhy);
+  if (reason === null) return;
+  if (!reason.trim()) { alert(TL.reasonRequired); return; }
+  fetch('/journal/entries/{{ entry.id }}/link-document/' + docId, {
+    method: 'DELETE',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({reason: reason})
+  })
+  .then(function(r) {
+    if (r.ok) window.location.reload();
+    else return r.json().then(function(d) { alert(apiError(d, TL.unlinkError)); });
+  })
+  .catch(function() { alert(TL.networkError); });
+}
+</script>
+{% endif %}
+
+<script>
+const TE = {
+  select: {{ _("Select…") | tojson }},
+  removeLine: {{ _("Remove line") | tojson }},
+  balanced: {{ _("Balanced") | tojson }},
+  offBy: {{ _("Off by {amount}", amount="{amount}") | tojson }},
+  twoLines: {{ _("At least 2 lines required.") | tojson }},
+  selectAccount: {{ _("Line {n}: select an account.", n="{n}") | tojson }},
+  enterAmount: {{ _("Line {n}: enter a debit or credit amount.", n="{n}") | tojson }},
+  bothSides: {{ _("Line {n}: a line cannot have both debit and credit.", n="{n}") | tojson }},
+  saving: {{ _("Saving…") | tojson }},
+  saved: {{ _("Saved") | tojson }},
+  error: {{ _("Error") | tojson }},
+  saveError: {{ _("Error saving entry.") | tojson }},
+  networkError: {{ _("Network error.") | tojson }}
+};
+var edLineId = 0;
+var edAccounts = [
+  {% for a in accounts %}
+  {code: {{ a.code | tojson }}, label: {{ a.label | tojson }}},
+  {% endfor %}
+];
+var edFxCurrencies = ["EUR"{% for c in fx_currencies %}, {{ c | tojson }}{% endfor %}];
+var rawLines = {{ raw_lines | tojson }};
+
+function edMakeAccountSelect(id, selected) {
+  var s = '<select id="' + id + '" style="width:100%;padding:4px 6px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;background:var(--bg);color:var(--ink)">';
+  s += '<option value="">' + escHtml(TE.select) + '</option>';
+  for (var i = 0; i < edAccounts.length; i++) {
+    var sel = edAccounts[i].code === selected ? ' selected' : '';
+    s += '<option value="' + escHtml(edAccounts[i].code) + '"' + sel + '>' + escHtml(edAccounts[i].code) + ' — ' + escHtml(edAccounts[i].label) + '</option>';
+  }
+  s += '</select>';
+  return s;
+}
+
+function edMakeCurrencySelect(id, selected) {
+  var sel0 = selected || 'EUR';
+  var s = '<select id="' + id + '" style="width:100%;padding:4px 6px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;background:var(--bg);color:var(--ink)" onchange="edUpdateTotals()">';
+  for (var i = 0; i < edFxCurrencies.length; i++) {
+    var sel = edFxCurrencies[i] === sel0 ? ' selected' : '';
+    s += '<option value="' + escHtml(edFxCurrencies[i]) + '"' + sel + '>' + escHtml(edFxCurrencies[i]) + '</option>';
+  }
+  s += '</select>';
+  return s;
+}
+
+function fmtAmt(v) {
+  var s = parseFloat(v.toPrecision(12)).toString();
+  if (s.indexOf('.') === -1) return s + '.00';
+  var dec = s.split('.')[1].length;
+  if (dec < 2) return s + '0';
+  return s;
+}
+
+function edAddLine(defaults) {
+  var n = edLineId++;
+  var acct = (defaults && defaults.account_code) || '';
+  var debitVal = (defaults && defaults.debit && defaults.debit !== '0') ? defaults.debit : '';
+  var creditVal = (defaults && defaults.credit && defaults.credit !== '0') ? defaults.credit : '';
+  var cur = (defaults && defaults.original_currency) || '';
+  var tr = document.createElement('tr');
+  tr.id = 'ed-line-' + n;
+  tr.setAttribute('data-line-id', n);
+  tr.innerHTML =
+    '<td style="padding:4px 6px">' + edMakeAccountSelect('ed-acct-' + n, acct) + '</td>' +
+    '<td style="padding:4px 6px"><input type="number" id="ed-dr-' + n + '" step="any" min="0" placeholder="0.00" value="' + debitVal + '" ' +
+      'style="width:100%;padding:4px 6px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;background:var(--bg);color:var(--ink);text-align:right" ' +
+      'oninput="edOnAmountInput(this,' + n + ',\'debit\')" onfocus="this.setAttribute(\'data-touched\',\'1\')"></td>' +
+    '<td style="padding:4px 6px"><input type="number" id="ed-cr-' + n + '" step="any" min="0" placeholder="0.00" value="' + creditVal + '" ' +
+      'style="width:100%;padding:4px 6px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;background:var(--bg);color:var(--ink);text-align:right" ' +
+      'oninput="edOnAmountInput(this,' + n + ',\'credit\')" onfocus="this.setAttribute(\'data-touched\',\'1\')"></td>' +
+    '<td style="padding:4px 6px">' + edMakeCurrencySelect('ed-cur-' + n, cur) + '</td>' +
+    '<td style="padding:4px 2px;text-align:center"><button type="button" onclick="edRemoveLine(' + n + ')" ' +
+      'style="background:none;border:none;cursor:pointer;color:var(--ink-3);font-size:16px;padding:2px 6px" title="' + escHtml(TE.removeLine) + '">&times;</button></td>';
+  document.getElementById('ed-lines-body').appendChild(tr);
+  edUpdateTotals();
+  return n;
+}
+
+function edRemoveLine(n) {
+  var row = document.getElementById('ed-line-' + n);
+  if (row) row.remove();
+  edUpdateTotals();
+}
+
+function edOnAmountInput(input, lineId, side) {
+  var val = parseFloat(input.value) || 0;
+  if (val > 0) {
+    var other = side === 'debit' ? document.getElementById('ed-cr-' + lineId) : document.getElementById('ed-dr-' + lineId);
+    if (other && parseFloat(other.value) > 0) other.value = '';
+  }
+  edUpdateTotals();
+}
+
+function edUpdateTotals() {
+  var rows = document.getElementById('ed-lines-body').querySelectorAll('tr');
+  var totalDr = 0, totalCr = 0;
+  for (var i = 0; i < rows.length; i++) {
+    var lid = rows[i].getAttribute('data-line-id');
+    totalDr += parseFloat(document.getElementById('ed-dr-' + lid).value) || 0;
+    totalCr += parseFloat(document.getElementById('ed-cr-' + lid).value) || 0;
+  }
+  document.getElementById('ed-total-debit').textContent = fmtAmt(totalDr);
+  document.getElementById('ed-total-credit').textContent = fmtAmt(totalCr);
+
+  var badge = document.getElementById('ed-balance-badge');
+  var diff = Math.abs(totalDr - totalCr);
+  if (diff < 0.0005 && totalDr > 0) {
+    badge.textContent = TE.balanced;
+    badge.style.background = 'var(--green-bg, #e6f4ea)';
+    badge.style.color = 'var(--green, #1a7f37)';
+  } else if (totalDr === 0 && totalCr === 0) {
+    badge.textContent = '';
+    badge.style.background = 'none';
+  } else {
+    badge.textContent = TE.offBy.replace('{amount}', () => fmtAmt(diff));
+    badge.style.background = 'var(--red-bg, #fdecea)';
+    badge.style.color = 'var(--red, #d32f2f)';
+  }
+}
+
+function startEdit() {
+  document.getElementById('view-mode').style.display = 'none';
+  document.getElementById('edit-mode').style.display = '';
+  document.getElementById('btn-edit').style.display = 'none';
+
+  edLineId = 0;
+  document.getElementById('ed-lines-body').innerHTML = '';
+  document.getElementById('ed-msg').textContent = '';
+  document.getElementById('ed-submit-btn').disabled = false;
+
+  for (var i = 0; i < rawLines.length; i++) {
+    edAddLine(rawLines[i]);
+  }
+}
+
+function cancelEdit() {
+  document.getElementById('view-mode').style.display = '';
+  document.getElementById('edit-mode').style.display = 'none';
+  document.getElementById('btn-edit').style.display = '';
+}
+
+function submitEdit(e) {
+  e.preventDefault();
+  var btn = document.getElementById('ed-submit-btn');
+  var msg = document.getElementById('ed-msg');
+
+  var rows = document.getElementById('ed-lines-body').querySelectorAll('tr');
+  if (rows.length < 2) {
+    msg.textContent = TE.twoLines;
+    msg.style.color = 'var(--red)';
+    return false;
+  }
+
+  var lines = [];
+  for (var i = 0; i < rows.length; i++) {
+    var lid = rows[i].getAttribute('data-line-id');
+    var acct = document.getElementById('ed-acct-' + lid).value;
+    var dr = document.getElementById('ed-dr-' + lid).value || '0';
+    var cr = document.getElementById('ed-cr-' + lid).value || '0';
+    var cur = document.getElementById('ed-cur-' + lid).value;
+
+    if (!acct) {
+      msg.textContent = TE.selectAccount.replace('{n}', () => i + 1);
+      msg.style.color = 'var(--red)';
+      return false;
+    }
+    if (parseFloat(dr) === 0 && parseFloat(cr) === 0) {
+      msg.textContent = TE.enterAmount.replace('{n}', () => i + 1);
+      msg.style.color = 'var(--red)';
+      return false;
+    }
+    if (parseFloat(dr) > 0 && parseFloat(cr) > 0) {
+      msg.textContent = TE.bothSides.replace('{n}', () => i + 1);
+      msg.style.color = 'var(--red)';
+      return false;
+    }
+
+    var line = {account_code: acct, debit: dr, credit: cr};
+    if (cur && cur !== 'EUR') {
+      line.original_currency = cur;
+      line.original_amount = parseFloat(dr) > 0 ? dr : cr;
+    }
+    lines.push(line);
+  }
+
+  btn.disabled = true;
+  msg.textContent = TE.saving;
+  msg.style.color = 'var(--ink-3)';
+
+  fetch('/journal/entries/{{ entry.id }}', {
+    method: 'PUT',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      date: document.getElementById('ed-date').value,
+      journal_code: document.getElementById('ed-journal').value,
+      description: document.getElementById('ed-desc').value,
+      lines: lines
+    })
+  })
+  .then(function(r) { return r.json().then(function(b) { return {ok: r.ok, body: b}; }); })
+  .then(function(res) {
+    if (!res.ok) {
+      var detail = res.body.detail;
+      if (typeof detail === 'string') msg.textContent = detail;
+      else if (Array.isArray(detail)) msg.textContent = detail.map(function(e) { return e.msg || JSON.stringify(e); }).join('; ');
+      else msg.textContent = TE.saveError;
+      msg.style.color = 'var(--red)';
+      btn.disabled = false;
+      return;
+    }
+    window.location.reload();
+  })
+  .catch(function() {
+    msg.textContent = TE.networkError;
+    msg.style.color = 'var(--red)';
+    btn.disabled = false;
+  });
+
+  return false;
+}
+
+</script>
+{% endblock %}

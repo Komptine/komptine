@@ -1,0 +1,1010 @@
+"""Vehicle register and CO2-based expense deductibility.
+
+Belgian corporate tax law ties the income deductibility of vehicle expenses
+to a formula based on fuel type and CO2 emissions (g/km).  Regimes, by the
+ORDER date (komptine's proxy: the acquisition date):
+
+1. Fossil/hybrid ordered before 01.07.2023: formula, floored at 50 % (40 % from
+   200 g/km), capped at 100 %.
+2. Fossil/hybrid ordered 01.07.2023–31.12.2025: the formula through the tax
+   period starting in 2024, then unfloored and capped at 75 % / 50 % / 25 %
+   (2025 / 2026 / 2027) and 0 % from 2028.  Ordered from 2026: 0 %.
+3. Electric: 100 % until acquisition year 2026, then ramp-down to 67.5 %.
+
+The vehicle register maps PCMN expense accounts (6120, 6140, 6141, …)
+to individual vehicles.  ``vehicle_income_deductibility_overrides()``
+returns per-account overrides that ``dna_report()`` uses in place of
+the flat ``DNA_INCOME_DEDUCTIBILITY`` rates.
+
+A car's DEPRECIATION is capped at the same rate, but it lands on a shared
+dotation account (6302) no account mapping can claim.  A fixed asset therefore
+names the vehicle it is (``fixed_assets.vehicle_id``) and
+:func:`vehicle_depreciation_charges` returns its register depreciation per
+year, which ``dna_report()`` limits at the vehicle's rate (BizTax 1205).
+
+Plug-in hybrids (``plugin_hybrid_*``) carry two rates: fossil fuel has its own
+cap, every other car cost follows the regime of the order date.  Fuel is told
+apart by account (:data:`FUEL_ACCOUNT_PREFIXES`).
+"""
+
+from __future__ import annotations
+
+import logging
+import uuid
+from dataclasses import dataclass, field, replace
+from decimal import Decimal
+
+from komptine.db import Connection, Row, sql_money_sum
+from komptine.exceptions import KomptineError, ValidationError
+from komptine.i18n import M_
+
+logger = logging.getLogger("komptine.vehicles")
+
+ZERO = Decimal("0")
+_Q = Decimal("0.01")
+_ONE = Decimal("1")
+
+#: ``hybrid_*`` is a non-plug-in (self-charging) hybrid: a fossil car for art. 66.
+#: ``plugin_hybrid_*`` is a plug-in hybrid (PHEV), which has its own regime.
+PLUGIN_HYBRID_FUEL_TYPES = frozenset({"plugin_hybrid_diesel", "plugin_hybrid_gasoline"})
+
+VALID_FUEL_TYPES = frozenset(
+    {"diesel", "gasoline", "electric", "hybrid_diesel", "hybrid_gasoline"}
+    | PLUGIN_HYBRID_FUEL_TYPES
+)
+
+#: Accounts that carry FOSSIL FUEL. A plug-in hybrid's fuel has its own art. 66
+#: cap, distinct from the rate of its other costs; for every other fuel type the
+#: two rates coincide and this makes no difference.
+FUEL_ACCOUNT_PREFIXES: tuple[str, ...] = ("6140",)
+
+#: Label of the row that takes the user's benefit in kind out of a car's
+#: art. 66 base (art. 66 §3 3°), in the DNA report and the vehicle breakdown.
+BENEFIT_REDUCTION_LABEL = M_(
+    "Benefit in kind taxed on the user — outside the limitation base (art. 66 §3 3° CIR92)",
+    fr="Avantage de toute nature imposé chez l'utilisateur — hors base de limitation "
+    "(art. 66 §3 3° CIR92)",
+)
+
+
+def is_fuel_account(account_code: str) -> bool:
+    """Whether ``account_code`` holds fossil fuel (see :data:`FUEL_ACCOUNT_PREFIXES`)."""
+    return account_code.startswith(FUEL_ACCOUNT_PREFIXES)
+
+
+# Electric vehicle deductibility ramp-down by acquisition year (Art. 198bis CIR/92)
+_ELECTRIC_DEDUCTIBILITY: dict[int, Decimal] = {
+    2027: Decimal("0.95"),
+    2028: Decimal("0.90"),
+    2029: Decimal("0.825"),
+    2030: Decimal("0.75"),
+}
+_ELECTRIC_FLOOR = Decimal("0.675")  # 2031+
+
+# Art. 66 §1 CIR92 as amended by the loi du 25.11.2021 (« verdissement »),
+# for companies via art. 198bis.  The ORDER date decides the regime; komptine
+# holds the acquisition date and uses it as the order date's proxy.
+#
+# * Ordered before 01.07.2023: the CO2 formula, floored at 50 % (40 % from
+#   200 g/km), capped at 100 %, for as long as the car is held.
+# * Ordered 01.07.2023–31.12.2025 (not zero-emission): the same formula through
+#   the tax period starting in 2024; then, WITHOUT the floor, capped at 75 %
+#   (2025), 50 % (2026, art. 550), 25 % (2027) and 0 % from 2028.
+# * Ordered from 01.01.2026 (not zero-emission): 0 %.
+# * A plug-in hybrid bought from 01.01.2023: fossil fuel at most 50 % (art. 66
+#   §1 al. 5), every other cost at the rate above.
+# The 2025 « Arizona » relief for plug-in hybrids (loi du 18.12.2025) was
+# enacted for individuals only — art. 198bis keeps companies out of it.
+_PHASE_OUT_ORDERED_FROM = "2023-07-01"
+_PHASE_OUT_ORDERED_THROUGH = "2025-12-31"
+_PHASE_OUT_CAPS: dict[int, Decimal] = {
+    2025: Decimal("0.75"),
+    2026: Decimal("0.50"),
+    2027: Decimal("0.25"),
+}
+_PHASE_OUT_FIRST_CAPPED_YEAR = min(_PHASE_OUT_CAPS)
+_PHEV_FUEL_FROM = "2023-01-01"
+_PHEV_FUEL_CAP = Decimal("0.50")
+#: Petrol, LPG and every hybrid take the 0,95 coefficient; diesel takes 1.
+_DIESEL_FUEL_TYPES = frozenset({"diesel", "hybrid_diesel", "plugin_hybrid_diesel"})
+
+
+# ---------------------------------------------------------------------------
+# Dataclasses
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Vehicle:
+    """A registered company vehicle."""
+
+    id: str
+    license_plate: str | None
+    description: str
+    fuel_type: str
+    co2_gkm: int | None
+    acquisition_date: str
+    disposal_date: str | None
+    is_active: bool
+
+
+def held_during(vehicle: Vehicle, from_date: str, to_date: str) -> bool:
+    """Whether the company held *vehicle* at some point between two ISO dates.
+
+    Acquired on or before ``to_date`` and not disposed of before ``from_date``:
+    a car sold during the window was held in it.
+    """
+    return vehicle.acquisition_date <= to_date and (
+        vehicle.disposal_date is None or vehicle.disposal_date >= from_date
+    )
+
+
+@dataclass(frozen=True)
+class VehicleDnaRow:
+    """One vehicle×account line in the vehicle DNA breakdown."""
+
+    vehicle_id: str
+    vehicle_description: str
+    account_code: str
+    account_label: str
+    expense_amount: Decimal
+    deductibility_pct: Decimal
+    deductible_amount: Decimal
+    non_deductible_amount: Decimal
+    #: The fixed asset whose register depreciation this row limits, or None for
+    #: a mapped expense account.
+    asset_id: int | None = None
+
+
+@dataclass(frozen=True)
+class VehicleDepreciationCharge:
+    """One vehicle-linked asset's depreciation in a year, and its art. 66 rate."""
+
+    vehicle: Vehicle
+    asset_id: int
+    asset_label: str
+    depreciation_account: str
+    amount: Decimal
+    deductibility_pct: Decimal
+
+    @property
+    def deductible_amount(self) -> Decimal:
+        return (self.amount * self.deductibility_pct).quantize(_Q)
+
+    @property
+    def non_deductible_amount(self) -> Decimal:
+        return self.amount - self.deductible_amount
+
+
+@dataclass(frozen=True)
+class VehicleDna:
+    """Aggregate vehicle DNA result for a fiscal year."""
+
+    year: int
+    rows: list[VehicleDnaRow] = field(default_factory=list)
+    total_expense: Decimal = ZERO
+    total_deductible: Decimal = ZERO
+    total_non_deductible: Decimal = ZERO
+
+
+# ---------------------------------------------------------------------------
+# Row conversion
+# ---------------------------------------------------------------------------
+
+
+def _row_to_vehicle(row: Row) -> Vehicle:
+    return Vehicle(
+        id=row["id"],
+        license_plate=row["license_plate"],
+        description=row["description"],
+        fuel_type=row["fuel_type"],
+        co2_gkm=row["co2_gkm"],
+        acquisition_date=row["acquisition_date"],
+        # update_vehicle stores what it is given: a blank date is no disposal, not a
+        # sale before every year (held_during compares dates).
+        disposal_date=row["disposal_date"] or None,
+        is_active=bool(row["is_active"]),
+    )
+
+
+# ---------------------------------------------------------------------------
+# CRUD
+# ---------------------------------------------------------------------------
+
+
+def _check_fuel_and_co2(fuel_type: object, co2_gkm: object) -> None:
+    """A fuel type komptine knows, a CO2 value for every car but an electric one, none for it.
+
+    The art. 66 formula reads the CO2: without it a fossil car would read 0 g/km and be
+    fully deductible.
+    """
+    if fuel_type not in VALID_FUEL_TYPES:
+        raise ValidationError(f"Invalid fuel_type: {fuel_type!r}")
+    if fuel_type != "electric" and co2_gkm is None:
+        raise ValidationError("co2_gkm is required for non-electric vehicles")
+    if fuel_type == "electric" and co2_gkm is not None:
+        raise ValidationError("co2_gkm must be null for electric vehicles")
+
+
+def add_vehicle(
+    conn: Connection,
+    *,
+    description: str,
+    fuel_type: str,
+    acquisition_date: str,
+    co2_gkm: int | None = None,
+    license_plate: str | None = None,
+    vehicle_id: str | None = None,
+    _commit: bool = True,
+) -> str:
+    """Create a vehicle; callers using ``_commit=False`` commit with their audit row."""
+    _check_fuel_and_co2(fuel_type, co2_gkm)
+
+    vid = vehicle_id or uuid.uuid4().hex[:12]
+    conn.execute(
+        "INSERT INTO vehicles (id, license_plate, description, fuel_type, co2_gkm, "
+        "acquisition_date) VALUES (?, ?, ?, ?, ?, ?)",
+        (vid, license_plate, description, fuel_type, co2_gkm, acquisition_date),
+    )
+    if _commit:
+        conn.commit()
+    return vid
+
+
+def get_vehicle(conn: Connection, vehicle_id: str) -> Vehicle | None:
+    """Fetch a single vehicle by ID."""
+    row = conn.execute("SELECT * FROM vehicles WHERE id = ?", (vehicle_id,)).fetchone()
+    if row is None:
+        return None
+    return _row_to_vehicle(row)
+
+
+def list_vehicles(
+    conn: Connection,
+    *,
+    include_inactive: bool = False,
+    held_from: str | None = None,
+    held_through: str | None = None,
+) -> list[Vehicle]:
+    """List vehicles, optionally only those held during a date window.
+
+    ``held_from``/``held_through`` (ISO dates) keep only vehicles whose holding
+    period overlaps the window: acquired on or before ``held_through`` and not
+    disposed of before ``held_from``.  A fiscal-year view must exclude a vehicle
+    the company did not yet own: it is not part of that year's register.  Both
+    ``None`` (the default) returns every vehicle unchanged.
+
+    With ``held_through``, each vehicle reads as it stood on that date: a
+    disposal after it is not shown, so the car reads as still held.
+    """
+    conditions: list[str] = []
+    params: list[str] = []
+    if not include_inactive:
+        conditions.append("is_active = 1")
+    if held_through is not None:
+        conditions.append("acquisition_date <= ?")
+        params.append(held_through)
+    if held_from is not None:
+        conditions.append("(disposal_date IS NULL OR disposal_date = '' OR disposal_date >= ?)")
+        params.append(held_from)
+    query = "SELECT * FROM vehicles"
+    if conditions:
+        query += " WHERE " + " AND ".join(conditions)
+    query += " ORDER BY acquisition_date"
+    vehicles = [_row_to_vehicle(r) for r in conn.execute(query, params).fetchall()]
+    if held_through is None:
+        return vehicles
+    return [
+        replace(v, disposal_date=None, is_active=True)
+        if v.disposal_date is not None and v.disposal_date > held_through
+        else v
+        for v in vehicles
+    ]
+
+
+def update_vehicle(
+    conn: Connection, vehicle_id: str, *, _commit: bool = True, **fields: object
+) -> None:
+    """Update vehicle fields; the result keeps the fuel and CO2 rule of :func:`add_vehicle`."""
+    allowed = {
+        "license_plate",
+        "description",
+        "fuel_type",
+        "co2_gkm",
+        "acquisition_date",
+        "disposal_date",
+        "is_active",
+    }
+    invalid = set(fields) - allowed
+    if invalid:
+        raise ValidationError(f"Invalid fields: {invalid}")
+    if not fields:
+        return
+
+    if "fuel_type" in fields or "co2_gkm" in fields:
+        # The vehicle as it will stand passes add_vehicle's rule.
+        current = get_vehicle(conn, vehicle_id)
+        if current is None:
+            raise ValidationError(f"Vehicle {vehicle_id} not found")
+        _check_fuel_and_co2(
+            fields.get("fuel_type", current.fuel_type),
+            fields.get("co2_gkm", current.co2_gkm),
+        )
+
+    sets = ", ".join(f"{k} = ?" for k in fields)
+    vals = list(fields.values()) + [vehicle_id]
+    conn.execute(f"UPDATE vehicles SET {sets} WHERE id = ?", vals)
+    if _commit:
+        conn.commit()
+
+
+def delete_vehicle(
+    conn: Connection, vehicle_id: str, *, username: str, _commit: bool = True
+) -> None:
+    """Delete a vehicle, its expense mappings and its asset links, all or nothing.
+
+    Each linked asset is unlinked through the audited :func:`set_asset_vehicle`,
+    so the asset's own history says when and why its depreciation stopped being
+    capped at the car's art. 66 rate. The unlinks, their audit rows
+    and the deletions are one transaction: a failure on the way rolls it back, so a
+    refused deletion leaves every link, and the DNA they cap, as it was. With
+    ``_commit=False`` the caller commits, after its own audit row.
+    """
+    try:
+        linked = conn.execute(
+            "SELECT id FROM fixed_assets WHERE vehicle_id = ? ORDER BY id", (vehicle_id,)
+        ).fetchall()
+        for row in linked:
+            set_asset_vehicle(
+                conn,
+                row["id"],
+                None,
+                username=username,
+                reason=f"vehicle {vehicle_id} deleted",
+                _commit=False,
+            )
+        conn.execute("DELETE FROM vehicle_expense_mapping WHERE vehicle_id = ?", (vehicle_id,))
+        conn.execute("DELETE FROM vehicles WHERE id = ?", (vehicle_id,))
+    except Exception:
+        conn.rollback()
+        raise
+    if _commit:
+        conn.commit()
+
+
+# ---------------------------------------------------------------------------
+# Expense account mapping
+# ---------------------------------------------------------------------------
+
+
+def add_expense_account(
+    conn: Connection, vehicle_id: str, account_code: str, *, _commit: bool = True
+) -> None:
+    """Map an expense account to a vehicle."""
+    acct = conn.execute("SELECT code FROM accounts WHERE code = ?", (account_code,)).fetchone()
+    if acct is None:
+        raise ValidationError(f"Account {account_code!r} does not exist")
+
+    veh = conn.execute("SELECT id FROM vehicles WHERE id = ?", (vehicle_id,)).fetchone()
+    if veh is None:
+        raise KomptineError(f"Vehicle {vehicle_id!r} not found")
+
+    conn.execute(
+        "INSERT OR IGNORE INTO vehicle_expense_mapping (account_code, vehicle_id) VALUES (?, ?)",
+        (account_code, vehicle_id),
+    )
+    if _commit:
+        conn.commit()
+
+
+def remove_expense_account(
+    conn: Connection, vehicle_id: str, account_code: str, *, _commit: bool = True
+) -> None:
+    """Remove an expense account mapping from a vehicle."""
+    conn.execute(
+        "DELETE FROM vehicle_expense_mapping WHERE vehicle_id = ? AND account_code = ?",
+        (vehicle_id, account_code),
+    )
+    if _commit:
+        conn.commit()
+
+
+def list_expense_accounts(conn: Connection, vehicle_id: str) -> list[str]:
+    """List expense account codes mapped to a vehicle."""
+    rows = conn.execute(
+        "SELECT account_code FROM vehicle_expense_mapping WHERE vehicle_id = ? "
+        "ORDER BY account_code",
+        (vehicle_id,),
+    ).fetchall()
+    return [r["account_code"] for r in rows]
+
+
+# ---------------------------------------------------------------------------
+# Fixed-asset link (the car's own depreciation)
+# ---------------------------------------------------------------------------
+
+
+def set_asset_vehicle(
+    conn: Connection,
+    asset_id: int,
+    vehicle_id: str | None,
+    *,
+    username: str,
+    reason: str,
+    _commit: bool = True,
+) -> None:
+    """Say that fixed asset ``asset_id`` IS vehicle ``vehicle_id`` (None unlinks).
+
+    A linked asset's register depreciation is capped at the vehicle's art. 66
+    rate (BizTax 1205) by :func:`vehicle_depreciation_charges`. The link is
+    non-financial metadata — it moves no balance, only the read-time DNA — so,
+    like the art. 75 verdicts, it is not gated by the closed-year guard; it
+    moves the declaration, so it is audited with a mandatory reason.
+    """
+    from komptine.audit import log_audit
+
+    who = str(username or "").strip()
+    if not who:
+        raise ValidationError("set_asset_vehicle requires a username")
+    why = str(reason or "").strip()
+    if not why:
+        raise ValidationError("set_asset_vehicle requires a reason")
+    row = conn.execute(
+        "SELECT id, vehicle_id FROM fixed_assets WHERE id = ?", (asset_id,)
+    ).fetchone()
+    if row is None:
+        raise KomptineError(f"Fixed asset {asset_id} not found")
+    if vehicle_id is not None and get_vehicle(conn, vehicle_id) is None:
+        raise KomptineError(f"Vehicle {vehicle_id!r} not found")
+    previous = row["vehicle_id"]
+    if previous == vehicle_id:
+        return
+    conn.execute("UPDATE fixed_assets SET vehicle_id = ? WHERE id = ?", (vehicle_id, asset_id))
+    log_audit(
+        conn,
+        who,
+        "update",
+        "fixed_asset",
+        str(asset_id),
+        {"vehicle_id": {"old": previous, "new": vehicle_id}, "reason": {"old": None, "new": why}},
+    )
+    if _commit:
+        conn.commit()
+
+
+def list_vehicle_assets(conn: Connection, vehicle_id: str) -> list[int]:
+    """Ids of the (non-void) fixed assets linked to a vehicle."""
+    rows = conn.execute(
+        "SELECT id FROM fixed_assets WHERE vehicle_id = ? AND is_void = 0 ORDER BY id",
+        (vehicle_id,),
+    ).fetchall()
+    return [r["id"] for r in rows]
+
+
+def vehicle_depreciation_charges(conn: Connection, year: int) -> list[VehicleDepreciationCharge]:
+    """Register depreciation of every vehicle-linked asset in calendar ``year``.
+
+    Each charge carries the vehicle's non-fuel art. 66 rate for the year. The
+    amount is the register's own figure for the year
+    (:func:`komptine.fixed_assets.depreciation_for_year`) — the charge the P&L
+    carries for that asset, booked or derived — so a year with no depreciation
+    (before acquisition, after disposal or full depreciation) yields nothing.
+    """
+    from komptine.fixed_assets import depreciation_for_year, get_asset
+
+    rows = conn.execute(
+        "SELECT id, vehicle_id FROM fixed_assets "
+        "WHERE vehicle_id IS NOT NULL AND is_void = 0 ORDER BY id"
+    ).fetchall()
+    charges: list[VehicleDepreciationCharge] = []
+    for r in rows:
+        vehicle = get_vehicle(conn, r["vehicle_id"])
+        if vehicle is None:
+            raise KomptineError(f"Fixed asset {r['id']} names unknown vehicle {r['vehicle_id']!r}")
+        asset = get_asset(conn, r["id"])
+        amount = depreciation_for_year(asset, year).quantize(_Q)
+        if amount == ZERO:
+            continue
+        charges.append(
+            VehicleDepreciationCharge(
+                vehicle=vehicle,
+                asset_id=asset.id,
+                asset_label=asset.label,
+                depreciation_account=asset.depreciation_account,
+                amount=amount,
+                deductibility_pct=compute_vehicle_deductibility(vehicle, year),
+            )
+        )
+    return charges
+
+
+#: Label of the DNA row that limits a car's disposal loss (BizTax 1205).
+DISPOSAL_LOSS_LABEL = M_(
+    "Loss on a vehicle — non-deductible share (art. 66 §1 CIR92)",
+    fr="Moins-value sur véhicule — quotité non déductible (art. 66 §1 CIR92)",
+)
+
+
+@dataclass(frozen=True)
+class VehicleDisposal:
+    """A vehicle-linked asset disposed of in a year, and how much of its result counts.
+
+    Art. 66 §1 CIR92: a loss on a passenger car is deductible, and a gain
+    taxable, only in the ratio of the depreciation fiscally accepted to the
+    depreciation booked over the years the car was held — not at the car's
+    rate of the disposal year. ``accepted`` is each year's register
+    depreciation at that year's non-fuel rate, the same atom the 1205 rows of
+    those years deducted, so the ratio is what was actually allowed.
+    """
+
+    vehicle: Vehicle
+    asset_id: int
+    asset_label: str
+    disposal_date: str
+    proceeds: Decimal
+    net_book_value: Decimal
+    booked_depreciation: Decimal
+    accepted_depreciation: Decimal
+
+    @property
+    def result(self) -> Decimal:
+        """Gain (+) or loss (−) on the car alone: proceeds − net book value."""
+        return (self.proceeds - self.net_book_value).quantize(_Q)
+
+    @property
+    def accepted_pct(self) -> Decimal:
+        """The ratio, for display; the amounts below use the exact fraction."""
+        return (self.accepted_depreciation / self.booked_depreciation).quantize(Decimal("0.0001"))
+
+    @property
+    def non_deductible_loss(self) -> Decimal:
+        """The part of a loss added back on 1205 (zero for a gain)."""
+        if self.result >= ZERO:
+            return ZERO
+        refused = self.booked_depreciation - self.accepted_depreciation
+        return (-self.result * refused / self.booked_depreciation).quantize(_Q)
+
+    @property
+    def untaxed_gain(self) -> Decimal:
+        """The part of a gain the ratio leaves untaxed (zero for a loss)."""
+        if self.result <= ZERO:
+            return ZERO
+        refused = self.booked_depreciation - self.accepted_depreciation
+        return (self.result * refused / self.booked_depreciation).quantize(_Q)
+
+
+@dataclass(frozen=True)
+class VehicleDisposals:
+    """A year's car disposals: the ones computed, and what stops the others."""
+
+    computed: tuple[VehicleDisposal, ...] = ()
+    #: Human-readable reasons a disposal of the year cannot be limited yet
+    #: (no price recorded, no depreciation booked) — the fill sheet's blockers.
+    unresolved: tuple[str, ...] = ()
+
+
+def vehicle_disposals(conn: Connection, year: int) -> VehicleDisposals:
+    """Every vehicle-linked asset disposed of in calendar ``year``.
+
+    The car's own result needs its own price (``fixed_asset_disposal_proceeds``
+    — a disposal entry nets everything it sells). The net book value and the
+    depreciation are the register's (:func:`komptine.fixed_assets.depreciation_for_year`
+    honours the disposal date), so they are the figures the balance sheet and
+    the earlier 1205 rows carried. A disposal without a recorded price, or with
+    no depreciation booked (the ratio is undefined), is reported as unresolved
+    rather than guessed.
+    """
+    from komptine.fixed_assets import (
+        accumulated_depreciation,
+        depreciation_for_year,
+        get_asset,
+        load_disposal_proceeds,
+    )
+
+    rows = conn.execute(
+        "SELECT id, vehicle_id FROM fixed_assets WHERE vehicle_id IS NOT NULL AND is_void = 0 "
+        "AND disposal_date >= ? AND disposal_date <= ? ORDER BY id",
+        (f"{year}-01-01", f"{year}-12-31"),
+    ).fetchall()
+    if not rows:
+        return VehicleDisposals()
+    prices = load_disposal_proceeds(conn)
+    computed: list[VehicleDisposal] = []
+    unresolved: list[str] = []
+    for r in rows:
+        vehicle = get_vehicle(conn, r["vehicle_id"])
+        if vehicle is None:
+            raise KomptineError(f"Fixed asset {r['id']} names unknown vehicle {r['vehicle_id']!r}")
+        asset = get_asset(conn, r["id"])
+        price = prices.get(asset.id)
+        if price is None:
+            unresolved.append(
+                f"Véhicule cédé le {asset.disposal_date} ({asset.label}, actif #{asset.id}) : "
+                "prix de cession non enregistré (komptine fa set-disposal-proceeds) — la "
+                "moins-value ou plus-value ne peut être limitée (art. 66 §1 CIR92)."
+            )
+            continue
+        if asset.prior_accumulated_depreciation > ZERO:
+            unresolved.append(
+                f"Véhicule cédé le {asset.disposal_date} ({asset.label}, actif #{asset.id}) : "
+                "amortissements antérieurs au registre, dont la quotité admise n'est pas "
+                "connue — résultat de cession à traiter à la main."
+            )
+            continue
+        booked = accepted = ZERO
+        for y in range(int(asset.acquisition_date[:4]), year + 1):
+            charge = depreciation_for_year(asset, y).quantize(_Q)
+            if charge == ZERO:
+                continue
+            booked += charge
+            accepted += (charge * compute_vehicle_deductibility(vehicle, y)).quantize(_Q)
+        if booked == ZERO:
+            unresolved.append(
+                f"Véhicule cédé le {asset.disposal_date} ({asset.label}, actif #{asset.id}) : "
+                "aucun amortissement comptabilisé, le rapport entre amortissements admis et "
+                "comptabilisés n'est pas défini — résultat de cession à traiter à la main."
+            )
+            continue
+        computed.append(
+            VehicleDisposal(
+                vehicle=vehicle,
+                asset_id=asset.id,
+                asset_label=asset.label,
+                disposal_date=asset.disposal_date,
+                proceeds=price.proceeds,
+                net_book_value=(
+                    asset.net_acquisition_cost - accumulated_depreciation(asset, year)
+                ).quantize(_Q),
+                booked_depreciation=booked,
+                accepted_depreciation=accepted,
+            )
+        )
+    return VehicleDisposals(computed=tuple(computed), unresolved=tuple(unresolved))
+
+
+#: Art. 66 §3 3° CIR92 (answer to PQ n° 1869): when a plug-in hybrid's fuel
+#: and its other costs carry different rates, the benefit taxed on the user is
+#: spread 30 % to fuel and 70 % to the other costs.
+BENEFIT_FUEL_SHARE = Decimal("0.30")
+
+
+@dataclass(frozen=True)
+class BenefitReduction:
+    """The part of a car's costs that leaves the art. 66 base: the benefit in
+    kind taxed on its user (art. 66 §3 3°), and the add-back that goes with it."""
+
+    base: Decimal
+    non_deductible: Decimal
+
+
+def benefit_base_reduction(
+    vehicle: Vehicle,
+    year: int,
+    atn_amount: Decimal,
+    *,
+    fuel_costs: Decimal,
+    other_costs: Decimal,
+) -> BenefitReduction:
+    """How much of ``vehicle``'s art. 66 add-back the user's benefit removes.
+
+    Art. 66 §3 3°: the costs the percentage limits exclude the benefit in kind
+    taxed on the user (and the user's own contribution) — so the 1206 share,
+    computed on the gross benefit, is not also added back through 1205. Each
+    part is capped at the costs it is allocated to: the base cannot go below
+    zero.
+    """
+    r_fuel = compute_vehicle_deductibility(vehicle, year, fuel=True)
+    r_other = compute_vehicle_deductibility(vehicle, year)
+    fuel_share = BENEFIT_FUEL_SHARE if r_fuel != r_other else ZERO
+    to_fuel = min((atn_amount * fuel_share).quantize(_Q), max(ZERO, fuel_costs))
+    to_other = min(atn_amount - (atn_amount * fuel_share).quantize(_Q), max(ZERO, other_costs))
+    if fuel_share == ZERO:
+        # One rate for every cost: the benefit comes off the whole base.
+        to_other = min(atn_amount, max(ZERO, fuel_costs + other_costs))
+    non_deductible = (to_fuel * (_ONE - r_fuel) + to_other * (_ONE - r_other)).quantize(_Q)
+    return BenefitReduction(base=to_fuel + to_other, non_deductible=non_deductible)
+
+
+# ---------------------------------------------------------------------------
+# CO2-based deductibility computation
+# ---------------------------------------------------------------------------
+
+
+def _co2_formula(vehicle: Vehicle, *, floored: bool) -> Decimal:
+    """Art. 66 §1: 120 % − 0,5 % × coefficient × g CO2/km, capped at 100 %.
+
+    ``floored`` applies the historical floor — 50 %, or 40 % from 200 g/km —
+    which the phase-out lifts from the tax period starting in 2025.
+    """
+    co2 = Decimal(vehicle.co2_gkm or 0)
+    coefficient = _ONE if vehicle.fuel_type in _DIESEL_FUEL_TYPES else Decimal("0.95")
+    pct = Decimal(120) - Decimal("0.5") * coefficient * co2
+    if floored:
+        if co2 >= 200:
+            return Decimal("0.40")
+        pct = max(Decimal(50), pct)
+    pct = max(ZERO, min(Decimal(100), pct))
+    return (pct / Decimal(100)).quantize(_Q)
+
+
+def compute_vehicle_deductibility(
+    vehicle: Vehicle, fiscal_year: int, *, fuel: bool = False
+) -> Decimal:
+    """Compute income deductibility percentage for a vehicle in a given fiscal year.
+
+    Returns a Decimal in [0, 1] representing the deductible fraction.
+    ``fuel`` asks for the rate of its fossil FUEL, which differs from the rate
+    of its other costs only for a plug-in hybrid bought from 2023.
+    """
+    acquired = vehicle.acquisition_date
+    acq_year = int(acquired[:4])
+
+    # Electric vehicles: ramp-down by acquisition year
+    if vehicle.fuel_type == "electric":
+        if acq_year <= 2026:
+            return _ONE
+        if acq_year in _ELECTRIC_DEDUCTIBILITY:
+            return _ELECTRIC_DEDUCTIBILITY[acq_year]
+        return _ELECTRIC_FLOOR
+
+    if acquired > _PHASE_OUT_ORDERED_THROUGH:
+        rate = ZERO
+    elif acquired >= _PHASE_OUT_ORDERED_FROM and fiscal_year >= _PHASE_OUT_FIRST_CAPPED_YEAR:
+        cap = _PHASE_OUT_CAPS.get(fiscal_year, ZERO)
+        rate = min(_co2_formula(vehicle, floored=False), cap)
+    else:
+        rate = _co2_formula(vehicle, floored=True)
+
+    if fuel and vehicle.fuel_type in PLUGIN_HYBRID_FUEL_TYPES and acquired >= _PHEV_FUEL_FROM:
+        rate = min(rate, _PHEV_FUEL_CAP)
+    return rate
+
+
+# ---------------------------------------------------------------------------
+# Vehicle DNA computation
+# ---------------------------------------------------------------------------
+
+
+#: The day an inactive car began to take the costs of the years it was held.
+#: Before the rule only the cars marked active took any cost: marking a car inactive
+#: took it out of every year, the years it was held included, and the benefit reduction
+#: of ``reports.dna_report`` divided a shared account by every active car mapped to it,
+#: held that year or not. An exercise whose ISoc return was filed before this day was
+#: filed so and keeps that form (``design/core-principles.md``, « A rule changed after
+#: a deposit keeps its old form », as ``write_downs.rule_applies`` does); one filed on
+#: or after it, or not filed, gets the rule.
+INACTIVE_CAR_RULE_SINCE = "2026-11-20"
+
+
+def inactive_car_rule_applies(conn: Connection, year: int) -> bool:
+    """Whether *year* gives an inactive car the costs of the years it was held.
+
+    Not for a year whose exercise's ISoc return was filed before
+    :data:`INACTIVE_CAR_RULE_SINCE` (exercise-aware,
+    :func:`komptine.year_close.biztax_filed_calendar_years`).
+    """
+    from komptine.year_close import biztax_filed_calendar_years
+
+    return year not in biztax_filed_calendar_years(conn, filed_before=INACTIVE_CAR_RULE_SINCE)
+
+
+def vehicle_account_mappings(
+    conn: Connection, *, include_inactive: bool = False
+) -> dict[str, list[str]]:
+    """Return {account_code: [vehicle_id, ...]}: the active cars' mappings, or every car's."""
+    query = (
+        "SELECT vem.account_code, vem.vehicle_id "
+        "FROM vehicle_expense_mapping vem "
+        "JOIN vehicles v ON v.id = vem.vehicle_id "
+    )
+    if not include_inactive:
+        query += "WHERE v.is_active = 1 "
+    rows = conn.execute(query + "ORDER BY vem.account_code, vem.vehicle_id").fetchall()
+    result: dict[str, list[str]] = {}
+    for r in rows:
+        result.setdefault(r["account_code"], []).append(r["vehicle_id"])
+    return result
+
+
+def year_account_vehicles(conn: Connection, year: int) -> dict[str, list[Vehicle]]:
+    """{account_code: [the cars taking its costs in *year*]}, every mapped account listed.
+
+    A mapped car takes a year's costs when the company held it during the year
+    (:func:`held_during`): a mapping is never retroactive over an account's whole
+    history (a car bought mid-year must not take the earlier years' costs of an
+    account it shares, which belonged to other cars). A car marked inactive
+    counts through its disposal date; without one its end is unknown and it
+    takes no year. A year whose ISoc return was filed before
+    :data:`INACTIVE_CAR_RULE_SINCE` keeps the form it was filed with: the active cars
+    only. An account no car takes in the year keeps the flat
+    ``DNA_INCOME_DEDUCTIBILITY`` rate, the art. 66 floor for the car accounts.
+    """
+    mappings = vehicle_account_mappings(
+        conn, include_inactive=inactive_car_rule_applies(conn, year)
+    )
+    if not mappings:
+        return {}
+    vehicles = {v.id: v for v in list_vehicles(conn, include_inactive=True)}
+    from_date, to_date = f"{year}-01-01", f"{year}-12-31"
+
+    def takes(vehicle: Vehicle) -> bool:
+        bounded = vehicle.is_active or vehicle.disposal_date is not None
+        return bounded and held_during(vehicle, from_date, to_date)
+
+    return {
+        acct: [vehicles[vid] for vid in vids if takes(vehicles[vid])]
+        for acct, vids in mappings.items()
+    }
+
+
+def vehicle_income_deductibility_overrides(conn: Connection, year: int) -> dict[str, Decimal]:
+    """Return {account_code: effective_deductibility} for the vehicle-mapped accounts.
+
+    The rate of the cars taking the account's costs in *year*
+    (:func:`year_account_vehicles`): one car's own rate, or the average of several
+    (equal-weight pro-rata). An account no car takes that year is left out, so it
+    keeps the flat rate.
+    """
+    overrides: dict[str, Decimal] = {}
+    for acct, cars in year_account_vehicles(conn, year).items():
+        if cars:
+            fuel = is_fuel_account(acct)
+            rates = [compute_vehicle_deductibility(v, year, fuel=fuel) for v in cars]
+            overrides[acct] = (sum(rates) / len(rates)).quantize(_Q)
+    return overrides
+
+
+def compute_vehicle_dna(conn: Connection, year: int) -> VehicleDna:
+    """Compute detailed vehicle DNA breakdown for a fiscal year.
+
+    Returns per-vehicle, per-account rows showing expense amounts and
+    the CO2-based deductible/non-deductible split.  Only the cars taking the
+    year's costs (:func:`year_account_vehicles`) share a mapped account's cost: a
+    car bought later or sold earlier takes none, and an inactive car takes
+    the years it was held.
+    """
+    from komptine.journal import vat_expansion_adjustments
+
+    takers = year_account_vehicles(conn, year)
+
+    from_date = f"{year}-01-01"
+    to_date = f"{year}-12-31"
+
+    acct_list = sorted(takers)
+    ph = ",".join("?" for _ in acct_list)
+    raw_balances: dict[str, Decimal] = {}
+    adj: dict = {}
+    if acct_list:
+        for row in conn.execute(
+            "SELECT jel.account_code, "
+            f"COALESCE({sql_money_sum('jel.debit')}, 0) - "
+            f"COALESCE({sql_money_sum('jel.credit')}, 0) AS balance "
+            "FROM journal_entry_lines jel "
+            "JOIN journal_entries je ON jel.entry_id = je.id "
+            f"WHERE je.journal_code != 'OUV' AND jel.account_code IN ({ph}) "
+            "AND je.entry_date >= ? AND je.entry_date <= ? "
+            "GROUP BY jel.account_code",
+            acct_list + [from_date, to_date],
+        ).fetchall():
+            raw_balances[row["account_code"]] = Decimal(str(row["balance"])).quantize(_Q)
+
+        adj, *_ = vat_expansion_adjustments(
+            conn, from_date=from_date, to_date=to_date, exclude_ouv=True
+        )
+
+    labels: dict[str, str] = {}
+    if acct_list:
+        for row in conn.execute(
+            f"SELECT code, label FROM accounts WHERE code IN ({ph})",
+            acct_list,
+        ).fetchall():
+            labels[row["code"]] = row["label"]
+
+    rows: list[VehicleDnaRow] = []
+    total_expense = ZERO
+    total_deductible = ZERO
+    total_non_deductible = ZERO
+
+    for acct in sorted(raw_balances):
+        raw = raw_balances[acct]
+        dr_adj, cr_adj = adj.get(acct, (ZERO, ZERO))
+        expense = (raw - dr_adj + cr_adj).quantize(_Q)
+        if expense == ZERO:
+            continue
+
+        cars = takers.get(acct, [])
+        n_vehicles = len(cars)
+        share = (expense / n_vehicles).quantize(_Q) if n_vehicles > 0 else expense
+
+        for v in cars:
+            pct = compute_vehicle_deductibility(v, year, fuel=is_fuel_account(acct))
+            deductible = (share * pct).quantize(_Q)
+            non_deductible = share - deductible
+
+            rows.append(
+                VehicleDnaRow(
+                    vehicle_id=v.id,
+                    vehicle_description=v.description,
+                    account_code=acct,
+                    account_label=labels.get(acct, acct),
+                    expense_amount=share,
+                    deductibility_pct=pct,
+                    deductible_amount=deductible,
+                    non_deductible_amount=non_deductible,
+                )
+            )
+            total_expense += share
+            total_deductible += deductible
+            total_non_deductible += non_deductible
+
+    # The cars' own depreciation (vehicle-linked fixed assets): the same rate
+    # caps it, but no account mapping can reach it on the shared 6302.
+    dotation_labels: dict[str, str] = {}
+    for charge in vehicle_depreciation_charges(conn, year):
+        acct = charge.depreciation_account
+        if acct not in dotation_labels:
+            label_row = conn.execute(
+                "SELECT label FROM accounts WHERE code = ?", (acct,)
+            ).fetchone()
+            dotation_labels[acct] = label_row["label"] if label_row else acct
+        rows.append(
+            VehicleDnaRow(
+                vehicle_id=charge.vehicle.id,
+                vehicle_description=charge.vehicle.description,
+                account_code=acct,
+                account_label=f"{dotation_labels[acct]} — {charge.asset_label}",
+                expense_amount=charge.amount,
+                deductibility_pct=charge.deductibility_pct,
+                deductible_amount=charge.deductible_amount,
+                non_deductible_amount=charge.non_deductible_amount,
+                asset_id=charge.asset_id,
+            )
+        )
+        total_expense += charge.amount
+        total_deductible += charge.deductible_amount
+        total_non_deductible += charge.non_deductible_amount
+
+    # The benefit in kind taxed on the user leaves the limited base (art. 66
+    # §3 3°): the add-back of 1205 shrinks by it, as dna_report() does.
+    from komptine.biztax import load_car_benefit
+
+    benefit = load_car_benefit(conn, year)
+    if benefit is not None and benefit.vehicle_id:
+        vehicle = get_vehicle(conn, benefit.vehicle_id)
+        own = [r for r in rows if r.vehicle_id == benefit.vehicle_id]
+        fuel_costs = sum(
+            (
+                r.expense_amount
+                for r in own
+                if is_fuel_account(r.account_code) and r.asset_id is None
+            ),
+            ZERO,
+        )
+        other_costs = sum((r.expense_amount for r in own), ZERO) - fuel_costs
+        red = benefit_base_reduction(
+            vehicle, year, benefit.atn_amount, fuel_costs=fuel_costs, other_costs=other_costs
+        )
+        if red.base != ZERO:
+            rows.append(
+                VehicleDnaRow(
+                    vehicle_id=vehicle.id,
+                    vehicle_description=vehicle.description,
+                    account_code="",
+                    account_label=BENEFIT_REDUCTION_LABEL,
+                    expense_amount=-red.base,
+                    deductibility_pct=ZERO,
+                    deductible_amount=-(red.base - red.non_deductible),
+                    non_deductible_amount=-red.non_deductible,
+                )
+            )
+            total_expense -= red.base
+            total_deductible -= red.base - red.non_deductible
+            total_non_deductible -= red.non_deductible
+
+    return VehicleDna(
+        year=year,
+        rows=rows,
+        total_expense=total_expense,
+        total_deductible=total_deductible,
+        total_non_deductible=total_non_deductible,
+    )

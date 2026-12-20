@@ -1,0 +1,99 @@
+{% extends "base.html" %}
+{% block title %}{{ _("Parsed Files") }} — {{ company }}{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ _("Capture") }} · {{ _("Files") }}</div>
+    <h1>{{ _("Files") }}</h1>
+    <div class="subtitle">{% if files | length == 1 %}{{ _("1 file parsed but not yet documented") }}{% else %}{{ _("{n} files parsed but not yet documented", n=files | length) }}{% endif %}</div>
+  </div>
+  <div class="page-actions">
+    <div class="tab-switcher">
+      <a href="/dashboard/files/unparsed" class="pill">{{ _("Unparsed") }}</a>
+      <span class="pill is-active">{{ _("Parsed") }}</span>
+    </div>
+    <span style="width:1px;background:var(--rule);margin:0 4px;align-self:stretch"></span>
+    <a href="/dashboard/documents?year={{ year }}" class="btn-ghost">&larr; {{ _("Documents") }}</a>
+  </div>
+</div>
+
+<div style="padding: 0 32px 40px">
+{% if files %}
+  <table class="ledger-table" id="files-table" style="width:auto">
+    <thead>
+      <tr>
+        <th>{{ _("Filename") }}</th>
+        <th>{{ _("Supplier") }}</th>
+        <th class="right">{{ _("Amount incl.") }}</th>
+        <th>{{ _("Parsed", ctx="parsed-on") }}</th>
+        <th style="width:70px"></th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for f in files %}
+      <tr>
+        <td style="max-width:120ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><a href="/files/{{ f.id }}" target="_blank" title="{{ f.filename }}">{{ f.filename }}</a></td>
+        <td>{{ f.parsed_supplier or '—' }}</td>
+        <td class="right cell-ident">{{ f.parsed_amount if f.parsed_amount else '—' }}</td>
+        <td class="cell-muted">{{ f.last_parsed_at[:10] if f.last_parsed_at else '—' }}</td>
+        <td style="white-space:nowrap">
+          <button class="btn-create" data-file-id="{{ f.id }}">{{ _("Create") }}</button>
+          <button class="btn-skip" data-file-id="{{ f.id }}">{{ _("Skip") }}</button>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+{% else %}
+  <div style="text-align:center;color:var(--ink-3);padding:3rem">
+    {{ _("No parsed files awaiting document creation.") }}
+  </div>
+{% endif %}
+</div>
+{% endblock %}
+
+{% block extra_scripts %}
+<style>
+.btn-create { font-size:11px; padding:3px 8px; border:1px solid var(--accent); background:transparent; color:var(--accent); border-radius:var(--radius); cursor:pointer; white-space:nowrap; }
+.btn-create:hover { background:var(--accent); color:#fff; }
+.btn-skip { font-size:11px; padding:3px 8px; border:1px solid var(--ink-3); background:transparent; color:var(--ink-3); border-radius:var(--radius); cursor:pointer; white-space:nowrap; margin-left:4px; }
+.btn-skip:hover { background:var(--ink-3); color:var(--paper); }
+</style>
+<script>
+const T = {
+  oneParsed: {{ _("1 file parsed but not yet documented") | tojson }},
+  nParsed: {{ _("{n} files parsed but not yet documented", n="{n}") | tojson }},
+  noneLeft: {{ _("No parsed files awaiting document creation.") | tojson }},
+  skip: {{ _("Skip") | tojson }},
+  skipFailed: {{ _("Failed to skip: {error}", error="{error}") | tojson }}
+};
+document.querySelectorAll('.btn-create').forEach(function(btn) {
+  btn.addEventListener('click', function() {
+    window.location.href = '/dashboard/documents/upload?file_id=' + btn.dataset.fileId + '&use_existing_parse=1';
+  });
+});
+document.querySelectorAll('.btn-skip').forEach(function(btn) {
+  btn.addEventListener('click', function() {
+    var row = btn.closest('tr');
+    btn.disabled = true;
+    btn.textContent = '…';
+    fetch('/files/' + btn.dataset.fileId + '?skip_parse=true', {
+      method: 'PATCH'
+    }).then(function(r) {
+      if (!r.ok) throw new Error(r.statusText);
+      row.remove();
+      var remaining = document.querySelectorAll('#files-table tbody tr').length;
+      document.querySelector('.subtitle').textContent = remaining === 1 ? T.oneParsed : T.nParsed.replace('{n}', remaining);
+      if (remaining === 0) {
+        document.querySelector('#files-table').outerHTML = '<div style="text-align:center;color:var(--ink-3);padding:3rem">' + escHtml(T.noneLeft) + '</div>';
+      }
+    }).catch(function(err) {
+      btn.disabled = false;
+      btn.textContent = T.skip;
+      alert(T.skipFailed.replace('{error}', err.message));
+    });
+  });
+});
+</script>
+{% endblock %}

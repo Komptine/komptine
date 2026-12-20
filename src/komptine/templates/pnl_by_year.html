@@ -1,0 +1,230 @@
+{% extends "base.html" %}
+{% block title %}{{ _("Income Statement · All years") }} — {{ company }}{% endblock %}
+
+{% block content %}
+<style>
+  /* Click-through affordance: underline cells/headers on hover */
+  .vat-grid a:hover { text-decoration: underline !important; }
+  .vat-grid td a, .vat-grid th a { display: block; }
+  .fx-open-year-notice { margin: 0 32px 16px; padding: 14px 16px; background: #fef9c3;
+    color: #854d0e; border-radius: 8px; font-size: 13px; }
+  .fx-open-year-notice ul { margin: 6px 0 0 18px; }
+  .fx-open-year-notice code { font-size: 12px; }
+</style>
+{# ── Page header ─────────────────────────────────────────── #}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ _("Close", ctx="closing") }} · {{ _("Annual accounts") }}</div>
+    <h1>{{ _("Income statement · all years") }}</h1>
+    <div class="subtitle">{{ company }} · {{ _("one column per fiscal year") }}</div>
+  </div>
+  <div class="page-actions">
+    <div class="tab-switcher">
+      <a href="/dashboard/balance-sheet?year={{ matrix.latest_year }}" class="pill">{{ _("Balance sheet") }}</a>
+      <span class="pill is-active">{{ _("Income statement") }}</span>
+    </div>
+    <span style="width:1px;background:var(--rule);margin:0 4px;align-self:stretch"></span>
+    <a href="/dashboard/pnl?year={{ matrix.latest_year }}" class="btn-ghost">{{ _("Single year") }}</a>
+    <a href="/dashboard/pnl-by-entity?year=all" class="btn-ghost">{{ _("By entity") }}</a>
+  </div>
+</div>
+
+{# ── Open-year notice ────────────────────────────────────── #}
+{# A fiscal year that has not yet closed has no year-end FX rate, so its non-EUR
+   positions can't be revalued; the column is omitted (never silently zeroed).
+   Seed the closing rate (komptine fx set …) to bring the year into the table. #}
+{% if matrix.unavailable_columns %}
+<div class="fx-open-year-notice">
+  <strong>{{ _("Open fiscal year — column omitted.") }}</strong>
+  {{ _("The closing rate is not yet set for:") }}
+  <ul>
+    {% for c in matrix.unavailable_columns %}
+    <li>{{ c.label }} — {{ c.reason }}</li>
+    {% endfor %}
+  </ul>
+</div>
+{% endif %}
+
+{# ── Hero strip ──────────────────────────────────────────── #}
+<div class="hero-strip" style="grid-template-columns: repeat(3, auto); max-width: 640px">
+  <div class="hero-strip-item">
+    <div class="eyebrow">{{ _("Total income (all years)") }}</div>
+    <div class="hero-strip-value text-ok">{{ matrix.total_income | euros }}&nbsp;€</div>
+    <div class="hero-strip-sub">{{ _("Revenue classes 7x") }}</div>
+  </div>
+  <div class="hero-strip-item">
+    <div class="eyebrow">{{ _("Total expenses (all years)") }}</div>
+    <div class="hero-strip-value">{{ matrix.total_expenses | euros }}&nbsp;€</div>
+    <div class="hero-strip-sub">{{ _("Expense classes 6x") }}</div>
+  </div>
+  <div class="hero-strip-item {% if matrix.total_net_result >= zero %}is-highlight{% endif %}">
+    <div class="eyebrow">{{ _("Cumulative net result") }}</div>
+    <div class="hero-strip-value is-bold {% if matrix.total_net_result >= zero %}text-ok{% else %}text-bad{% endif %}">
+      {{ matrix.total_net_result | euros }}&nbsp;€
+    </div>
+    <div class="hero-strip-sub">{{ _("After tax, all years") }}</div>
+  </div>
+</div>
+
+{# Full-span ledger link target for label/total cells (earliest start → latest year) #}
+{% set first_col = matrix.columns[0] %}
+{% set last_col = matrix.columns[-1] %}
+
+{# ── Income section ──────────────────────────────────────── #}
+<div style="padding: 24px 32px 40px; overflow-x: auto">
+  <div class="report-section-title">
+    <span>{{ _("Operating revenue") }}</span>
+  </div>
+  <table class="vat-grid" style="margin-top:4px">
+    <thead>
+      <tr>
+        <th class="grid-code"></th>
+        <th style="text-align:left">{{ _("Account") }}</th>
+        {% for col in matrix.columns %}
+        <th class="grid-amount" style="width:110px">
+          <a href="/dashboard/pnl?year={{ col.key }}&fy_start={{ col.years[0] }}"
+             style="color:inherit;text-decoration:none">{{ col.label }}</a>
+        </th>
+        {% endfor %}
+        <th class="grid-amount" style="width:120px">{{ _("Total") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in matrix.income_rows %}
+      <tr>
+        <td class="grid-code">{{ row.account_code }}</td>
+        <td class="{% if row.total != zero %}has-value{% else %}zero{% endif %}">
+          <a href="/dashboard/ledger/{{ row.account_code }}?year={{ last_col.key }}&from_date={{ first_col.start }}"
+             style="color:inherit;text-decoration:none">{{ row.account_label }}</a>
+        </td>
+        {% for col in matrix.columns %}
+        {% set v = row.amounts.get(col.key) %}
+        <td class="grid-amount {% if v is not none and v != zero %}has-value{% else %}zero{% endif %}">
+          <a href="/dashboard/ledger/{{ row.account_code }}?year={{ col.key }}&from_date={{ col.start }}"
+             style="color:inherit;text-decoration:none">{% if v is none or v == zero %}—{% else %}{{ v | euros }}{% endif %}</a>
+        </td>
+        {% endfor %}
+        <td class="grid-amount has-value" style="font-weight:600">
+          <a href="/dashboard/ledger/{{ row.account_code }}?year={{ last_col.key }}&from_date={{ first_col.start }}"
+             style="color:inherit;text-decoration:none">{% if row.total == zero %}—{% else %}{{ row.total | euros }}{% endif %}</a>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+    <tfoot>
+      <tr style="border-top:2px solid var(--rule)">
+        <td class="grid-code"></td>
+        <td style="font-weight:600">{{ _("Total income") }}</td>
+        {% for col in matrix.columns %}
+        <td class="grid-amount has-value text-ok" style="font-weight:600">{{ matrix.total_income_by_col[col.key] | euros }}</td>
+        {% endfor %}
+        <td class="grid-amount has-value text-ok" style="font-weight:600">{{ matrix.total_income | euros }}</td>
+      </tr>
+    </tfoot>
+  </table>
+
+  {# ── Expenses section ────────────────────────────────────── #}
+  <div class="report-section-title" style="margin-top:24px">
+    <span>{{ _("Operating expenses") }}</span>
+  </div>
+  <table class="vat-grid" style="margin-top:4px">
+    <thead>
+      <tr>
+        <th class="grid-code"></th>
+        <th style="text-align:left">{{ _("Account") }}</th>
+        {% for col in matrix.columns %}
+        <th class="grid-amount" style="width:110px">
+          <a href="/dashboard/pnl?year={{ col.key }}&fy_start={{ col.years[0] }}"
+             style="color:inherit;text-decoration:none">{{ col.label }}</a>
+        </th>
+        {% endfor %}
+        <th class="grid-amount" style="width:120px">{{ _("Total") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in matrix.expense_rows %}
+      <tr>
+        <td class="grid-code">{{ row.account_code }}</td>
+        <td class="{% if row.total != zero %}has-value{% else %}zero{% endif %}">
+          <a href="/dashboard/ledger/{{ row.account_code }}?year={{ last_col.key }}&from_date={{ first_col.start }}"
+             style="color:inherit;text-decoration:none">{{ row.account_label }}</a>
+        </td>
+        {% for col in matrix.columns %}
+        {% set v = row.amounts.get(col.key) %}
+        <td class="grid-amount {% if v is not none and v != zero %}has-value{% else %}zero{% endif %}">
+          <a href="/dashboard/ledger/{{ row.account_code }}?year={{ col.key }}&from_date={{ col.start }}"
+             style="color:inherit;text-decoration:none">{% if v is none or v == zero %}—{% else %}{{ v | euros }}{% endif %}</a>
+        </td>
+        {% endfor %}
+        <td class="grid-amount has-value" style="font-weight:600">
+          <a href="/dashboard/ledger/{{ row.account_code }}?year={{ last_col.key }}&from_date={{ first_col.start }}"
+             style="color:inherit;text-decoration:none">{% if row.total == zero %}—{% else %}{{ row.total | euros }}{% endif %}</a>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+    <tfoot>
+      <tr style="border-top:2px solid var(--rule)">
+        <td class="grid-code"></td>
+        <td style="font-weight:600">{{ _("Total expenses") }}</td>
+        {% for col in matrix.columns %}
+        <td class="grid-amount has-value" style="font-weight:600">{{ matrix.total_expenses_by_col[col.key] | euros }}</td>
+        {% endfor %}
+        <td class="grid-amount has-value" style="font-weight:600">{{ matrix.total_expenses | euros }}</td>
+      </tr>
+    </tfoot>
+  </table>
+
+  {# ── Pre-tax subtotal (9903) ───────────────────────────── #}
+  <table class="vat-grid" style="margin-top:20px;border-top:1px solid var(--rule)">
+    <tbody>
+      <tr>
+        <td class="grid-code"></td>
+        {# Not 9903: that rubric puts real 67x charges BELOW the pre-tax line,
+           this subtotal carries them as expenses (the fiscal engine adds them
+           back as DNA).  See the same note in pnl.html. #}
+        <td><span class="eyebrow">{{ _("Result before tax provision") }}</span></td>
+        {% for col in matrix.columns %}
+        <td class="grid-amount has-value" style="width:110px;font-weight:600">{{ matrix.result_before_tax_by_col[col.key] | euros }}</td>
+        {% endfor %}
+        <td class="grid-amount has-value" style="width:120px;font-weight:600">—</td>
+      </tr>
+      <tr style="color:var(--ink-2);font-size:13px">
+        <td class="grid-code"></td>
+        <td>{{ _("Tax losses applied") }}</td>
+        {% for col in matrix.columns %}
+        {% set cl = matrix.fiscal_losses_used_by_col[col.key] %}
+        <td class="grid-amount">{% if cl > zero %}-{{ cl | euros }}{% else %}—{% endif %}</td>
+        {% endfor %}
+        <td class="grid-amount">—</td>
+      </tr>
+      <tr style="color:var(--ink-2);font-size:13px">
+        <td class="grid-code">670</td>
+        <td>{{ _("Income taxes (derived from BizTax; * = assessed)") }}</td>
+        {% for col in matrix.columns %}
+        {% set tp = matrix.tax_provision_by_col[col.key] %}
+        <td class="grid-amount">{% if tp != zero %}{{ tp | euros }}{% else %}—{% endif %}</td>
+        {% endfor %}
+        <td class="grid-amount">—</td>
+      </tr>
+    </tbody>
+  </table>
+
+  {# ── Final total — double rule (9904) ──────────────────── #}
+  <div class="income-final" style="margin-top:28px">
+    <div style="flex:1">
+      <div class="eyebrow">9904 — {{ _("Net result for the period") }}</div>
+      <table class="vat-grid" style="margin-top:8px">
+        <tbody>
+          <tr>
+            {% for col in matrix.columns %}
+            <td class="grid-amount {% if matrix.net_result_by_col[col.key] >= zero %}text-ok{% else %}text-bad{% endif %}" style="width:110px;font-weight:700">{{ matrix.net_result_by_col[col.key] | euros }}</td>
+            {% endfor %}
+            <td class="grid-amount {% if matrix.total_net_result >= zero %}text-ok{% else %}text-bad{% endif %}" style="width:120px;font-weight:700">{{ matrix.total_net_result | euros }}</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+{% endblock %}

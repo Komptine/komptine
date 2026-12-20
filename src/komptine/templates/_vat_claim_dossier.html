@@ -1,0 +1,75 @@
+{% macro amount(value, direction=false) -%}
+  {% if value is none %}<span class="text-muted">{{ _("To be established") }}</span>
+  {% else %}<span class="claim-euros">{{ '−' if value < 0 else ('+' if direction and value > 0 else '') }}{{ value | abs | euros | replace('.', ',') }} €</span>
+    {% if direction and value %}<small class="{{ 'claim-pay' if value < 0 else 'claim-credit' }}">{{ _("to the company's detriment") if value < 0 else _("in the company's favour") }}</small>{% endif %}
+  {% endif %}
+{%- endmacro %}
+
+{% macro copy_link(item, label) -%}
+  {% if item.file %}
+    {% if item.file in claim_dossier.pdfs %}
+      <a class="claim-copy" href="/dashboard/vat/reclamation/{{ claim_year }}/pieces/{{ item.file }}">{{ label }} (PDF)</a>
+    {% else %}<span class="text-muted">{{ _("Copy unavailable") }}</span>{% endif %}
+  {% endif %}
+{%- endmacro %}
+
+{% if claim_dossier %}
+{% set review = claim_dossier.review %}
+<section class="claim-section claim-review" aria-labelledby="claim-title">
+  <div class="claim-title-row">
+    <h2 id="claim-title">{{ _("Amounts considered") }}</h2>
+    <span class="text-muted">{{ _("File as of <time datetime=\"{iso_date}\">{date}</time>", iso_date=review.reviewed_on, date=review.reviewed_on.strftime('%d/%m/%Y')) }}</span>
+  </div>
+  <p>{{ review.objective }}</p>
+  {% if review.scenarios %}
+  <div class="claim-table-scroll">
+    <table class="report-table claim-scenarios">
+      <caption class="claim-caption">{{ _("Alternative deduction scenarios and their effect on the principal") }}</caption>
+      <thead><tr><th scope="col">{{ _("Assumption to confirm") }}</th><th scope="col" class="amount">{{ _("Deduction on documents") }}</th>
+        <th scope="col" class="amount">{{ _("Change in principal before correction") }}</th><th scope="col" class="amount">{{ _("Change in principal after correction") }}</th></tr></thead>
+      <tbody>{% for s in review.scenarios %}
+        <tr><th scope="row">{{ s.label }}</th><td class="amount" data-label="{{ _("Deduction on documents") }}">{{ amount(s.deduction) }}</td>
+          <td class="amount" data-label="{{ _("Change in principal before correction") }}">{{ amount(s.principal, true) }}</td><td class="amount" data-label="{{ _("Change in principal after correction") }}">{{ amount(s.adjusted_principal, true) }}</td></tr>
+      {% endfor %}</tbody>
+    </table>
+  </div>
+  <p>{{ review.adjustment }}</p>
+  {% else %}<p>{{ _("The amount to claim is still to be established.") }}</p>{% endif %}
+  <p class="claim-cash"><strong>{{ _("Cash effect") }}</strong> · {{ review.cash_note }}</p>
+
+  <nav class="claim-jumps" aria-label="{{ _("Browse the file") }}">
+    <a href="#claim-decisions">{{ _("Open questions ({n})", n=review.questions | length) }}</a>
+    <a href="#claim-evidence">{{ _("Documents and findings ({n})", n=review.evidence | length) }}</a>
+    <a href="#claim-handoff">{{ _("Prepare the filing") }}</a>
+  </nav>
+  <h3 id="claim-decisions">{{ _("Questions to decide") }}</h3>
+  {% for q in review.questions %}
+    <details class="claim-record"><summary>{{ q.question }} <span>{{ q.owner }}</span></summary>
+      <p>{{ q.action }}</p>
+    </details>
+  {% else %}<p>{{ _("No open question is recorded in this file.") }}</p>{% endfor %}
+
+  <h3 id="claim-evidence">{{ _("Documents and findings") }}</h3>
+  {% for e in review.evidence %}
+    <details class="claim-record"{% if loop.first %} open{% endif %}><summary>{{ e.source }} <span>{{ e.period }}</span></summary>
+      <p>{{ e.finding }} {{ copy_link(e, _("Read the document")) }}</p>
+    </details>
+  {% else %}<p>{{ _("No administrative document is referenced for this year.") }}</p>{% endfor %}
+
+  <h3 id="claim-handoff">{{ _("Prepare the filing") }}</h3>
+  <ol class="claim-steps">{% for s in review.steps %}<li>
+    <strong>{{ s.when }}</strong> · {{ s.owner }}
+    <p>{{ s.action }} {{ copy_link(s, _("Open the document")) }}</p>
+  </li>{% else %}<li>{{ _("Have the representative specify the filing channel and the supporting documents.") }}</li>{% endfor %}</ol>
+</section>
+{% else %}
+<section class="claim-section claim-review" aria-label="{{ _("Preparation file") }}">
+  {% if claim_dossier_unavailable %}
+    <h2>{{ _("File unavailable") }}</h2>
+    <p>{{ _("Have this year's file and its link to the company checked. The accounting checks below remain available.") }}</p>
+  {% else %}
+    <h2>{{ _("Amount to be established") }}</h2>
+    <p>{{ _("No verified file for {year} on this instance. Match the entries below with the invoices, the MyMinFin receipts and the later returns. The representative can then confirm the amount and the filing channel.", year=claim_year) }}</p>
+  {% endif %}
+</section>
+{% endif %}

@@ -1,0 +1,94 @@
+{% extends "base.html" %}
+{% from "_macros/status.html" import stat_item %}
+{% block title %}{{ _("General ledger") }} — {{ year }} — {{ company }}{% endblock %}
+
+{% block extra_params %}
+<input type="hidden" name="type" value="{{ type_filter }}">
+{% endblock %}
+
+{% block content %}
+{# The account type is a fixed value of the chart (accounts.type): shown by its label. #}
+{% set type_labels = {
+  "asset": _("asset"),
+  "liability": _("liability"),
+  "equity": _("equity"),
+  "income": _("income"),
+  "expense": _("expense"),
+} %}
+{# ── Page header ─────────────────────────────────────────── #}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ _("Close", ctx="closing") }} · {{ _("Journal & Ledger") }}</div>
+    <h1>{{ _("General ledger") }}</h1>
+    <div class="subtitle">{{ company }} · {{ _("FY {year}", year=year) }} · {% if accounts | length == 1 %}{{ _("1 account with activity") }}{% else %}{{ _("{n} accounts with activity", n=accounts | length) }}{% endif %}</div>
+  </div>
+  <div class="page-actions">
+    <div class="tab-switcher">
+      <a href="/dashboard/journal?year={{ year }}" class="pill">{{ _("Journal") }}</a>
+      <span class="pill is-active">{{ _("Ledger") }}</span>
+    </div>
+    <a href="/export/ledger.xlsx?year={{ year }}{% if type_filter and type_filter != 'all' %}&type={{ type_filter }}{% endif %}" class="btn-ghost" download>{{ _("Export Excel") }}</a>
+  </div>
+</div>
+
+{# ── Filter bar ──────────────────────────────────────────── #}
+<div class="filter-bar">
+  <a href="/dashboard/ledger?year={{ year }}&type=all"
+     class="pill {% if type_filter == 'all' %}is-active{% endif %}">{{ _("All") }}</a>
+  <a href="/dashboard/ledger?year={{ year }}&type=asset"
+     class="pill {% if type_filter == 'asset' %}is-active{% endif %}">{{ _("Assets ({n})", n=type_counts.asset) }}</a>
+  <a href="/dashboard/ledger?year={{ year }}&type=liability"
+     class="pill {% if type_filter == 'liability' %}is-active{% endif %}">{{ _("Liabilities ({n})", n=type_counts.liability) }}</a>
+  <a href="/dashboard/ledger?year={{ year }}&type=equity"
+     class="pill {% if type_filter == 'equity' %}is-active{% endif %}">{{ _("Equity ({n})", n=type_counts.equity) }}</a>
+  <a href="/dashboard/ledger?year={{ year }}&type=income"
+     class="pill {% if type_filter == 'income' %}is-active{% endif %}">{{ _("Income ({n})", n=type_counts.income) }}</a>
+  <a href="/dashboard/ledger?year={{ year }}&type=expense"
+     class="pill {% if type_filter == 'expense' %}is-active{% endif %}">{{ _("Expenses ({n})", n=type_counts.expense) }}</a>
+</div>
+
+{# ── Accounts table ──────────────────────────────────────── #}
+<div style="padding: 0 32px 40px">
+  <table class="ledger-table">
+    <thead>
+      <tr>
+        <th>{{ _("Account") }}</th>
+        <th>{{ _("Label") }}</th>
+        <th>{{ _("Type") }}</th>
+        <th class="right">{{ _("Lines") }}</th>
+        <th class="right">{{ _("Debit") }}</th>
+        <th class="right">{{ _("Credit") }}</th>
+        <th class="right">{{ _("Balance") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for a in accounts %}
+      <tr class="clickable">
+        <td class="cell-ident">
+          <a href="/dashboard/ledger/{{ a.code }}?year={{ year }}" style="color:var(--ink-2)">{{ a.code }}</a>
+        </td>
+        <td>{{ a.label }}</td>
+        <td class="cell-muted">{{ type_labels.get(a.type, a.type) }}</td>
+        <td class="amount" style="font-size:13px">{{ a.n_lines }}</td>
+        <td class="amount">{{ a.debit | euros }}</td>
+        <td class="amount">{{ a.credit | euros }}</td>
+        <td class="amount">{{ a.balance | euros }}</td>
+      </tr>
+      {% endfor %}
+      {% if not accounts %}
+      <tr><td colspan="7" style="text-align:center;color:var(--ink-3);padding:2rem">{{ _("No accounts with activity for this filter.") }}</td></tr>
+      {% endif %}
+    </tbody>
+    {% if type_filter == 'all' and accounts %}
+    <tfoot>
+      <tr class="total-row">
+        <td colspan="4" class="total-label">{{ _("Total (should balance)") }}</td>
+        <td class="total-value">{{ totals.debit | euros }}&nbsp;€</td>
+        <td class="total-value">{{ totals.credit | euros }}&nbsp;€</td>
+        <td class="total-value">{{ (totals.debit - totals.credit) | euros }}&nbsp;€</td>
+      </tr>
+    </tfoot>
+    {% endif %}
+  </table>
+</div>
+{% endblock %}

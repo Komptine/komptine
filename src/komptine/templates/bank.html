@@ -1,0 +1,2283 @@
+{% extends "base.html" %}
+{% from "_macros/status.html" import status_bar, status_tag, stat_item %}
+{% block title %}{{ _("Bank Transactions {year}", year=year) }} — {{ company }}{% endblock %}
+
+{% block content %}
+{# ── Page header ─────────────────────────────────────────── #}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ _("Capture") }} · {{ _("Bank") }}</div>
+    <h1>{{ _("Bank transactions") }}</h1>
+    <div class="subtitle">
+      {% for acct in bank_accounts %}
+        <span class="cell-ident" style="font-size:12px">{{ acct.iban }}</span> · {{ acct.bank }}{% if not loop.last %} &mdash; {% endif %}
+      {% endfor %}
+      {% if not bank_accounts %}{{ _("No bank accounts registered") }}{% endif %}
+    </div>
+  </div>
+  <div class="page-actions">
+    <a href="#" class="btn-ghost" id="btn-export-view" onclick="exportView(event)">{{ _("Export view to Excel") }}</a>
+    <a href="#" class="btn-ghost" id="btn-audit" onclick="rulesAudit(event)">{{ _("Audit rules") }}</a>
+    <a href="#" class="btn-primary" id="btn-autobook" onclick="autoBookDryRun(event)">{{ _("Auto-book") }}</a>
+  </div>
+</div>
+
+{# ── Stat strip ────────────────────────────────────────────── #}
+<div class="stat-strip" style="grid-template-columns: repeat(6, 1fr)">
+  {{ stat_item(_("Total transactions"), stats.total, _("All years") if year == 'all' else _("Year to date")) }}
+{% set doc_pct = ((stats.documented_count / stats.coverage_total_count * 100) | round | int) if stats.coverage_total_count > 0 else 0 %}
+{% set val_pct = ((stats.documented_abs / stats.coverage_total_abs * 100) | round | int) if stats.coverage_total_abs > 0 else 0 %}
+  <div class="stat-strip-item">
+    <div class="stat-strip-label">{{ _("Documented") }}</div>
+    <div class="stat-strip-value" id="stat-doc-value" style="color: var(--ok)">{{ stats.documented_count }}</div>
+    <div class="stat-strip-sub" id="stat-doc-sub">{{ _("{count_pct}% count · {value_pct}% value", count_pct=doc_pct, value_pct=val_pct) }}</div>
+  </div>
+  <a href="/dashboard/coverage{% if year != 'all' %}?year={{ year }}{% endif %}"
+     style="text-decoration:none;color:inherit" title="{{ _("Open the document-coverage page") }}">
+    {{ stat_item(_("Partial"), stats.partial, _("partially allocated →"), 'var(--warn)' if stats.partial > 0 else '') }}
+  </a>
+  <a href="/dashboard/coverage{% if year != 'all' %}?year={{ year }}{% endif %}"
+     style="text-decoration:none;color:inherit" title="{{ _("Open the document-coverage page") }}">
+    {{ stat_item(_("Undocumented"), stats.unallocated, _("need a document →"), 'var(--bad)' if stats.unallocated > 0 else '') }}
+  </a>
+  {{ stat_item(_("Unattributed"), stats.unattributed, _("no GL account"), 'var(--bad)' if stats.unattributed > 0 else '') }}
+  {{ stat_item(_("Net movement"), (stats.net | euros) ~ ' €', '', 'var(--ok)' if stats.net >= zero else 'var(--bad)') }}
+</div>
+
+{# ── Auto-book preview panel (populated by JS dry-run) ──── #}
+<div id="autobook-preview" style="display:none;border:1px solid var(--rule);border-radius:8px;margin:0 32px 16px;background:var(--bg-2)">
+  <div style="padding:16px 20px;border-bottom:1px solid var(--rule);display:flex;justify-content:space-between;align-items:center">
+    <div style="display:flex;align-items:center;gap:12px">
+      <label style="cursor:pointer;display:inline-flex;align-items:center;gap:4px;font-size:12px;color:var(--ink-2)">
+        <input type="checkbox" id="autobook-select-all" checked onchange="autobookToggleAll(this.checked)" style="margin:0">
+        {{ _("Select all") }}
+      </label>
+      <div>
+        <div class="eyebrow">{{ _("Auto-book preview") }}</div>
+        <div id="autobook-summary" style="font-size:13px;color:var(--ink-2);margin-top:4px"></div>
+      </div>
+    </div>
+    <div style="display:flex;gap:8px">
+      <button class="btn-ghost" onclick="closeAutoBookPreview()">{{ _("Cancel") }}</button>
+      <button class="btn-primary" id="btn-autobook-apply" onclick="autoBookApply()">{{ _("Apply selected") }}</button>
+    </div>
+  </div>
+  <div id="autobook-details" style="max-height:400px;overflow-y:auto;padding:12px 20px">
+    <table class="ledger-table" style="font-size:12px">
+      <thead>
+        <tr><th style="width:30px"></th><th>{{ _("Entity") }}</th><th style="width:50px;text-align:right">{{ _("Count") }}</th><th style="width:110px;text-align:right">{{ _("Total amount") }}</th><th>{{ _("Account") }}</th><th style="width:70px"></th></tr>
+      </thead>
+      <tbody id="autobook-tbody"></tbody>
+    </table>
+  </div>
+</div>
+
+{# ── Rules audit panel (populated by JS) ──────────────────── #}
+<div id="audit-panel" style="display:none;border:1px solid var(--rule);border-radius:8px;margin:0 32px 16px;background:var(--bg-2)">
+  <div style="padding:16px 20px;border-bottom:1px solid var(--rule);display:flex;justify-content:space-between;align-items:center">
+    <div>
+      <div class="eyebrow">{{ _("Attribution audit") }}</div>
+      <div id="audit-summary" style="font-size:13px;color:var(--ink-2);margin-top:4px"></div>
+    </div>
+    <button class="btn-ghost" onclick="closeAuditPanel()">{{ _("Close") }}</button>
+  </div>
+  <div id="audit-details" style="max-height:500px;overflow-y:auto;padding:12px 20px"></div>
+</div>
+
+{# ── Filter bar ─────────────────────────────────────────────── #}
+<div class="filter-bar">
+  <button class="pill is-active" id="filter-reset" onclick="resetFilters()">{{ _("All ({n})", n=stats.total) }}</button>
+
+  <button class="pill tri-state" id="filter-doc" data-state="both"
+          data-count="{{ stats.unallocated }}"
+          onclick="cycleTriState(this)">{{ _("Documents") }}</button>
+  <button class="pill tri-state" id="filter-attr" data-state="both"
+          data-count="{{ stats.unattributed }}"
+          onclick="cycleTriState(this)">{{ _("Attribution") }}</button>
+  <button class="pill" id="filter-incoming" onclick="toggleDirection(this)">{{ _("Incoming") }}</button>
+  <button class="pill" id="filter-outgoing" onclick="toggleDirection(this)">{{ _("Outgoing") }}</button>
+
+  <span class="filter-sep"></span>
+
+  <button class="pill tri-state" id="filter-lock" data-state="both"
+          onclick="cycleTriState(this)">{{ _("Locks") }}</button>
+  <label class="pill" style="cursor:pointer;display:inline-flex;align-items:center;gap:4px">
+    <input type="checkbox" id="fixed-assets-only" style="margin:0">
+    {{ _("Fixed assets") }}
+  </label>
+
+  {% if bank_accounts | length > 1 %}
+  <select id="bank-account-filter" class="pill"
+          style="cursor:pointer;border:1px solid var(--rule);border-radius:999px;padding:4px 10px;font-size:13px;background:var(--paper);color:var(--ink)">
+    <option value="">{{ _("All accounts") }}</option>
+    {% for acct in bank_accounts %}
+    <option value="{{ acct.iban }}">{{ acct.iban }} · {{ acct.bank }}</option>
+    {% endfor %}
+  </select>
+  {% endif %}
+
+  <span class="filter-sep"></span>
+
+  <input type="text" id="bank-search" class="filter-search"
+         placeholder="{{ _("Search all fields… (entity=name or entity=ID)") }}">
+</div>
+
+{% if year == 'all' %}
+<div id="search-info" style="padding: 0 32px 8px; font-size: 13px; color: var(--ink-3)">
+  {{ _("Showing {shown} most recent of {total} transactions — use the search box to find across all years", shown=transactions | length, total=all_years_total) }}
+</div>
+{% elif total_count is defined and total_count > transactions|length %}
+<div id="search-info" style="padding: 0 32px 8px; font-size: 13px; color: var(--ink-3)">
+  {{ _("Showing {shown} of {total} transactions — scroll for more", shown=transactions | length, total=total_count) }}
+</div>
+{% else %}
+<div id="search-info" style="padding: 0 32px 8px; font-size: 13px; color: var(--ink-3); display: none"></div>
+{% endif %}
+
+{# ── Transaction table ───────────────────────────────────── #}
+<div style="padding: 0 32px 40px">
+  <table class="ledger-table" id="bank-table">
+    <thead>
+      <tr>
+        <th style="width:6px"></th>
+        <th>#</th>
+        <th>{{ _("Bank") }}</th>
+        <th>{{ _("Date") }}</th>
+        <th>{{ _("Counterparty") }}</th>
+        <th>{{ _("Entity") }}</th>
+        <th>{{ _("Communication") }}</th>
+        <th class="right sortable" id="sort-amount" onclick="_toggleAmountSort()" title="{{ _("Sort by amount") }}" style="cursor:pointer;user-select:none">{{ _("Amount") }}</th>
+        <th>{{ _("Account") }}</th>
+        <th>{{ _("Status") }}</th>
+        <th style="width:28px;text-align:center">🔒</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% set doc_status_labels = {'Documented': _("Documented"), 'Offset': _("Offset"), 'Partial': _("Partial"), 'N/A': _("N/A"), 'Implied': _("Implied"), 'Undocumented': _("Undocumented")} %}
+      {% for tx in transactions %}
+      {% set tx_status = tx.doc_status | lower | replace(' ', '') | replace('/', '') %}
+      {% set status_key = 'documented' if tx_status == 'documented' else ('partial' if tx_status == 'partial' else ('na' if tx_status == 'na' else ('rent' if tx_status == 'rent' else ('implied' if tx_status == 'implied' else ('offset' if tx_status == 'offset' else 'undocumented'))))) %}
+      
+      <tr class="clickable" data-account="{{ tx.target_account.code if tx.target_account else '' }}" data-amount="{{ tx.amount }}" data-iban="{{ tx.bank_account }}" data-doc-status="{{ status_key }}" data-href="/dashboard/bank/{{ tx.id }}?year={{ year }}" data-detail="detail-{{ tx.id }}">
+        {{ status_bar(status_key) }}
+        <td class="cell-ident">
+          <a href="/dashboard/bank/{{ tx.id }}?year={{ year }}" onclick="event.stopPropagation()" title="{{ tx.bank_account }}">#{{ tx.id }}</a>
+        </td>
+        <td style="font-size:12px;white-space:nowrap">{{ tx.bank }}</td>
+        <td class="cell-ident">{{ tx.tx_date }}</td>
+        <td style="font-weight:500;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap{% if not tx.entity_id and tx.counterparty_name %};color:orange{% endif %}" onclick="event.stopPropagation()">
+          {% if tx.entity_id %}
+            <a href="/dashboard/entity/{{ tx.entity_id }}" style="color:inherit;text-decoration:none;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"
+               title="{{ tx.counterparty_name }}">{{ tx.counterparty_name }}</a>
+          {% else %}
+            {{ tx.counterparty_name or '—' }}
+          {% endif %}
+        </td>
+        <td style="font-size:12px;max-width:160px" onclick="event.stopPropagation()">
+          {% if tx.entity_id %}
+            <a href="/dashboard/entity/{{ tx.entity_id }}" style="color:var(--ink-2);text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block"
+               title="{{ tx.entity_name }}">{{ tx.entity_name }}</a>
+          {% else %}
+            <select class="entity-select" data-tx-id="{{ tx.id }}"
+                    onchange="assignEntity(this)"
+                    style="font-size:11px;padding:2px 4px;width:100%;border:1px solid var(--rule);border-radius:var(--radius);background:var(--paper);color:var(--ink-3)">
+              <option value="">—</option>
+              {% for ent in all_entities %}
+              <option value="{{ ent.id }}">{{ ent.name }}</option>
+              {% endfor %}
+            </select>
+          {% endif %}
+        </td>
+        <td style="color:var(--ink-3);font-size:12px;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+          {{ tx.structured_comm or tx.free_comm or '—' }}
+        </td>
+        <td class="amount {% if tx.amount >= zero %}positive{% endif %}" style="white-space:nowrap">
+          {% if tx.amount >= zero %}+{% endif %}{{ tx.amount | euros }}&nbsp;{{ tx.currency | currency_symbol }}
+        </td>
+        <td style="font-size:12px" onclick="event.stopPropagation()">
+          <select class="account-select"
+                  data-tx-id="{{ tx.id }}"
+                  data-has-entry="{{ 'yes' if tx.target_account else 'no' }}"
+                  data-selected="{{ tx.target_account.code if tx.target_account else '' }}"
+                  data-locked="{{ '1' if tx.account_locked else '0' }}"
+                  onchange="bookTransaction(this)"
+                  {% if tx.account_locked %}disabled{% endif %}
+                  title="{% if tx.target_account %}{{ tx.target_account.code }} {{ tx.target_account.label }}{% else %}{{ _("Not attributed") }}{% endif %}">
+            <option value="">—</option>
+          </select>
+        </td>
+        <td>
+          {{ status_tag(status_key, doc_status_labels.get(tx.doc_status, tx.doc_status)) }}
+        </td>
+        <td class="lock-indicator" onclick="event.stopPropagation()">
+          <input type="checkbox" class="lock-cb"
+                 data-tx-id="{{ tx.id }}"
+                 {% if tx.account_locked %}checked{% endif %}
+                 onchange="toggleLock(this)"
+                 title="{{ _("Lock account attribution") }}">
+        </td>
+      </tr>
+      <tr id="detail-{{ tx.id }}" class="detail-row" style="display:none">
+        <td colspan="11"></td>
+      </tr>
+      {% endfor %}
+      {% if not transactions %}
+      <tr><td colspan="11" style="text-align:center;color:var(--ink-3);padding:2rem">{{ _("No transactions found.") }}</td></tr>
+      {% endif %}
+    </tbody>
+  </table>
+</div>
+
+<style>
+th.sortable:hover { color: var(--accent); }
+.ledger-table td a[href*="/entity/"]:hover { text-decoration: underline; }
+/* Audit panel: collapsible sections */
+.audit-section-hdr {
+  display: flex; align-items: center; gap: 6px; cursor: pointer;
+  font-size: 13px; font-weight: 600; color: var(--ink-2);
+  margin: 16px 0 0; padding: 4px 0; user-select: none;
+}
+.audit-section-hdr:first-child { margin-top: 0; }
+.audit-section-hdr .chevron { transition: transform 0.15s; font-size: 10px; }
+.audit-section-hdr.collapsed .chevron { transform: rotate(-90deg); }
+.audit-section-body { overflow: hidden; }
+.audit-section-body.collapsed { display: none; }
+/* Audit panel: fit-content tables */
+#audit-details .ledger-table { width: auto; }
+/* Audit panel: CSS tooltips */
+.audit-tip { position: relative; cursor: help; }
+.audit-tip .tip {
+  display: none; position: absolute; left: 0; top: 100%; z-index: 20;
+  background: var(--ink); color: var(--paper);
+  font-size: 11px; font-weight: 400; line-height: 1.4;
+  padding: 4px 8px; border-radius: var(--radius);
+  white-space: nowrap; pointer-events: none;
+}
+.audit-tip:hover .tip { display: block; }
+.account-select {
+    font-size: 12px;
+    padding: 2px 4px;
+    width: 100%;
+    border: 1px solid var(--rule);
+    border-radius: var(--radius);
+    background: var(--paper);
+    color: var(--ink);
+}
+.account-select.saving {
+    opacity: 0.5;
+    pointer-events: none;
+}
+.save-indicator {
+    display: none;
+    font-size: 11px;
+    margin-left: 4px;
+    white-space: nowrap;
+}
+.account-select:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+    background: var(--paper-alt);
+}
+</style>
+{% endblock %}
+
+{% block extra_scripts %}
+<script>
+var T = {
+    error: {{ _("Error: {error}", error="{error}") | tojson }},
+    errorWord: {{ _("Error") | tojson }},
+    failed: {{ _("Failed") | tojson }},
+    saving: {{ _("Saving…") | tojson }},
+    saved: {{ _("Saved") | tojson }},
+    loading: {{ _("Loading…") | tojson }},
+    notAttributed: {{ _("Not attributed") | tojson }},
+    lockAttribution: {{ _("Lock account attribution") | tojson }},
+    amount: {{ _("Amount") | tojson }},
+    date: {{ _("Date") | tojson }},
+    entity: {{ _("Entity") | tojson }},
+    account: {{ _("Account") | tojson }},
+    accounts: {{ _("Accounts") | tojson }},
+    total: {{ _("Total") | tojson }},
+    count: {{ _("Count") | tojson }},
+    action: {{ _("Action") | tojson }},
+    rule: {{ _("Rule") | tojson }},
+    locked: {{ _("Locked") | tojson }},
+    unlocked: {{ _("Unlocked") | tojson }},
+    matchedDocs: {{ _("Matched documents ({n})", n="{n}") | tojson }},
+    supplier: {{ _("Supplier") | tojson }},
+    docNo: {{ _("Doc #") | tojson }},
+    offsets: {{ _("Offsets ({n})", n="{n}") | tojson }},
+    linkedTx: {{ _("Linked TX") | tojson }},
+    txAmount: {{ _("TX amount") | tojson }},
+    offset: {{ _("Offset") | tojson }},
+    journalEntries: {{ _("Journal entries ({n})", n="{n}") | tojson }},
+    entry: {{ _("Entry") | tojson }},
+    journal: {{ _("Journal") | tojson }},
+    description: {{ _("Description") | tojson }},
+    linkedNone: {{ _("Linked documents & entries") | tojson }},
+    none: {{ _("None") | tojson }},
+    txDetails: {{ _("Transaction details") | tojson }},
+    accountIban: {{ _("Account (IBAN)") | tojson }},
+    bookingDate: {{ _("Booking date") | tojson }},
+    cpIban: {{ _("Counterparty IBAN") | tojson }},
+    currency: {{ _("Currency") | tojson }},
+    bankRef: {{ _("Bank ref") | tojson }},
+    structComm: {{ _("Structured comm.") | tojson }},
+    freeComm: {{ _("Free comm.") | tojson }},
+    detailsFailed: {{ _("Failed to load details") | tojson }},
+    unlink: {{ _("Unlink") | tojson }},
+    unlinked: {{ _("Unlinked") | tojson }},
+    confirmDeleteRule: {{ _("Delete this counterparty rule? These transactions will no longer auto-book.") | tojson }},
+    confirmRemoveCategory: {{ _("Remove the category from this entity? It will no longer match the category rule.") | tojson }},
+    autoBook: {{ _("Auto-book") | tojson }},
+    previewing: {{ _("Previewing…") | tojson }},
+    skippedNoRuleMatch: {{ _("{n} skipped (no rule match).", n="{n}") | tojson }},
+    skippedNoPartyLong: {{ _("{n} skipped (no party: give each its party first).", n="{n}") | tojson }},
+    nothingToBook: {{ _("Nothing to book.") | tojson }},
+    allBooked: {{ _("All transactions already booked.") | tojson }},
+    toBook: {{ _("{n} to book", n="{n}") | tojson }},
+    toRebook: {{ _("{n} to rebook", n="{n}") | tojson }},
+    skippedNoRule: {{ _("{n} skipped (no rule)", n="{n}") | tojson }},
+    skippedNoParty: {{ _("{n} skipped (no party)", n="{n}") | tojson }},
+    internalTransfers: {{ _("Internal transfers (rebook)") | tojson }},
+    noneSelected: {{ _("No transactions selected.") | tojson }},
+    booking: {{ _("Booking {n}…", n="{n}") | tojson }},
+    applySelected: {{ _("Apply selected") | tojson }},
+    noMatch: {{ _("No transactions match.") | tojson }},
+    coverageSub: {{ _("{count_pct}% count · {value_pct}% value", count_pct="{count_pct}", value_pct="{value_pct}") | tojson }},
+    loadingMore: {{ _("Loading more…") | tojson }},
+    showingScroll: {{ _("Showing {shown} of {total} — scroll for more", shown="{shown}", total="{total}") | tojson }},
+    showingTxScroll: {{ _("Showing {shown} of {total} transactions — scroll for more", shown="{shown}", total="{total}") | tojson }},
+    noTxForAccount: {{ _("No transactions for this account.") | tojson }},
+    oneTxForAccount: {{ _("1 transaction for this account") | tojson }},
+    nTxForAccount: {{ _("{n} transactions for this account", n="{n}") | tojson }},
+    oneTxMatchingFilter: {{ _("1 transaction matching filter") | tojson }},
+    nTxMatchingFilter: {{ _("{n} transactions matching filter", n="{n}") | tojson }},
+    oneFilteredMatch: {{ _("{shown} of 1 filtered transaction match your search", shown="{shown}") | tojson }},
+    nFilteredMatch: {{ _("{shown} of {total} filtered transactions match your search", shown="{shown}", total="{total}") | tojson }},
+    oneTxSorted: {{ _("1 transaction sorted by amount") | tojson }},
+    nTxSorted: {{ _("{n} transactions sorted by amount", n="{n}") | tojson }},
+    noSearchMatch: {{ _("No transactions match your search.") | tojson }},
+    oneTxFound: {{ _("Found 1 transaction across all years") | tojson }},
+    nTxFound: {{ _("Found {n} transactions across all years", n="{n}") | tojson }},
+    searching: {{ _("Searching across all years…") | tojson }},
+    searchFailed: {{ _("Search failed") | tojson }},
+    auditRules: {{ _("Audit rules") | tojson }},
+    noDiscrepancies: {{ _("No discrepancies found. All entities match their rules.") | tojson }},
+    oneRuleDisc: {{ _("1 rule discrepancy") | tojson }},
+    nRuleDiscs: {{ _("{n} rule discrepancies", n="{n}") | tojson }},
+    oneMultiEntity: {{ _("1 multi-account entity") | tojson }},
+    nMultiEntities: {{ _("{n} multi-account entities", n="{n}") | tojson }},
+    oneUnattrEntity: {{ _("1 unattributed entity") | tojson }},
+    nUnattrEntities: {{ _("{n} unattributed entities", n="{n}") | tojson }},
+    oneUnlockedEntity: {{ _("1 unlocked entity") | tojson }},
+    nUnlockedEntities: {{ _("{n} unlocked entities", n="{n}") | tojson }},
+    entityLocks: {{ _("Entity locks") | tojson }},
+    nUnlocked: {{ _("{n} unlocked", n="{n}") | tojson }},
+    lockN: {{ _("Lock {n}", n="{n}") | tojson }},
+    ruleDiscrepancies: {{ _("Rule discrepancies") | tojson }},
+    ruleAccount: {{ _("Rule account") | tojson }},
+    practiceAccount: {{ _("Practice account") | tojson }},
+    ruleIn: {{ _("in:{account}", account="{account}") | tojson }},
+    ruleOut: {{ _("out:{account}", account="{account}") | tojson }},
+    category: {{ _("(category)") | tojson }},
+    ruleTo: {{ _("Rule → {account}", account="{account}") | tojson }},
+    rebookTo: {{ _("Rebook → {account}", account="{account}") | tojson }},
+    lockAll: {{ _("Lock all") | tojson }},
+    multiAccountEntities: {{ _("Multi-account entities") | tojson }},
+    txs: {{ _("Txs") | tojson }},
+    rebookAllHere: {{ _("Rebook all here") | tojson }},
+    unbooked: {{ _("Unbooked") | tojson }},
+    unattributedEntities: {{ _("Unattributed entities") | tojson }},
+    unbookedTxs: {{ _("Unbooked txs") | tojson }},
+    totalIncoming: {{ _("Total incoming") | tojson }},
+    totalOutgoing: {{ _("Total outgoing") | tojson }},
+    noRule: {{ _("No rule") | tojson }},
+    createRule: {{ _("Create rule") | tojson }},
+    confirmUpdateRule: {{ _("Update rule {rule} default account to {account}?", rule="{rule}", account="{account}") | tojson }},
+    confirmRebook: {{ _("Rebook all unlocked transactions from {source} to {target}?", source="{source}", target="{target}") | tojson }},
+    rebookedN: {{ _("Rebooked {n} transactions.", n="{n}") | tojson }},
+    selectAccountFirst: {{ _("Select an account first.") | tojson }},
+    consolidateRebook: {{ _("Rebook from {sources} to {target} for this entity?", sources="{sources}", target="{target}") | tojson }},
+    consolidateBook: {{ _("Book unbooked entries to {target} for this entity?", target="{target}") | tojson }},
+    consolidateBoth: {{ _("Rebook from {sources} and book unbooked entries to {target} for this entity?", sources="{sources}", target="{target}") | tojson }},
+    working: {{ _("Working…") | tojson }},
+    nRebooked: {{ _("{n} rebooked", n="{n}") | tojson }},
+    nBooked: {{ _("{n} booked", n="{n}") | tojson }},
+    done: {{ _("Done") | tojson }},
+    confirmBulkLock: {{ _("Lock all booked, unlocked transactions for this entity?") | tojson }},
+    locking: {{ _("Locking…") | tojson }},
+    nLocked: {{ _("{n} locked", n="{n}") | tojson }}
+};
+/* A translated message with its {name} placeholders filled (a function replacement:
+   a value holding "$&" is inserted as it is). */
+function _fmt(message, values) {
+    return message.replace(/\{(\w+)\}/g, function(m, k) { return k in values ? String(values[k]) : m; });
+}
+/* The status pill's label for the engine's doc_status key (the key stays English). */
+var _DOC_STATUS_LABELS = {
+    'Documented': {{ _("Documented") | tojson }},
+    'Offset': {{ _("Offset") | tojson }},
+    'Partial': {{ _("Partial") | tojson }},
+    'N/A': {{ _("N/A") | tojson }},
+    'Implied': {{ _("Implied") | tojson }},
+    'Undocumented': {{ _("Undocumented") | tojson }}
+};
+var _pendingBookOps = {};
+function _hasPendingOps() {
+    for (var k in _pendingBookOps) {
+        if (_pendingBookOps[k]) return true;
+    }
+    return false;
+}
+window.addEventListener('beforeunload', function(e) {
+    if (_hasPendingOps()) { e.preventDefault(); e.returnValue = ''; }
+});
+/* ── Detail data & expand/collapse ──────────────────────── */
+var TX_META = {
+{% for tx in transactions %}
+{{ tx.id }}: {
+    iban: {{ tx.bank_account | tojson }},
+    bank: {{ tx.bank | tojson }},
+    booking: {{ tx.booking_date | tojson }},
+    cpIban: {{ (tx.counterparty_account or '') | tojson }},
+    ccy: {{ tx.currency | tojson }},
+    ref: {{ (tx.bank_ref or '') | tojson }},
+    structComm: {{ (tx.structured_comm or '') | tojson }},
+    freeComm: {{ (tx.free_comm or '') | tojson }},
+    entityId: {{ tx.entity_id | tojson }},
+    entityName: {{ (tx.entity_name or '') | tojson }}
+},
+{% endfor %}
+};
+
+/* val is inserted as HTML: callers escape data with escHtml (it may be a link). */
+function _dlRow(label, val) {
+    return '<div style="display:flex;justify-content:space-between;padding:3px 0;border-bottom:1px solid var(--rule-soft)">' +
+        '<span style="color:var(--ink-3)">' + escHtml(label) + '</span>' +
+        '<span style="font-weight:500">' + (val || '—') + '</span></div>';
+}
+
+var _CCY = {EUR:'€',USD:'$',GBP:'£',CHF:'CHF',JPY:'¥',SEK:'kr',NOK:'kr',DKK:'kr',PLN:'zł',CZK:'Kč'};
+function _ccySym(code) { return _CCY[code] || code; }
+
+function _renderLinked(allocs, jes, offsets, txCcy) {
+    var h = '';
+    if (allocs.length) {
+        h += '<div class="eyebrow" style="margin-bottom:8px">' + escHtml(_fmt(T.matchedDocs, {n: allocs.length})) + '</div>';
+        h += '<table class="ledger-table" style="font-size:12px"><thead><tr><th>' + escHtml(T.supplier) + '</th><th>' + escHtml(T.docNo) + '</th><th class="right">' + escHtml(T.amount) + '</th></tr></thead><tbody>';
+        allocs.forEach(function(a) {
+            h += '<tr><td><a href="/dashboard/document/' + encodeURIComponent(a.id) + '" style="color:var(--accent)">' + escHtml(a.sup || a.id.substring(0, 12)) + '</a></td>';
+            h += '<td class="cell-ident"><a href="/dashboard/document/' + encodeURIComponent(a.id) + '" style="color:var(--accent)">' + escHtml(a.num || '—') + '</a></td>';
+            h += '<td class="amount">' + parseFloat(a.amt).toFixed(2) + ' ' + escHtml(a.ccy) + '</td></tr>';
+        });
+        h += '</tbody></table>';
+    }
+    if (offsets && offsets.length) {
+        h += '<div class="eyebrow" style="margin-bottom:8px;margin-top:' + (allocs.length ? '12px' : '0') + '">' + escHtml(_fmt(T.offsets, {n: offsets.length})) + '</div>';
+        h += '<table class="ledger-table" style="font-size:12px"><thead><tr><th>' + escHtml(T.linkedTx) + '</th><th>' + escHtml(T.date) + '</th><th class="right">' + escHtml(T.txAmount) + '</th><th class="right">' + escHtml(T.offset) + '</th></tr></thead><tbody>';
+        offsets.forEach(function(o) {
+            h += '<tr><td class="cell-ident"><a href="/dashboard/bank/' + o.other_tx_id + '" style="color:var(--accent)">#' + o.other_tx_id + '</a></td>';
+            h += '<td class="cell-ident">' + escHtml(o.other_date) + '</td>';
+            h += '<td class="amount">' + parseFloat(o.other_amount).toFixed(2) + ' ' + escHtml(_ccySym(txCcy)) + '</td>';
+            h += '<td class="amount">' + parseFloat(o.amt).toFixed(2) + ' ' + escHtml(_ccySym(txCcy)) + '</td></tr>';
+        });
+        h += '</tbody></table>';
+    }
+    if (jes.length) {
+        var topMargin = (allocs.length || (offsets && offsets.length)) ? '12px' : '0';
+        h += '<div class="eyebrow" style="margin-bottom:8px;margin-top:' + topMargin + '">' + escHtml(_fmt(T.journalEntries, {n: jes.length})) + '</div>';
+        h += '<table class="ledger-table" style="font-size:12px"><thead><tr><th>' + escHtml(T.entry) + '</th><th>' + escHtml(T.date) + '</th><th>' + escHtml(T.journal) + '</th><th>' + escHtml(T.description) + '</th></tr></thead><tbody>';
+        jes.forEach(function(e) {
+            h += '<tr><td class="cell-ident"><a href="/dashboard/journal/' + e.id + '" style="color:var(--accent)">#' + e.id + '</a></td>';
+            h += '<td class="cell-ident">' + escHtml(e.dt) + '</td><td>' + escHtml(e.jc) + '</td><td>' + escHtml(e.desc) + '</td></tr>';
+        });
+        h += '</tbody></table>';
+    }
+    if (!allocs.length && !(offsets && offsets.length) && !jes.length) {
+        h += '<div class="eyebrow" style="margin-bottom:8px">' + escHtml(T.linkedNone) + '</div>';
+        h += '<p style="color:var(--ink-3);font-size:12px">' + escHtml(T.none) + '</p>';
+    }
+    return h;
+}
+
+function renderDetail(detailId) {
+    var el = document.getElementById(detailId);
+    if (!el || el.dataset.rendered) return;
+    var txId = detailId.replace('detail-', '');
+    var d = TX_META[txId];
+    if (!d) return;
+
+    var h = '<div style="display:grid;grid-template-columns:1fr 1fr;gap:24px;padding:16px 8px">';
+    h += '<div>';
+    h += '<div class="eyebrow" style="margin-bottom:8px">' + escHtml(T.txDetails) + '</div>';
+    h += _dlRow(T.accountIban, escHtml(d.iban) + (d.bank ? ' · ' + escHtml(d.bank) : ''));
+    h += _dlRow(T.bookingDate, escHtml(d.booking || '—'));
+    h += _dlRow(T.cpIban, escHtml(d.cpIban || '—'));
+    if (d.entityId) h += _dlRow(T.entity, '<a href="/dashboard/entity/' + d.entityId + '" style="color:var(--accent)">' + escapeHtml(d.entityName) + '</a>');
+    h += _dlRow(T.currency, escHtml(d.ccy));
+    h += _dlRow(T.bankRef, escHtml(d.ref || '—'));
+    if (d.structComm) h += _dlRow(T.structComm, escHtml(d.structComm));
+    if (d.freeComm) h += _dlRow(T.freeComm, escHtml(d.freeComm));
+    h += '</div><div id="linked-' + txId + '">';
+    h += '<p style="color:var(--ink-3);font-size:12px">' + escHtml(T.loading) + '</p>';
+    h += '</div></div>';
+    el.querySelector('td').innerHTML = h;
+    el.dataset.rendered = '1';
+
+    fetch('/dashboard/bank/' + txId + '/expand')
+        .then(function(r) { return r.json(); })
+        .then(function(data) {
+            var target = document.getElementById('linked-' + txId);
+            if (target) target.innerHTML = _renderLinked(data.allocs, data.jes, data.offsets, TX_META[txId].ccy);
+        })
+        .catch(function() {
+            var target = document.getElementById('linked-' + txId);
+            if (target) target.innerHTML = '<p style="color:var(--bad);font-size:12px">' + escHtml(T.detailsFailed) + '</p>';
+        });
+}
+
+(function() {
+    var tbody = document.querySelector('#bank-table tbody');
+    tbody.addEventListener('click', function(e) {
+        if (e.target.closest('a, select, input, button')) return;
+        var row = e.target.closest('tr.clickable');
+        if (!row) return;
+        if (e.ctrlKey || e.metaKey) {
+            window.open(row.dataset.href, '_blank');
+            return;
+        }
+        var detailId = row.dataset.detail;
+        var detailRow = document.getElementById(detailId);
+        if (!detailRow) return;
+        renderDetail(detailId);
+        detailRow.style.display = detailRow.style.display === 'none' ? '' : 'none';
+    });
+    tbody.addEventListener('auxclick', function(e) {
+        if (e.button !== 1) return;
+        var row = e.target.closest('tr.clickable');
+        if (!row) return;
+        e.preventDefault();
+        window.open(row.dataset.href, '_blank');
+    });
+})();
+
+var ACCOUNTS = [{% for acct in available_accounts %}{c:{{ acct.code | tojson }},l:{{ acct.label | tojson }}},{% endfor %}];
+var _ALL_ENTITIES = [{% for ent in all_entities %}{id:{{ ent.id }},name:{{ ent.name | tojson }}},{% endfor %}];
+function populateSelect(sel) {
+    var selected = sel.dataset.selected;
+    if (sel.options.length <= ACCOUNTS.length) {
+        while (sel.options.length > 1) sel.remove(1);
+        for (var i = 0; i < ACCOUNTS.length; i++) {
+            var opt = document.createElement('option');
+            opt.value = ACCOUNTS[i].c;
+            opt.textContent = ACCOUNTS[i].c + ' ' + ACCOUNTS[i].l;
+            sel.appendChild(opt);
+        }
+    }
+    sel.value = selected || '';
+}
+(function() {
+    document.querySelectorAll('.account-select').forEach(function(sel) {
+        if (sel.disabled) {
+            if (sel.dataset.selected) {
+                var opt = document.createElement('option');
+                opt.value = sel.dataset.selected;
+                opt.textContent = sel.title;
+                opt.selected = true;
+                sel.appendChild(opt);
+            }
+            return;
+        }
+        populateSelect(sel);
+    });
+})();
+
+function assignEntity(sel) {
+    var txId = sel.dataset.txId;
+    var entityId = sel.value;
+    if (!entityId) return;
+    sel.disabled = true;
+    fetch('/bank/transactions/' + txId, {
+        method: 'PATCH',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({entity_id: parseInt(entityId, 10)})
+    }).then(function(resp) {
+        if (!resp.ok) return resp.json().then(function(e) { throw new Error(apiError(e, T.failed)); });
+        return resp.json();
+    }).then(function(data) {
+        var name = sel.options[sel.selectedIndex].text;
+        var td = sel.parentElement;
+        td.innerHTML = '<a href="/dashboard/entity/' + entityId + '" style="color:var(--ink-2);text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block">' + escHtml(name) + '</a>';
+        var row = td.closest('tr');
+        var cpTd = row.querySelector('td:nth-child(5)');
+        if (cpTd) {
+            cpTd.style.color = '';
+            cpTd.innerHTML = '<a href="/dashboard/entity/' + entityId + '" style="color:inherit;text-decoration:none;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + escapeHtml(name) + '</a>';
+        }
+    }).catch(function(err) {
+        sel.disabled = false;
+        sel.value = '';
+        alert(_fmt(T.error, {error: err.message}));
+    });
+}
+
+function toggleLock(cb) {
+    var txId = cb.dataset.txId;
+    cb.disabled = true;
+    (_pendingBookOps[txId] || Promise.resolve()).then(function() {
+        return fetch('/dashboard/bank/' + txId + '/toggle-lock', {
+            method: 'PUT'
+        });
+    })
+    .then(function(resp) {
+        if (!resp.ok) return resp.json().then(function(e) { throw new Error(apiError(e, T.errorWord)); });
+        return resp.json();
+    })
+    .then(function(data) {
+        var sel = document.querySelector('.account-select[data-tx-id="' + txId + '"]');
+        if (sel) {
+            sel.disabled = data.account_locked;
+            sel.dataset.locked = data.account_locked ? '1' : '0';
+            if (!data.account_locked) populateSelect(sel);
+        }
+        cb.disabled = false;
+    })
+    .catch(function(err) {
+        alert(_fmt(T.error, {error: err.message}));
+        cb.checked = !cb.checked;
+        cb.disabled = false;
+    });
+}
+
+function _showSaveIndicator(sel) {
+    var ind = sel.parentElement.querySelector('.save-indicator');
+    if (!ind) {
+        ind = document.createElement('span');
+        ind.className = 'save-indicator';
+        sel.parentElement.appendChild(ind);
+    }
+    ind.textContent = T.saving;
+    ind.style.color = 'var(--ink-3)';
+    ind.style.display = '';
+    return ind;
+}
+
+function bookTransaction(sel) {
+    if (sel.dataset.locked === '1') { sel.value = sel.dataset.selected || ''; return; }
+    var txId = sel.dataset.txId;
+    var hasEntry = sel.dataset.hasEntry === 'yes';
+    var accountCode = sel.value;
+    var previousValue = sel.title === T.notAttributed ? '' : (sel.title || '').split(' ')[0];
+
+    if (!accountCode && !hasEntry) return;
+
+    sel.classList.add('saving');
+    var lockCb = document.querySelector('.lock-cb[data-tx-id="' + txId + '"]');
+    if (lockCb) lockCb.disabled = true;
+    var ind = _showSaveIndicator(sel);
+
+    var url, method, body;
+    if (!accountCode && hasEntry) {
+        url = '/bank/transactions/' + txId + '/book';
+        method = 'DELETE';
+        body = null;
+    } else if (hasEntry) {
+        url = '/bank/transactions/' + txId + '/rebook';
+        method = 'PUT';
+        body = JSON.stringify({account_code: accountCode});
+    } else {
+        url = '/bank/transactions/' + txId + '/book';
+        method = 'POST';
+        body = JSON.stringify({account_code: accountCode});
+    }
+
+    _pendingBookOps[txId] = fetch(url, {
+        method: method,
+        headers: body ? {'Content-Type': 'application/json'} : {},
+        body: body
+    })
+    .then(function(resp) {
+        if (!resp.ok) return resp.json().then(function(e) { throw new Error(apiError(e, T.errorWord)); });
+        return resp.json();
+    })
+    .then(function() {
+        sel.classList.remove('saving');
+        if (lockCb) lockCb.disabled = false;
+        if (accountCode) {
+            sel.dataset.hasEntry = 'yes';
+            sel.title = accountCode;
+        } else {
+            sel.dataset.hasEntry = 'no';
+            sel.title = T.notAttributed;
+        }
+        ind.textContent = T.saved;
+        ind.style.color = 'var(--ok)';
+        setTimeout(function() { ind.style.display = 'none'; }, 1500);
+        delete _pendingBookOps[txId];
+    })
+    .catch(function(err) {
+        alert(_fmt(T.error, {error: err.message}));
+        sel.value = previousValue;
+        sel.classList.remove('saving');
+        if (lockCb) lockCb.disabled = false;
+        ind.textContent = T.errorWord;
+        ind.style.color = 'var(--bad)';
+        setTimeout(function() { ind.style.display = 'none'; }, 3000);
+        delete _pendingBookOps[txId];
+    });
+}
+
+var _autobookBaseUrl = '/journal/auto-book-bank-to-account{% if year != "all" %}?year={{ year }}{% endif %}';
+
+function _unlinkCell(d) {
+    if (d.match_source === 'own_entity') return '<td></td>';
+    if (d.match_source === 'category_rule' && d.source_entity_id) {
+        return '<td><button class="btn-ghost" style="font-size:10px;padding:2px 6px;color:var(--bad)" onclick="unlinkCategory(' + d.source_entity_id + ', this)">' + escHtml(T.unlink) + '</button></td>';
+    }
+    if (d.rule_id) {
+        return '<td><button class="btn-ghost" style="font-size:10px;padding:2px 6px;color:var(--bad)" onclick="unlinkRule(' + d.rule_id + ', this)">' + escHtml(T.unlink) + '</button></td>';
+    }
+    return '<td></td>';
+}
+
+function unlinkRule(ruleId, btn) {
+    if (!confirm(T.confirmDeleteRule)) return;
+    btn.disabled = true;
+    btn.textContent = '…';
+    fetch('/rules/' + ruleId, {method: 'DELETE'})
+    .then(function(resp) {
+        if (!resp.ok) return resp.json().then(function(e) { throw new Error(apiError(e, T.failed)); });
+        var row = btn.closest('tr');
+        var cb = row.querySelector('.autobook-cb');
+        if (cb) cb.checked = false;
+        row.style.opacity = '0.3';
+        btn.textContent = T.unlinked;
+        autobookUpdateSelectAll();
+    })
+    .catch(function(err) {
+        btn.disabled = false;
+        btn.textContent = T.unlink;
+        alert(_fmt(T.error, {error: err.message}));
+    });
+}
+
+function unlinkCategory(entityId, btn) {
+    if (!confirm(T.confirmRemoveCategory)) return;
+    btn.disabled = true;
+    btn.textContent = '…';
+    fetch('/entities/' + entityId, {
+        method: 'PATCH',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({category: null})
+    })
+    .then(function(resp) {
+        if (!resp.ok) return resp.json().then(function(e) { throw new Error(apiError(e, T.failed)); });
+        var row = btn.closest('tr');
+        var cb = row.querySelector('.autobook-cb');
+        if (cb) cb.checked = false;
+        row.style.opacity = '0.3';
+        btn.textContent = T.unlinked;
+        autobookUpdateSelectAll();
+    })
+    .catch(function(err) {
+        btn.disabled = false;
+        btn.textContent = T.unlink;
+        alert(_fmt(T.error, {error: err.message}));
+    });
+}
+
+function autoBookDryRun(e) {
+    e.preventDefault();
+    var btn = document.getElementById('btn-autobook');
+    if (btn.classList.contains('saving')) return;
+    btn.classList.add('saving');
+    btn.textContent = T.previewing;
+    var sep = _autobookBaseUrl.indexOf('?') >= 0 ? '&' : '?';
+    fetch(_autobookBaseUrl + sep + 'dry_run=true', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'})
+    .then(function(resp) {
+        if (!resp.ok) return resp.json().then(function(e) { throw new Error(apiError(e, T.errorWord)); });
+        return resp.json();
+    })
+    .then(function(data) {
+        btn.classList.remove('saving');
+        btn.textContent = T.autoBook;
+        var total = data.booked + data.rebooked;
+        if (total === 0) {
+            var skipped = [];
+            if (data.skipped_no_rule_match) skipped.push(_fmt(T.skippedNoRuleMatch, {n: data.skipped_no_rule_match}));
+            if (data.skipped_no_party) skipped.push(_fmt(T.skippedNoPartyLong, {n: data.skipped_no_party}));
+            alert(T.nothingToBook + ' ' + (skipped.length ? skipped.join(' ') : T.allBooked));
+            return;
+        }
+        var parts = [];
+        if (data.booked) parts.push(_fmt(T.toBook, {n: data.booked}));
+        if (data.rebooked) parts.push(_fmt(T.toRebook, {n: data.rebooked}));
+        if (data.skipped_no_rule_match) parts.push(_fmt(T.skippedNoRule, {n: data.skipped_no_rule_match}));
+        if (data.skipped_no_party) parts.push(_fmt(T.skippedNoParty, {n: data.skipped_no_party}));
+        document.getElementById('autobook-summary').textContent = parts.join(' · ');
+        var tbody = document.getElementById('autobook-tbody');
+        tbody.innerHTML = '';
+        var groups = {};
+        var groupOrder = [];
+        (data.details || []).forEach(function(d) {
+            var key = (d.entity_id || d.entity_name || d.counterparty_name || '—') + '|' + (d.account_code || '') + '|book';
+            if (!groups[key]) {
+                groups[key] = {
+                    label: d.entity_name || d.counterparty_name || '—',
+                    account_code: d.account_code || '',
+                    account_label: d.account_label || '',
+                    kind: 'book',
+                    txIds: [],
+                    total: 0,
+                    rule_id: d.rule_id,
+                    match_source: d.match_source,
+                    source_entity_id: d.source_entity_id
+                };
+                groupOrder.push(key);
+            }
+            groups[key].txIds.push(d.bank_tx_id);
+            groups[key].total += d.amount ? Number(d.amount) : 0;
+        });
+        (data.rebooked_details || []).forEach(function(d) {
+            var key = '_rebook';
+            if (!groups[key]) {
+                groups[key] = {label: T.internalTransfers, account_code: '', account_label: '', kind: 'rebook', txIds: [], total: 0, rule_id: null, match_source: 'own_entity', source_entity_id: null};
+                groupOrder.push(key);
+            }
+            groups[key].txIds.push(d.bank_tx_id);
+            groups[key].total += d.amount ? Number(d.amount) : 0;
+        });
+        groupOrder.sort(function(a, b) { return groups[b].txIds.length - groups[a].txIds.length; });
+        groupOrder.forEach(function(key) {
+            var g = groups[key];
+            var tr = document.createElement('tr');
+            var txJson = JSON.stringify(g.txIds);
+            var amt = g.total ? g.total.toLocaleString('fr-BE', {minimumFractionDigits: 2, maximumFractionDigits: 2}) : '';
+            var acctDisplay = g.account_code ? escapeHtml(g.account_code + ' ' + g.account_label) : '';
+            var unlinkCell = _unlinkCell(g);
+            tr.innerHTML = '<td><input type="checkbox" class="autobook-cb" data-txids=\'' + txJson + '\' data-kind="' + g.kind + '" checked onchange="autobookUpdateSelectAll()" style="margin:0"></td>' +
+                '<td>' + escapeHtml(g.label) + '</td>' +
+                '<td style="text-align:right">' + g.txIds.length + '</td>' +
+                '<td style="text-align:right;font-variant-numeric:tabular-nums">' + amt + '</td>' +
+                '<td>' + acctDisplay + '</td>' +
+                unlinkCell;
+            tbody.appendChild(tr);
+        });
+        document.getElementById('autobook-select-all').checked = true;
+        document.getElementById('autobook-preview').style.display = 'block';
+    })
+    .catch(function(err) {
+        alert(_fmt(T.error, {error: err.message}));
+        btn.textContent = T.autoBook;
+        btn.classList.remove('saving');
+    });
+}
+
+function autoBookApply() {
+    var boxes = document.querySelectorAll('.autobook-cb');
+    var selectedIds = [];
+    for (var i = 0; i < boxes.length; i++) {
+        if (boxes[i].checked) {
+            var ids = JSON.parse(boxes[i].getAttribute('data-txids'));
+            for (var j = 0; j < ids.length; j++) selectedIds.push(ids[j]);
+        }
+    }
+    if (selectedIds.length === 0) {
+        alert(T.noneSelected);
+        return;
+    }
+    var btn = document.getElementById('btn-autobook-apply');
+    btn.disabled = true;
+    btn.textContent = _fmt(T.booking, {n: selectedIds.length});
+    fetch(_autobookBaseUrl, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({tx_ids: selectedIds})
+    })
+    .then(function(resp) {
+        if (!resp.ok) return resp.json().then(function(e) { throw new Error(apiError(e, T.errorWord)); });
+        return resp.json();
+    })
+    .then(function(data) {
+        location.reload();
+    })
+    .catch(function(err) {
+        alert(_fmt(T.error, {error: err.message}));
+        btn.disabled = false;
+        btn.textContent = T.applySelected;
+    });
+}
+
+function closeAutoBookPreview() {
+    document.getElementById('autobook-preview').style.display = 'none';
+}
+
+function autobookToggleAll(checked) {
+    var boxes = document.querySelectorAll('.autobook-cb');
+    for (var i = 0; i < boxes.length; i++) boxes[i].checked = checked;
+}
+
+function autobookUpdateSelectAll() {
+    var boxes = document.querySelectorAll('.autobook-cb');
+    var allChecked = true;
+    for (var i = 0; i < boxes.length; i++) {
+        if (!boxes[i].checked) { allChecked = false; break; }
+    }
+    document.getElementById('autobook-select-all').checked = allChecked;
+}
+
+function escapeHtml(s) {
+    return escHtml(s);  // quote-safe: it also lands in attributes (base_ledger.html)
+}
+
+/* ── Filtering ─────────────────────────────────────────── */
+var _bankRows = Array.from(document.querySelector('#bank-table tbody').querySelectorAll('tr.clickable'));
+var _PAGE_SIZE = 50;
+var _visibleLimit = _PAGE_SIZE;
+var _searchActive = false;
+var _totalFiltered = 0;
+{# doc_pct/val_pct are set in the `content` block; Jinja block scopes don't
+   share variables, so recompute them here before the JS reads them — an empty
+   render would produce `var ... = ;` and break the entire script. #}
+{% set doc_pct = ((stats.documented_count / stats.coverage_total_count * 100) | round | int) if stats.coverage_total_count > 0 else 0 %}
+{% set val_pct = ((stats.documented_abs / stats.coverage_total_abs * 100) | round | int) if stats.coverage_total_abs > 0 else 0 %}
+var _ORIG_DOC_COUNT = {{ stats.documented_count }};
+var _ORIG_DOC_PCT = {{ doc_pct }};
+var _ORIG_VAL_PCT = {{ val_pct }};
+var _TOTAL_SERVER_COUNT = {{ total_count | default(0) }};
+var _ORIGINAL_SERVER_COUNT = _TOTAL_SERVER_COUNT;
+var _serverOffset = _bankRows.length;
+var _fetchingPage = false;
+
+var _TRI_STATE_LABELS = {
+    'filter-doc':  { both: {{ _("Documents") | tojson }}, undocumented: {{ _("No document ({n})", n=stats.unallocated) | tojson }}, partial: {{ _("Partial ({n})", n=stats.partial) | tojson }}, documented: {{ _("Documented") | tojson }} },
+    'filter-attr': { both: {{ _("Attribution") | tojson }}, unattributed: {{ _("Unattributed ({n})", n=stats.unattributed) | tojson }}, attributed: {{ _("Attributed") | tojson }} },
+    'filter-lock': { both: {{ _("Locks") | tojson }}, unlocked: T.unlocked, locked: T.locked }
+};
+var _TRI_STATE_CYCLE = {
+    'filter-doc':  ['both', 'undocumented', 'partial', 'documented'],
+    'filter-attr': ['both', 'unattributed', 'attributed'],
+    'filter-lock': ['both', 'unlocked', 'locked']
+};
+
+function cycleTriState(btn) {
+    var cycle = _TRI_STATE_CYCLE[btn.id];
+    var idx = cycle.indexOf(btn.dataset.state);
+    var next = cycle[(idx + 1) % cycle.length];
+    btn.dataset.state = next;
+    btn.textContent = _TRI_STATE_LABELS[btn.id][next];
+    btn.classList.toggle('is-active', next !== 'both');
+    _visibleLimit = _PAGE_SIZE;
+    _reloadForFilters();
+    _updateAllPill();
+    _saveFilterState();
+}
+
+function toggleDirection(btn) {
+    var wasActive = btn.classList.contains('is-active');
+    document.getElementById('filter-incoming').classList.remove('is-active');
+    document.getElementById('filter-outgoing').classList.remove('is-active');
+    if (!wasActive) btn.classList.add('is-active');
+    _visibleLimit = _PAGE_SIZE;
+    _reloadForFilters();
+    _updateAllPill();
+    _saveFilterState();
+}
+
+function resetFilters() {
+    sessionStorage.removeItem('{{ name_slug() }}_bank_filters');
+    sessionStorage.removeItem('{{ name_slug() }}_bank_q');
+    ['filter-doc', 'filter-attr', 'filter-lock'].forEach(function(id) {
+        var btn = document.getElementById(id);
+        var labels = _TRI_STATE_LABELS[id];
+        btn.dataset.state = 'both';
+        btn.textContent = labels.both;
+        btn.classList.remove('is-active');
+    });
+    document.getElementById('filter-incoming').classList.remove('is-active');
+    document.getElementById('filter-outgoing').classList.remove('is-active');
+    document.getElementById('fixed-assets-only').checked = false;
+    var bankFilter = document.getElementById('bank-account-filter');
+    if (bankFilter) bankFilter.value = '';
+    document.getElementById('bank-search').value = '';
+    _searchActive = false;
+    _pillFilterActive = false;
+    _visibleLimit = _PAGE_SIZE;
+    if (_showingServerResults) {
+        _restoreOriginal();
+    } else {
+        _bankRows.forEach(function(r) { r.dataset.searchHidden = ''; });
+        _applyCheckboxFilters();
+    }
+    _updateAllPill();
+    var info = document.getElementById('search-info');
+    {% if year == 'all' %}
+    info.textContent = {{ _("Showing {shown} most recent of {total} transactions — use the search box to find across all years", shown=transactions | length, total=all_years_total) | tojson }};
+    {% elif total_count is defined and total_count > transactions|length %}
+    info.textContent = {{ _("Showing {shown} of {total} transactions — scroll for more", shown=transactions | length, total=total_count) | tojson }};
+    info.style.display = '';
+    {% else %}
+    info.style.display = 'none';
+    {% endif %}
+}
+
+function _updateAllPill() {
+    var anyActive = document.querySelector('.filter-bar .pill.is-active:not(#filter-reset)') ||
+                    document.getElementById('fixed-assets-only').checked ||
+                    (document.getElementById('bank-account-filter') && document.getElementById('bank-account-filter').value) ||
+                    document.getElementById('bank-search').value.trim();
+    document.getElementById('filter-reset').classList.toggle('is-active', !anyActive);
+}
+
+function _applyCheckboxFilters() {
+    var docState = document.getElementById('filter-doc').dataset.state;
+    var attrState = document.getElementById('filter-attr').dataset.state;
+    var lockState = document.getElementById('filter-lock').dataset.state;
+    var incomingActive = document.getElementById('filter-incoming').classList.contains('is-active');
+    var outgoingActive = document.getElementById('filter-outgoing').classList.contains('is-active');
+    var fixedAssetsOnly = document.getElementById('fixed-assets-only').checked;
+    var bankFilter = document.getElementById('bank-account-filter');
+    var selectedIban = bankFilter ? bankFilter.value : '';
+    var visibleCount = 0;
+    var shownCount = 0;
+    var covDoc = 0, covTotal = 0, covDocAbs = 0, covTotalAbs = 0;
+
+    _bankRows.forEach(function(row) {
+        var passesFilter = row.dataset.searchHidden !== '1';
+
+        if (passesFilter && docState !== 'both') {
+            var ds = row.getAttribute('data-doc-status') || '';
+            if (docState === 'undocumented') {
+                if (ds !== 'undocumented') passesFilter = false;
+            } else if (docState === 'partial') {
+                if (ds !== 'partial') passesFilter = false;
+            } else {
+                if (ds === 'undocumented' || ds === 'partial') passesFilter = false;
+            }
+        }
+
+        if (passesFilter && attrState !== 'both') {
+            var acct = row.getAttribute('data-account') || '';
+            if (attrState === 'unattributed') {
+                if (acct) passesFilter = false;
+            } else {
+                if (!acct) passesFilter = false;
+            }
+        }
+
+        if (passesFilter && incomingActive) {
+            if (parseFloat(row.getAttribute('data-amount')) < 0) passesFilter = false;
+        }
+        if (passesFilter && outgoingActive) {
+            if (parseFloat(row.getAttribute('data-amount')) >= 0) passesFilter = false;
+        }
+
+        if (passesFilter && lockState !== 'both') {
+            var cb = row.querySelector('.lock-cb');
+            var isLocked = cb && cb.checked;
+            if (lockState === 'unlocked' && isLocked) passesFilter = false;
+            if (lockState === 'locked' && !isLocked) passesFilter = false;
+        }
+
+        if (passesFilter && fixedAssetsOnly) {
+            var acct = row.getAttribute('data-account') || '';
+            if (!acct.startsWith('2')) passesFilter = false;
+        }
+        if (passesFilter && selectedIban) {
+            if (row.getAttribute('data-iban') !== selectedIban) passesFilter = false;
+        }
+
+        if (passesFilter) {
+            var dsCov = row.getAttribute('data-doc-status') || '';
+            if (dsCov === 'documented' || dsCov === 'undocumented') {
+                var amtAbs = Math.abs(parseFloat(row.getAttribute('data-amount')) || 0);
+                covTotal++;
+                covTotalAbs += amtAbs;
+                if (dsCov === 'documented') { covDoc++; covDocAbs += amtAbs; }
+            }
+        }
+
+        var show = passesFilter;
+        if (show) {
+            visibleCount++;
+            if (!_searchActive && visibleCount > _visibleLimit) show = false;
+        }
+        row.style.display = show ? '' : 'none';
+        var detailRow = row.nextElementSibling;
+        if (detailRow && detailRow.classList.contains('detail-row')) {
+            if (!show) detailRow.style.display = 'none';
+        }
+        if (show) shownCount++;
+    });
+
+    _totalFiltered = visibleCount;
+
+    var emptyRow = document.getElementById('no-tx-row');
+    if (shownCount === 0 && _bankRows.length > 0) {
+        if (!emptyRow) {
+            emptyRow = document.createElement('tr');
+            emptyRow.id = 'no-tx-row';
+            emptyRow.innerHTML = '<td colspan="11" style="text-align:center;color:var(--ink-3);padding:2rem">' + escHtml(T.noMatch) + '</td>';
+            document.querySelector('#bank-table tbody').appendChild(emptyRow);
+        }
+        emptyRow.style.display = '';
+    } else if (emptyRow) {
+        emptyRow.style.display = 'none';
+    }
+
+    _updateShowMore(shownCount, visibleCount);
+    _updateCoverageStat(covDoc, covTotal, covDocAbs, covTotalAbs);
+    _updateAllPill();
+}
+
+/* Whether the loaded rows represent a narrowed (search/filter) result set
+   rather than the truncated default view. Only then do we recompute the
+   Documented coverage counter from the rows on screen; otherwise the
+   server-rendered full-dataset figures stand. */
+function _coverageNarrowingActive() {
+    if (_showingServerResults) return true;
+    if (_accountFilterActive) return true;
+    if (_currentSearchQ()) return true;
+    if (Object.keys(_getFilterParams()).length > 0) return true;
+    var bf = document.getElementById('bank-account-filter');
+    if (bf && bf.value) return true;
+    return false;
+}
+
+function _updateCoverageStat(docCount, covCount, docAbs, covAbs) {
+    var valueEl = document.getElementById('stat-doc-value');
+    var subEl = document.getElementById('stat-doc-sub');
+    if (!valueEl || !subEl) return;
+    if (!_coverageNarrowingActive()) {
+        valueEl.textContent = _ORIG_DOC_COUNT;
+        subEl.textContent = _fmt(T.coverageSub, {count_pct: _ORIG_DOC_PCT, value_pct: _ORIG_VAL_PCT});
+        return;
+    }
+    var docPct = covCount > 0 ? Math.round(docCount / covCount * 100) : 0;
+    var valPct = covAbs > 0 ? Math.round(docAbs / covAbs * 100) : 0;
+    valueEl.textContent = docCount;
+    subEl.textContent = _fmt(T.coverageSub, {count_pct: docPct, value_pct: valPct});
+}
+
+function _updateShowMore(shown, total) {
+    var el = document.getElementById('show-more-indicator');
+    var hasFilters = _hasActiveFilters();
+    var moreOnServer = _TOTAL_SERVER_COUNT > 0 && _serverOffset < _TOTAL_SERVER_COUNT;
+    if (hasFilters || shown >= total) {
+        if (!hasFilters && !_showingServerResults && moreOnServer) {
+            el.style.display = '';
+            el.textContent = T.loadingMore;
+            if (_scrollObserver) { _scrollObserver.unobserve(el); _scrollObserver.observe(el); }
+        } else if (_accountFilterActive && moreOnServer) {
+            el.style.display = '';
+            el.textContent = _fmt(T.showingScroll, {shown: _serverOffset, total: _TOTAL_SERVER_COUNT});
+            if (_scrollObserver) { _scrollObserver.unobserve(el); _scrollObserver.observe(el); }
+        } else {
+            el.style.display = 'none';
+        }
+    } else {
+        el.style.display = '';
+        el.textContent = _fmt(T.showingScroll, {shown: shown, total: total});
+        if (_scrollObserver) {
+            _scrollObserver.unobserve(el);
+            _scrollObserver.observe(el);
+        }
+    }
+}
+
+function _appendServerRows(data) {
+    var tbody = document.querySelector('#bank-table tbody');
+    var html = '';
+    data.forEach(function(tx) {
+        TX_META[tx.id] = {
+            iban: tx.bank_account, bank: tx.bank, booking: tx.booking_date,
+            cpIban: tx.counterparty_account || '', ccy: tx.currency,
+            ref: tx.bank_ref || '', structComm: tx.structured_comm || '',
+            freeComm: tx.free_comm || '', entityId: tx.entity_id,
+            entityName: tx.entity_name || ''
+        };
+        html += _renderTxRow(tx);
+    });
+    tbody.insertAdjacentHTML('beforeend', html);
+    var newRows = Array.from(tbody.querySelectorAll('tr.clickable'));
+    _bankRows = newRows;
+    _originalRowOrder = newRows.slice();
+    newRows.forEach(function(row) {
+        var sel = row.querySelector('.account-select');
+        if (sel && !sel.disabled) populateSelect(sel);
+    });
+    _visibleLimit = _bankRows.length;
+    _applyCheckboxFilters();
+
+    var info = document.getElementById('search-info');
+    if (_serverOffset < _TOTAL_SERVER_COUNT) {
+        info.textContent = _fmt(T.showingTxScroll, {shown: _serverOffset, total: _TOTAL_SERVER_COUNT});
+        info.style.display = '';
+    } else {
+        info.style.display = 'none';
+    }
+}
+
+function _hasActiveFilters() {
+    return _searchActive ||
+        document.getElementById('filter-doc').dataset.state !== 'both' ||
+        document.getElementById('filter-attr').dataset.state !== 'both' ||
+        document.getElementById('filter-incoming').classList.contains('is-active') ||
+        document.getElementById('filter-outgoing').classList.contains('is-active') ||
+        document.getElementById('fixed-assets-only').checked;
+}
+
+function _getSelectedIban() {
+    var el = document.getElementById('bank-account-filter');
+    return el ? el.value : '';
+}
+
+function _showMore() {
+    if (_searchActive) return;
+    if (_visibleLimit < _totalFiltered) {
+        _visibleLimit += _PAGE_SIZE;
+        _applyCheckboxFilters();
+        return;
+    }
+    if (_hasActiveFilters()) return;
+    if (_TOTAL_SERVER_COUNT > 0 && _serverOffset < _TOTAL_SERVER_COUNT && !_fetchingPage) {
+        _fetchingPage = true;
+        var url = '/dashboard/bank/page?year=' + encodeURIComponent(_CURRENT_YEAR) + '&offset=' + _serverOffset + '&limit=' + _PAGE_SIZE;
+        var iban = _getSelectedIban();
+        if (iban) url += '&iban=' + encodeURIComponent(iban);
+        fetch(url)
+        .then(function(r) { return r.json(); })
+        .then(function(resp) {
+            _fetchingPage = false;
+            var data = resp.rows;
+            _TOTAL_SERVER_COUNT = resp.total;
+            if (data.length) {
+                _serverOffset += data.length;
+                _appendServerRows(data);
+            }
+        })
+        .catch(function() { _fetchingPage = false; });
+    }
+}
+
+var _accountFilterActive = false;
+
+function _reloadForAccountFilter() {
+    var iban = _getSelectedIban();
+    if (!iban) {
+        _accountFilterActive = false;
+        _restoreOriginal();
+        return;
+    }
+    _accountFilterActive = true;
+    _fetchingPage = true;
+    var url = '/dashboard/bank/page?year=' + encodeURIComponent(_CURRENT_YEAR) + '&offset=0&limit=' + _PAGE_SIZE + '&iban=' + encodeURIComponent(iban);
+    fetch(url)
+    .then(function(r) { return r.json(); })
+    .then(function(resp) {
+        _fetchingPage = false;
+        _TOTAL_SERVER_COUNT = resp.total;
+        _serverOffset = resp.rows.length;
+        _visibleLimit = resp.rows.length;
+        var tbody = document.querySelector('#bank-table tbody');
+        TX_META = {};
+        resp.rows.forEach(function(tx) {
+            TX_META[tx.id] = {
+                iban: tx.bank_account, bank: tx.bank, booking: tx.booking_date,
+                cpIban: tx.counterparty_account || '', ccy: tx.currency,
+                ref: tx.bank_ref || '', structComm: tx.structured_comm || '',
+                freeComm: tx.free_comm || '', entityId: tx.entity_id,
+                entityName: tx.entity_name || ''
+            };
+        });
+        var html = '';
+        if (resp.rows.length === 0) {
+            html = '<tr><td colspan="11" style="text-align:center;color:var(--ink-3);padding:2rem">' + escHtml(T.noTxForAccount) + '</td></tr>';
+        } else {
+            resp.rows.forEach(function(tx) { html += _renderTxRow(tx); });
+        }
+        tbody.innerHTML = html;
+        document.querySelectorAll('.account-select').forEach(function(sel) {
+            if (sel.disabled) {
+                if (sel.dataset.selected) {
+                    var opt = document.createElement('option');
+                    opt.value = sel.dataset.selected;
+                    opt.textContent = sel.title;
+                    opt.selected = true;
+                    sel.appendChild(opt);
+                }
+                return;
+            }
+            populateSelect(sel);
+        });
+        _bankRows = Array.from(tbody.querySelectorAll('tr.clickable'));
+        _applyCheckboxFilters();
+        var info = document.getElementById('search-info');
+        info.textContent = resp.total === 1 ? T.oneTxForAccount : _fmt(T.nTxForAccount, {n: resp.total});
+        info.style.display = '';
+    })
+    .catch(function() { _fetchingPage = false; });
+}
+
+var _pillFilterActive = false;
+
+function _getFilterParams() {
+    var params = {};
+    var doc = document.getElementById('filter-doc').dataset.state;
+    if (doc !== 'both') params.doc = doc;
+    var attr = document.getElementById('filter-attr').dataset.state;
+    if (attr !== 'both') params.attr = attr;
+    if (document.getElementById('filter-incoming').classList.contains('is-active')) params.direction = 'incoming';
+    if (document.getElementById('filter-outgoing').classList.contains('is-active')) params.direction = 'outgoing';
+    var lock = document.getElementById('filter-lock').dataset.state;
+    if (lock !== 'both') params.lock = lock;
+    if (document.getElementById('fixed-assets-only').checked) params.fixed_assets = '1';
+    return params;
+}
+
+function exportView(e) {
+    e.preventDefault();
+    // Build an export URL that mirrors the current view: year + IBAN + pill
+    // filters + search box. The server applies the same filters as the page.
+    var url = '/dashboard/bank/export.xlsx?year=' + encodeURIComponent(_CURRENT_YEAR);
+    var iban = _getSelectedIban();
+    if (iban) url += '&iban=' + encodeURIComponent(iban);
+    var searchEl = document.getElementById('bank-search');
+    var q = searchEl ? (searchEl.value || '').trim() : '';
+    if (q) url += '&q=' + encodeURIComponent(q);
+    var params = _getFilterParams();
+    Object.keys(params).forEach(function(k) {
+        url += '&' + k + '=' + encodeURIComponent(params[k]);
+    });
+    window.location = url;
+}
+
+function _reloadForFilters() {
+    var params = _getFilterParams();
+    var hasAny = Object.keys(params).length > 0;
+    if (!hasAny) {
+        _pillFilterActive = false;
+        if (_showingServerResults || _accountFilterActive) {
+            _rerunSearchIfActive();
+            return;
+        }
+        _restoreOriginal();
+        _rerunSearchIfActive();
+        return;
+    }
+    _pillFilterActive = true;
+    _fetchingPage = true;
+    var url = '/dashboard/bank/page?year=' + encodeURIComponent(_CURRENT_YEAR);
+    var iban = _getSelectedIban();
+    if (iban) url += '&iban=' + encodeURIComponent(iban);
+    Object.keys(params).forEach(function(k) { url += '&' + k + '=' + encodeURIComponent(params[k]); });
+    fetch(url)
+    .then(function(r) { return r.json(); })
+    .then(function(resp) {
+        _fetchingPage = false;
+        _showingServerResults = true;
+        _TOTAL_SERVER_COUNT = 0;
+        _serverOffset = resp.rows.length;
+        TX_META = {};
+        resp.rows.forEach(function(tx) {
+            TX_META[tx.id] = {
+                iban: tx.bank_account, bank: tx.bank, booking: tx.booking_date,
+                cpIban: tx.counterparty_account || '', ccy: tx.currency,
+                ref: tx.bank_ref || '', structComm: tx.structured_comm || '',
+                freeComm: tx.free_comm || '', entityId: tx.entity_id,
+                entityName: tx.entity_name || ''
+            };
+        });
+        var tbody = document.querySelector('#bank-table tbody');
+        if (resp.rows.length === 0) {
+            tbody.innerHTML = '<tr><td colspan="11" style="text-align:center;color:var(--ink-3);padding:2rem">' + escHtml(T.noMatch) + '</td></tr>';
+        } else {
+            var html = '';
+            resp.rows.forEach(function(tx) { html += _renderTxRow(tx); });
+            tbody.innerHTML = html;
+        }
+        document.querySelectorAll('.account-select').forEach(function(sel) {
+            if (sel.disabled) {
+                if (sel.dataset.selected) {
+                    var opt = document.createElement('option');
+                    opt.value = sel.dataset.selected;
+                    opt.textContent = sel.title;
+                    opt.selected = true;
+                    sel.appendChild(opt);
+                }
+                return;
+            }
+            populateSelect(sel);
+        });
+        _bankRows = Array.from(tbody.querySelectorAll('tr.clickable'));
+        _originalRowOrder = _bankRows.slice();
+        _visibleLimit = _bankRows.length;
+        var info = document.getElementById('search-info');
+        info.textContent = resp.total === 1 ? T.oneTxMatchingFilter : _fmt(T.nTxMatchingFilter, {n: resp.total});
+        info.style.display = '';
+        var el = document.getElementById('show-more-indicator');
+        if (el) el.style.display = 'none';
+        var q = _currentSearchQ();
+        if (q) {
+            _searchActive = true;
+            var visible = _clientFilter(q);
+            _applyCheckboxFilters();
+            info.textContent = resp.total === 1 ? _fmt(T.oneFilteredMatch, {shown: visible}) : _fmt(T.nFilteredMatch, {shown: visible, total: resp.total});
+        }
+    })
+    .catch(function() { _fetchingPage = false; });
+}
+
+var _scrollObserver;
+(function() {
+    var tableContainer = document.querySelector('#bank-table').parentElement;
+    var sentinel = document.createElement('div');
+    sentinel.id = 'show-more-indicator';
+    sentinel.style.cssText = 'text-align:center;padding:12px;font-size:13px;color:var(--ink-3);display:none';
+    tableContainer.appendChild(sentinel);
+
+    _scrollObserver = new IntersectionObserver(function(entries) {
+        if (entries[0].isIntersecting) {
+            _showMore();
+        }
+    }, { root: document.querySelector('.main'), rootMargin: '200px' });
+    _scrollObserver.observe(sentinel);
+})();
+
+/* ── Restore filter state from sessionStorage ────────────── */
+(function() {
+    var saved = sessionStorage.getItem('{{ name_slug() }}_bank_filters');
+    if (!saved) return;
+    try {
+        var state = JSON.parse(saved);
+        if (state.doc && state.doc !== 'both') {
+            var btn = document.getElementById('filter-doc');
+            btn.dataset.state = state.doc;
+            btn.textContent = _TRI_STATE_LABELS['filter-doc'][state.doc];
+            btn.classList.add('is-active');
+        }
+        if (state.attr && state.attr !== 'both') {
+            var btn = document.getElementById('filter-attr');
+            btn.dataset.state = state.attr;
+            btn.textContent = _TRI_STATE_LABELS['filter-attr'][state.attr];
+            btn.classList.add('is-active');
+        }
+        if (state.lock && state.lock !== 'both') {
+            var btn = document.getElementById('filter-lock');
+            btn.dataset.state = state.lock;
+            btn.textContent = _TRI_STATE_LABELS['filter-lock'][state.lock];
+            btn.classList.add('is-active');
+        }
+        if (state.incoming) document.getElementById('filter-incoming').classList.add('is-active');
+        if (state.outgoing) document.getElementById('filter-outgoing').classList.add('is-active');
+        if (state.fixedAssets) document.getElementById('fixed-assets-only').checked = true;
+        var bankFilter = document.getElementById('bank-account-filter');
+        if (bankFilter && state.bankAccount) bankFilter.value = state.bankAccount;
+    } catch(e) {}
+    if (Object.keys(_getFilterParams()).length > 0) {
+        _reloadForFilters();
+        _updateAllPill();
+        return;
+    }
+})();
+
+_applyCheckboxFilters();
+_updateAllPill();
+
+function _saveFilterState() {
+    sessionStorage.setItem('{{ name_slug() }}_bank_filters', JSON.stringify({
+        doc: document.getElementById('filter-doc').dataset.state,
+        attr: document.getElementById('filter-attr').dataset.state,
+        lock: document.getElementById('filter-lock').dataset.state,
+        incoming: document.getElementById('filter-incoming').classList.contains('is-active'),
+        outgoing: document.getElementById('filter-outgoing').classList.contains('is-active'),
+        fixedAssets: document.getElementById('fixed-assets-only').checked,
+        bankAccount: (document.getElementById('bank-account-filter') || {}).value || ''
+    }));
+}
+
+/* ── Amount sorting ───────────────────────────────────────── */
+var _amountSortState = 0; // 0=default(date), 1=desc, 2=asc
+var _originalRowOrder = _bankRows.slice();
+
+function _toggleAmountSort() {
+    _amountSortState = (_amountSortState + 1) % 3;
+    var th = document.getElementById('sort-amount');
+    th.textContent = T.amount + (_amountSortState === 1 ? ' ▼' : _amountSortState === 2 ? ' ▲' : '');
+
+    if (_amountSortState === 0) {
+        _restoreOriginal();
+        return;
+    }
+
+    var order = _amountSortState === 1 ? 'desc' : 'asc';
+    var yearParam = _CURRENT_YEAR;
+    th.style.opacity = '0.6';
+    fetch('/dashboard/bank/sorted?year=' + encodeURIComponent(yearParam) + '&order=' + order)
+    .then(function(r) { return r.json(); })
+    .then(function(data) {
+        th.style.opacity = '';
+        _showingServerResults = true;
+        _renderServerResults(data);
+        _amountSortState = order === 'desc' ? 1 : 2;
+        th.textContent = T.amount + (order === 'desc' ? ' ▼' : ' ▲');
+        var info = document.getElementById('search-info');
+        info.textContent = data.length === 1 ? T.oneTxSorted : _fmt(T.nTxSorted, {n: data.length});
+        info.style.display = '';
+    })
+    .catch(function(err) {
+        th.style.opacity = '';
+        console.error('Sort fetch error:', err);
+    });
+}
+
+/* ── Shared rendering helpers ───────────────────────────────── */
+var _searchTimeout;
+var _originalTbody = document.querySelector('#bank-table tbody').innerHTML;
+var _originalMeta = JSON.parse(JSON.stringify(TX_META));
+var _showingServerResults = false;
+var _CURRENT_YEAR = {{ year | tojson }};
+
+function _formatEuros(amount) {
+    var d = Math.abs(parseFloat(amount));
+    var parts = d.toFixed(2).split('.');
+    parts[0] = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
+    var formatted = parts.join('.');
+    return parseFloat(amount) < 0 ? '(' + formatted + ')' : formatted;
+}
+
+function _statusKey(docStatus) {
+    if (docStatus === 'Documented') return 'documented';
+    if (docStatus === 'Offset') return 'offset';
+    if (docStatus === 'Partial') return 'partial';
+    if (docStatus === 'N/A') return 'na';
+    if (docStatus === 'Implied') return 'implied';
+    return 'undocumented';
+}
+
+function _renderTxRow(tx) {
+    var sk = _statusKey(tx.doc_status);
+    var amt = parseFloat(tx.amount);
+    var amtClass = 'amount' + (amt >= 0 ? ' positive' : '');
+    var sign = amt >= 0 ? '+' : '';
+    var acctTitle = tx.target_code ? (tx.target_code + ' ' + (tx.target_label || '')) : T.notAttributed;
+    var yearParam = _showingServerResults ? 'all' : _CURRENT_YEAR;
+
+    var h = '<tr class="clickable" data-account="' + escHtml(tx.target_code || '') + '"'
+        + ' data-amount="' + amt + '"'
+        + ' data-iban="' + escapeHtml(tx.bank_account) + '"'
+        + ' data-doc-status="' + sk + '"'
+        + ' data-href="/dashboard/bank/' + tx.id + '?year=' + yearParam + '"'
+        + ' data-detail="detail-' + tx.id + '">';
+    h += '<td class="bar"><div class="bar-' + sk + '"></div></td>';
+    h += '<td class="cell-ident"><a href="/dashboard/bank/' + tx.id + '?year=' + yearParam + '" onclick="event.stopPropagation()" title="' + escapeHtml(tx.bank_account) + '">#' + tx.id + '</a></td>';
+    h += '<td style="font-size:12px;white-space:nowrap">' + escapeHtml(tx.bank) + '</td>';
+    h += '<td class="cell-ident">' + escapeHtml(tx.tx_date) + '</td>';
+    h += '<td style="font-weight:500;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap'
+        + (!tx.entity_id && tx.counterparty_name ? ';color:orange' : '') + '" onclick="event.stopPropagation()">';
+    if (tx.entity_id) {
+        h += '<a href="/dashboard/entity/' + tx.entity_id + '" style="color:inherit;text-decoration:none;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + escapeHtml(tx.counterparty_name || '') + '">' + escapeHtml(tx.counterparty_name || '—') + '</a>';
+    } else {
+        h += escapeHtml(tx.counterparty_name || '—');
+    }
+    h += '</td>';
+    if (tx.entity_id) {
+        h += '<td style="font-size:12px"><a href="/dashboard/entity/' + tx.entity_id + '" style="color:var(--ink-2);text-decoration:none">' + escapeHtml(tx.entity_name || '') + '</a></td>';
+    } else {
+        h += '<td style="font-size:12px" onclick="event.stopPropagation()"><select class="entity-select" data-tx-id="' + tx.id + '" onchange="assignEntity(this)" style="font-size:11px;padding:2px 4px;width:100%;border:1px solid var(--rule);border-radius:var(--radius);background:var(--paper);color:var(--ink-3)"><option value="">—</option>';
+        _ALL_ENTITIES.forEach(function(ent) { h += '<option value="' + ent.id + '">' + escapeHtml(ent.name) + '</option>'; });
+        h += '</select></td>';
+    }
+    h += '<td style="color:var(--ink-3);font-size:12px;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'
+        + escapeHtml(tx.structured_comm || tx.free_comm || '\u2014') + '</td>';
+    h += '<td class="' + amtClass + '" style="white-space:nowrap">' + sign + _formatEuros(tx.amount) + '&nbsp;' + escHtml(_ccySym(tx.currency)) + '</td>';
+    h += '<td style="font-size:12px" onclick="event.stopPropagation()">';
+    h += '<select class="account-select" data-tx-id="' + tx.id + '"'
+        + ' data-has-entry="' + (tx.target_code ? 'yes' : 'no') + '"'
+        + ' data-selected="' + escHtml(tx.target_code || '') + '"'
+        + ' data-locked="' + (tx.account_locked ? '1' : '0') + '"'
+        + ' onchange="bookTransaction(this)"'
+        + (tx.account_locked ? ' disabled' : '')
+        + ' title="' + escapeHtml(acctTitle) + '">'
+        + '<option value="">\u2014</option></select></td>';
+    h += '<td><span class="status-tag status-tag-' + sk + '">' + escapeHtml(_DOC_STATUS_LABELS[tx.doc_status] || tx.doc_status) + '</span></td>';
+    h += '<td class="lock-indicator" onclick="event.stopPropagation()">'
+        + '<input type="checkbox" class="lock-cb" data-tx-id="' + tx.id + '"'
+        + (tx.account_locked ? ' checked' : '')
+        + ' onchange="toggleLock(this)" title="' + escHtml(T.lockAttribution) + '"></td>';
+    h += '</tr>';
+    h += '<tr id="detail-' + tx.id + '" class="detail-row" style="display:none"><td colspan="11"></td></tr>';
+    return h;
+}
+
+function _renderServerResults(data) {
+    TX_META = {};
+    data.forEach(function(tx) {
+        TX_META[tx.id] = {
+            iban: tx.bank_account,
+            bank: tx.bank,
+            booking: tx.booking_date,
+            cpIban: tx.counterparty_account || '',
+            ccy: tx.currency,
+            ref: tx.bank_ref || '',
+            structComm: tx.structured_comm || '',
+            freeComm: tx.free_comm || '',
+            entityId: tx.entity_id,
+            entityName: tx.entity_name || ''
+        };
+    });
+
+    var tbody = document.querySelector('#bank-table tbody');
+    if (data.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="11" style="text-align:center;color:var(--ink-3);padding:2rem">' + escHtml(T.noSearchMatch) + '</td></tr>';
+    } else {
+        var html = '';
+        data.forEach(function(tx) { html += _renderTxRow(tx); });
+        tbody.innerHTML = html;
+    }
+
+    document.querySelectorAll('.account-select').forEach(function(sel) {
+        if (sel.disabled) {
+            if (sel.dataset.selected) {
+                var opt = document.createElement('option');
+                opt.value = sel.dataset.selected;
+                opt.textContent = sel.title;
+                opt.selected = true;
+                sel.appendChild(opt);
+            }
+            return;
+        }
+        populateSelect(sel);
+    });
+
+    _bankRows = Array.from(tbody.querySelectorAll('tr.clickable'));
+    _originalRowOrder = _bankRows.slice();
+    _amountSortState = 0;
+    document.getElementById('sort-amount').textContent = T.amount;
+    _applyCheckboxFilters();
+
+    var info = document.getElementById('search-info');
+    info.textContent = data.length === 1 ? T.oneTxFound : _fmt(T.nTxFound, {n: data.length});
+    info.style.display = '';
+}
+
+function _restoreOriginal() {
+    var tbody = document.querySelector('#bank-table tbody');
+    tbody.innerHTML = _originalTbody;
+    TX_META = JSON.parse(JSON.stringify(_originalMeta));
+    _bankRows = Array.from(tbody.querySelectorAll('tr.clickable'));
+    _originalRowOrder = _bankRows.slice();
+    _amountSortState = 0;
+    document.getElementById('sort-amount').textContent = T.amount;
+    _showingServerResults = false;
+    _accountFilterActive = false;
+    _TOTAL_SERVER_COUNT = _ORIGINAL_SERVER_COUNT;
+    _visibleLimit = _PAGE_SIZE;
+    _serverOffset = _bankRows.length;
+
+    document.querySelectorAll('.account-select').forEach(function(sel) {
+        if (sel.disabled) {
+            if (sel.dataset.selected && sel.options.length <= 1) {
+                var opt = document.createElement('option');
+                opt.value = sel.dataset.selected;
+                opt.textContent = sel.title;
+                opt.selected = true;
+                sel.appendChild(opt);
+            }
+            return;
+        }
+        populateSelect(sel);
+    });
+
+    _applyCheckboxFilters();
+    var info = document.getElementById('search-info');
+    {% if year == 'all' %}
+    info.textContent = {{ _("Showing {shown} most recent of {total} transactions — use the search box to find across all years", shown=transactions | length, total=all_years_total) | tojson }};
+    {% elif total_count is defined and total_count > transactions|length %}
+    info.textContent = {{ _("Showing {shown} of {total} transactions — scroll for more", shown=transactions | length, total=total_count) | tojson }};
+    info.style.display = '';
+    {% else %}
+    info.style.display = 'none';
+    info.textContent = '';
+    {% endif %}
+}
+
+function _serverSearch(q) {
+    var input = document.getElementById('bank-search');
+    input.style.opacity = '0.6';
+    var info = document.getElementById('search-info');
+    info.textContent = T.searching;
+    info.style.display = '';
+    fetch('/dashboard/bank/search?q=' + encodeURIComponent(q))
+    .then(function(r) { return r.json(); })
+    .then(function(data) {
+        input.style.opacity = '';
+        _showingServerResults = true;
+        _renderServerResults(data);
+    })
+    .catch(function(err) {
+        input.style.opacity = '';
+        info.textContent = T.searchFailed;
+        console.error('Search error:', err);
+    });
+}
+
+{% if year == 'all' %}
+/* ── Server-side search (all-years mode) ───────────────────── */
+document.getElementById('bank-search').addEventListener('input', function() {
+    clearTimeout(_searchTimeout);
+    var q = this.value.trim();
+    if (!q) {
+        _searchActive = false;
+        _visibleLimit = _PAGE_SIZE;
+        _restoreOriginal();
+        return;
+    }
+    _searchActive = true;
+    _searchTimeout = setTimeout(function() { _serverSearch(q); }, 300);
+});
+
+document.getElementById('fixed-assets-only').addEventListener('change', function() {
+    _reloadForFilters();
+    _saveFilterState();
+});
+if (document.getElementById('bank-account-filter')) {
+    document.getElementById('bank-account-filter').addEventListener('change', function() {
+        _applyCheckboxFilters();
+        _saveFilterState();
+    });
+}
+
+{% endif %}
+
+/* ── Client-side text filter (used by both year modes) ─────── */
+function _currentSearchQ() {
+    var el = document.getElementById('bank-search');
+    return el ? (el.value || '').trim().toLowerCase() : '';
+}
+
+function _rerunSearchIfActive() {
+    var q = _currentSearchQ();
+    if (!q) return;
+    _searchActive = true;
+    {% if year == 'all' %}
+    _serverSearch(q);
+    {% else %}
+    applyBankFilters();
+    {% endif %}
+}
+
+function _parseFieldPrefix(q) {
+    var m = q.match(/^(\w+)=(.*)$/);
+    if (m) return {field: m[1].toLowerCase(), value: m[2].trim()};
+    return null;
+}
+
+function _clientFilter(searchQ) {
+    var parsed = _parseFieldPrefix(searchQ);
+    var fieldOnly = parsed ? parsed.field : null;
+    var effectiveQ = parsed ? parsed.value : searchQ;
+    var normalQ = effectiveQ.replace(/\s/g, '');
+    var visibleCount = 0;
+
+    _bankRows.forEach(function(row) {
+        var show = true;
+        if (effectiveQ) {
+            var txId = row.getAttribute('data-detail').replace('detail-', '');
+            var meta = TX_META[txId] || {};
+
+            var searchText;
+            if (fieldOnly === 'entity') {
+                if (/^\d+$/.test(effectiveQ)) {
+                    show = String(meta.entityId || '') === effectiveQ;
+                    row.dataset.searchHidden = show ? '' : '1';
+                    if (show) visibleCount++;
+                    return;
+                }
+                searchText = (meta.entityName || '').toLowerCase();
+            } else if (fieldOnly === 'account') {
+                searchText = (row.getAttribute('data-account') || '').toLowerCase();
+            } else if (fieldOnly === 'comm') {
+                searchText = [meta.structComm || '', meta.freeComm || ''].join(' ').toLowerCase();
+            } else {
+                var cpIban = meta.cpIban || '';
+                var acctCode = row.getAttribute('data-account') || '';
+                searchText = [
+                    row.cells[1].textContent,
+                    row.cells[2].textContent,
+                    row.cells[4].textContent,
+                    row.cells[5].textContent,
+                    row.cells[6].textContent,
+                    cpIban,
+                    cpIban.replace(/\s/g, ''),
+                    acctCode,
+                    meta.ref || ''
+                ].join(' ').toLowerCase();
+            }
+            if (searchText.indexOf(effectiveQ) === -1 && searchText.indexOf(normalQ) === -1) show = false;
+        }
+        row.dataset.searchHidden = show ? '' : '1';
+        if (show) visibleCount++;
+    });
+
+    return visibleCount;
+}
+
+{% if year != 'all' %}
+/* ── Client-side search with server fallback (specific year) ── */
+function applyBankFilters() {
+    clearTimeout(_searchTimeout);
+    var searchQ = (document.getElementById('bank-search').value || '').trim().toLowerCase();
+    var info = document.getElementById('search-info');
+
+    if (!searchQ) {
+        _searchActive = false;
+        _visibleLimit = _PAGE_SIZE;
+        if (_showingServerResults) {
+            _restoreOriginal();
+        } else {
+            _clientFilter('');
+        }
+        info.style.display = 'none';
+        _applyCheckboxFilters();
+        return;
+    }
+
+    _searchActive = true;
+
+    if (_showingServerResults) {
+        _restoreOriginal();
+    }
+
+    var visible = _clientFilter(searchQ);
+    _applyCheckboxFilters();
+
+    if (visible === 0) {
+        _searchTimeout = setTimeout(function() { _serverSearch(searchQ); }, 300);
+    } else {
+        info.style.display = 'none';
+    }
+}
+
+document.getElementById('bank-search').addEventListener('input', applyBankFilters);
+document.getElementById('fixed-assets-only').addEventListener('change', function() { _reloadForFilters(); _saveFilterState(); });
+if (document.getElementById('bank-account-filter')) {
+    document.getElementById('bank-account-filter').addEventListener('change', function() {
+        _saveFilterState();
+        _reloadForAccountFilter();
+    });
+}
+{% endif %}
+
+/* ── Persist search across year changes and navigation ─────── */
+(function() {
+    var SEARCH_KEY = '{{ name_slug() }}_bank_q';
+    var searchInput = document.getElementById('bank-search');
+    var urlQ = new URLSearchParams(window.location.search).get('q');
+
+    if (urlQ) {
+        searchInput.value = urlQ;
+        sessionStorage.setItem(SEARCH_KEY, urlQ);
+    } else {
+        var savedQ = sessionStorage.getItem(SEARCH_KEY);
+        if (savedQ) searchInput.value = savedQ;
+    }
+
+    searchInput.addEventListener('input', function() {
+        var q = this.value.trim();
+        if (q) sessionStorage.setItem(SEARCH_KEY, q);
+        else sessionStorage.removeItem(SEARCH_KEY);
+    });
+
+    var yearSelect = document.getElementById('nav-year');
+    if (yearSelect) {
+        yearSelect.addEventListener('change', function() {
+            var q = (searchInput.value || '').trim();
+            var form = this.form;
+            var existing = form.querySelector('input[name="q"]');
+            if (existing) existing.remove();
+            if (q) {
+                var hidden = document.createElement('input');
+                hidden.type = 'hidden';
+                hidden.name = 'q';
+                hidden.value = q;
+                form.appendChild(hidden);
+            }
+        });
+    }
+})();
+
+if (document.getElementById('bank-search').value.trim()) {
+    document.getElementById('bank-search').dispatchEvent(new Event('input'));
+}
+
+/* ── Rules Audit ──────────────────────────────────────────── */
+var _auditBaseUrl = '/rules/audit{% if year != "all" %}?year={{ year }}{% endif %}';
+
+function rulesAudit(e) {
+    e.preventDefault();
+    var btn = document.getElementById('btn-audit');
+    if (btn.classList.contains('saving')) return;
+    btn.classList.add('saving');
+    btn.textContent = T.loading;
+    fetch(_auditBaseUrl)
+    .then(function(resp) {
+        if (!resp.ok) return resp.json().then(function(e) { throw new Error(apiError(e, T.errorWord)); });
+        return resp.json();
+    })
+    .then(function(data) {
+        btn.classList.remove('saving');
+        btn.textContent = T.auditRules;
+        _renderAuditPanel(data);
+    })
+    .catch(function(err) {
+        alert(_fmt(T.error, {error: err.message}));
+        btn.classList.remove('saving');
+        btn.textContent = T.auditRules;
+    });
+}
+
+function closeAuditPanel() {
+    document.getElementById('audit-panel').style.display = 'none';
+}
+
+function _accountSelect(selectedCode, id) {
+    var html = '<select id="' + id + '" style="font-size:11px;padding:2px 4px;max-width:200px">';
+    for (var i = 0; i < ACCOUNTS.length; i++) {
+        var a = ACCOUNTS[i];
+        var sel = a.c === selectedCode ? ' selected' : '';
+        html += '<option value="' + escapeHtml(a.c) + '"' + sel + '>' + escapeHtml(a.c + ' ' + a.l) + '</option>';
+    }
+    html += '</select>';
+    return html;
+}
+
+function _tip(code, label) {
+    if (!label) return escapeHtml(code);
+    return '<span class="audit-tip">' + escapeHtml(code) + '<span class="tip">' + escapeHtml(code + ' ' + label) + '</span></span>';
+}
+
+function _sectionHdr(id, label, count, startOpen) {
+    var cls = startOpen ? '' : ' collapsed';
+    return '<div class="audit-section-hdr' + cls + '" onclick="toggleAuditSection(\'' + id + '\',this)">' +
+        '<span class="chevron">▼</span> ' + escHtml(label) + ' (' + escHtml(count) + ')' +
+        '</div><div id="' + id + '" class="audit-section-body' + cls + '">';
+}
+
+function toggleAuditSection(id, hdr) {
+    var body = document.getElementById(id);
+    hdr.classList.toggle('collapsed');
+    body.classList.toggle('collapsed');
+}
+
+function _renderAuditPanel(data) {
+    var panel = document.getElementById('audit-panel');
+    var details = document.getElementById('audit-details');
+    var summary = document.getElementById('audit-summary');
+    var discs = data.discrepancies || [];
+    var unattr = data.unattributed || [];
+    var splits = data.split_entities || [];
+    var locks = data.entity_locks || [];
+
+    var unlockable = locks.filter(function(l) { return l.unlocked > 0; });
+    if (discs.length === 0 && unattr.length === 0 && splits.length === 0 && unlockable.length === 0) {
+        summary.textContent = T.noDiscrepancies;
+        details.innerHTML = '';
+        panel.style.display = 'block';
+        return;
+    }
+
+    var parts = [];
+    if (discs.length) parts.push(discs.length === 1 ? T.oneRuleDisc : _fmt(T.nRuleDiscs, {n: discs.length}));
+    if (splits.length) parts.push(splits.length === 1 ? T.oneMultiEntity : _fmt(T.nMultiEntities, {n: splits.length}));
+    if (unattr.length) parts.push(unattr.length === 1 ? T.oneUnattrEntity : _fmt(T.nUnattrEntities, {n: unattr.length}));
+    if (unlockable.length) parts.push(unlockable.length === 1 ? T.oneUnlockedEntity : _fmt(T.nUnlockedEntities, {n: unlockable.length}));
+    summary.textContent = parts.join(' · ');
+
+    var html = '';
+
+    if (unlockable.length > 0) {
+        html += _sectionHdr('audit-locks', T.entityLocks, _fmt(T.nUnlocked, {n: unlockable.length}), false);
+        html += '<table class="ledger-table" style="font-size:12px"><thead><tr>' +
+            '<th>' + escHtml(T.entity) + '</th><th>' + escHtml(T.accounts) + '</th><th style="text-align:right">' + escHtml(T.total) + '</th>' +
+            '<th style="text-align:right">' + escHtml(T.locked) + '</th><th style="text-align:right">' + escHtml(T.unlocked) + '</th>' +
+            '<th></th></tr></thead><tbody>';
+        for (var i = 0; i < locks.length; i++) {
+            var l = locks[i];
+            if (l.unlocked === 0) continue;
+            var pct = Math.round(100 * l.locked / l.total);
+            html += '<tr>' +
+                '<td>' + escapeHtml(l.entity_name) + '</td>' +
+                '<td class="cell-ident" style="font-size:11px">' + escapeHtml(l.accounts || '') + '</td>' +
+                '<td style="text-align:right">' + l.total + '</td>' +
+                '<td style="text-align:right">' + l.locked + ' (' + pct + '%)</td>' +
+                '<td style="text-align:right">' + l.unlocked + '</td>' +
+                '<td><button class="btn-ghost" style="font-size:10px;padding:2px 6px" onclick="auditBulkLock(' + l.entity_id + ',this)">' + escHtml(_fmt(T.lockN, {n: l.unlocked})) + '</button></td>' +
+                '</tr>';
+        }
+        html += '</tbody></table></div>';
+    }
+
+    if (discs.length > 0) {
+        html += _sectionHdr('audit-discs', T.ruleDiscrepancies, discs.length, false);
+        html += '<table class="ledger-table" style="font-size:12px"><thead><tr>' +
+            '<th>' + escHtml(T.entity) + '</th><th>' + escHtml(T.ruleAccount) + '</th><th>' + escHtml(T.practiceAccount) + '</th>' +
+            '<th style="text-align:right">' + escHtml(T.count) + '</th><th style="text-align:right">' + escHtml(T.total) + '</th>' +
+            '<th>' + escHtml(T.action) + '</th></tr></thead><tbody>';
+
+        for (var i = 0; i < discs.length; i++) {
+            var d = discs[i];
+            var ruleDisplay = '—';
+            if (d.rule) {
+                var parts2 = [_tip(d.rule.default_account_code, d.rule.default_account_label)];
+                if (d.rule.account_code_incoming) {
+                    parts2.push(_fmt(escHtml(T.ruleIn), {account: _tip(d.rule.account_code_incoming, d.rule.account_label_incoming)}));
+                }
+                if (d.rule.account_code_outgoing) {
+                    parts2.push(_fmt(escHtml(T.ruleOut), {account: _tip(d.rule.account_code_outgoing, d.rule.account_label_outgoing)}));
+                }
+                ruleDisplay = parts2.join(' / ');
+                if (d.rule.is_category_rule) ruleDisplay += ' <span style="font-size:10px;color:var(--ink-3)">' + escHtml(T.category) + '</span>';
+            }
+
+            for (var j = 0; j < d.practice.length; j++) {
+                var p = d.practice[j];
+                var isMismatch = false;
+                for (var k = 0; k < d.mismatches.length; k++) {
+                    if (d.mismatches[k].account_code === p.account_code) { isMismatch = true; break; }
+                }
+                var rowStyle = isMismatch ? 'background:color-mix(in srgb, var(--warn) 10%, transparent)' : '';
+                var total = (Number(p.total_incoming) + Number(p.total_outgoing)).toLocaleString('fr-BE', {minimumFractionDigits:2, maximumFractionDigits:2});
+                var actionHtml = '';
+                if (isMismatch && d.rule && !d.rule.is_category_rule) {
+                    // The values travel in data- attributes: escaped for HTML and put
+                    // inside the handler's own quotes, an account code would get its
+                    // quote back when the browser decodes the attribute.
+                    actionHtml =
+                        '<button class="btn-ghost" style="font-size:10px;padding:2px 6px" ' +
+                        'data-rule="' + escapeHtml(d.rule.rule_id) + '" data-account="' + escapeHtml(p.account_code) + '" ' +
+                        'onclick="auditUpdateRule(Number(this.dataset.rule), this.dataset.account)">' + escHtml(_fmt(T.ruleTo, {account: p.account_code})) + '</button> ' +
+                        '<button class="btn-ghost" style="font-size:10px;padding:2px 6px" ' +
+                        'data-source="' + escapeHtml(p.account_code) + '" data-target="' + escapeHtml(d.rule.default_account_code) + '" data-entity="' + escapeHtml(d.entity_id) + '" ' +
+                        'onclick="auditRebook(this.dataset.source, this.dataset.target, Number(this.dataset.entity))">' + escHtml(_fmt(T.rebookTo, {account: d.rule.default_account_code})) + '</button>';
+                }
+                var lockHtml = j === 0 ? '<button class="btn-ghost" style="font-size:10px;padding:2px 6px" onclick="auditBulkLock(' + d.entity_id + ',this)">' + escHtml(T.lockAll) + '</button>' : '';
+                html += '<tr style="' + rowStyle + '">' +
+                    '<td>' + (j === 0 ? escapeHtml(d.entity_name) : '') + '</td>' +
+                    '<td>' + (j === 0 ? ruleDisplay : '') + '</td>' +
+                    '<td>' + _tip(p.account_code, p.account_label) + '</td>' +
+                    '<td style="text-align:right">' + p.tx_count + '</td>' +
+                    '<td style="text-align:right;font-variant-numeric:tabular-nums">' + total + '</td>' +
+                    '<td>' + actionHtml + ' ' + lockHtml + '</td></tr>';
+            }
+        }
+        html += '</tbody></table></div>';
+    }
+
+    if (splits.length > 0) {
+        html += _sectionHdr('audit-splits', T.multiAccountEntities, splits.length, false);
+        html += '<table class="ledger-table" style="font-size:12px"><thead><tr>' +
+            '<th>' + escHtml(T.entity) + '</th><th>' + escHtml(T.account) + '</th>' +
+            '<th style="text-align:right">' + escHtml(T.txs) + '</th><th style="text-align:right">' + escHtml(T.total) + '</th>' +
+            '<th></th>' +
+            '</tr></thead><tbody>';
+
+        for (var i = 0; i < splits.length; i++) {
+            var s = splits[i];
+            var hasUnbooked = s.unbooked && s.unbooked.tx_count > 0;
+            var otherAccounts = s.accounts.map(function(x) { return x.account_code; });
+            for (var j = 0; j < s.accounts.length; j++) {
+                var a = s.accounts[j];
+                var amt = Number(a.total).toLocaleString('fr-BE', {minimumFractionDigits:2, maximumFractionDigits:2});
+                var sources = otherAccounts.filter(function(c) { return c !== a.account_code; });
+                var sourcesAttr = escapeHtml(sources.join(','));
+                var actionHtml = '<button class="btn-ghost" style="font-size:10px;padding:2px 6px" ' +
+                    'data-entity="' + s.entity_id + '" data-sources="' + sourcesAttr + '" data-target="' + escapeHtml(a.account_code) + '" ' +
+                    (hasUnbooked ? 'data-has-unbooked="1" ' : '') +
+                    'onclick="auditConsolidate(this)">' + escHtml(T.rebookAllHere) + '</button>';
+                var lockHtml = j === 0 ? ' <button class="btn-ghost" style="font-size:10px;padding:2px 6px" onclick="auditBulkLock(' + s.entity_id + ',this)">' + escHtml(T.lockAll) + '</button>' : '';
+                html += '<tr>' +
+                    '<td>' + (j === 0 ? escapeHtml(s.entity_name) : '') + '</td>' +
+                    '<td>' + _tip(a.account_code, a.account_label) + '</td>' +
+                    '<td style="text-align:right">' + a.tx_count + '</td>' +
+                    '<td style="text-align:right;font-variant-numeric:tabular-nums">' + amt + '</td>' +
+                    '<td>' + actionHtml + lockHtml + '</td>' +
+                    '</tr>';
+            }
+            if (hasUnbooked) {
+                var ubIn = Number(s.unbooked.total_incoming).toLocaleString('fr-BE', {minimumFractionDigits:2, maximumFractionDigits:2});
+                var ubOut = Number(s.unbooked.total_outgoing).toLocaleString('fr-BE', {minimumFractionDigits:2, maximumFractionDigits:2});
+                html += '<tr style="color:var(--ink-3);font-style:italic">' +
+                    '<td></td>' +
+                    '<td>' + escHtml(T.unbooked) + '</td>' +
+                    '<td style="text-align:right">' + s.unbooked.tx_count + '</td>' +
+                    '<td style="text-align:right;font-variant-numeric:tabular-nums">' + ubIn + ' / ' + ubOut + '</td>' +
+                    '<td></td>' +
+                    '</tr>';
+            }
+        }
+        html += '</tbody></table></div>';
+    }
+
+    if (unattr.length > 0) {
+        html += _sectionHdr('audit-unattr', T.unattributedEntities, unattr.length, false);
+        html += '<table class="ledger-table" style="font-size:12px"><thead><tr>' +
+            '<th>' + escHtml(T.entity) + '</th><th style="text-align:right">' + escHtml(T.unbookedTxs) + '</th>' +
+            '<th style="text-align:right">' + escHtml(T.totalIncoming) + '</th><th style="text-align:right">' + escHtml(T.totalOutgoing) + '</th>' +
+            '<th>' + escHtml(T.rule) + '</th><th>' + escHtml(T.action) + '</th></tr></thead><tbody>';
+
+        for (var i = 0; i < unattr.length; i++) {
+            var u = unattr[i];
+            var ruleCol = u.has_rule ? escapeHtml(u.rule_account) : '<span style="color:var(--bad)">' + escHtml(T.noRule) + '</span>';
+            var actionHtml = '';
+            if (!u.has_rule) {
+                var selId = 'audit-acct-' + u.entity_id;
+                actionHtml = _accountSelect('', selId) +
+                    ' <button class="btn-ghost" style="font-size:10px;padding:2px 6px" ' +
+                    'onclick="auditCreateRule(' + u.entity_id + ',\'' + selId + '\')">' + escHtml(T.createRule) + '</button>';
+            }
+            var incAmt = Number(u.total_incoming).toLocaleString('fr-BE', {minimumFractionDigits:2, maximumFractionDigits:2});
+            var outAmt = Number(u.total_outgoing).toLocaleString('fr-BE', {minimumFractionDigits:2, maximumFractionDigits:2});
+            html += '<tr>' +
+                '<td>' + escapeHtml(u.entity_name) + '</td>' +
+                '<td style="text-align:right">' + u.tx_count + '</td>' +
+                '<td style="text-align:right;font-variant-numeric:tabular-nums">' + incAmt + '</td>' +
+                '<td style="text-align:right;font-variant-numeric:tabular-nums">' + outAmt + '</td>' +
+                '<td>' + ruleCol + '</td>' +
+                '<td>' + actionHtml + '</td></tr>';
+        }
+        html += '</tbody></table></div>';
+    }
+
+    details.innerHTML = html;
+    panel.style.display = 'block';
+}
+
+function auditUpdateRule(ruleId, newAccount) {
+    if (!confirm(_fmt(T.confirmUpdateRule, {rule: ruleId, account: newAccount}))) return;
+    fetch('/rules/' + ruleId, {
+        method: 'PATCH',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({default_account_code: newAccount})
+    })
+    .then(function(resp) {
+        if (!resp.ok) return resp.json().then(function(e) { throw new Error(apiError(e, T.failed)); });
+        rulesAudit({preventDefault: function(){}});
+    })
+    .catch(function(err) { alert(_fmt(T.error, {error: err.message})); });
+}
+
+function auditRebook(sourceAccount, targetAccount, entityId) {
+    if (!confirm(_fmt(T.confirmRebook, {source: sourceAccount, target: targetAccount}))) return;
+    fetch('/bank/bulk-rebook', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({source_account: sourceAccount, target_account: targetAccount, entity_id: entityId})
+    })
+    .then(function(resp) {
+        if (!resp.ok) return resp.json().then(function(e) { throw new Error(apiError(e, T.failed)); });
+        return resp.json();
+    })
+    .then(function(data) {
+        alert(_fmt(T.rebookedN, {n: data.rebooked}));
+        rulesAudit({preventDefault: function(){}});
+    })
+    .catch(function(err) { alert(_fmt(T.error, {error: err.message})); });
+}
+
+function auditCreateRule(entityId, selectId) {
+    var sel = document.getElementById(selectId);
+    var acctCode = sel.value;
+    if (!acctCode) { alert(T.selectAccountFirst); return; }
+    fetch('/rules', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({entity_id: entityId, account_code: acctCode})
+    })
+    .then(function(resp) {
+        if (!resp.ok) return resp.json().then(function(e) { throw new Error(apiError(e, T.failed)); });
+        rulesAudit({preventDefault: function(){}});
+    })
+    .catch(function(err) { alert(_fmt(T.error, {error: err.message})); });
+}
+
+function auditConsolidate(btn) {
+    var entityId = Number(btn.dataset.entity);
+    var sourceAccounts = btn.dataset.sources ? btn.dataset.sources.split(',').filter(Boolean) : [];
+    var targetAccount = btn.dataset.target;
+    var hasUnbooked = btn.dataset.hasUnbooked === '1';
+    var question;
+    if (sourceAccounts.length > 0 && hasUnbooked) {
+        question = _fmt(T.consolidateBoth, {sources: sourceAccounts.join(', '), target: targetAccount});
+    } else if (hasUnbooked) {
+        question = _fmt(T.consolidateBook, {target: targetAccount});
+    } else {
+        question = _fmt(T.consolidateRebook, {sources: sourceAccounts.join(', '), target: targetAccount});
+    }
+    if (!confirm(question)) return;
+    btn.disabled = true;
+    btn.textContent = T.working;
+    var promises = sourceAccounts.map(function(src) {
+        return fetch('/bank/bulk-rebook', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({source_account: src, target_account: targetAccount, entity_id: entityId})
+        }).then(function(resp) {
+            if (!resp.ok) return resp.json().then(function(e) { throw new Error(apiError(e, T.failed)); });
+            return resp.json();
+        });
+    });
+    if (hasUnbooked) {
+        promises.push(
+            fetch('/bank/bulk-book', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({entity_id: entityId, target_account: targetAccount})
+            }).then(function(resp) {
+                if (!resp.ok) return resp.json().then(function(e) { throw new Error(apiError(e, T.failed)); });
+                return resp.json();
+            })
+        );
+    }
+    Promise.all(promises)
+    .then(function(results) {
+        var rebooked = results.reduce(function(s, r) { return s + (r.rebooked || 0); }, 0);
+        var booked = results.reduce(function(s, r) { return s + (r.booked || 0); }, 0);
+        var msg = [];
+        if (rebooked > 0) msg.push(_fmt(T.nRebooked, {n: rebooked}));
+        if (booked > 0) msg.push(_fmt(T.nBooked, {n: booked}));
+        btn.textContent = msg.join(', ') || T.done;
+        rulesAudit({preventDefault: function(){}});
+    })
+    .catch(function(err) {
+        alert(_fmt(T.error, {error: err.message}));
+        btn.disabled = false;
+        btn.textContent = T.rebookAllHere;
+    });
+}
+function auditBulkLock(entityId, btn) {
+    if (!confirm(T.confirmBulkLock)) return;
+    btn.disabled = true;
+    btn.textContent = T.locking;
+    fetch('/bank/bulk-lock', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({entity_id: entityId})
+    })
+    .then(function(resp) {
+        if (!resp.ok) return resp.json().then(function(e) { throw new Error(apiError(e, T.failed)); });
+        return resp.json();
+    })
+    .then(function(data) {
+        btn.textContent = _fmt(T.nLocked, {n: data.locked});
+        rulesAudit({preventDefault: function(){}});
+    })
+    .catch(function(err) {
+        alert(_fmt(T.error, {error: err.message}));
+        btn.disabled = false;
+        btn.textContent = T.lockAll;
+    });
+}
+</script>
+{% endblock %}

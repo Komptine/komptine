@@ -1,0 +1,126 @@
+{% extends "base.html" %}
+{% block title %}{{ _("Entry–Document Links") }} · {{ company }}{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ _("Reconcile") }} · {{ _("Entry links") }}</div>
+    <h1>{{ _("Entry–Document Links") }}</h1>
+    <div class="subtitle">
+      {{ _("Documents linked directly to OD journal entries (no bank transaction).") }}
+      {{ _("Track factures-à-recevoir and ensure uploaded invoices get matched.") }}
+    </div>
+  </div>
+</div>
+
+{# ── Summary cards ────────────────────────────────────────── #}
+<div class="stat-strip" style="grid-template-columns: repeat(3, 1fr)">
+  <div class="stat-card">
+    <div class="stat-value">{{ links | length }}</div>
+    <div class="stat-label">{{ _("Active links") }}</div>
+  </div>
+  <div class="stat-card">
+    <div class="stat-value">{{ total_linked | euros }}</div>
+    <div class="stat-label">{{ _("Total linked amount") }}</div>
+  </div>
+  <div class="stat-card {% if orphans | length > 0 %}is-warn{% endif %}">
+    <div class="stat-value">{{ orphans | length }}</div>
+    <div class="stat-label">{{ _("Unmatched documents") }}</div>
+  </div>
+</div>
+
+{# ── Active links table ──────────────────────────────────── #}
+{% if links %}
+<div class="section-header" style="padding:24px 32px 8px">
+  <div class="eyebrow">{{ _("Active entry–document links") }}</div>
+</div>
+<div style="padding:0 32px 24px">
+  <table class="ledger-table">
+    <thead>
+      <tr>
+        <th>{{ _("Entry #") }}</th>
+        <th>{{ _("Entry date") }}</th>
+        <th>{{ _("Journal") }}</th>
+        <th>{{ _("Description") }}</th>
+        <th>{{ _("Document") }}</th>
+        <th>{{ _("Supplier") }}</th>
+        <th class="right">{{ _("Allocated") }}</th>
+        <th>{{ _("VAT date") }}</th>
+        <th>{{ _("Created") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for lk in links %}
+      <tr>
+        <td style="font-family:var(--font-mono);font-size:12px">
+          <a href="/dashboard/journal/{{ lk.entry_id }}" style="color:inherit">#{{ lk.entry_id }}</a>
+        </td>
+        <td>{{ lk.entry_date }}</td>
+        <td><span class="pill">{{ lk.journal_code }}</span></td>
+        <td>{{ lk.description or '' }}</td>
+        <td style="font-family:var(--font-mono);font-size:11px">
+          <a href="/dashboard/document/{{ lk.document_id }}" style="color:inherit">{{ lk.document_id[:12] }}…</a>
+        </td>
+        <td>{{ lk.supplier or '' }}</td>
+        <td class="amount">{{ lk.allocated_amount | euros }}</td>
+        <td>{{ lk.vat_date }}</td>
+        <td style="font-size:11px;color:var(--ink-3)">{{ lk.created_at[:10] if lk.created_at else '' }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% else %}
+<div style="padding:24px 32px;color:var(--ink-3)">
+  {% if year != 'all' %}{{ _("No entry–document links for {year}.", year=year) }}{% else %}{{ _("No entry–document links.") }}{% endif %}
+</div>
+{% endif %}
+
+{# ── Orphan documents (unmatched, need attention) ─────────── #}
+<div class="section-header" style="padding:24px 32px 8px">
+  <div class="eyebrow" style="{% if orphans | length > 0 %}color:var(--bad){% endif %}">
+    {{ _("Unmatched documents — need bank allocation or entry link") }}
+  </div>
+</div>
+
+{% if orphans %}
+<div style="padding:0 32px 40px">
+  <p style="font-size:13px;color:var(--ink-2);margin:0 0 12px">
+    {{ _("These documents have no bank transaction allocation and no entry–document link.") }}
+    {{ _("They may need an OD journal entry with a link, or a bank transaction match.") }}
+  </p>
+  <table class="ledger-table">
+    <thead>
+      <tr>
+        <th>{{ _("Date") }}</th>
+        <th>{{ _("Type") }}</th>
+        <th>{{ _("Supplier") }}</th>
+        <th>{{ _("Number") }}</th>
+        <th class="right">{{ _("Amount incl. VAT") }}</th>
+        <th>{{ _("Description") }}</th>
+        <th></th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for doc in orphans %}
+      <tr>
+        <td>{{ doc.document_date }}</td>
+        <td><span class="pill">{{ doc.document_type | replace('_', ' ') }}</span></td>
+        <td>{{ doc.supplier_or_customer or '' }}</td>
+        <td style="font-size:12px">{{ doc.document_number or '' }}</td>
+        <td class="amount">{{ doc.amount_incl_vat | euros }}</td>
+        <td style="font-size:12px;color:var(--ink-2)">{{ doc.description or '' }}</td>
+        <td>
+          <a href="/dashboard/document/{{ doc.id }}" class="btn-ghost" style="font-size:11px;padding:2px 8px">{{ _("View") }}</a>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% else %}
+<div style="padding:0 32px 40px;color:var(--ink-3)">
+  {{ _("All documents are matched.") }} {{ _("Nothing needs attention.") }}
+</div>
+{% endif %}
+{% endblock %}

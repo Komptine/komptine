@@ -1,0 +1,76 @@
+{% extends "base.html" %}
+{% from "_macros/status.html" import stat_item %}
+{% block title %}{{ _("Entity accounts") }} — {{ company }}{% endblock %}
+
+{% block content %}
+{# ── Page header ─────────────────────────────────────────── #}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ _("Reconcile") }} · {{ _("Entity accounts") }}</div>
+    <h1>{{ _("Entity accounts") }}</h1>
+    <div class="subtitle">{{ company }} · {{ _("FY {year}", year=year) }}</div>
+  </div>
+</div>
+
+{# ── Stat strip ──────────────────────────────────────────── #}
+<div class="stat-strip" style="grid-template-columns: repeat(2, 1fr)">
+  {{ stat_item(_("Entities"), stats.entities) }}
+  {{ stat_item(_("Accounts"), stats.accounts) }}
+</div>
+
+{# ── Filter ─────────────────────────────────────────────── #}
+<div style="padding: 12px 32px 0; max-width: 920px">
+  <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:14px;color:var(--ink-2)">
+    <input type="checkbox" id="multi-account-filter">
+    {{ _("Show only entities with multiple accounts") }}
+  </label>
+</div>
+
+{# ── Entity breakdowns ──────────────────────────────────── #}
+<div style="padding: 20px 32px 40px; max-width: 920px">
+{% if entity_list %}
+  {% for e in entity_list %}
+  <div class="entity-block" data-accounts="{{ e.accounts | length }}">
+  <div class="report-section-title" style="margin-bottom:4px;{% if not loop.first %}margin-top:24px{% endif %}">
+    <span>{{ e.name }}</span>
+  </div>
+  <table class="vat-grid" style="margin-top:4px">
+    <tbody>
+      {% set ns = namespace(total=0) %}
+      {% for code, label, amount in e.accounts %}
+      <tr>
+        <td class="grid-code">
+          <a href="/dashboard/ledger/{{ code }}?year={{ year }}" style="color:inherit;text-decoration:none">{{ code }}</a>
+        </td>
+        <td>{{ label }}</td>
+        <td class="grid-amount {% if amount %}has-value{% else %}zero{% endif %}" style="width:180px">
+          {{ amount | euros }}&nbsp;€
+        </td>
+      </tr>
+      {% set ns.total = ns.total + amount %}
+      {% endfor %}
+    </tbody>
+    <tfoot>
+      <tr style="border-top:2px solid var(--ink)">
+        <td></td>
+        <td style="font-weight:500">{{ _("Total") }}</td>
+        <td class="grid-amount has-value" style="width:180px;font-weight:600">{{ ns.total | euros }}&nbsp;€</td>
+      </tr>
+    </tfoot>
+  </table>
+  </div>
+  {% endfor %}
+{% else %}
+  <p style="color:var(--ink-3);padding:2rem;text-align:center">{{ _("No journal entries linked to entities for {year}.", year=year) }}</p>
+{% endif %}
+</div>
+
+<script>
+document.getElementById('multi-account-filter').addEventListener('change', function() {
+  const blocks = document.querySelectorAll('.entity-block');
+  blocks.forEach(b => {
+    b.style.display = (this.checked && parseInt(b.dataset.accounts) < 2) ? 'none' : '';
+  });
+});
+</script>
+{% endblock %}

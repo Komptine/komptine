@@ -1,0 +1,57 @@
+[build-system]
+requires = ["hatchling>=1.27"]  # from 1.27 the metadata carries the licence (PEP 639)
+build-backend = "hatchling.build"
+
+[project]
+name = "komptine"
+version = "0.1.0"
+description = "Belgian double-entry accounting system for small SRL/BV companies"
+license = "AGPL-3.0-or-later"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = [
+    "click>=8.0",
+    "openpyxl>=3.0",
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "python-multipart>=0.0.9",
+    "jinja2>=3.1",
+    "libsql>=0.1.0; sys_platform != 'win32'",
+    "httpx>=0.27",
+    "python-dotenv>=1.0",
+    "boto3>=1.35",
+    "anthropic>=0.40",
+    "certifi>=2026.10.19",  # not imported: the floor drops the compromised eMudhra roots
+    "pypdf>=6.21.4",  # the floor drops the advisories on crafted PDFs (runaway loops, memory)
+    "reportlab>=4.0",
+    "markdown-it-py>=3.0",  # the tax advice page; HTML inside it is shown as text
+    "xmlschema>=3",  # Intervat files checked against the official XSDs, offline
+    # an image's size for the reading estimate, the pages of a merged scan; the floor drops
+    # the advisories on Pillow 12, the last release for Python 3.10
+    "pillow>=13; python_version >= '3.11'",
+    "pillow>=10; python_version < '3.11'",
+]
+
+[project.scripts]
+komptine = "komptine.cli:main"
+compta = "komptine.console:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/komptine"]
+
+# A wheel (`pip install .`) carries the migrations and the chart inside the package, where
+# komptine.db.shipped_path finds them; a checkout keeps them at its root. Never the rest of
+# data/: it holds client files.
+[tool.hatch.build.targets.wheel.force-include]
+"migrations" = "komptine/migrations"
+"data/pcmn_accounts.csv" = "komptine/data/pcmn_accounts.csv"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "N", "UP", "B", "A", "SIM"]

@@ -1,0 +1,479 @@
+{% extends "base.html" %}
+{% block title %}{{ _("Bulk Upload Files") }} — {{ company }}{% endblock %}
+
+{% block content %}
+{# ── Page header ─────────────────────────────────────────── #}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ _("Capture") }} · {{ _("Import") }}</div>
+    <h1>{{ _("Bulk upload files") }}</h1>
+    <div class="subtitle">{{ _("Upload many files or folders to R2 storage") }}</div>
+  </div>
+  <div class="page-actions">
+    <div class="tab-switcher">
+      <a href="/dashboard/documents/upload" class="pill">{{ _("New document") }}</a>
+      <span class="pill is-active">{{ _("Bulk upload files") }}</span>
+    </div>
+    <span style="width:1px;background:var(--rule);margin:0 4px;align-self:stretch"></span>
+    <a href="/dashboard/documents?year={{ year }}" class="btn-ghost">&larr; {{ _("Back to documents") }}</a>
+  </div>
+</div>
+
+<div style="padding: 20px 32px 40px; max-width: 800px">
+
+{# ── Step 1: Select files ─────────────────────────────────── #}
+<div id="phase-select">
+  <div class="dropzone" id="dropzone" style="border:2px dashed var(--rule);border-radius:var(--radius);padding:48px 32px;text-align:center;cursor:pointer;background:var(--paper-alt)">
+    <div style="font-weight:500;font-size:14px">{{ _("Drop files or a folder here") }}</div>
+    <div style="font-size:11px;margin-top:6px;color:var(--ink-3)">{{ _("Drag a folder from your file manager, or click below to select files") }}</div>
+    <input type="file" id="file-input" multiple style="display:none">
+    <input type="file" id="folder-input" webkitdirectory="" directory="" mozdirectory="" style="display:none">
+  </div>
+  <div style="margin-top:10px;display:flex;gap:8px;align-items:center">
+    <button class="btn-primary" id="btn-select-files">{{ _("Select files") }}</button>
+    <button class="btn-ghost" id="btn-select-folder">{{ _("Select folder") }}</button>
+    <span id="folder-hint" style="display:none;font-size:11px;color:var(--ink-3)">{{ _("Folder picker not supported — drag a folder onto the drop zone instead") }}</span>
+  </div>
+</div>
+
+{# ── Step 2: Hashing & comparison ─────────────────────────── #}
+<div id="phase-hash" style="display:none">
+  <div style="margin-bottom:12px;font-size:13px;color:var(--ink-2)">
+    <span id="hash-status">{{ _("Computing file hashes…") }}</span>
+  </div>
+  <div style="background:var(--paper-alt);border:1px solid var(--rule);border-radius:var(--radius);padding:12px 16px;margin-bottom:12px">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+      <span style="font-size:11px;color:var(--ink-3);text-transform:uppercase;letter-spacing:0.06em">{{ _("Progress") }}</span>
+      <span id="hash-count" style="font-size:12px;font-family:var(--font-mono)">0 / 0</span>
+    </div>
+    <div style="height:4px;background:var(--rule);border-radius:2px;overflow:hidden">
+      <div id="hash-bar" style="height:100%;width:0%;background:var(--accent);transition:width 0.2s"></div>
+    </div>
+  </div>
+</div>
+
+{# ── Step 3: Confirmation ─────────────────────────────────── #}
+<div id="phase-confirm" style="display:none">
+  <div style="padding:16px 20px;border:1px solid var(--accent);border-radius:var(--radius);background:var(--accent-soft,rgba(59,130,246,0.08));margin-bottom:16px">
+    <div style="font-size:14px;font-weight:500" id="confirm-summary"></div>
+    <div style="font-size:12px;color:var(--ink-2);margin-top:4px" id="confirm-detail"></div>
+  </div>
+  <div id="confirm-file-list" style="max-height:300px;overflow-y:auto;border:1px solid var(--rule);border-radius:var(--radius);padding:8px 12px;margin-bottom:16px;font-size:11px;font-family:var(--font-mono);color:var(--ink-2)"></div>
+  <div style="display:flex;gap:8px">
+    <button class="btn-primary" id="btn-upload">{{ _("Upload") }}</button>
+    <button class="btn-ghost" id="btn-cancel">{{ _("Cancel") }}</button>
+  </div>
+</div>
+
+{# ── Step 4: Uploading ────────────────────────────────────── #}
+<div id="phase-upload" style="display:none">
+  <div style="margin-bottom:12px;font-size:13px;color:var(--ink-2)">
+    <span id="upload-status">{{ _("Uploading…") }}</span>
+  </div>
+  <div style="background:var(--paper-alt);border:1px solid var(--rule);border-radius:var(--radius);padding:12px 16px;margin-bottom:12px">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+      <span style="font-size:11px;color:var(--ink-3);text-transform:uppercase;letter-spacing:0.06em">{{ _("Upload progress") }}</span>
+      <span id="upload-count" style="font-size:12px;font-family:var(--font-mono)">0 / 0</span>
+    </div>
+    <div style="height:4px;background:var(--rule);border-radius:2px;overflow:hidden">
+      <div id="upload-bar" style="height:100%;width:0%;background:var(--ok);transition:width 0.2s"></div>
+    </div>
+  </div>
+  <div id="upload-log" style="font-size:11px;font-family:var(--font-mono);color:var(--ink-3);max-height:200px;overflow-y:auto;margin-top:8px"></div>
+</div>
+
+{# ── Step 5: Done ─────────────────────────────────────────── #}
+<div id="phase-done" style="display:none">
+  <div style="padding:16px 20px;border:1px solid var(--ok);border-radius:var(--radius);background:var(--ok-soft)">
+    <div style="font-size:14px;font-weight:500;color:var(--ok)" id="done-title"></div>
+    <div style="font-size:12px;color:var(--ink-2);margin-top:4px" id="done-detail"></div>
+  </div>
+  <div id="done-log" style="max-height:300px;overflow-y:auto;border:1px solid var(--rule);border-radius:var(--radius);padding:8px 12px;margin-top:12px;font-size:11px;font-family:var(--font-mono);color:var(--ink-2)"></div>
+  <div style="margin-top:12px;display:flex;gap:8px">
+    <a href="/dashboard/files/unparsed" class="btn-primary" style="font-size:12px">{{ _("View unparsed files →") }}</a>
+    <button class="btn-ghost" id="btn-restart">{{ _("Upload more") }}</button>
+  </div>
+</div>
+
+</div>
+
+<script>
+(function() {
+  var T = {
+    noSupported: {{ _("No supported files found (PDF, JPG, PNG, TIFF, WebP, GIF, BMP).") | tojson }},
+    hashing: {{ _("Computing file hashes…") | tojson }},
+    checking: {{ _("Checking existing files on server…") | tojson }},
+    listError: {{ _("Error fetching file list: {error}", error="{error}") | tojson }},
+    networkError: {{ _("Network error") | tojson }},
+    oneNew: {{ _("1 new file to upload out of {total} selected", total="{total}") | tojson }},
+    nNew: {{ _("{n} new files to upload out of {total} selected", n="{n}", total="{total}") | tojson }},
+    oneExists: {{ _("1 file already exists on the server and will be skipped.") | tojson }},
+    nExist: {{ _("{n} files already exist on the server and will be skipped.", n="{n}") | tojson }},
+    allNew: {{ _("All selected files are new.") | tojson }},
+    nothing: {{ _("Nothing to upload") | tojson }},
+    allExist: {{ _("All {n} selected files already exist on the server.", n="{n}") | tojson }},
+    uploadingOne: {{ _("Uploading 1 file…") | tojson }},
+    uploadingN: {{ _("Uploading {n} files…", n="{n}") | tojson }},
+    unknownError: {{ _("Unknown error") | tojson }},
+    doneOne: {{ _("Upload complete — 1 file uploaded") | tojson }},
+    doneN: {{ _("Upload complete — {n} files uploaded", n="{n}") | tojson }},
+    failedOne: {{ _("1 file failed.") | tojson }},
+    failedN: {{ _("{n} files failed.", n="{n}") | tojson }}
+  };
+  var dropzone = document.getElementById('dropzone');
+  var fileInput = document.getElementById('file-input');
+  var folderInput = document.getElementById('folder-input');
+  var selectedFiles = [];
+
+  // --- File selection ---
+  var hasDirectoryPicker = !!window.showDirectoryPicker;
+
+  document.getElementById('btn-select-files').addEventListener('click', function() { fileInput.click(); });
+
+  if (hasDirectoryPicker) {
+    document.getElementById('btn-select-folder').addEventListener('click', function() {
+      showDirectoryPicker().then(function(dirHandle) {
+        return readDirectoryHandle(dirHandle);
+      }).then(function(files) {
+        if (files.length) handleFiles(files);
+      }).catch(function(err) {
+        if (err.name !== 'AbortError') console.error('Folder picker error:', err);
+      });
+    });
+  } else {
+    document.getElementById('btn-select-folder').style.display = 'none';
+    document.getElementById('folder-hint').style.display = '';
+  }
+
+  async function readDirectoryHandle(dirHandle) {
+    var files = [];
+    for await (var entry of dirHandle.values()) {
+      if (entry.kind === 'file') {
+        files.push(await entry.getFile());
+      } else if (entry.kind === 'directory') {
+        var subFiles = await readDirectoryHandle(entry);
+        files = files.concat(subFiles);
+      }
+    }
+    return files;
+  }
+
+  dropzone.addEventListener('click', function() { fileInput.click(); });
+  dropzone.addEventListener('dragover', function(e) { e.preventDefault(); dropzone.style.borderColor = 'var(--accent)'; });
+  dropzone.addEventListener('dragleave', function() { dropzone.style.borderColor = 'var(--rule)'; });
+  dropzone.addEventListener('drop', function(e) {
+    e.preventDefault();
+    dropzone.style.borderColor = 'var(--rule)';
+    var items = e.dataTransfer.items;
+    if (items && items.length && items[0].webkitGetAsEntry) {
+      traverseEntries(items);
+    } else if (e.dataTransfer.files.length) {
+      handleFiles(Array.from(e.dataTransfer.files));
+    }
+  });
+
+  fileInput.addEventListener('change', function() {
+    if (fileInput.files.length) handleFiles(Array.from(fileInput.files));
+  });
+  folderInput.addEventListener('change', function() {
+    if (folderInput.files.length) handleFiles(Array.from(folderInput.files));
+  });
+
+  function traverseEntries(items) {
+    var files = [];
+    var pending = 0;
+    function done() { if (pending === 0 && files.length) handleFiles(files); }
+    function readEntry(entry) {
+      pending++;
+      if (entry.isFile) {
+        entry.file(function(f) { files.push(f); pending--; done(); });
+      } else if (entry.isDirectory) {
+        var reader = entry.createReader();
+        reader.readEntries(function(entries) {
+          pending--;
+          entries.forEach(readEntry);
+          done();
+        });
+      } else { pending--; done(); }
+    }
+    for (var i = 0; i < items.length; i++) {
+      var entry = items[i].webkitGetAsEntry();
+      if (entry) readEntry(entry);
+    }
+  }
+
+  function handleFiles(files) {
+    // Filter to supported types
+    selectedFiles = files.filter(function(f) {
+      var ext = f.name.split('.').pop().toLowerCase();
+      return ['pdf', 'jpg', 'jpeg', 'png', 'tiff', 'tif', 'webp', 'gif', 'bmp'].indexOf(ext) !== -1;
+    });
+    if (selectedFiles.length === 0) {
+      alert(T.noSupported);
+      return;
+    }
+    startHashing();
+  }
+
+  // --- MD5 hashing (SparkMD5-style incremental) ---
+  function computeMD5(arrayBuffer) {
+    // Simple MD5 implementation for browser
+    var bytes = new Uint8Array(arrayBuffer);
+    return md5(bytes);
+  }
+
+  // Minimal MD5 (RFC 1321) — operates on Uint8Array
+  function md5(input) {
+    function safeAdd(x, y) { var lsw = (x & 0xffff) + (y & 0xffff); return (((x >> 16) + (y >> 16) + (lsw >> 16)) << 16) | (lsw & 0xffff); }
+    function bitRotateLeft(num, cnt) { return (num << cnt) | (num >>> (32 - cnt)); }
+    function md5cmn(q, a, b, x, s, t) { return safeAdd(bitRotateLeft(safeAdd(safeAdd(a, q), safeAdd(x, t)), s), b); }
+    function md5ff(a, b, c, d, x, s, t) { return md5cmn((b & c) | (~b & d), a, b, x, s, t); }
+    function md5gg(a, b, c, d, x, s, t) { return md5cmn((b & d) | (c & ~d), a, b, x, s, t); }
+    function md5hh(a, b, c, d, x, s, t) { return md5cmn(b ^ c ^ d, a, b, x, s, t); }
+    function md5ii(a, b, c, d, x, s, t) { return md5cmn(c ^ (b | ~d), a, b, x, s, t); }
+
+    var n = input.length;
+    var tail = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    var i, j;
+    var lo = n * 8;
+    var state = [1732584193, -271733879, -1732584194, 271733878];
+    var blocks = Math.floor((n + 72) / 64);
+
+    for (i = 0; i < blocks; i++) {
+      var w = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
+      for (j = 0; j < 64; j++) {
+        var byteIndex = i * 64 + j;
+        var val = 0;
+        if (byteIndex < n) val = input[byteIndex];
+        else if (byteIndex === n) val = 0x80;
+        else if (byteIndex >= (blocks * 64 - 8)) {
+          var bitPos = (byteIndex - (blocks * 64 - 8)) * 8;
+          if (bitPos < 32) val = (lo >>> bitPos) & 0xff;
+          else val = 0;
+        }
+        w[j >> 2] |= val << ((j % 4) * 8);
+      }
+
+      var a = state[0], b = state[1], c = state[2], d = state[3];
+      a = md5ff(a, b, c, d, w[0], 7, -680876936); d = md5ff(d, a, b, c, w[1], 12, -389564586);
+      c = md5ff(c, d, a, b, w[2], 17, 606105819); b = md5ff(b, c, d, a, w[3], 22, -1044525330);
+      a = md5ff(a, b, c, d, w[4], 7, -176418897); d = md5ff(d, a, b, c, w[5], 12, 1200080426);
+      c = md5ff(c, d, a, b, w[6], 17, -1473231341); b = md5ff(b, c, d, a, w[7], 22, -45705983);
+      a = md5ff(a, b, c, d, w[8], 7, 1770035416); d = md5ff(d, a, b, c, w[9], 12, -1958414417);
+      c = md5ff(c, d, a, b, w[10], 17, -42063); b = md5ff(b, c, d, a, w[11], 22, -1990404162);
+      a = md5ff(a, b, c, d, w[12], 7, 1804603682); d = md5ff(d, a, b, c, w[13], 12, -40341101);
+      c = md5ff(c, d, a, b, w[14], 17, -1502002290); b = md5ff(b, c, d, a, w[15], 22, 1236535329);
+
+      a = md5gg(a, b, c, d, w[1], 5, -165796510); d = md5gg(d, a, b, c, w[6], 9, -1069501632);
+      c = md5gg(c, d, a, b, w[11], 14, 643717713); b = md5gg(b, c, d, a, w[0], 20, -373897302);
+      a = md5gg(a, b, c, d, w[5], 5, -701558691); d = md5gg(d, a, b, c, w[10], 9, 38016083);
+      c = md5gg(c, d, a, b, w[15], 14, -660478335); b = md5gg(b, c, d, a, w[4], 20, -405537848);
+      a = md5gg(a, b, c, d, w[9], 5, 568446438); d = md5gg(d, a, b, c, w[14], 9, -1019803690);
+      c = md5gg(c, d, a, b, w[3], 14, -187363961); b = md5gg(b, c, d, a, w[8], 20, 1163531501);
+      a = md5gg(a, b, c, d, w[13], 5, -1444681467); d = md5gg(d, a, b, c, w[2], 9, -51403784);
+      c = md5gg(c, d, a, b, w[7], 14, 1735328473); b = md5gg(b, c, d, a, w[12], 20, -1926607734);
+
+      a = md5hh(a, b, c, d, w[5], 4, -378558); d = md5hh(d, a, b, c, w[8], 11, -2022574463);
+      c = md5hh(c, d, a, b, w[11], 16, 1839030562); b = md5hh(b, c, d, a, w[14], 23, -35309556);
+      a = md5hh(a, b, c, d, w[1], 4, -1530992060); d = md5hh(d, a, b, c, w[4], 11, 1272893353);
+      c = md5hh(c, d, a, b, w[7], 16, -155497632); b = md5hh(b, c, d, a, w[10], 23, -1094730640);
+      a = md5hh(a, b, c, d, w[13], 4, 681279174); d = md5hh(d, a, b, c, w[0], 11, -358537222);
+      c = md5hh(c, d, a, b, w[3], 16, -722521979); b = md5hh(b, c, d, a, w[6], 23, 76029189);
+      a = md5hh(a, b, c, d, w[9], 4, -640364487); d = md5hh(d, a, b, c, w[12], 11, -421815835);
+      c = md5hh(c, d, a, b, w[15], 16, 530742520); b = md5hh(b, c, d, a, w[2], 23, -995338651);
+
+      a = md5ii(a, b, c, d, w[0], 6, -198630844); d = md5ii(d, a, b, c, w[7], 10, 1126891415);
+      c = md5ii(c, d, a, b, w[14], 15, -1416354905); b = md5ii(b, c, d, a, w[5], 21, -57434055);
+      a = md5ii(a, b, c, d, w[12], 6, 1700485571); d = md5ii(d, a, b, c, w[3], 10, -1894986606);
+      c = md5ii(c, d, a, b, w[10], 15, -1051523); b = md5ii(b, c, d, a, w[1], 21, -2054922799);
+      a = md5ii(a, b, c, d, w[8], 6, 1873313359); d = md5ii(d, a, b, c, w[15], 10, -30611744);
+      c = md5ii(c, d, a, b, w[6], 15, -1560198380); b = md5ii(b, c, d, a, w[13], 21, 1309151649);
+      a = md5ii(a, b, c, d, w[4], 6, -145523070); d = md5ii(d, a, b, c, w[11], 10, -1120210379);
+      c = md5ii(c, d, a, b, w[2], 15, 718787259); b = md5ii(b, c, d, a, w[9], 21, -343485551);
+
+      state[0] = safeAdd(a, state[0]); state[1] = safeAdd(b, state[1]);
+      state[2] = safeAdd(c, state[2]); state[3] = safeAdd(d, state[3]);
+    }
+
+    var hex = '';
+    for (i = 0; i < 4; i++) {
+      for (j = 0; j < 4; j++) {
+        var byte = (state[i] >> (j * 8)) & 0xff;
+        hex += (byte < 16 ? '0' : '') + byte.toString(16);
+      }
+    }
+    return hex;
+  }
+
+  // --- Hashing phase ---
+  var fileHashes = []; // [{file, hash}]
+
+  function startHashing() {
+    showPhase('hash');
+    fileHashes = [];
+    var total = selectedFiles.length;
+    var processed = 0;
+    document.getElementById('hash-count').textContent = '0 / ' + total;
+    document.getElementById('hash-status').textContent = T.hashing;
+
+    function hashNext() {
+      if (processed >= total) {
+        fetchExistingHashes();
+        return;
+      }
+      var f = selectedFiles[processed];
+      var reader = new FileReader();
+      reader.onload = function(e) {
+        var hash = computeMD5(e.target.result);
+        fileHashes.push({file: f, hash: hash});
+        processed++;
+        document.getElementById('hash-count').textContent = processed + ' / ' + total;
+        document.getElementById('hash-bar').style.width = (processed / total * 100) + '%';
+        // Process in batches to keep UI responsive
+        if (processed % 5 === 0) setTimeout(hashNext, 0);
+        else hashNext();
+      };
+      reader.readAsArrayBuffer(f);
+    }
+    hashNext();
+  }
+
+  // --- Fetch existing hashes from server ---
+  var existingHashes = new Set();
+  var newFiles = [];
+
+  function fetchExistingHashes() {
+    document.getElementById('hash-status').textContent = T.checking;
+    fetch('/files/hashes')
+      .then(function(r) { return r.json(); })
+      .then(function(hashes) {
+        existingHashes = new Set(hashes);
+        compareFiles();
+      })
+      .catch(function(err) {
+        document.getElementById('hash-status').textContent = T.listError.replace('{error}', err.message || T.networkError);
+        document.getElementById('hash-status').style.color = 'var(--bad)';
+      });
+  }
+
+  function compareFiles() {
+    newFiles = fileHashes.filter(function(item) { return !existingHashes.has(item.hash); });
+    var dupeCount = fileHashes.length - newFiles.length;
+
+    document.getElementById('confirm-summary').textContent =
+      (newFiles.length === 1 ? T.oneNew : T.nNew.replace('{n}', newFiles.length))
+        .replace('{total}', fileHashes.length);
+    document.getElementById('confirm-detail').textContent =
+      dupeCount > 0
+        ? (dupeCount === 1 ? T.oneExists : T.nExist.replace('{n}', dupeCount))
+        : T.allNew;
+
+    var fileListEl = document.getElementById('confirm-file-list');
+    if (newFiles.length === 0) {
+      document.getElementById('confirm-summary').textContent = T.nothing;
+      document.getElementById('confirm-detail').textContent = T.allExist.replace('{n}', fileHashes.length);
+      document.getElementById('btn-upload').style.display = 'none';
+      fileListEl.style.display = 'none';
+    } else {
+      document.getElementById('btn-upload').style.display = '';
+      fileListEl.style.display = '';
+      fileListEl.innerHTML = newFiles.map(function(item) {
+        return '<div>' + escHtml(item.file.name) + '</div>';
+      }).join('');
+    }
+    showPhase('confirm');
+  }
+
+  // --- Upload phase ---
+  document.getElementById('btn-upload').addEventListener('click', function() {
+    showPhase('upload');
+    var total = newFiles.length;
+    var uploaded = 0;
+    var failed = 0;
+    var log = document.getElementById('upload-log');
+
+    document.getElementById('upload-count').textContent = '0 / ' + total;
+    document.getElementById('upload-status').textContent = total === 1 ? T.uploadingOne : T.uploadingN.replace('{n}', total);
+
+    function uploadNext() {
+      if (uploaded + failed >= total) {
+        showDone(uploaded, failed, total);
+        return;
+      }
+      var item = newFiles[uploaded + failed];
+      var fd = new FormData();
+      fd.append('file', item.file);
+
+      fetch('/files', {method: 'POST', body: fd})
+        .then(function(resp) {
+          return resp.json().then(function(data) { return {ok: resp.ok, data: data}; });
+        })
+        .then(function(r) {
+          if (r.ok) {
+            uploaded++;
+            log.innerHTML += '<div style="color:var(--ok)">✓ ' + escHtml(item.file.name) + '</div>';
+          } else {
+            failed++;
+            var msg = r.data && r.data.detail ? r.data.detail : T.unknownError;
+            log.innerHTML += '<div style="color:var(--bad)">✗ ' + escHtml(item.file.name) + ' — ' + escHtml(msg) + '</div>';
+          }
+          var done = uploaded + failed;
+          document.getElementById('upload-count').textContent = done + ' / ' + total;
+          document.getElementById('upload-bar').style.width = (done / total * 100) + '%';
+          log.scrollTop = log.scrollHeight;
+          uploadNext();
+        })
+        .catch(function() {
+          failed++;
+          log.innerHTML += '<div style="color:var(--bad)">✗ ' + escHtml(item.file.name) + ' — ' + escHtml(T.networkError) + '</div>';
+          var done = uploaded + failed;
+          document.getElementById('upload-count').textContent = done + ' / ' + total;
+          document.getElementById('upload-bar').style.width = (done / total * 100) + '%';
+          log.scrollTop = log.scrollHeight;
+          uploadNext();
+        });
+    }
+    uploadNext();
+  });
+
+  function showDone(uploaded, failed, total) {
+    document.getElementById('done-title').textContent =
+      uploaded === 1 ? T.doneOne : T.doneN.replace('{n}', uploaded);
+    var detail = '';
+    if (failed > 0) detail = failed === 1 ? T.failedOne : T.failedN.replace('{n}', failed);
+    document.getElementById('done-detail').textContent = detail;
+    document.getElementById('done-log').innerHTML = document.getElementById('upload-log').innerHTML;
+    showPhase('done');
+  }
+
+  // --- Cancel / restart ---
+  document.getElementById('btn-cancel').addEventListener('click', function() { reset(); });
+  document.getElementById('btn-restart').addEventListener('click', function() { reset(); });
+
+  function reset() {
+    selectedFiles = [];
+    fileHashes = [];
+    newFiles = [];
+    fileInput.value = '';
+    folderInput.value = '';
+    document.getElementById('upload-log').innerHTML = '';
+    document.getElementById('done-log').innerHTML = '';
+    document.getElementById('confirm-file-list').innerHTML = '';
+    document.getElementById('hash-bar').style.width = '0%';
+    document.getElementById('upload-bar').style.width = '0%';
+    showPhase('select');
+  }
+
+  // --- Phase management ---
+  function showPhase(name) {
+    ['select', 'hash', 'confirm', 'upload', 'done'].forEach(function(p) {
+      document.getElementById('phase-' + p).style.display = p === name ? '' : 'none';
+    });
+  }
+
+  function escHtml(s) {
+    return window.escHtml(s);  // the page-wide, quote-safe one (base_ledger.html)
+  }
+})();
+</script>
+{% endblock %}

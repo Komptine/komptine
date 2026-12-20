@@ -1,0 +1,125 @@
+# 07 — Year end: closing entries, annual accounts, tax
+
+**Goal:** the year's figures complete (including what is not yet paid), the annual accounts ready
+to export, the corporate tax computed, the slips prepared. Nothing is filed: the human or their
+accountant files.
+
+## Complete the year
+
+- **Invoices unpaid at 31 December** (komptine counts an invoice once it is linked to a payment or an
+  entry): book a journal entry `400 ↔ 70x` for each unpaid sales invoice and `6x ↔ 440` for each
+  unpaid purchase invoice, for the gross amount, and link the invoice with
+  `POST /journal/entries/{id}/link-document` (its `vat_date` sets the VAT period). Next year's
+  payment is then booked against `400` / `440`.
+- **Costs of the year paid next year** — social contributions for the last quarter, withholding
+  tax, utilities, the accountant's fee: accrue them (`POST /journal/entries`, `45x`/`444`).
+- **Prepaid or accrued items** spanning two years: `POST /accruals` (deferral accounts 490–493).
+- **Depreciation** is computed from the asset register; check it with
+  `uv run compta <slug> fa list` and `fa show <asset_id>`.
+- **Payroll:** `uv run compta <slug> wage status`. When it shows class 62 activity that is not
+  gross payroll awaiting a split, record why with
+  `uv run compta <slug> wage no-payroll --year <year> --reason "<why>"`. With no class 62 activity
+  (a director paid on `6185` only, say) there is nothing to record: the command refuses.
+
+## Corporate income tax (ISoc)
+
+komptine computes the tax provision itself from the books. Record the decisions it cannot derive —
+each with its legal basis — through the dedicated writers (never raw SQL). One that lowers the
+tax (the reduced rate, small-company status, the surcharge exemption, opening losses, gifts) is
+provisional until the human's yes: mark it in `decisions.md` and list it in the handover
+(`AGENTS.md`, rule 3; step 09).
+
+| Decision | How |
+|---|---|
+| Reduced rate (art. 215 CIR92) | `uv run compta <slug> biztax set-sme-rate --year <year> --applies --basis "<the conditions, on what facts>" --username agent` (`--not-applies` when it does not) |
+| Small company (art. 1:24 CSA) — not the reduced rate | `uv run compta <slug> biztax set-small-company --year <year> --applies --basis "<which criteria, on what figures>" --username agent` (`--not-applies` when it is not), or `PUT /biztax/filing-data/small_company` |
+| Advance payments made (Cadre X) | `PUT /biztax/filing-data/X?year=<year>` with `{"va1": "…", "va2": "…", "va3": "…", "va4": "…"}` (see `design/biztax.md`) |
+| The art. 218 surcharge rate of the year, as published | `uv run compta <slug> biztax set-va-majoration --year <year> --rate-pct <rate> --basis "<the published rate>" --username agent`; in a small company's first three periods add `--exempt --exempt-basis "<the art. 1:24 CSA figures>"` |
+| Car benefit in kind (code 1206) | `uv run compta <slug> biztax set-car-benefit --year <year> --atn <amount> --employer-pays-fuel --basis "<the pay slips>" --username agent` (`--employee-pays-fuel` when the employee bears the fuel) |
+| Linked company (code 1871) | `uv run compta <slug> biztax set-linked --year <year> --with <enterprise number> --basis "<the link, art. 1:20 CSA>" --username agent` (`--not-linked` instead of `--with` when there is none) |
+| Constitution date | `uv run compta <slug> biztax set-constitution-date YYYY-MM-DD --basis "<the deed, or the KBO>" --username agent` |
+| Certified gifts (art. 199–200 CIR92) | `uv run compta <slug> biztax set-liberalites --year <year> --amount <total> --basis "<the attests 281.71>" --username agent` |
+| Fiscal losses carried into the first exercise komptine keeps | `uv run compta <slug> biztax set-opening-losses --year <year> --amount <code 1730> --basis "<the last return filed elsewhere>" --username agent` |
+| Prior-loss deduction barred (art. 206/3 §1 CIR92) | `uv run compta <slug> biztax set-loss-deduction --year <year> --blocked --basis "<the accroissement applied>" --reference <assessment> --username agent` |
+| Enrolled assessment (avertissement-extrait de rôle) | `uv run compta <slug> biztax set-enrolled-tax --year <year> --amount <amount> --reference <reference> --dispatch-date YYYY-MM-DD --username agent` |
+| Provision of an exercise already deposited | `uv run compta <slug> biztax set-filed-provision --year <year> --amount <amount> --basis "<the deposit's reference>" --username agent` |
+| An acquisition without a 275U category | `uv run compta <slug> fa set-category <asset_id> <category> --reason "<invoice evidence>" --username agent`. Choose `standard`, `digital`, `energy`, `patent` or `none` (excluded). |
+| An asset's art. 75, 3° verdict (use ceded to another) | `uv run compta <slug> fa set-art75 <asset_id> <verdict> --basis "<the pieces>" --username agent` |
+
+Each `set-…` except `set-filed-provision` has its `clear-…`, which takes `--year` (an asset for
+`fa clear-art75`), a `--reason` and a `--username`: all of them are audited.
+
+Then:
+
+```bash
+uv run compta <slug> export biztax-fill-sheet --year <year>   # the figures to type into BizTax
+uv run compta <slug> export biztax-pdf --year <year> --output isoc-<year>.pdf
+```
+
+The fill sheet lists what it could not map (`blockers`); each blocker is either resolved or
+reported to the human.
+
+## Annual accounts (National Bank)
+
+```bash
+uv run compta <slug> bnb status --year <year>     # what is missing for the filing
+uv run compta <slug> bnb prepare --year <year> --schema <micro|abridged> --username agent
+uv run compta <slug> bnb set-debt-maturity --year <year> ...   # debt maturity review (see --help)
+uv run compta <slug> bnb set-turnover-disclosure --year <year> --no-disclose
+```
+
+- Choose the schema: micro or abridged, according to the size criteria (art. 1:24 and 1:25 CSA).
+- The identification (registered office, court, deed dates), the directors and last year's
+  comparatives come from last year's filing (step 02) and carry forward. The general meeting's
+  approval date is annual and never carried; it is recorded once the meeting has approved the
+  accounts — never a date still to come, which komptine refuses:
+
+  ```bash
+  uv run compta <slug> bnb identity show --year <year>      # inherited fields, what is missing
+  uv run compta <slug> bnb identity set --year <year> --approval-date YYYY-MM-DD --username agent
+  uv run compta <slug> bnb directors list --year <year>
+  uv run compta <slug> bnb directors add --year <year> --first-name … --last-name … \
+      --function zaakvoerder --street … --street-number … --postal-code … --city … --country BE \
+      --username agent
+  uv run compta <slug> bnb set-text --year <year> --section valuation --file rules.md --username agent
+  ```
+
+  Without an imported filing, set every identification field the same way (`--help` lists them).
+  The valuation rules are a mandatory page of the annex.
+- The iXBRL (`/dashboard/export/annual-accounts.html?year=<year>`) shows the accounts for the
+  general meeting; it needs no approval date. The XBRL for the deposit
+  (`/dashboard/export/annual-accounts.xbrl?year=<year>`) refuses an incomplete identity, the
+  meeting's date included: it is downloaded after the meeting.
+- The general meeting's decisions (approval date, appropriation of the result, dividends) are the
+  human's: ask for them in the handover message if they are not yet known.
+
+## Slips and other exports
+
+```bash
+uv run compta <slug> export fiches --year <year> --reconcile-only   # 281.50 fees (Belcotax)
+uv run compta <slug> export form-275u --year <year> --output 275u-<year>.pdf   # investment deduction
+uv run compta <slug> export saft --year <year> --output saft-<year>.xml
+uv run compta <slug> export workbook --year <year> --output books-<year>.xlsx
+```
+
+- **Which accounts are fees:** the 281.50 computation counts every `603x` and `618x` account as
+  fees, so director remuneration booked on `6185` shows up as a fee there. When the director's
+  281.20 covers it (the pay slips or the social secretariat's reports show it), record it once,
+  and run the reconciliation again:
+  `uv run compta <slug> company set --fiche-non-fee-accounts 6185 --username agent`. A chart
+  that books fees on other accounts names them with `--fiche-fee-accounts` the same way.
+- The 281.20 (directors) and 281.10 (employees) slips come from the social secretariat; check that
+  their totals match the books.
+
+## Checks
+
+- `uv run compta <slug> audit` without errors: doctor holds the next step on any of them.
+- The balance sheet foots; the bank accounts equal the statements at 31 December.
+- The ISoc fill sheet has no unresolved blocker.
+- The year-end entries changed the books the review (step 06) was marked on: look at what they
+  added and mark 06 again (`doctor` shows it as to do). The tax decisions alone leave it done.
+
+Do not close the year (`/fiscal-periods/close-year`): closing freezes it, and that is the human's
+decision once the figures are approved.
+
+Next: [`08-tax-advice.md`](08-tax-advice.md).

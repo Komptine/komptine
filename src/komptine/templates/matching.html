@@ -1,0 +1,1411 @@
+{% extends "base.html" %}
+{% block title %}{{ _("Matching") }} — {{ company }}{% endblock %}
+
+{% block content %}
+<style>
+@keyframes progress-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.4; }
+}
+</style>
+{# ── Page header ─────────────────────────────────────────── #}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ _("Reconcile") }} · {{ _("Matching") }}</div>
+    <h1>{{ _("Matching board") }}</h1>
+    <div class="subtitle" id="match-subtitle">
+      {{ _("Run a dry-run to preview matches, then apply the ones you want.") }}
+    </div>
+  </div>
+  <div class="page-actions">
+    <button id="btn-apply" class="btn-primary" onclick="applyMatch()" style="display:none">{{ _("Apply selected matches") }}</button>
+  </div>
+</div>
+
+{# ── Run buttons ────────────────────────────────────────── #}
+<div style="padding:0 32px 16px;display:flex;gap:12px;align-items:center;flex-wrap:wrap">
+  {% if year != 'all' %}
+    {% if year_closed %}
+    <button id="btn-run-year" class="btn-primary" disabled title="{{ _("Year {year} is closed", year=year) }}">{{ _("Match {year} only", year=year) }}</button>
+    {% else %}
+    <button id="btn-run-year" class="btn-primary" onclick="runDryMatch({{ year }})">{{ _("Match {year} only", year=year) }}</button>
+    {% endif %}
+  {% endif %}
+  <button id="btn-run" class="btn-ghost" onclick="runDryMatch()">{{ _("Match all years") }}</button>
+  <span class="filter-sep"></span>
+  <select id="entity-select" style="min-width:200px" onchange="toggleEntityBtn()">
+    <option value="">{{ _("Entity…") }}</option>
+  </select>
+  <button id="btn-run-entity" class="btn-ghost" disabled onclick="runDryMatchEntity()">{{ _("Match entity") }}</button>
+  <button id="btn-recheck" class="btn-ghost" onclick="runRecheck(this)">{{ _("Preview entity links") }}</button>
+  <button class="btn-ghost" onclick="runRecheck(this, true)">{{ _("Rescan document duplicates") }}</button>
+</div>
+
+{% if dup_extras %}
+{# ── Duplicate-documents warning ────────────────────────── #}
+<div style="margin:0 32px 16px;padding:10px 14px;background:var(--warn-soft);border:1px solid var(--rule);border-radius:6px;font-size:12px;color:var(--ink-2)">
+  {% if dup_extras == 1 %}
+  {{ _("<strong>1 duplicate document copy</strong> across 1 group impairs matching — identical live candidates defeat the exactly-one-candidate rules.") }}
+  {% elif dup_groups == 1 %}
+  {{ _("<strong>{n} duplicate document copies</strong> across 1 group impair matching — identical live candidates defeat the exactly-one-candidate rules.", n=dup_extras) }}
+  {% else %}
+  {{ _("<strong>{n} duplicate document copies</strong> across {groups} groups impair matching — identical live candidates defeat the exactly-one-candidate rules.", n=dup_extras, groups=dup_groups) }}
+  {% endif %}
+  {{ _("Void the extra copies (<code>duplicate_of</code> &rarr; the authoritative copy).") }}
+</div>
+{% endif %}
+
+{# ── Progress bar (visible during streaming) ───────────── #}
+<div id="match-progress" style="display:none;padding:0 32px 20px">
+  <div style="display:flex;align-items:center;gap:12px;margin-bottom:6px">
+    <div class="loading-spinner" id="progress-spinner" style="width:16px;height:16px;border-width:2px"></div>
+    <span id="progress-label" style="font-size:13px;font-weight:500;color:var(--ink-2)">{{ _("Loading data…") }}</span>
+  </div>
+  <div style="display:flex;gap:3px;height:6px;border-radius:3px;overflow:hidden;background:var(--rule-soft)">
+    <div class="match-progress-seg" data-strategy="structured_comm" style="flex:1;border-radius:3px;transition:background .3s"></div>
+    <div class="match-progress-seg" data-strategy="payment_reference" style="flex:1;border-radius:3px;transition:background .3s"></div>
+    <div class="match-progress-seg" data-strategy="document_number" style="flex:1;border-radius:3px;transition:background .3s"></div>
+    <div class="match-progress-seg" data-strategy="entity_amount" style="flex:1;border-radius:3px;transition:background .3s"></div>
+    <div class="match-progress-seg" data-strategy="amount_date" style="flex:1;border-radius:3px;transition:background .3s"></div>
+  </div>
+  <div style="display:flex;justify-content:space-between;margin-top:4px">
+    <span class="match-progress-label" style="flex:1;text-align:center;font-size:10px;color:var(--ink-3)">{{ _("Struct. comm") }}</span>
+    <span class="match-progress-label" style="flex:1;text-align:center;font-size:10px;color:var(--ink-3)">{{ _("Pay ref") }}</span>
+    <span class="match-progress-label" style="flex:1;text-align:center;font-size:10px;color:var(--ink-3)">{{ _("Doc number") }}</span>
+    <span class="match-progress-label" style="flex:1;text-align:center;font-size:10px;color:var(--ink-3)">{{ _("Entity+amt") }}</span>
+    <span class="match-progress-label" style="flex:1;text-align:center;font-size:10px;color:var(--ink-3)">{{ _("Amt+date") }}</span>
+  </div>
+</div>
+
+{# ── Results area (populated by JS) ─────────────────────── #}
+<div id="results" style="display:none">
+  {# Warnings #}
+  <div id="warnings-section" style="display:none;padding:12px 32px;background:var(--warn-soft);border-bottom:1px solid var(--rule)">
+    <div class="eyebrow" style="margin-bottom:6px">{{ _("Warnings") }}</div>
+    <ul id="warnings-list" style="margin:0;padding-left:18px;font-size:12px;color:var(--ink-2)"></ul>
+  </div>
+
+  {# Summary strip #}
+  <div id="summary-strip" class="stat-strip" style="grid-template-columns: repeat(3, 1fr)"></div>
+
+  {# Matches table #}
+  <div id="matches-section" style="display:none">
+    <div class="filter-bar">
+      <label class="pill is-active" style="cursor:pointer;display:inline-flex;align-items:center;gap:4px">
+        <input type="checkbox" id="select-all" checked onchange="toggleAll(this.checked)" style="margin:0">
+        {{ _("Select all") }}
+      </label>
+      <span class="filter-sep"></span>
+      <span id="apply-status" style="font-size:12px;color:var(--ink-2)"></span>
+    </div>
+    <div style="padding:0 32px 40px">
+      <table class="ledger-table">
+        <thead>
+          <tr>
+            <th style="width:30px"></th>
+            <th>{{ _("Bank Tx") }}</th>
+            <th>{{ _("Date") }}</th>
+            <th>{{ _("Document") }}</th>
+            <th>{{ _("Entity") }}</th>
+            <th class="right">{{ _("Amount") }}</th>
+            <th style="text-align:center">{{ _("Days Δ") }}</th>
+            <th>{{ _("Strategy") }}</th>
+          </tr>
+        </thead>
+        <tbody id="matches-body"></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+{# ── Recheck entity links results ───────────────────────── #}
+<div id="recheck-results" style="display:none">
+  <div id="recheck-summary" class="stat-strip" style="grid-template-columns: repeat(4, 1fr)"></div>
+  <div id="recheck-details" style="padding:0 32px 24px"></div>
+  <div style="padding:0 32px 16px;display:flex;gap:12px;align-items:center">
+    <button id="btn-apply-recheck" class="btn-primary" style="display:none" onclick="applyRecheckLinks()">{{ _("Apply selected") }}</button>
+    <span id="recheck-apply-status" style="font-size:12px;color:var(--ink-2)"></span>
+  </div>
+</div>
+
+{# ── Unmatched by entity ────────────────────────────────── #}
+<div style="padding:24px 32px 0;border-top:1px solid var(--rule)">
+  <div class="eyebrow" style="margin-bottom:8px">{{ _("Unmatched by entity") }}</div>
+  <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:16px">
+    <button id="btn-unmatched" class="btn-ghost" onclick="loadUnmatchedByEntity()">{{ _("Load unmatched") }}</button>
+    <label class="pill" style="cursor:pointer;display:inline-flex;align-items:center;gap:4px">
+      <input type="checkbox" id="chk-show-all" onchange="filterUnmatched()" style="margin:0">
+      {{ _("Show entities without undocumented bank entries") }}
+    </label>
+{% if year != 'all' %}
+    <label class="pill" style="cursor:pointer;display:inline-flex;align-items:center;gap:4px">
+      <input type="checkbox" id="chk-all-years" onchange="loadUnmatchedByEntity()" style="margin:0">
+      {{ _("Show all years, not just {year}", year=year) }}
+    </label>
+{% endif %}
+    <span id="unmatched-status" style="font-size:12px;color:var(--ink-2)"></span>
+  </div>
+</div>
+
+<div id="unmatched-results" style="display:none;padding:0 32px 40px"></div>
+{% endblock %}
+
+{% block extra_scripts %}
+<script>
+const T = {
+    stStructured: {{ _("Structured comm") | tojson }},
+    stPayRef: {{ _("Payment reference") | tojson }},
+    stDocNum: {{ _("Document number") | tojson }},
+    stEntityAmt: {{ _("Entity + amount") | tojson }},
+    stAmtDate: {{ _("Amount + date") | tojson }},
+    loadingData: {{ _("Loading data…") | tojson }},
+    complete: {{ _("Complete") | tojson }},
+    runningDry: {{ _("Running dry-run…") | tojson }},
+    errRunning: {{ _("Error running auto-match.") | tojson }},
+    networkError: {{ _("Network error.") | tojson }},
+    found: {{ _("{n} match(es) found", n="{n}") | tojson }},
+    foundAmb: {{ _("{n} match(es) found, {ambiguous} ambiguous", ambiguous="{ambiguous}", n="{n}") | tojson }},
+    nMatches: {{ _("{n} match(es)", n="{n}") | tojson }},
+    pickSurvivor: {{ _("merge — pick survivor:") | tojson }},
+    docTag: {{ _("(doc)") | tojson }},
+    bankTag: {{ _("(bank)") | tojson }},
+    bankDocTitle: {{ _("Bank: {bank} / Doc: {doc}", bank="{bank}", doc="{doc}") | tojson }},
+    fillsRemainder: {{ _("Fills remainder of bank TX") | tojson }},
+    complement: {{ _("complement") | tojson }},
+    replaces: {{ _("replaces") | tojson }},
+    days: {{ _("{n}d", n="{n}") | tojson }},
+    matchesFound: {{ _("Matches found") | tojson }},
+    ambiguous: {{ _("Ambiguous") | tojson }},
+    warnings: {{ _("Warnings") | tojson }},
+    docFully: {{ _("Document fully matched") | tojson }},
+    docNotFully: {{ _("Document not fully matched") | tojson }},
+    docShort: {{ _("doc") | tojson }},
+    bankFully: {{ _("Bank TX fully documented") | tojson }},
+    bankNotFully: {{ _("Bank TX not fully documented") | tojson }},
+    bankShort: {{ _("bank") | tojson }},
+    ambDocs: {{ _("Ambiguous — multiple documents match one bank transaction (pick one to apply)") | tojson }},
+    bankTxN: {{ _("Bank TX #{id}", id="{id}") | tojson }},
+    candDocs: {{ _("{n} candidate documents", n="{n}") | tojson }},
+    entityAmount: {{ _("Entity: {entity}, Amount: {amount}", amount="{amount}", entity="{entity}") | tojson }},
+    pickOne: {{ _("pick one") | tojson }},
+    ambBank: {{ _("Ambiguous — multiple bank transactions match one document (pick one to apply)") | tojson }},
+    docN: {{ _("Doc {doc}", doc="{doc}") | tojson }},
+    candBank: {{ _("{n} candidate bank transactions", n="{n}") | tojson }},
+    noMatchesSel: {{ _("No matches selected.") | tojson }},
+    mergeLine: {{ _("{deleted} will be deleted and merged into {survivor}", deleted="{deleted}", survivor="{survivor}") | tojson }},
+    mergeTitle: {{ _("Entity merge — confirmation required") | tojson }},
+    mergeApplying: {{ _("Applying these matches will merge the following entities.") | tojson }},
+    mergeMovesAll: {{ _("All aliases, VAT numbers, IBANs, bank transactions, documents, and rules will be moved to the survivor.") | tojson }},
+    cannotUndo: {{ _("This cannot be undone.") | tojson }},
+    cancel: {{ _("Cancel") | tojson }},
+    confirmMergeApply: {{ _("Confirm merge & apply") | tojson }},
+    applyingN: {{ _("Applying {n} match(es)…", n="{n}") | tojson }},
+    errApplying: {{ _("Error applying matches.") | tojson }},
+    appliedN: {{ _("{n} match(es) applied.", n="{n}") | tojson }},
+    errorsN: {{ _("{n} error(s): {errors}", errors="{errors}", n="{n}") | tojson }},
+    loading: {{ _("Loading…") | tojson }},
+    errLoading: {{ _("Error loading data.") | tojson }},
+    noUnmatched: {{ _("No unmatched items found for any entity.") | tojson }},
+    docBankCounts: {{ _("{docs} doc(s), {bank} bank tx(s)", bank="{bank}", docs="{docs}") | tojson }},
+    undocBank: {{ _("Undocumented bank entries ({n})", n="{n}") | tojson }},
+    none: {{ _("None") | tojson }},
+    id: {{ _("ID") | tojson }},
+    date: {{ _("Date") | tojson }},
+    amount: {{ _("Amount") | tojson }},
+    comment: {{ _("Comment") | tojson }},
+    doc: {{ _("Doc") | tojson }},
+    type: {{ _("Type") | tojson }},
+    unmatchedDocs: {{ _("Unmatched documents ({n})", n="{n}") | tojson }},
+    bankTxTitle: {{ _("Bank transaction #{id}", id="{id}") | tojson }},
+    counterparty: {{ _("Counterparty") | tojson }},
+    structComm: {{ _("Structured comm.") | tojson }},
+    freeComm: {{ _("Free comm.") | tojson }},
+    openBank: {{ _("Open bank transaction →") | tojson }},
+    document: {{ _("Document") | tojson }},
+    supplierCustomer: {{ _("Supplier / Customer") | tojson }},
+    totalInclVat: {{ _("Total incl. VAT") | tojson }},
+    payRef: {{ _("Payment ref.") | tojson }},
+    documentNo: {{ _("Document #") | tojson }},
+    amountExcl: {{ _("Amount excl. VAT") | tojson }},
+    vat: {{ _("VAT") | tojson }},
+    openDoc: {{ _("← Open document") | tojson }},
+    rescanning: {{ _("Rescanning document duplicates…") | tojson }},
+    previewing: {{ _("Previewing entity links…") | tojson }},
+    recheckFailed: {{ _("Recheck failed.") | tojson }},
+    dupResult: {{ _("Document duplicates: {marked} marked, {cleared} cleared.", cleared="{cleared}", marked="{marked}") | tojson }},
+    linkChanges: {{ _("{n} entity link change(s) found (dry run).", n="{n}") | tojson }},
+    docsReassigned: {{ _("Docs reassigned") | tojson }},
+    bankReassigned: {{ _("Bank txs reassigned") | tojson }},
+    docsNew: {{ _("Docs newly linked") | tojson }},
+    bankNew: {{ _("Bank txs newly linked") | tojson }},
+    upToDate: {{ _("All entity links are up to date.") | tojson }},
+    reassignments: {{ _("Reassignments ({n})", n="{n}") | tojson }},
+    selectAll: {{ _("Select all") | tojson }},
+    name: {{ _("Name") | tojson }},
+    currentEntity: {{ _("Current entity") | tojson }},
+    resolvedEntity: {{ _("Resolved entity") | tojson }},
+    reason: {{ _("Reason") | tojson }},
+    bank: {{ _("Bank") | tojson }},
+    noneParen: {{ _("(none)") | tojson }},
+    merge: {{ _("Merge") | tojson }},
+    newLinks: {{ _("New links ({n})", n="{n}") | tojson }},
+    noItems: {{ _("No items selected.") | tojson }},
+    applyingChanges: {{ _("Applying {n} change(s)…", n="{n}") | tojson }},
+    errRecheck: {{ _("Error applying recheck.") | tojson }},
+    linksUpdated: {{ _("{n} entity link(s) updated.", n="{n}") | tojson }},
+    dupes: {{ _("Dupes: {marked} marked, {cleared} cleared.", cleared="{cleared}", marked="{marked}") | tojson }},
+    mergeDirection: {{ _("Merge direction") | tojson }},
+    whichKept: {{ _("Which entity should be kept?") | tojson }},
+    otherDeleted: {{ _("The other will be deleted and all its aliases, IBANs, documents, and transactions moved to the survivor.") | tojson }},
+    keepAbsorb: {{ _("Keep {kept} ← absorb {absorbed}", absorbed="{absorbed}", kept="{kept}") | tojson }},
+    deleteKeep: {{ _("Delete #{deleted}, keep #{kept}", deleted="{deleted}", kept="{kept}") | tojson }},
+    merging: {{ _("Merging…") | tojson }},
+    mergeFailed: {{ _("Merge failed.") | tojson }},
+    merged: {{ _("Merged") | tojson }}
+};
+/* Fills a message's {name} placeholders in one pass (a value is never read as a pattern). */
+function fmtMsg(msg, vals) {
+    return msg.replace(/\{(\w+)\}/g, function(m, k) { return Object.prototype.hasOwnProperty.call(vals, k) ? String(vals[k]) : m; });
+}
+var matchData = [];
+var lastCheckedIdx = null;
+
+document.addEventListener('click', function(e) {
+    var cb = e.target.closest('.match-cb');
+    if (!cb) return;
+    var boxes = Array.prototype.slice.call(document.querySelectorAll('.match-cb'));
+    var currentIdx = boxes.indexOf(cb);
+    if (e.shiftKey && lastCheckedIdx !== null && currentIdx !== lastCheckedIdx) {
+        var start = Math.min(lastCheckedIdx, currentIdx);
+        var end = Math.max(lastCheckedIdx, currentIdx);
+        var state = cb.checked;
+        for (var i = start; i <= end; i++) boxes[i].checked = state;
+        updateSelectAll();
+    }
+    lastCheckedIdx = currentIdx;
+}, true);
+
+/* ── Load matchable entities dropdown on page load ──────── */
+(function loadMatchableEntities() {
+    var url = '/match/matchable-entities';
+    fetch(url).then(function(r) { return r.json(); }).then(function(entities) {
+        var sel = document.getElementById('entity-select');
+        entities.forEach(function(e) {
+            var opt = document.createElement('option');
+            opt.value = e.id;
+            opt.textContent = e.name;
+            sel.appendChild(opt);
+        });
+    }).catch(function() {});
+})();
+
+function toggleEntityBtn() {
+    document.getElementById('btn-run-entity').disabled = !document.getElementById('entity-select').value;
+}
+
+function runDryMatchEntity() {
+    var eid = document.getElementById('entity-select').value;
+    if (!eid) return;
+    runDryMatch(null, parseInt(eid, 10));
+}
+
+var _strategyLabels = {
+    structured_comm: T.stStructured,
+    payment_reference: T.stPayRef,
+    document_number: T.stDocNum,
+    entity_amount: T.stEntityAmt,
+    amount_date: T.stAmtDate
+};
+var _allWarnings = [];
+var _allAmbiguous = [];
+var _allAmbiguousReverse = [];
+var _s4AmbiguousSlice = null;
+
+var _strategyOrder = ['structured_comm', 'payment_reference', 'document_number', 'entity_amount', 'amount_date'];
+
+function _showProgress() {
+    var bar = document.getElementById('match-progress');
+    bar.style.display = '';
+    var label = document.getElementById('progress-label');
+    label.textContent = T.loadingData;
+    label.style.color = 'var(--ink-2)';
+    document.getElementById('progress-spinner').style.display = '';
+    var segs = bar.querySelectorAll('.match-progress-seg');
+    for (var i = 0; i < segs.length; i++) {
+        segs[i].style.background = 'transparent';
+        segs[i].style.animation = 'none';
+    }
+    var labels = bar.querySelectorAll('.match-progress-label');
+    for (var i = 0; i < labels.length; i++) {
+        labels[i].style.color = 'var(--ink-3)';
+        labels[i].style.fontWeight = '400';
+    }
+}
+
+function _hideProgress() {
+    document.getElementById('match-progress').style.display = 'none';
+}
+
+function _updateProgress(strategy, event) {
+    var bar = document.getElementById('match-progress');
+    var segs = bar.querySelectorAll('.match-progress-seg');
+    var labels = bar.querySelectorAll('.match-progress-label');
+    var idx = _strategyOrder.indexOf(strategy);
+    if (idx < 0) return;
+
+    if (event === 'start') {
+        segs[idx].style.background = 'var(--accent-soft)';
+        segs[idx].style.animation = 'progress-pulse 1.2s ease-in-out infinite';
+        labels[idx].style.fontWeight = '600';
+        labels[idx].style.color = 'var(--accent)';
+        document.getElementById('progress-label').textContent =
+            (_strategyLabels[strategy] || strategy) + '…';
+    } else if (event === 'done') {
+        segs[idx].style.background = 'var(--ok)';
+        segs[idx].style.animation = 'none';
+        labels[idx].style.fontWeight = '400';
+        labels[idx].style.color = 'var(--ok)';
+    }
+}
+
+function _finishProgress() {
+    document.getElementById('progress-spinner').style.display = 'none';
+    document.getElementById('progress-label').textContent = T.complete;
+    document.getElementById('progress-label').style.color = 'var(--ok)';
+    setTimeout(_hideProgress, 1500);
+}
+
+function runDryMatch(year, entityId) {
+    var btnYear = document.getElementById('btn-run-year');
+    var btnAll = document.getElementById('btn-run');
+    var btnEntity = document.getElementById('btn-run-entity');
+    var subtitle = document.getElementById('match-subtitle');
+    if (btnYear) btnYear.disabled = true;
+    btnAll.disabled = true;
+    btnEntity.disabled = true;
+    subtitle.textContent = T.runningDry;
+
+    /* Reset state */
+    matchData = [];
+    _allWarnings = [];
+    _allAmbiguous = [];
+    _allAmbiguousReverse = [];
+    _s4AmbiguousSlice = null;
+    lastCheckedIdx = null;
+    _showProgress();
+
+    var results = document.getElementById('results');
+    results.style.display = 'block';
+    document.getElementById('warnings-section').style.display = 'none';
+    document.getElementById('warnings-list').innerHTML = '';
+    document.getElementById('summary-strip').innerHTML = '';
+    var matchesSection = document.getElementById('matches-section');
+    matchesSection.style.display = 'block';
+    document.getElementById('matches-body').innerHTML = '';
+    document.getElementById('btn-apply').style.display = 'none';
+    document.getElementById('select-all').checked = false;
+
+    var url = '/match/auto-stream?dry_run=true';
+    if (year) url += '&year=' + year;
+    if (entityId) url += '&entity_id=' + entityId;
+
+    /* Use fetch + ReadableStream to consume SSE from POST */
+    fetch(url, { method: 'POST' })
+        .then(function(resp) {
+            if (!resp.ok) {
+                return resp.json().then(function(data) {
+                    throw new Error(apiError(data, T.errRunning));
+                });
+            }
+            var reader = resp.body.getReader();
+            var decoder = new TextDecoder();
+            var buffer = '';
+            function pump() {
+                return reader.read().then(function(result) {
+                    if (result.done) return;
+                    buffer += decoder.decode(result.value, { stream: true });
+                    var lines = buffer.split('\n');
+                    buffer = lines.pop();
+                    for (var i = 0; i < lines.length; i++) {
+                        var line = lines[i];
+                        if (line.indexOf('data: ') === 0) {
+                            try {
+                                var payload = JSON.parse(line.substring(6));
+                                _handleStreamEvent(payload);
+                            } catch(e) { /* skip malformed */ }
+                        }
+                    }
+                    return pump();
+                });
+            }
+            return pump();
+        })
+        .then(function() {
+            if (btnYear) btnYear.disabled = false;
+            btnAll.disabled = false;
+            toggleEntityBtn();
+        })
+        .catch(function(err) {
+            if (btnYear) btnYear.disabled = false;
+            btnAll.disabled = false;
+            toggleEntityBtn();
+            _hideProgress();
+            subtitle.textContent = err.message || T.networkError;
+        });
+}
+
+function _handleStreamEvent(payload) {
+    var subtitle = document.getElementById('match-subtitle');
+    if (payload.event === 'error') {
+        _hideProgress();
+        subtitle.textContent = payload.detail;
+        return;
+    }
+    if (payload.event === 'status') {
+        subtitle.textContent = payload.message;
+        return;
+    }
+    if (payload.event === 'strategy_start') {
+        _updateProgress(payload.strategy, 'start');
+        return;
+    }
+    if (payload.event === 'strategy_done') {
+        _updateProgress(payload.strategy, 'done');
+        var matches = payload.matches || [];
+        var amb = payload.ambiguous || [];
+        var ambRev = payload.ambiguous_reverse || [];
+        var warnings = payload.warnings || [];
+        var baseIdx = matchData.length;
+
+        /* Append matches */
+        for (var i = 0; i < matches.length; i++) {
+            matchData.push(matches[i]);
+        }
+        _allWarnings = _allWarnings.concat(warnings);
+        if (payload.strategy === 'entity_amount') {
+            _s4AmbiguousSlice = {
+                start: _allAmbiguous.length, count: amb.length,
+                reverseStart: _allAmbiguousReverse.length, reverseCount: ambRev.length
+            };
+        }
+        _allAmbiguous = _allAmbiguous.concat(amb);
+        _allAmbiguousReverse = _allAmbiguousReverse.concat(ambRev);
+
+        /* Render new match rows */
+        _renderStrategyMatches(payload.strategy, matches, baseIdx);
+
+        /* Update counts */
+        var totalAmb = _allAmbiguous.length + _allAmbiguousReverse.length;
+        subtitle.textContent = (totalAmb
+            ? fmtMsg(T.foundAmb, {n: matchData.length, ambiguous: totalAmb})
+            : fmtMsg(T.found, {n: matchData.length})) + '…';
+        _updateSummaryStrip(payload.total_matched, totalAmb, _allWarnings.length);
+        _updateWarningsPanel(_allWarnings);
+
+        if (matchData.length > 0) {
+            document.getElementById('btn-apply').style.display = '';
+        }
+        return;
+    }
+    if (payload.event === 'ambiguity_update') {
+        if (_s4AmbiguousSlice) {
+            var s = _s4AmbiguousSlice;
+            _allAmbiguous.splice.apply(_allAmbiguous,
+                [s.start, s.count].concat(payload.ambiguous || []));
+            _allAmbiguousReverse.splice.apply(_allAmbiguousReverse,
+                [s.reverseStart, s.reverseCount].concat(payload.ambiguous_reverse || []));
+        }
+        return;
+    }
+    if (payload.event === 'done') {
+        _finishProgress();
+        subtitle.textContent = _allAmbiguous.length + _allAmbiguousReverse.length
+            ? fmtMsg(T.foundAmb, {n: matchData.length, ambiguous: _allAmbiguous.length + _allAmbiguousReverse.length})
+            : fmtMsg(T.found, {n: matchData.length});
+        if (payload.doc_warnings) _allWarnings = _allWarnings.concat(payload.doc_warnings);
+        _updateWarningsPanel(_allWarnings);
+        _updateSummaryStrip(payload.total_matched, _allAmbiguous.length + _allAmbiguousReverse.length, _allWarnings.length);
+        /* Render ambiguous sections at the end */
+        _renderAmbiguousSections();
+        /* Show Apply button if there are ambiguous picks available */
+        if (matchData.length > 0 || _allAmbiguous.length > 0 || _allAmbiguousReverse.length > 0) {
+            document.getElementById('btn-apply').style.display = '';
+        }
+        return;
+    }
+}
+
+function _renderStrategyMatches(strategy, matches, baseIdx) {
+    var tbody = document.getElementById('matches-body');
+    if (matches.length === 0) return;
+
+    /* Strategy separator row */
+    var sepTr = document.createElement('tr');
+    var label = _strategyLabels[strategy] || strategy;
+    var strategyColor = strategy === 'structured_comm' ? 'var(--ok)' :
+                        strategy === 'entity_amount' ? 'var(--accent)' :
+                        strategy === 'amount_date' ? 'var(--warn)' : 'var(--ink-2)';
+    sepTr.innerHTML = '<td colspan="8" style="padding:8px 0 4px;font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.05em;color:' + strategyColor + ';border-bottom:1px solid var(--rule-soft)">' +
+        escHtml(label) + ' — ' + escHtml(fmtMsg(T.nMatches, {n: matches.length})) + '</td>';
+    tbody.appendChild(sepTr);
+
+    for (var i = 0; i < matches.length; i++) {
+        var m = matches[i];
+        var idx = baseIdx + i;
+        _appendMatchRow(tbody, m, idx);
+    }
+}
+
+function _appendMatchRow(tbody, m, idx) {
+    var tr = document.createElement('tr');
+    tr.className = 'clickable';
+    tr.setAttribute('data-detail-id', 'match-detail-' + idx);
+    tr.onclick = function(e) {
+        if (e.target.tagName === 'INPUT' || e.target.closest('a')) return;
+        toggleMatchDetail('match-detail-' + idx);
+    };
+    var daysDiff = m.days_diff !== null ? escHtml(fmtMsg(T.days, {n: m.days_diff})) : '—';
+    var strategyColor = m.strategy === 'structured_comm' ? 'var(--ok)' :
+                        m.strategy === 'entity_amount' ? 'var(--accent)' :
+                        m.strategy === 'amount_date' ? 'var(--warn)' : 'var(--ink-2)';
+    var bAmt = m.bank && m.bank.amount != null ? Math.abs(Number(m.bank.amount)) : null;
+    var dAmt = m.doc && m.doc.amount_incl_vat != null ? Math.abs(Number(m.doc.amount_incl_vat)) : null;
+    var bCur = (m.bank && m.bank.currency) || 'EUR';
+    var dCur = (m.doc && m.doc.currency) || 'EUR';
+    var crossCurrency = bCur !== dCur;
+    var mAmt = Number(m.amount);
+    var isComplement = m.match_type === 'complement';
+    var isReplacement = m.match_type === 'replacement';
+    var amtOk = !crossCurrency && bAmt !== null && dAmt !== null && Math.abs(bAmt - dAmt) < 0.015;
+    if (!isComplement && !isReplacement) amtOk = amtOk && mAmt > Math.min(bAmt, dAmt) * 0.9;
+    var amtIcon = crossCurrency ? '' : (amtOk ? ' <span style="color:var(--ok)">✓</span>' : ' <span style="color:var(--bad)">✗</span>');
+    var docLabel = (m.doc && m.doc.supplier_or_customer) || (m.doc && m.doc.document_number) || m.document_id.substring(0, 12);
+    var entityCell;
+    if (m.entity_match) {
+        entityCell = escapeHtml((m.bank && m.bank.counterparty_name) || m.doc_entity_name || '') + ' <span style="color:var(--ok)">✓</span>';
+    } else if (m.entity_merge_detail) {
+        var md = m.entity_merge_detail;
+        var radioName = 'merge-survivor-' + idx;
+        entityCell =
+            '<span style="font-size:10px;color:var(--warn);display:block;margin-bottom:2px">' + escHtml(T.pickSurvivor) + '</span>' +
+            '<label style="cursor:pointer;display:block;font-size:12px" onclick="event.stopPropagation()">' +
+            '<input type="radio" name="' + radioName + '" value="' + md.target_id + '" checked class="merge-survivor" data-idx="' + idx + '" style="margin-right:3px">' +
+            escapeHtml(md.target_name) + ' <span style="color:var(--ink-3)">' + escHtml(T.docTag) + '</span></label>' +
+            '<label style="cursor:pointer;display:block;font-size:12px" onclick="event.stopPropagation()">' +
+            '<input type="radio" name="' + radioName + '" value="' + md.source_id + '" class="merge-survivor" data-idx="' + idx + '" style="margin-right:3px">' +
+            escapeHtml(md.source_name) + ' <span style="color:var(--ink-3)">' + escHtml(T.bankTag) + '</span></label>';
+    } else {
+        entityCell = escapeHtml((m.bank && m.bank.counterparty_name) || m.bank_entity_name || m.doc_entity_name || '') +
+            ' <span style="color:var(--bad)">✗</span>';
+    }
+    tr.innerHTML =
+        '<td style="text-align:center" onclick="event.stopPropagation()"><input type="checkbox" class="match-cb" data-idx="' + idx + '" onchange="updateSelectAll()"></td>' +
+        '<td><a href="/dashboard/bank/' + m.bank_tx_id + '" class="ident" style="color:var(--accent)">#' + m.bank_tx_id + '</a></td>' +
+        '<td class="cell-ident">' + escapeHtml(m.tx_date || '') + '</td>' +
+        '<td style="max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' +
+        '<a href="/dashboard/document/' + encodeURIComponent(m.document_id) + '" style="color:var(--ink);font-weight:500;text-decoration:none">' + escapeHtml(docLabel) + '</a></td>' +
+        '<td class="cell-muted">' + entityCell + '</td>' +
+        '<td class="amount">' + (crossCurrency
+            ? '<span title="' + escHtml(fmtMsg(T.bankDocTitle, {bank: bAmt.toFixed(2) + ' ' + bCur, doc: dAmt.toFixed(2) + ' ' + dCur})) + '">'
+              + bAmt.toFixed(2) + ' ' + escHtml(bCur) + ' / ' + dAmt.toFixed(2) + ' ' + escHtml(dCur) + '</span>'
+              + (m.fx_pct_diff != null ? ' <span style="font-size:10px;color:var(--ink-3)">(' + (m.fx_pct_diff > 0 ? '+' : '') + m.fx_pct_diff + '%)</span>' : '')
+            : isComplement
+              ? '<span title="' + escHtml(T.fillsRemainder) + '">' + mAmt.toFixed(2) + ' <span style="font-size:10px;color:var(--ink-3)">/ ' + bAmt.toFixed(2) + '</span></span>' + amtIcon
+              : Number(m.amount).toFixed(2) + amtIcon) + '</td>' +
+        '<td style="text-align:center;font-family:var(--font-mono);font-size:11px;color:var(--ink-3)">' + daysDiff + '</td>' +
+        '<td style="font-size:12px;color:' + strategyColor + '">' + m.strategy +
+        (isComplement ? ' <span style="font-size:10px;padding:1px 5px;border-radius:3px;background:var(--accent);color:#fff">' + escHtml(T.complement) + '</span>' :
+         isReplacement ? ' <span style="font-size:10px;padding:1px 5px;border-radius:3px;background:var(--warn);color:#fff">' + escHtml(T.replaces) + '</span>' : '') +
+        '</td>';
+    tbody.appendChild(tr);
+
+    var detailTr = document.createElement('tr');
+    detailTr.id = 'match-detail-' + idx;
+    detailTr.className = 'detail-row';
+    detailTr.style.display = 'none';
+    detailTr.innerHTML = '<td colspan="8">' + renderMatchDetail(m) + '</td>';
+    tbody.appendChild(detailTr);
+}
+
+function _updateSummaryStrip(matched, ambiguous, warnCount) {
+    var strip = document.getElementById('summary-strip');
+    strip.style.gridTemplateColumns = 'repeat(3, 1fr)';
+    strip.innerHTML =
+        '<div class="stat-strip-item"><div class="stat-strip-label">' + escHtml(T.matchesFound) + '</div>' +
+        '<div class="stat-strip-value" style="color:var(--ok)">' + matched + '</div></div>' +
+        '<div class="stat-strip-item"><div class="stat-strip-label">' + escHtml(T.ambiguous) + '</div>' +
+        '<div class="stat-strip-value" style="color:' + (ambiguous ? 'var(--warn)' : 'var(--ink-3)') + '">' + ambiguous + '</div></div>' +
+        '<div class="stat-strip-item"><div class="stat-strip-label">' + escHtml(T.warnings) + '</div>' +
+        '<div class="stat-strip-value" style="color:' + (warnCount ? 'var(--warn)' : 'var(--ink-3)') + '">' + warnCount + '</div></div>';
+}
+
+function _updateWarningsPanel(warnings) {
+    var warningsSection = document.getElementById('warnings-section');
+    var warningsList = document.getElementById('warnings-list');
+    warningsList.innerHTML = '';
+    if (warnings.length > 0) {
+        warningsSection.style.display = 'block';
+        warnings.forEach(function(w) {
+            var li = document.createElement('li');
+            var parts = [];
+            if (w.bank_date) parts.push('<span style="color:var(--ink-3)">' + escHtml(w.bank_date) + '</span>');
+            if (w.entity_name) parts.push('<strong>' + escHtml(w.entity_name) + '</strong>');
+            var warnText = escHtml(w.text || String(w));
+            if (w.bank_tx_id) {
+                warnText = warnText.replace(
+                    new RegExp('\\b(bank TX )' + w.bank_tx_id + '\\b'),
+                    '$1<a href="/dashboard/bank/' + w.bank_tx_id + '">' + w.bank_tx_id + '</a>'
+                );
+            }
+            if (w.document_id) {
+                var escaped = w.document_id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                warnText = warnText.replace(
+                    new RegExp('(\\b(?:document |Document |invoice |credit_note |purchase_invoice |sale_invoice |credit_note_purchase_reversal |credit_note_sale_reversal ))' + escaped + '\\b'),
+                    '$1<a href="/dashboard/document/' + encodeURIComponent(w.document_id) + '">' + escHtml(w.document_id) + '</a>'
+                );
+            }
+            parts.push(warnText);
+            var marks = [];
+            if (w.doc_resolved !== undefined) {
+                marks.push(w.doc_resolved
+                    ? '<span title="' + escHtml(T.docFully) + '" style="color:var(--ok)">✓ ' + escHtml(T.docShort) + '</span>'
+                    : '<span title="' + escHtml(T.docNotFully) + '" style="color:var(--bad)">✗ ' + escHtml(T.docShort) + '</span>');
+            }
+            if (w.tx_resolved !== undefined) {
+                marks.push(w.tx_resolved
+                    ? '<span title="' + escHtml(T.bankFully) + '" style="color:var(--ok)">✓ ' + escHtml(T.bankShort) + '</span>'
+                    : '<span title="' + escHtml(T.bankNotFully) + '" style="color:var(--bad)">✗ ' + escHtml(T.bankShort) + '</span>');
+            }
+            if (marks.length) parts.push(marks.join(' &nbsp;'));
+            li.innerHTML = parts.join(' &nbsp;— &nbsp;');
+            warningsList.appendChild(li);
+        });
+    } else {
+        warningsSection.style.display = 'none';
+    }
+}
+
+function _renderAmbiguousSections() {
+    var tbody = document.getElementById('matches-body');
+
+    /* Ambiguous: 1 bank TX → multiple documents */
+    if (_allAmbiguous.length > 0) {
+        var sepTr = document.createElement('tr');
+        sepTr.innerHTML = '<td colspan="8" style="padding:12px 0 6px;font-size:11px;font-weight:600;' +
+            'text-transform:uppercase;letter-spacing:.05em;color:var(--warn);border-bottom:2px solid var(--warn-soft)">' +
+            escHtml(T.ambDocs) + '</td>';
+        tbody.appendChild(sepTr);
+
+        var ambByTx = {};
+        var ambTxOrder = [];
+        _allAmbiguous.forEach(function(a) {
+            if (!ambByTx[a.bank_tx_id]) {
+                ambByTx[a.bank_tx_id] = [];
+                ambTxOrder.push(a.bank_tx_id);
+            }
+            ambByTx[a.bank_tx_id].push(a);
+        });
+
+        ambTxOrder.forEach(function(txId, groupIdx) {
+            var group = ambByTx[txId];
+            var firstItem = group[0];
+            var radioName = 'amb-radio-' + groupIdx;
+            var hdrTr = document.createElement('tr');
+            hdrTr.innerHTML = '<td colspan="8" style="padding:8px 0 2px;font-size:12px;font-weight:500;color:var(--ink-2);border-bottom:1px solid var(--rule-soft)">' +
+                '<a href="/dashboard/bank/' + txId + '" style="color:var(--accent);text-decoration:none">' +
+                escHtml(fmtMsg(T.bankTxN, {id: txId})) + '</a>' +
+                ' <span style="color:var(--warn);font-size:11px">' + escHtml(fmtMsg(T.candDocs, {n: group.length})) + '</span>' +
+                ' — <span style="font-size:11px;color:var(--ink-3)">' + escapeHtml(fmtMsg(T.entityAmount, {entity: firstItem.doc_entity_name || '',
+                amount: Number(firstItem.amount).toFixed(2) + ' ' + ((firstItem.bank && firstItem.bank.currency) || 'EUR')})) + '</span></td>';
+            tbody.appendChild(hdrTr);
+
+            group.forEach(function(a, candidateIdx) {
+                var detailId = 'amb-detail-' + groupIdx + '-' + candidateIdx;
+                var tr = document.createElement('tr');
+                tr.className = 'clickable';
+                tr.style.opacity = '0.85';
+                tr.onclick = function(e) {
+                    if (e.target.tagName === 'INPUT' || e.target.closest('a')) return;
+                    toggleMatchDetail(detailId);
+                };
+                var daysDiff = a.days_diff !== null ? escHtml(fmtMsg(T.days, {n: a.days_diff})) : '—';
+                var docNum = (a.doc && a.doc.document_number) || a.document_id.substring(0, 12);
+                var docSupplier = (a.doc && a.doc.supplier_or_customer) || '';
+                var docDate = (a.doc && a.doc.document_date) || '';
+                var abCur = (a.bank && a.bank.currency) || 'EUR';
+                var adCur = (a.doc && a.doc.currency) || 'EUR';
+                var abAmt = a.bank && a.bank.amount != null ? Math.abs(Number(a.bank.amount)) : null;
+                var adAmt = a.doc && a.doc.amount_incl_vat != null ? Math.abs(Number(a.doc.amount_incl_vat)) : null;
+                var aCrossCcy = abCur !== adCur;
+                var amtCell = aCrossCcy && abAmt != null && adAmt != null
+                    ? abAmt.toFixed(2) + ' ' + escHtml(abCur) + ' / ' + adAmt.toFixed(2) + ' ' + escHtml(adCur)
+                      + (a.fx_pct_diff != null ? ' <span style="font-size:10px;color:var(--ink-3)">(' + (a.fx_pct_diff > 0 ? '+' : '') + a.fx_pct_diff + '%)</span>' : '')
+                    : Number(a.amount).toFixed(2);
+                tr.innerHTML =
+                    '<td style="text-align:center" onclick="event.stopPropagation()">' +
+                    '<input type="radio" name="' + radioName + '" class="amb-radio" ' +
+                    'data-group="' + groupIdx + '" data-bank-tx-id="' + a.bank_tx_id + '" ' +
+                    'data-document-id="' + escapeHtml(a.document_id) + '" data-amount="' + a.amount + '"></td>' +
+                    '<td><a href="/dashboard/document/' + encodeURIComponent(a.document_id) + '" class="ident" style="color:var(--accent)">' + escapeHtml(docNum) + '</a></td>' +
+                    '<td class="cell-ident">' + escapeHtml(docDate) + '</td>' +
+                    '<td style="max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + escapeHtml(docSupplier) + '</td>' +
+                    '<td class="cell-muted">' + escapeHtml((a.bank && a.bank.counterparty_name) || a.doc_entity_name || '') +
+                    (a.entity_match ? ' <span style="color:var(--ok)">✓</span>' : ' <span style="color:var(--bad)">✗</span>') + '</td>' +
+                    '<td class="amount">' + amtCell + '</td>' +
+                    '<td style="text-align:center;font-family:var(--font-mono);font-size:11px;color:var(--ink-3)">' + daysDiff + '</td>' +
+                    '<td style="font-size:12px;color:var(--warn)">' + escHtml(T.pickOne) + '</td>';
+                tbody.appendChild(tr);
+                var detailTr = document.createElement('tr');
+                detailTr.id = detailId;
+                detailTr.className = 'detail-row';
+                detailTr.style.display = 'none';
+                detailTr.innerHTML = '<td colspan="8">' + renderMatchDetail(a) + '</td>';
+                tbody.appendChild(detailTr);
+            });
+        });
+    }
+
+    /* Reverse ambiguous: 1 document → multiple bank TXs */
+    if (_allAmbiguousReverse.length > 0) {
+        var sepTr2 = document.createElement('tr');
+        sepTr2.innerHTML = '<td colspan="8" style="padding:12px 0 6px;font-size:11px;font-weight:600;' +
+            'text-transform:uppercase;letter-spacing:.05em;color:var(--warn);border-bottom:2px solid var(--warn-soft)">' +
+            escHtml(T.ambBank) + '</td>';
+        tbody.appendChild(sepTr2);
+
+        var revByDoc = {};
+        var revDocOrder = [];
+        _allAmbiguousReverse.forEach(function(a) {
+            if (!revByDoc[a.document_id]) {
+                revByDoc[a.document_id] = [];
+                revDocOrder.push(a.document_id);
+            }
+            revByDoc[a.document_id].push(a);
+        });
+
+        revDocOrder.forEach(function(docId, groupIdx) {
+            var group = revByDoc[docId];
+            var firstItem = group[0];
+            var radioName = 'rev-radio-' + groupIdx;
+            var docLabel = escapeHtml(firstItem.doc.document_number || docId.substring(0, 12));
+            var hdrTr = document.createElement('tr');
+            hdrTr.innerHTML = '<td colspan="8" style="padding:8px 0 2px;font-size:12px;font-weight:500;color:var(--ink-2);border-bottom:1px solid var(--rule-soft)">' +
+                '<a href="/dashboard/document/' + encodeURIComponent(docId) + '" style="color:var(--accent);text-decoration:none">' +
+                fmtMsg(escHtml(T.docN), {doc: docLabel}) + '</a>' +
+                ' <span style="color:var(--warn);font-size:11px">' + escHtml(fmtMsg(T.candBank, {n: group.length})) + '</span>' +
+                ' — <span style="font-size:11px;color:var(--ink-3)">' + escapeHtml(fmtMsg(T.entityAmount, {entity: firstItem.doc_entity_name || '',
+                amount: Number(firstItem.amount).toFixed(2) + ' ' + ((firstItem.bank && firstItem.bank.currency) || 'EUR')})) + '</span></td>';
+            tbody.appendChild(hdrTr);
+
+            group.forEach(function(a, candidateIdx) {
+                var detailId = 'rev-detail-' + groupIdx + '-' + candidateIdx;
+                var tr = document.createElement('tr');
+                tr.className = 'clickable';
+                tr.style.opacity = '0.85';
+                tr.onclick = function(e) {
+                    if (e.target.tagName === 'INPUT' || e.target.closest('a')) return;
+                    toggleMatchDetail(detailId);
+                };
+                var daysDiff = a.days_diff !== null ? escHtml(fmtMsg(T.days, {n: a.days_diff})) : '—';
+                var rbCur = (a.bank && a.bank.currency) || 'EUR';
+                var rdCur = (a.doc && a.doc.currency) || 'EUR';
+                var rbAmt = a.bank && a.bank.amount != null ? Math.abs(Number(a.bank.amount)) : null;
+                var rdAmt = a.doc && a.doc.amount_incl_vat != null ? Math.abs(Number(a.doc.amount_incl_vat)) : null;
+                var rCrossCcy = rbCur !== rdCur;
+                var rAmtCell = rCrossCcy && rbAmt != null && rdAmt != null
+                    ? rbAmt.toFixed(2) + ' ' + escHtml(rbCur) + ' / ' + rdAmt.toFixed(2) + ' ' + escHtml(rdCur)
+                      + (a.fx_pct_diff != null ? ' <span style="font-size:10px;color:var(--ink-3)">(' + (a.fx_pct_diff > 0 ? '+' : '') + a.fx_pct_diff + '%)</span>' : '')
+                    : Number(a.amount).toFixed(2);
+                tr.innerHTML =
+                    '<td style="text-align:center" onclick="event.stopPropagation()">' +
+                    '<input type="radio" name="' + radioName + '" class="rev-radio" ' +
+                    'data-group="' + groupIdx + '" data-bank-tx-id="' + a.bank_tx_id + '" ' +
+                    'data-document-id="' + escapeHtml(a.document_id) + '" data-amount="' + a.amount + '"></td>' +
+                    '<td><a href="/dashboard/bank/' + a.bank_tx_id + '" class="ident" style="color:var(--accent)">#' + a.bank_tx_id + '</a></td>' +
+                    '<td class="cell-ident">' + escapeHtml(a.tx_date || '') + '</td>' +
+                    '<td style="max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' +
+                    '<a href="/dashboard/document/' + encodeURIComponent(a.document_id) + '" style="color:var(--ink);font-weight:500;text-decoration:none">' +
+                    escapeHtml((a.doc && a.doc.supplier_or_customer) || a.doc.document_number || a.document_id.substring(0, 12)) + '</a></td>' +
+                    '<td class="cell-muted">' + escapeHtml((a.bank && a.bank.counterparty_name) || a.doc_entity_name || '') +
+                    (a.entity_match ? ' <span style="color:var(--ok)">✓</span>' : ' <span style="color:var(--bad)">✗</span>') + '</td>' +
+                    '<td class="amount">' + rAmtCell + '</td>' +
+                    '<td style="text-align:center;font-family:var(--font-mono);font-size:11px;color:var(--ink-3)">' + daysDiff + '</td>' +
+                    '<td style="font-size:12px;color:var(--warn)">' + escHtml(T.pickOne) + '</td>';
+                tbody.appendChild(tr);
+                var detailTr = document.createElement('tr');
+                detailTr.id = detailId;
+                detailTr.className = 'detail-row';
+                detailTr.style.display = 'none';
+                detailTr.innerHTML = '<td colspan="8">' + renderMatchDetail(a) + '</td>';
+                tbody.appendChild(detailTr);
+            });
+        });
+    }
+}
+
+/* showResults kept as fallback for non-streaming responses */
+function showResults(data) {
+    matchData = data.matches || [];
+    _allWarnings = data.warnings || [];
+    _allAmbiguous = data.ambiguous || [];
+    _allAmbiguousReverse = data.ambiguous_reverse || [];
+    var results = document.getElementById('results');
+    results.style.display = 'block';
+    document.getElementById('matches-body').innerHTML = '';
+    document.getElementById('matches-section').style.display = 'block';
+    document.getElementById('btn-apply').style.display = (matchData.length > 0 || _allAmbiguous.length > 0 || _allAmbiguousReverse.length > 0) ? '' : 'none';
+    _updateSummaryStrip(data.matched || matchData.length, _allAmbiguous.length + _allAmbiguousReverse.length, _allWarnings.length);
+    _updateWarningsPanel(_allWarnings);
+    for (var i = 0; i < matchData.length; i++) {
+        _appendMatchRow(document.getElementById('matches-body'), matchData[i], i);
+    }
+    _renderAmbiguousSections();
+}
+
+function toggleAll(checked) {
+    var boxes = document.querySelectorAll('.match-cb');
+    for (var i = 0; i < boxes.length; i++) boxes[i].checked = checked;
+}
+
+function updateSelectAll() {
+    var boxes = document.querySelectorAll('.match-cb');
+    var allChecked = true;
+    for (var i = 0; i < boxes.length; i++) {
+        if (!boxes[i].checked) { allChecked = false; break; }
+    }
+    document.getElementById('select-all').checked = allChecked;
+}
+
+function applyMatch() {
+    var boxes = document.querySelectorAll('.match-cb');
+    var selected = [];
+    for (var i = 0; i < boxes.length; i++) {
+        if (boxes[i].checked) {
+            var idx = parseInt(boxes[i].getAttribute('data-idx'));
+            var m = matchData[idx];
+            var entry = {
+                bank_tx_id: m.bank_tx_id,
+                document_id: m.document_id,
+                amount: String(m.amount),
+                match_type: m.match_type || 'full'
+            };
+            var survivorRadio = document.querySelector('input.merge-survivor[data-idx="' + idx + '"]:checked');
+            if (survivorRadio) {
+                entry.entity_survivor = parseInt(survivorRadio.value);
+            }
+            selected.push(entry);
+        }
+    }
+
+    /* Include selected ambiguous radio picks (1 bank TX → pick which document) */
+    var radios = document.querySelectorAll('.amb-radio:checked');
+    for (var j = 0; j < radios.length; j++) {
+        selected.push({
+            bank_tx_id: parseInt(radios[j].getAttribute('data-bank-tx-id')),
+            document_id: radios[j].getAttribute('data-document-id'),
+            amount: radios[j].getAttribute('data-amount')
+        });
+    }
+
+    /* Include selected reverse-ambiguous radio picks (1 document → pick which bank TX) */
+    var revRadios = document.querySelectorAll('.rev-radio:checked');
+    for (var k = 0; k < revRadios.length; k++) {
+        selected.push({
+            bank_tx_id: parseInt(revRadios[k].getAttribute('data-bank-tx-id')),
+            document_id: revRadios[k].getAttribute('data-document-id'),
+            amount: revRadios[k].getAttribute('data-amount')
+        });
+    }
+
+    if (selected.length === 0) {
+        document.getElementById('apply-status').textContent = T.noMatchesSel;
+        return;
+    }
+
+    var merges = [];
+    for (var mi = 0; mi < selected.length; mi++) {
+        if (selected[mi].entity_survivor) {
+            for (var si = 0; si < matchData.length; si++) {
+                var md = matchData[si];
+                if (md.bank_tx_id === selected[mi].bank_tx_id &&
+                    md.document_id === selected[mi].document_id &&
+                    md.entity_merge_detail) {
+                    var surv = selected[mi].entity_survivor;
+                    var detail = md.entity_merge_detail;
+                    var survivorName = surv === detail.target_id ? detail.target_name : detail.source_name;
+                    var deletedId = surv === detail.target_id ? detail.source_id : detail.target_id;
+                    var deletedName = surv === detail.target_id ? detail.source_name : detail.target_name;
+                    merges.push({ survivorId: surv, survivorName: survivorName, deletedId: deletedId, deletedName: deletedName });
+                    break;
+                }
+            }
+        }
+    }
+
+    if (merges.length > 0) {
+        var mergeHtml = '<div style="margin:12px 0;max-height:220px;overflow-y:auto">';
+        for (var mj = 0; mj < merges.length; mj++) {
+            var mg = merges[mj];
+            mergeHtml += '<div style="padding:6px 10px;border:1px solid var(--warn);border-radius:4px;margin-bottom:4px;font-size:12px">' +
+                fmtMsg(escHtml(T.mergeLine), {
+                    deleted: '<strong>#' + mg.deletedId + ' ' + escapeHtml(mg.deletedName) + '</strong>',
+                    survivor: '<strong>#' + mg.survivorId + ' ' + escapeHtml(mg.survivorName) + '</strong>'
+                }) + '</div>';
+        }
+        mergeHtml += '</div>';
+
+        var dlg = document.createElement('div');
+        dlg.style.cssText = 'position:fixed;inset:0;z-index:9999;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,0.5)';
+        dlg.innerHTML = '<div style="background:var(--paper);border:1px solid var(--rule);border-radius:8px;padding:24px;max-width:480px;width:90%">' +
+            '<div class="eyebrow" style="margin-bottom:8px;color:var(--warn)">' + escHtml(T.mergeTitle) + '</div>' +
+            '<p style="font-size:13px;margin-bottom:4px">' + escHtml(T.mergeApplying) + ' ' + escHtml(T.mergeMovesAll) + ' <strong>' + escHtml(T.cannotUndo) + '</strong></p>' +
+            mergeHtml +
+            '<div style="display:flex;gap:8px;justify-content:flex-end">' +
+                '<button class="btn-ghost" data-action="cancel" style="font-size:12px">' + escHtml(T.cancel) + '</button>' +
+                '<button class="btn" data-action="confirm" style="font-size:12px;background:var(--warn);color:#fff;border-color:var(--warn)">' + escHtml(T.confirmMergeApply) + '</button>' +
+            '</div></div>';
+        document.body.appendChild(dlg);
+        dlg.addEventListener('click', function(e) {
+            if (e.target === dlg) { document.body.removeChild(dlg); return; }
+            var ab = e.target.closest('[data-action]');
+            if (!ab) return;
+            document.body.removeChild(dlg);
+            if (ab.dataset.action === 'cancel') return;
+            _doApplyMatches(selected);
+        });
+        return;
+    }
+
+    _doApplyMatches(selected);
+}
+
+function _doApplyMatches(selected) {
+    var btn = document.getElementById('btn-apply');
+    var status = document.getElementById('apply-status');
+    btn.disabled = true;
+    status.textContent = fmtMsg(T.applyingN, {n: selected.length});
+    showLoading();
+
+    fetch('/match/apply-selected', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ matches: selected })
+    })
+        .then(function(resp) { return resp.json().then(function(data) { return { ok: resp.ok, data: data }; }); })
+        .then(function(r) {
+            btn.disabled = false;
+            hideLoading();
+            if (!r.ok) {
+                status.textContent = apiError(r.data, T.errApplying);
+                return;
+            }
+            var hasErrors = r.data.errors && r.data.errors.length > 0;
+            var msg = fmtMsg(T.appliedN, {n: r.data.applied});
+            if (hasErrors) {
+                msg += ' ' + fmtMsg(T.errorsN, {n: r.data.errors.length, errors: r.data.errors.join('; ')});
+            }
+            if (r.data.applied === 0 && hasErrors) {
+                status.textContent = msg;
+                status.style.color = 'var(--bad)';
+                return;
+            }
+            document.getElementById('matches-section').style.display = 'none';
+            document.getElementById('summary-strip').innerHTML = '';
+            document.getElementById('warnings-section').style.display = 'none';
+            document.getElementById('match-subtitle').textContent = msg;
+            document.getElementById('match-subtitle').style.color = hasErrors ? 'var(--warn)' : 'var(--ok)';
+            btn.style.display = 'none';
+        })
+        .catch(function() {
+            btn.disabled = false;
+            hideLoading();
+            status.textContent = T.networkError;
+        });
+}
+
+/* ── Unmatched by entity ─────────────────────────────────── */
+var unmatchedData = [];
+
+function loadUnmatchedByEntity() {
+    var btn = document.getElementById('btn-unmatched');
+    var status = document.getElementById('unmatched-status');
+    btn.disabled = true;
+    status.textContent = T.loading;
+    showLoading();
+
+    var chkAllYears = document.getElementById('chk-all-years');
+    var allYears = chkAllYears ? chkAllYears.checked : true;
+    var url = allYears ? '/match/unmatched-by-entity' : '/match/unmatched-by-entity?year={{ year }}';
+    fetch(url)
+        .then(function(resp) { return resp.json().then(function(data) { return { ok: resp.ok, data: data }; }); })
+        .then(function(r) {
+            btn.disabled = false;
+            hideLoading();
+            status.textContent = '';
+            if (!r.ok) {
+                status.textContent = apiError(r.data, T.errLoading);
+                return;
+            }
+            unmatchedData = r.data;
+            filterUnmatched();
+        })
+        .catch(function() {
+            btn.disabled = false;
+            hideLoading();
+            status.textContent = T.networkError;
+        });
+}
+
+function filterUnmatched() {
+    var showAll = document.getElementById('chk-show-all').checked;
+    var filtered = showAll ? unmatchedData : unmatchedData.filter(function(ent) {
+        return ent.bank_transactions.length > 0;
+    });
+    renderUnmatchedByEntity(filtered);
+}
+
+function renderUnmatchedByEntity(entities) {
+    var container = document.getElementById('unmatched-results');
+    container.style.display = 'block';
+    if (entities.length === 0) {
+        container.innerHTML = '<p style="color:var(--ink-3)">' + escHtml(T.noUnmatched) + '</p>';
+        return;
+    }
+    var html = '';
+    entities.forEach(function(ent) {
+        html += '<details open style="margin-bottom:16px;border:1px solid var(--rule);border-radius:var(--radius);overflow:hidden">';
+        html += '<summary style="cursor:pointer;font-weight:500;padding:12px 16px;background:var(--paper-alt);border-bottom:1px solid var(--rule-soft)">';
+        html += '<a href="/dashboard/entity/' + ent.entity_id + '" style="color:var(--ink);text-decoration:none">' + escapeHtml(ent.entity_name) + '</a>';
+        html += ' <span style="color:var(--ink-3);font-size:12px;margin-left:8px">' + escHtml(fmtMsg(T.docBankCounts, {docs: ent.documents.length, bank: ent.bank_transactions.length})) + '</span>';
+        html += '</summary>';
+        html += '<div style="display:grid;grid-template-columns:1fr 1fr;gap:0">';
+
+        /* Bank transactions column */
+        html += '<div style="padding:12px 16px;border-right:1px solid var(--rule-soft)">';
+        html += '<div class="eyebrow" style="margin-bottom:8px">' + escHtml(fmtMsg(T.undocBank, {n: ent.bank_transactions.length})) + '</div>';
+        if (ent.bank_transactions.length === 0) {
+            html += '<p style="color:var(--ink-3);font-size:12px">' + escHtml(T.none) + '</p>';
+        } else {
+            html += '<table class="ledger-table" style="font-size:12px"><thead><tr><th>' + escHtml(T.id) + '</th><th>' + escHtml(T.date) + '</th><th class="right">' + escHtml(T.amount) + '</th><th>' + escHtml(T.comment) + '</th></tr></thead><tbody>';
+            ent.bank_transactions.forEach(function(t) {
+                html += '<tr><td class="cell-ident"><a href="/dashboard/bank/' + t.id + '" style="color:var(--accent)">#' + t.id + '</a></td>';
+                html += '<td class="cell-ident">' + escapeHtml(t.tx_date || '') + '</td>';
+                html += '<td class="amount">' + Number(t.amount).toFixed(2) + '</td>';
+                html += '<td style="color:var(--ink-3);max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + escapeHtml(t.free_comm || '') + '</td></tr>';
+            });
+            html += '</tbody></table>';
+        }
+        html += '</div>';
+
+        /* Documents column */
+        html += '<div style="padding:12px 16px">';
+        html += '<div class="eyebrow" style="margin-bottom:8px">' + escHtml(fmtMsg(T.unmatchedDocs, {n: ent.documents.length})) + '</div>';
+        if (ent.documents.length === 0) {
+            html += '<p style="color:var(--ink-3);font-size:12px">' + escHtml(T.none) + '</p>';
+        } else {
+            html += '<table class="ledger-table" style="font-size:12px"><thead><tr><th>' + escHtml(T.doc) + '</th><th>' + escHtml(T.date) + '</th><th>' + escHtml(T.type) + '</th><th class="right">' + escHtml(T.amount) + '</th></tr></thead><tbody>';
+            ent.documents.forEach(function(d) {
+                html += '<tr><td style="font-weight:500"><a href="/dashboard/document/' + encodeURIComponent(d.id) + '" style="color:var(--ink);text-decoration:none">' + escapeHtml(d.id.substring(0, 12)) + '…</a></td>';
+                html += '<td class="cell-ident">' + escapeHtml(d.document_date || '') + '</td>';
+                html += '<td class="cell-muted">' + escapeHtml(d.document_type || '') + '</td>';
+                html += '<td class="amount">' + Number(d.amount_incl_vat).toFixed(2) + '</td></tr>';
+            });
+            html += '</tbody></table>';
+        }
+        html += '</div>';
+
+        html += '</div></details>';
+    });
+    container.innerHTML = html;
+}
+
+function toggleMatchDetail(id) {
+    var row = document.getElementById(id);
+    if (!row) return;
+    row.style.display = row.style.display === 'none' ? '' : 'none';
+}
+
+function renderMatchDetail(m) {
+    var b = m.bank || {};
+    var d = m.doc || {};
+    var bCur = b.currency || 'EUR';
+    var dCur = d.currency || 'EUR';
+    var fmt = function(v, cur) { return v !== null && v !== undefined ? Number(v).toFixed(2) + ' ' + cur : '—'; };
+    var dlL = function(label, val) {
+        return '<div style="display:flex;justify-content:flex-end;gap:12px;padding:3px 0;border-bottom:1px solid var(--rule-soft)">' +
+            '<span style="color:var(--ink-3)">' + escHtml(label) + '</span>' +
+            '<span style="font-weight:500;min-width:140px;text-align:right">' + escapeHtml(val || '—') + '</span></div>';
+    };
+    var dlR = function(label, val) {
+        return '<div style="display:flex;justify-content:flex-start;gap:12px;padding:3px 0;border-bottom:1px solid var(--rule-soft)">' +
+            '<span style="font-weight:500;min-width:140px;text-align:left">' + escapeHtml(val || '—') + '</span>' +
+            '<span style="color:var(--ink-3)">' + label + '</span></div>';
+    };
+
+    return '<div style="display:inline-grid;grid-template-columns:auto auto;gap:0;padding:16px 8px">' +
+        '<div style="padding-right:20px;border-right:1px solid var(--rule-soft)">' +
+            '<div class="eyebrow" style="margin-bottom:8px;text-align:right">' + escHtml(fmtMsg(T.bankTxTitle, {id: m.bank_tx_id})) + '</div>' +
+            dlL(T.date, m.tx_date) +
+            dlL(T.counterparty, b.counterparty_name) +
+            dlL(T.amount, fmt(b.amount, bCur)) +
+            dlL(T.structComm, b.structured_comm) +
+            dlL(T.freeComm, b.free_comm) +
+            dlL('IBAN', b.counterparty_account) +
+            '<div style="margin-top:8px;text-align:right"><a href="/dashboard/bank/' + m.bank_tx_id + '" class="ident" style="color:var(--accent);font-size:11px">' + escHtml(T.openBank) + '</a></div>' +
+        '</div>' +
+        '<div style="padding-left:20px">' +
+            '<div class="eyebrow" style="margin-bottom:8px">' + escHtml(T.document) + ' · ' + escapeHtml(d.document_type || '').replace(/_/g, ' ') + '</div>' +
+            dlR(T.date, d.document_date) +
+            dlR(T.supplierCustomer, d.supplier_or_customer) +
+            dlR(T.totalInclVat, fmt(d.amount_incl_vat, dCur)) +
+            dlR(T.structComm, d.structured_comm) +
+            dlR(T.payRef, d.payment_reference) +
+            dlR(T.documentNo, d.document_number) +
+            dlR(T.amountExcl, fmt(d.amount_excl_vat, dCur)) +
+            dlR(T.vat, fmt(d.vat_amount, dCur)) +
+            '<div style="margin-top:8px"><a href="/dashboard/document/' + encodeURIComponent(m.document_id) + '" style="color:var(--accent);font-size:11px">' + escHtml(T.openDoc) + '</a></div>' +
+        '</div>' +
+    '</div>';
+}
+
+function escapeHtml(str) {
+    return escHtml(str);  // quote-safe: it also lands in attributes (base_ledger.html)
+}
+function escapeAttr(str) {
+    return escapeHtml(str).replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+/* ── Recheck entity links ──────────────────────────────── */
+
+async function runRecheck(btn, duplicatesOnly = false) {
+    var subtitle = document.getElementById('match-subtitle');
+    var url = duplicatesOnly ? '/documents/detect-duplicates' : '/entities/recheck-links?dry_run=true';
+    btn.disabled = true;
+    subtitle.textContent = duplicatesOnly ? T.rescanning : T.previewing;
+    showLoading();
+    try {
+        var response = await fetch(url, { method: 'POST' });
+        var data = await response.json();
+        if (!response.ok) {
+            subtitle.textContent = apiError(data, T.recheckFailed);
+        } else if (duplicatesOnly) {
+            subtitle.textContent = fmtMsg(T.dupResult, {marked: data.duplicates_marked, cleared: data.duplicates_cleared});
+        } else {
+            showRecheckResults(data);
+        }
+    } catch {
+        subtitle.textContent = T.networkError;
+    } finally {
+        btn.disabled = false;
+        hideLoading();
+    }
+}
+
+var recheckDetails = [];
+
+function showRecheckResults(data) {
+    recheckDetails = data.details || [];
+    var container = document.getElementById('recheck-results');
+    container.style.display = 'block';
+    document.getElementById('match-subtitle').textContent = fmtMsg(T.linkChanges, {n: data.total});
+
+    var strip = document.getElementById('recheck-summary');
+    strip.innerHTML =
+        '<div class="stat-strip-item"><div class="stat-strip-label">' + escHtml(T.docsReassigned) + '</div>' +
+        '<div class="stat-strip-value" style="color:' + (data.reassigned_docs ? 'var(--warn)' : 'var(--ink-3)') + '">' + data.reassigned_docs + '</div></div>' +
+        '<div class="stat-strip-item"><div class="stat-strip-label">' + escHtml(T.bankReassigned) + '</div>' +
+        '<div class="stat-strip-value" style="color:' + (data.reassigned_bank ? 'var(--warn)' : 'var(--ink-3)') + '">' + data.reassigned_bank + '</div></div>' +
+        '<div class="stat-strip-item"><div class="stat-strip-label">' + escHtml(T.docsNew) + '</div>' +
+        '<div class="stat-strip-value" style="color:' + (data.new_linked_docs ? 'var(--ok)' : 'var(--ink-3)') + '">' + data.new_linked_docs + '</div></div>' +
+        '<div class="stat-strip-item"><div class="stat-strip-label">' + escHtml(T.bankNew) + '</div>' +
+        '<div class="stat-strip-value" style="color:' + (data.new_linked_bank ? 'var(--ok)' : 'var(--ink-3)') + '">' + data.new_linked_bank + '</div></div>';
+
+    var details = document.getElementById('recheck-details');
+    var applyBtn = document.getElementById('btn-apply-recheck');
+    var applyStatus = document.getElementById('recheck-apply-status');
+    applyStatus.textContent = '';
+    applyStatus.style.color = 'var(--ink-2)';
+
+    if (data.total === 0) {
+        details.innerHTML = '<p style="color:var(--ink-3)">' + escHtml(T.upToDate) + '</p>';
+        applyBtn.style.display = 'none';
+        return;
+    }
+
+    applyBtn.style.display = '';
+
+    var reassigns = data.details.filter(function(d) { return d.change === 'reassign'; });
+    var newLinks = data.details.filter(function(d) { return d.change === 'new_link'; });
+    var html = '';
+
+    if (reassigns.length > 0) {
+        html += '<div class="eyebrow" style="margin-bottom:8px;color:var(--warn)">' + escHtml(fmtMsg(T.reassignments, {n: reassigns.length})) + '</div>';
+        html += '<label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;margin-bottom:8px;cursor:pointer">' +
+            '<input type="checkbox" checked onchange="toggleAllRecheck(\'reassign\', this.checked)"> ' + escHtml(T.selectAll) + '</label>';
+        html += '<table class="ledger-table" style="font-size:12px;margin-bottom:20px"><thead><tr>' +
+            '<th style="width:28px"></th><th>' + escHtml(T.type) + '</th><th>' + escHtml(T.id) + '</th><th>' + escHtml(T.name) + '</th><th>' + escHtml(T.currentEntity) + '</th><th></th><th>' + escHtml(T.resolvedEntity) + '</th><th>' + escHtml(T.reason) + '</th><th></th></tr></thead><tbody>';
+        reassigns.forEach(function(d) {
+            var idx = data.details.indexOf(d);
+            var typeLabel = escHtml(d.type === 'document' ? T.doc : T.bank);
+            var idLink = d.type === 'document'
+                ? '<a href="/dashboard/document/' + encodeURIComponent(d.id) + '" style="color:var(--accent)">' + escapeHtml(d.id.substring(0, 12)) + '…</a>'
+                : '<a href="/dashboard/bank/' + d.id + '" style="color:var(--accent)">#' + d.id + '</a>';
+            html += '<tr>' +
+                '<td><input type="checkbox" checked class="recheck-item" data-idx="' + idx + '" data-change="reassign"></td>' +
+                '<td class="cell-muted">' + typeLabel + '</td>' +
+                '<td>' + idLink + '</td>' +
+                '<td style="max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + escapeHtml(d.name || '') + '</td>' +
+                '<td style="color:var(--bad)">' + escapeHtml(d.current_entity_name || T.noneParen) + '</td>' +
+                '<td style="color:var(--ink-3)">→</td>' +
+                '<td style="color:var(--ok)">' + escapeHtml(d.resolved_entity_name || T.noneParen) + '</td>' +
+                '<td class="cell-muted" style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px" title="' + escapeHtml(d.reason || '') + '">' + escapeHtml(d.reason || '') + '</td>' +
+                '<td><button class="btn-ghost" style="font-size:11px;padding:3px 8px;white-space:nowrap" data-current-id="' + d.current_entity_id + '" data-resolved-id="' + d.resolved_entity_id + '" data-current-name="' + escapeAttr(d.current_entity_name || '#' + d.current_entity_id) + '" data-resolved-name="' + escapeAttr(d.resolved_entity_name || '#' + d.resolved_entity_id) + '" onclick="mergeRecheckEntities(this)">' + escHtml(T.merge) + '</button></td>' +
+                '</tr>';
+        });
+        html += '</tbody></table>';
+    }
+
+    if (newLinks.length > 0) {
+        html += '<div class="eyebrow" style="margin-bottom:8px;color:var(--ok)">' + escHtml(fmtMsg(T.newLinks, {n: newLinks.length})) + '</div>';
+        html += '<label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;margin-bottom:8px;cursor:pointer">' +
+            '<input type="checkbox" checked onchange="toggleAllRecheck(\'new_link\', this.checked)"> ' + escHtml(T.selectAll) + '</label>';
+        html += '<table class="ledger-table" style="font-size:12px"><thead><tr>' +
+            '<th style="width:28px"></th><th>' + escHtml(T.type) + '</th><th>' + escHtml(T.id) + '</th><th>' + escHtml(T.name) + '</th><th>' + escHtml(T.resolvedEntity) + '</th><th>' + escHtml(T.reason) + '</th></tr></thead><tbody>';
+        newLinks.forEach(function(d) {
+            var idx = data.details.indexOf(d);
+            var typeLabel = escHtml(d.type === 'document' ? T.doc : T.bank);
+            var idLink = d.type === 'document'
+                ? '<a href="/dashboard/document/' + encodeURIComponent(d.id) + '" style="color:var(--accent)">' + escapeHtml(d.id.substring(0, 12)) + '…</a>'
+                : '<a href="/dashboard/bank/' + d.id + '" style="color:var(--accent)">#' + d.id + '</a>';
+            html += '<tr>' +
+                '<td><input type="checkbox" checked class="recheck-item" data-idx="' + idx + '" data-change="new_link"></td>' +
+                '<td class="cell-muted">' + typeLabel + '</td>' +
+                '<td>' + idLink + '</td>' +
+                '<td style="max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + escapeHtml(d.name || '') + '</td>' +
+                '<td style="color:var(--ok)">' + escapeHtml(d.resolved_entity_name || T.noneParen) + '</td>' +
+                '<td class="cell-muted" style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px" title="' + escapeHtml(d.reason || '') + '">' + escapeHtml(d.reason || '') + '</td>' +
+                '</tr>';
+        });
+        html += '</tbody></table>';
+    }
+
+    details.innerHTML = html;
+}
+
+function toggleAllRecheck(change, checked) {
+    var boxes = document.querySelectorAll('.recheck-item[data-change="' + change + '"]');
+    boxes.forEach(function(cb) { cb.checked = checked; });
+}
+
+function applyRecheckLinks() {
+    var btn = document.getElementById('btn-apply-recheck');
+    var status = document.getElementById('recheck-apply-status');
+    var checked = document.querySelectorAll('.recheck-item:checked');
+    var items = [];
+    checked.forEach(function(cb) {
+        var d = recheckDetails[parseInt(cb.dataset.idx)];
+        items.push({ type: d.type, id: d.id, resolved_entity_id: d.resolved_entity_id });
+    });
+    if (items.length === 0) {
+        status.textContent = T.noItems;
+        status.style.color = 'var(--warn)';
+        return;
+    }
+    btn.disabled = true;
+    status.textContent = fmtMsg(T.applyingChanges, {n: items.length});
+    showLoading();
+
+    fetch('/entities/apply-recheck-selection', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(items)
+    })
+        .then(function(resp) { return resp.json().then(function(data) { return { ok: resp.ok, data: data }; }); })
+        .then(function(r) {
+            btn.disabled = false;
+            hideLoading();
+            if (!r.ok) {
+                status.textContent = apiError(r.data, T.errRecheck);
+                status.style.color = 'var(--bad)';
+                return;
+            }
+            var msg = fmtMsg(T.linksUpdated, {n: r.data.applied});
+            if (r.data.duplicates_marked > 0 || r.data.duplicates_cleared > 0) {
+                msg += ' ' + fmtMsg(T.dupes, {marked: r.data.duplicates_marked, cleared: r.data.duplicates_cleared});
+            }
+            status.textContent = msg;
+            status.style.color = 'var(--ok)';
+            btn.style.display = 'none';
+        })
+        .catch(function() {
+            btn.disabled = false;
+            hideLoading();
+            status.textContent = T.networkError;
+            status.style.color = 'var(--bad)';
+        });
+}
+
+function mergeRecheckEntities(btn) {
+    var currentEntityId = parseInt(btn.dataset.currentId);
+    var resolvedEntityId = parseInt(btn.dataset.resolvedId);
+    var currentName = escapeHtml(btn.dataset.currentName);
+    var resolvedName = escapeHtml(btn.dataset.resolvedName);
+    var dialog = document.createElement('div');
+    dialog.style.cssText = 'position:fixed;inset:0;z-index:9999;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,0.5)';
+    dialog.innerHTML = '<div style="background:var(--paper);border:1px solid var(--rule);border-radius:8px;padding:24px;max-width:420px;width:90%">' +
+        '<div class="eyebrow" style="margin-bottom:12px">' + escHtml(T.mergeDirection) + '</div>' +
+        '<p style="font-size:13px;margin-bottom:16px">' + escHtml(T.whichKept) + ' ' + escHtml(T.otherDeleted) + '</p>' +
+        '<div style="display:flex;flex-direction:column;gap:8px">' +
+            '<button class="btn" data-dir="keep-resolved" style="text-align:left;padding:10px 14px;font-size:12px">' +
+                fmtMsg(escHtml(T.keepAbsorb), {kept: '<strong>' + resolvedName + '</strong>', absorbed: '<strong>' + currentName + '</strong>'}) + '<br>' +
+                '<span style="font-size:11px;color:var(--ink-3)">' + escHtml(fmtMsg(T.deleteKeep, {deleted: currentEntityId, kept: resolvedEntityId})) + '</span></button>' +
+            '<button class="btn" data-dir="keep-current" style="text-align:left;padding:10px 14px;font-size:12px">' +
+                fmtMsg(escHtml(T.keepAbsorb), {kept: '<strong>' + currentName + '</strong>', absorbed: '<strong>' + resolvedName + '</strong>'}) + '<br>' +
+                '<span style="font-size:11px;color:var(--ink-3)">' + escHtml(fmtMsg(T.deleteKeep, {deleted: resolvedEntityId, kept: currentEntityId})) + '</span></button>' +
+            '<button class="btn-ghost" data-dir="cancel" style="margin-top:4px;font-size:12px">' + escHtml(T.cancel) + '</button>' +
+        '</div></div>';
+    document.body.appendChild(dialog);
+    dialog.addEventListener('click', function(e) {
+        if (e.target === dialog) { document.body.removeChild(dialog); return; }
+        var target = e.target.closest('[data-dir]');
+        if (!target) return;
+        var dir = target.dataset.dir;
+        document.body.removeChild(dialog);
+        if (dir === 'cancel') return;
+        var sourceId, targetId;
+        if (dir === 'keep-resolved') {
+            sourceId = currentEntityId;
+            targetId = resolvedEntityId;
+        } else {
+            sourceId = resolvedEntityId;
+            targetId = currentEntityId;
+        }
+        btn.disabled = true;
+        btn.textContent = T.merging;
+        fetch('/entities/' + targetId + '/merge', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ source_id: sourceId })
+        })
+            .then(function(resp) { return resp.json().then(function(data) { return { ok: resp.ok, data: data }; }); })
+            .then(function(r) {
+                if (!r.ok) {
+                    btn.disabled = false;
+                    btn.textContent = T.merge;
+                    alert(apiError(r.data, T.mergeFailed));
+                    return;
+                }
+                btn.textContent = T.merged;
+                btn.style.color = 'var(--ok)';
+                var row = btn.closest('tr');
+                if (row) row.style.opacity = '0.4';
+            })
+            .catch(function() {
+                btn.disabled = false;
+                btn.textContent = T.merge;
+                alert(T.networkError);
+            });
+    });
+}
+</script>
+{% endblock %}

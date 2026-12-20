@@ -1,0 +1,1665 @@
+{% extends "base.html" %}
+{% block title %}{{ _("Export") }} — {{ year }} — {{ company }}{% endblock %}
+
+{% block content %}
+{# ── Page header ─────────────────────────────────────────── #}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ _("Close", ctx="closing") }} · {{ _("Export") }}</div>
+    <h1>{{ _("Export") }}</h1>
+    <div class="subtitle">{{ company }} · {{ _("FY {year}", year=year) }}</div>
+  </div>
+</div>
+
+<div style="padding: 20px 32px 40px; max-width: 800px">
+
+  {# ── Excel exports ─────────────────────────────────────── #}
+  <div class="report-section-title" style="margin-bottom: 12px">
+    <span>Excel</span>
+  </div>
+
+  <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 32px">
+    <a href="/export/balance-sheet.xlsx?date={{ year }}-12-31" class="export-card" download>
+      <div class="export-card-title">{{ _("Balance sheet") }}</div>
+      <div class="export-card-desc">{{ _("Assets, liabilities &amp; equity at {date}", date=year ~ "-12-31") }}</div>
+    </a>
+    <a href="/export/pnl.xlsx?from={{ year }}-01-01&to={{ year }}-12-31" class="export-card" download>
+      <div class="export-card-title">{{ _("P&amp;L") }}</div>
+      <div class="export-card-desc">{{ _("Income statement for FY {year}", year=year) }}</div>
+    </a>
+    <a href="/export/trial-balance.xlsx?from_date={{ year }}-01-01&to_date={{ year }}-12-31" class="export-card" download>
+      <div class="export-card-title">{{ _("Trial balance") }}</div>
+      <div class="export-card-desc">{{ _("All accounts with period movements") }}</div>
+    </a>
+    <a href="/export/bank.xlsx?year={{ year }}" class="export-card" download>
+      <div class="export-card-title">{{ _("Bank transactions") }}</div>
+      <div class="export-card-desc">{{ _("All bank lines for FY {year}", year=year) }}</div>
+    </a>
+    <a href="/export/entities.xlsx" class="export-card" download>
+      <div class="export-card-title">{{ _("Entities") }}</div>
+      <div class="export-card-desc">{{ _("Supplier &amp; customer master data") }}</div>
+    </a>
+    <a href="/export/saft.xml?year={{ year }}" class="export-card" download>
+      <div class="export-card-title">{{ _("SAF-T audit file (XML)") }}</div>
+      <div class="export-card-desc">{{ _("OECD SAF-T 2.00 — chart of accounts with EUR balances, suppliers, tax table, and all journal entries for FY {year}", year=year) }}</div>
+    </a>
+    <a href="/export/workbook.zip?year={{ year }}" class="export-card" download style="grid-column: 1 / -1">
+      <div class="export-card-title">{{ _("Full workbook") }}</div>
+      <div class="export-card-desc">{{ _("Comprehensive export (.zip) — trial balance, P&amp;L, balance sheet, journal, documents, bank, allocations, fixed assets, VAT, and more (15 sheets) bundled with the SAF-T audit file (XML)") }}</div>
+    </a>
+  </div>
+
+  {# ── Fiches 281.50 / relevé 325.50 (Belcotax) ──────────── #}
+  <div class="report-section-title" style="margin-bottom: 12px">
+    <span>{{ _("Fiches 281.50 — Belcotax") }}</span>
+  </div>
+
+  <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 32px">
+    <a href="/export/fiches.xml?year={{ year }}" class="export-card" download>
+      <div class="export-card-title">{{ _("Fiches 281.50 — Belcotax (XML)") }}</div>
+      <div class="export-card-desc">{{ _("Belcotax-on-web deposit XML for income year {year} — fee fiches (2.060/2.061) on a cash-paid basis. Refused (with the issue list) while candidates are unresolved or the filer envelope is incomplete", year=year) }}</div>
+    </a>
+    <a href="/export/releve-325-50.xlsx?year={{ year }}" class="export-card" download>
+      <div class="export-card-title">{{ _("Relevé 325.50 (Excel)") }}</div>
+      <div class="export-card-desc">{{ _("Récapitulatif for income year {year} — one row per fiche (beneficiary, nature, address, country, fiscal id, 2.060/2.061), TOTAL, plus the dispensed and below-threshold lists", year=year) }}</div>
+    </a>
+  </div>
+
+  {# ── XBRL — BNB Annual Accounts ────────────────────────── #}
+  {% set fy_start = request.query_params.get("fy_start", "") %}
+  {% set fy_sfx = "&fy_start=" ~ fy_start if fy_start else "" %}
+  {% set qp = "year=" ~ year ~ "&schema=" ~ schema ~ fy_sfx %}
+  <div class="report-section-title" style="margin-bottom: 12px">
+    <span>{{ _("BNB Annual Accounts (XBRL)") }}</span>
+    <div style="display: flex; align-items: center; gap: 12px; margin-left: auto">
+      <div class="schema-toggle">
+        <a href="/dashboard/export?year={{ year }}&schema=micro{{ fy_sfx }}" class="schema-btn {% if schema == 'micro' %}active{% endif %}">{{ _("Micro") }}</a>
+        <a href="/dashboard/export?year={{ year }}&schema=abridged{{ fy_sfx }}" class="schema-btn {% if schema == 'abridged' %}active{% endif %}">{{ _("Abridged") }}</a>
+      </div>
+      <div class="lang-toggle">
+        <button type="button" class="lang-btn" data-lang="nl">NL</button>
+        <button type="button" class="lang-btn" data-lang="fr">FR</button>
+      </div>
+    </div>
+  </div>
+
+  {# ── BNB filing-readiness indicator ─────────────────────── #}
+  {% if bnb_readiness %}
+    {% if bnb_readiness.is_complete %}
+      <div style="display: flex; align-items: center; gap: 8px; padding: 10px 14px; margin-bottom: 16px;
+                  border-radius: 6px; background: #e6f4ea; color: #1e6b34; font-size: 13px; font-weight: 600">
+        <span>✓</span>
+        <span>{{ _("Ready to generate — identification complete.") }}</span>
+      </div>
+    {% else %}
+      <div style="padding: 10px 14px; margin-bottom: 16px; border-radius: 6px;
+                  background: #fdf3e2; color: #8a5a00; font-size: 13px">
+        <div style="font-weight: 600; margin-bottom: 6px">
+          {% set n_missing = bnb_readiness.missing | length %}
+          <span>{% if n_missing == 1 %}{{ _("⚠ Identification incomplete — 1 field missing. The iXBRL cannot be generated.") }}{% else %}{{ _("⚠ Identification incomplete — {n} fields missing. The iXBRL cannot be generated.", n=n_missing) }}{% endif %}</span>
+        </div>
+        <ul style="margin: 0; padding-left: 20px">
+          {% for m in bnb_readiness.missing %}
+            <li>{{ m }}</li>
+          {% endfor %}
+        </ul>
+      </div>
+    {% endif %}
+    {% if bnb_readiness.warnings %}
+      <div id="bnb-readiness-warnings" style="padding: 10px 14px; margin-bottom: 16px; border-radius: 6px;
+                  background: #fdf3e2; color: #8a5a00; font-size: 13px">
+        <div style="font-weight: 600; margin-bottom: 6px">
+          <span>{{ _("⚠ To check before filing:") }}</span>
+        </div>
+        <ul style="margin: 0; padding-left: 20px">
+          {% for w in bnb_readiness.warnings %}
+            <li>{{ w }}</li>
+          {% endfor %}
+        </ul>
+      </div>
+    {% endif %}
+  {% endif %}
+
+  {# What compute_annual_accounts warns about (the opening's rubric 14 against the
+     filing, notes that open off it, a stale copy of the name …): never blocking,
+     never silent. #}
+  {% if accounts_warnings %}
+    <div class="accounts-warnings" style="padding: 10px 14px; margin-bottom: 16px; border-radius: 6px;
+                background: #fdf3e2; color: #8a5a00; font-size: 13px">
+      <div style="font-weight: 600; margin-bottom: 6px">
+        <span>{{ _("⚠ To check before filing ({n})", n=accounts_warnings | length) }}</span>
+      </div>
+      <ul style="margin: 0; padding-left: 20px">
+        {% for w in accounts_warnings %}
+          <li>{{ w }}</li>
+        {% endfor %}
+      </ul>
+    </div>
+  {% endif %}
+
+  <div id="xbrl-section" class="filing-lang-fr">
+
+  {% set model_code = {"micro_kap": "MIC-kap", "micro_app": "MIC-app", "abridged_kap": "VKT-kap", "abridged_app": "VKT-app"}[schema ~ "_" ~ legal_form] %}
+  {% set lf_label = _("SA/NV with capital") if legal_form == "kap" else _("SRL/BV without capital") %}
+  <div style="font-size: 12px; color: var(--ink-3); margin-bottom: 16px; line-height: 1.5">
+    {% if schema == "micro" %}
+      <span>{{ _("Micro model ({model_code}) — abridged schema for micro companies (art. 1:25 CSA), {legal_form}.", model_code=model_code, legal_form=lf_label) }}</span>
+    {% else %}
+      <span>{{ _("Abridged model ({model_code}) — for small companies, {legal_form}. All sections apply.", model_code=model_code, legal_form=lf_label) }}</span>
+    {% endif %}
+    <br>
+    <span style="font-style: italic">{{ _("Extended first financial year? Add <code>&amp;fy_start=YYYY</code> to the URL (year of incorporation) to compute the P&amp;L, depreciation and movements over the whole period. No prior year is shown then.") }}</span>
+  </div>
+
+  {# Download cards.  Generating a filing recomputes the whole exercise
+     (P&L, positions, VAT, prior year) and takes several seconds, so these two
+     are fetched by JS with a spinner instead of being plain download links —
+     the browser gives no progress feedback of its own, and the server's 409
+     "identification incomplete" body would otherwise replace the page. #}
+  <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 24px">
+    <a href="/dashboard/export/annual-accounts.xbrl?{{ qp }}" class="export-card js-xbrl-download" download>
+      <div class="export-card-title">
+        <span class="spinner xbrl-dl-spinner" style="display: none; margin-right: 6px; width: 0.9rem; height: 0.9rem"></span>
+        {{ _("Download XBRL — {model_code}", model_code=model_code) }}
+      </div>
+      <div class="export-card-desc">
+        <span class="xbrl-dl-idle">
+          <span>{{ _("NBB filing for {company} · financial year {year} — {model_code}, {legal_form}", company=company, year=year, model_code=model_code, legal_form=lf_label) }}</span>
+        </span>
+        <span class="xbrl-dl-busy" style="display: none">
+          <span>{{ _("Generating…") }}</span>
+        </span>
+      </div>
+    </a>
+    <a href="/dashboard/export/annual-accounts.html?{{ qp }}" class="export-card js-xbrl-download" download>
+      <div class="export-card-title">
+        <span class="spinner xbrl-dl-spinner" style="display: none; margin-right: 6px; width: 0.9rem; height: 0.9rem"></span>
+        {{ _("Download iXBRL — {model_code}", model_code=model_code) }}
+      </div>
+      <div class="export-card-desc">
+        <span class="xbrl-dl-idle">
+          <span>{{ _("Readable annual accounts with XBRL tags — open in a browser") }}</span>
+        </span>
+        <span class="xbrl-dl-busy" style="display: none">
+          <span>{{ _("Generating…") }}</span>
+        </span>
+      </div>
+    </a>
+  </div>
+  <div id="xbrl-dl-error" style="display: none; padding: 10px 14px; margin-bottom: 24px;
+       border-radius: 6px; background: #fce8e6; color: #a50e0e; font-size: 13px;
+       white-space: pre-wrap; word-break: break-word"></div>
+
+  {# Prior year XBRL override #}
+  <details class="filing-section" {% if prior_override %}open{% endif %}>
+    <summary>
+      <span>{{ _("Prior year — XBRL override") }}</span>
+      {% if prior_override %}
+        <span class="filing-badge filing-badge-auto" style="margin-left: 8px">
+          {{ prior_override.source_year }}
+        </span>
+      {% endif %}
+    </summary>
+    <div style="padding: 12px 16px">
+      {% if prior_override %}
+      <p style="margin: 0 0 8px; font-size: 13px; color: var(--text-secondary, #666)">
+        <span>{{ _("N-1 figures loaded from the filed XBRL ({source_year}): {assets} asset, {liabilities} liability and {pnl} income-statement rubrics.", source_year=prior_override.source_year, assets=prior_override.assets | length, liabilities=prior_override.passiva | length, pnl=prior_override.pnl | length) }}</span>
+      </p>
+      <form method="post" action="/dashboard/export/prior-xbrl/clear" style="margin-bottom: 8px">
+        <input type="hidden" name="year" value="{{ year }}">
+        <input type="hidden" name="schema" value="{{ schema }}">
+
+        <button type="submit" class="btn-danger" style="font-size: 12px; padding: 4px 10px">
+          <span>{{ _("Clear the override") }}</span>
+        </button>
+      </form>
+      {% else %}
+      <p style="margin: 0 0 8px; font-size: 13px; color: var(--text-secondary, #666)">
+        <span>{{ _("Upload the previous year's filed XBRL to fill the N-1 columns with the officially filed figures.") }}</span>
+      </p>
+      {% endif %}
+      <form method="post" action="/dashboard/export/prior-xbrl" enctype="multipart/form-data" class="filing-form">
+        <input type="hidden" name="year" value="{{ year }}">
+        <input type="hidden" name="schema" value="{{ schema }}">
+
+        <div style="display: flex; gap: 8px; align-items: center">
+          <input type="file" name="xbrl_file" accept=".xbrl,.xml" required style="font-size: 13px">
+          <button type="submit" class="btn-primary" style="font-size: 12px; padding: 4px 10px">
+            <span>{% if prior_override %}{{ _("Replace") }}{% else %}{{ _("Import") }}{% endif %}</span>
+          </button>
+        </div>
+      </form>
+    </div>
+  </details>
+
+  {# Filing sections overview #}
+  {% if filing_sections %}
+  <div style="margin-bottom: 24px">
+    <table class="filing-table">
+      <thead>
+        <tr>
+          <th style="width: 60px"><span>{{ _("Section") }}</span></th>
+          <th><span>{{ _("Description") }}</span></th>
+          <th style="width: 80px">{{ _("Type") }}</th>
+          <th style="width: 90px">{{ _("Status") }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for s in filing_sections %}
+        <tr>
+          <td style="font-weight: 600; font-size: 12px">{{ s.display_key }}</td>
+          <td>
+            <span class="lang-nl" style="font-size: 13px">{{ s.label_nl }}</span>
+            <span class="lang-fr" style="font-size: 13px">{{ s.label_fr }}</span>
+          </td>
+          <td>
+            {% if s.section_type == 'auto' %}
+              <span class="filing-badge filing-badge-auto">{{ _("auto") }}</span>
+            {% elif s.section_type == 'semi' %}
+              <span class="filing-badge filing-badge-semi">{{ _("semi") }}</span>
+            {% else %}
+              <span class="filing-badge filing-badge-manual">{{ _("manual") }}</span>
+            {% endif %}
+          </td>
+          <td>
+            {% if s.status == 'computed' %}
+              <span class="filing-status filing-status-ok"><span>{{ _("computed") }}</span></span>
+            {% elif s.status == 'filled' %}
+              <span class="filing-status filing-status-ok"><span>{{ _("filled") }}</span></span>
+            {% elif s.status == 'sans_objet' %}
+              <span class="filing-status filing-status-na"><span>{{ _("n/a") }}</span></span>
+            {% else %}
+              <span class="filing-status filing-status-empty"><span>{{ _("empty") }}</span></span>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  {# ── Entry forms for SEMI/MANUAL sections ─────────────── #}
+  {% set fd = filing_data %}
+
+  {# Section 1 — Identification #}
+  <details class="filing-section">
+    <summary>1 — <span>{{ _("Identification data") }}</span></summary>
+    <form method="post" action="/dashboard/export/filing/identification" class="filing-form">
+      <input type="hidden" name="year" value="{{ year }}">
+      <input type="hidden" name="schema" value="{{ schema }}">
+
+      <div class="filing-grid">
+        {# The name and the number are the company's settings (komptine company set): shown, never posted. #}
+        <label><span>{{ _("Company name") }}</span>
+          <input type="text" value="{{ company_identity.name or '' }}" disabled title="komptine company set --name">
+        </label>
+        <label><span>{{ _("Legal form") }}</span>
+          {# One list with the CLI and the emitters (bnb.LEGAL_FORMS, the company's model);
+             a value recorded otherwise is shown and kept as it is. #}
+          {% set lf_stored = identification.get('legal_form', '') %}
+          <select name="legal_form">
+            {% if not lf_stored %}<option value="" selected>—</option>{% endif %}
+            {% if lf_stored and lf_stored not in legal_forms | map(attribute='code') | list %}
+            <option value="{{ lf_stored }}" selected>{{ legal_form_names.get(lf_stored, lf_stored) }}</option>
+            {% endif %}
+            {% for lf in legal_forms %}
+            <option value="{{ lf.code }}" {{ 'selected' if lf_stored == lf.code }}>{{ lf.fr }} / {{ lf.nl }} — {{ lf.aliases[0] }} / {{ lf.aliases[1] }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        <label><span>{{ _("Enterprise number") }}</span>
+          <input type="text" value="{{ company_identity.enterprise_number or '' }}" disabled title="komptine company set --enterprise-number">
+        </label>
+        <label><span>{{ _("Street") }}</span>
+          <input type="text" name="street" value="{{ identification.get('street', '') }}">
+        </label>
+        <label><span>{{ _("No.") }}</span>
+          <input type="text" name="street_number" value="{{ identification.get('street_number', '') }}" style="max-width: 80px">
+        </label>
+        <label><span>{{ _("Postcode") }}</span>
+          <input type="text" name="postal_code" value="{{ identification.get('postal_code', '') }}">
+        </label>
+        <label><span>{{ _("City") }}</span>
+          <input type="text" name="city" value="{{ identification.get('city', '') }}">
+        </label>
+        <label><span>{{ _("Country") }}</span>
+          <input type="text" name="country" maxlength="2" value="{{ identification.get('country', 'BE') }}" style="max-width: 80px">
+        </label>
+        <label><span>{{ _("RPM — Enterprise court") }}</span>
+          <input type="text" name="court" value="{{ identification.get('court', '') }}">
+        </label>
+        <label><span>{{ _("Date of approval by the general meeting") }}</span>
+          <input type="text" name="approval_date" placeholder="{{ _("yyyy-mm-dd") }}" pattern="\d{4}-\d{2}-\d{2}" value="{{ identification.get('approval_date', '') }}">
+        </label>
+        <label><span>{{ _("Filing date of the last deed") }}</span>
+          <input type="text" name="deposit_date" placeholder="{{ _("yyyy-mm-dd") }}" pattern="\d{4}-\d{2}-\d{2}" value="{{ identification.get('deposit_date', '') }}">
+        </label>
+      </div>
+      <button type="submit" class="filing-save"><span>{{ _("Save") }}</span></button>
+    </form>
+  </details>
+
+  {# Section 2.1 — Directors #}
+  <details class="filing-section">
+    <summary>2.1 — <span>{{ _("Directors") }}</span></summary>
+    <form method="post" action="/dashboard/export/filing/2.1" class="filing-form">
+      <input type="hidden" name="year" value="{{ year }}">
+      <input type="hidden" name="schema" value="{{ schema }}">
+
+      <label style="display: flex; align-items: center; gap: 8px; margin-bottom: 12px">
+        <input type="checkbox" name="sans_objet" {% if fd.get('2.1', {}).get('sans_objet') %}checked{% endif %}>
+        <span>{{ _("Not applicable") }}</span>
+      </label>
+      <div class="filing-repeater" data-section="2.1">
+        {% for dir in (directors or [{}]) %}
+        <fieldset class="filing-repeater-row" style="border: 1px solid var(--rule); border-radius: 4px; padding: 10px; margin-bottom: 8px">
+          <div class="filing-grid">
+            <label><span>{{ _("First name") }}</span>
+              <input type="text" name="dir_first_name" value="{{ dir.get('first_name', '') if dir is mapping else '' }}">
+            </label>
+            <label><span>{{ _("Last name") }}</span>
+              <input type="text" name="dir_last_name" value="{{ dir.get('last_name', '') if dir is mapping else '' }}">
+            </label>
+            <label><span>{{ _("Function") }}</span>
+              {# A function typed in words (not one of the slugs) is shown and kept as typed. #}
+              {% set fn_stored = dir.get('function', '') if dir is mapping else '' %}
+              <select name="dir_function">
+                {% if not fn_stored %}<option value="" selected>—</option>{% endif %}
+                {% if fn_stored and fn_stored not in director_functions | map(attribute=0) | list %}
+                <option value="{{ fn_stored }}" selected>{{ fn_stored }}</option>
+                {% endif %}
+                {% for val, nl, fr in director_functions %}
+                <option value="{{ val }}" {% if fn_stored == val %}selected{% endif %}>
+                  <span class="lang-nl">{{ nl }}</span> / <span class="lang-fr">{{ fr }}</span>
+                </option>
+                {% endfor %}
+              </select>
+            </label>
+            <label><span>{{ _("Start of mandate") }}</span>
+              <input type="text" name="dir_start" placeholder="{{ _("yyyy-mm-dd") }}" pattern="\d{4}-\d{2}-\d{2}" value="{{ dir.get('start', '') if dir is mapping else '' }}">
+            </label>
+            <label><span>{{ _("End of mandate") }}</span>
+              <input type="text" name="dir_end" placeholder="{{ _("yyyy-mm-dd") }}" pattern="\d{4}-\d{2}-\d{2}" value="{{ dir.get('end', '') if dir is mapping else '' }}">
+            </label>
+            <label><span>{{ _("Street") }}</span>
+              <input type="text" name="dir_street" value="{{ dir.get('street', '') if dir is mapping else '' }}">
+            </label>
+            <label><span>{{ _("No.") }}</span>
+              <input type="text" name="dir_street_number" value="{{ dir.get('street_number', '') if dir is mapping else '' }}" style="max-width: 80px">
+            </label>
+            <label><span>{{ _("Postcode") }}</span>
+              <input type="text" name="dir_postal_code" value="{{ dir.get('postal_code', '') if dir is mapping else '' }}" style="max-width: 80px">
+            </label>
+            <label><span>{{ _("City") }}</span>
+              <input type="text" name="dir_city" value="{{ dir.get('city', '') if dir is mapping else '' }}">
+            </label>
+            <label><span>{{ _("Country") }}</span>
+              <input type="text" name="dir_country" value="{{ dir.get('country', 'BE') if dir is mapping else 'BE' }}" style="max-width: 80px">
+            </label>
+          </div>
+          <button type="button" class="filing-remove-row" onclick="this.closest('fieldset').remove()" style="font-size: 11px; color: var(--red, #c5221f); background: none; border: none; cursor: pointer; margin-top: 4px">
+            <span>{{ _("Delete") }}</span>
+          </button>
+        </fieldset>
+        {% endfor %}
+      </div>
+      <button type="button" class="filing-add-row" data-section="2.1" style="font-size: 12px; color: var(--accent); background: none; border: 1px dashed var(--rule); border-radius: 4px; padding: 6px 12px; cursor: pointer; margin-bottom: 12px; width: 100%">
+        + <span>{{ _("Add a director") }}</span>
+      </button>
+      <button type="submit" class="filing-save"><span>{{ _("Save") }}</span></button>
+    </form>
+  </details>
+
+  {# Section 2.2 — Accountant declaration #}
+  <details class="filing-section">
+    <summary>2.2 — <span>{{ _("Accountant's declaration") }}</span></summary>
+    <form method="post" action="/dashboard/export/filing/2.2" class="filing-form">
+      <input type="hidden" name="year" value="{{ year }}">
+      <input type="hidden" name="schema" value="{{ schema }}">
+
+      {% set s22 = fd.get('2.2', {}) %}
+      <label style="display: flex; align-items: center; gap: 8px; margin-bottom: 12px">
+        <input type="checkbox" name="sans_objet" onchange="this.form.querySelector('.filing-fields-2-2').style.display = this.checked ? 'none' : ''" {% if s22.get('sans_objet') %}checked{% endif %}>
+        <span>{{ _("Not applicable") }}</span>
+      </label>
+      <div class="filing-fields-2-2" {% if s22.get('sans_objet') %}style="display:none"{% endif %}>
+        <label style="display: flex; align-items: center; gap: 8px; margin-bottom: 12px">
+          <input type="checkbox" name="verified" {% if s22.get('verified') == 'on' %}checked{% endif %}>
+          <span>{{ _("Verified") }}</span>
+        </label>
+        <div class="filing-grid">
+          <label><span>{{ _("Accountant's name") }}</span>
+            <input type="text" name="accountant_name" value="{{ s22.get('accountant_name', '') }}">
+          </label>
+          <label><span>{{ _("ITAA number") }}</span>
+            <input type="text" name="itaa_number" value="{{ s22.get('itaa_number', '') }}">
+          </label>
+        </div>
+      </div>
+      <button type="submit" class="filing-save"><span>{{ _("Save") }}</span></button>
+    </form>
+  </details>
+
+  {# Capital state (both schemas: micro shows 8722 only for app, 8721/8722 for kap; abridged adds 8731/8732) #}
+  <details class="filing-section">
+    <summary>{{ display_map.capital }} — {% if legal_form == "kap" %}<span>{{ _("Statement of capital") }}</span>{% else %}<span>{{ _("Statement of contributions") }}</span>{% endif %}</summary>
+    <form method="post" action="/dashboard/export/filing/capital" class="filing-form">
+      <input type="hidden" name="year" value="{{ year }}">
+      <input type="hidden" name="schema" value="{{ schema }}">
+
+      <div class="filing-grid">
+        {% if legal_form == "kap" %}
+        <label>
+          <span>8721 — {{ _("Own shares: amount of capital (company)") }}</span>
+          <input type="number" step="0.01" name="8721" value="{{ fd.get('capital', {}).get('8721', '0') }}">
+        </label>
+        {% endif %}
+        <label>
+          <span>8722 — {{ _("Own shares: number (company)") }}</span>
+          <input type="number" name="8722" value="{{ fd.get('capital', {}).get('8722', '0') }}">
+        </label>
+        {% if schema == "abridged" %}
+        {% if legal_form == "kap" %}
+        <label>
+          <span>8731 — {{ _("Own shares: amount of capital (subsidiaries)") }}</span>
+          <input type="number" step="0.01" name="8731" value="{{ fd.get('capital', {}).get('8731', '0') }}">
+        </label>
+        {% endif %}
+        <label>
+          <span>8732 — {{ _("Own shares: number (subsidiaries)") }}</span>
+          <input type="number" name="8732" value="{{ fd.get('capital', {}).get('8732', '0') }}">
+        </label>
+        {% endif %}
+      </div>
+      <button type="submit" class="filing-save"><span>{{ _("Save") }}</span></button>
+    </form>
+  </details>
+
+  {# ── Debt maturity — the recorded year-end reassessment ── #}
+  {% if debt_maturity is not none %}
+  {% set dm = debt_maturity %}
+  {% set dmd = dm.decision %}
+  <details class="filing-section" {% if dm.missing %}open{% endif %}>
+    <summary>
+      <span>{{ _("Debt maturities — reassessment at 31/12/{year} (rubrics 17 / 42 / 42-48)", year=year) }}</span>
+      {% if dmd and not dm.missing %}
+        <span class="filing-status filing-status-ok" style="margin-left: 8px"><span>{{ _("decided") }}</span></span>
+      {% elif dm.required %}
+        <span class="filing-status filing-status-empty" style="margin-left: 8px"><span>{{ _("to decide") }}</span></span>
+      {% endif %}
+    </summary>
+
+    <div style="margin-bottom: 12px; padding: 10px 12px; background: var(--bg-1, #f8f9fa); border-radius: 4px; font-size: 12px; line-height: 1.6">
+      <span>{{ _("The balance sheet splits debts by their <strong>remaining term at the balance-sheet date</strong>. {product} holds no loan agreement or repayment schedule: the answer is a reasoned <strong>decision</strong>, not a calculation. What falls due within the year must be booked on a 42x account (reclassification 17x → 42x); the split 1–5 years / more than 5 years must equal rubric 17. Without a decision, the year cannot be exported.", product=display_name()) }}</span>
+      <br>
+      <strong>17</strong>
+      <span>{{ _("Debts payable after more than one year:") }}</span>
+      <strong>{{ dm.rubric_17 }}</strong>
+      &nbsp;·&nbsp;
+      <strong>42</strong>
+      <span>{{ _("of which falling due within the year:") }}</span>
+      <strong>{{ dm.rubric_42 }}</strong>
+      &nbsp;·&nbsp;
+      <strong>42/48</strong>
+      <span>{{ _("Debts payable within one year:") }}</span>
+      <strong>{{ dm.rubric_42_48 }}</strong>
+      {% if bnb_filed %}
+        <br><em><span>{{ _("Year filed with the NBB — the decision documents the filed classification (it must match it).") }}</span></em>
+      {% endif %}
+    </div>
+
+    {% if dm.missing %}
+    <ul style="margin: 0 0 12px; padding-left: 20px; color: #8a5a00; font-size: 12px">
+      {% for m in dm.missing %}<li>{{ m }}</li>{% endfor %}
+    </ul>
+    {% endif %}
+
+    {% if dmd %}
+    <div style="font-size: 12px; margin-bottom: 12px">
+      {{ _("Recorded by <strong>{user}</strong> — {date} · basis: <em>{basis}</em>", user=dmd.recorded_by, date=dmd.recorded_at, basis=dmd.basis) }}
+    </div>
+    {% endif %}
+
+    <form method="post" action="/dashboard/export/debt-maturity" class="filing-form">
+      <input type="hidden" name="year" value="{{ year }}">
+      <input type="hidden" name="schema" value="{{ schema }}">
+      <div class="filing-grid">
+        <label>
+          <span><strong>42</strong> {{ _("Debts payable after more than one year falling due within the year (booked on 42x)") }}</span>
+          <input type="number" step="0.01" name="within_one_year" value="{{ dmd.within_one_year if dmd else dm.rubric_42 }}">
+        </label>
+        <label>
+          <span><strong>8912</strong> {{ _("Remaining term of more than one year but not more than 5 years") }}</span>
+          <input type="number" step="0.01" name="one_to_five_years" value="{{ dmd.one_to_five_years if dmd else dm.rubric_17 }}">
+        </label>
+        <label>
+          <span><strong>8913</strong> {{ _("Remaining term of more than 5 years") }}</span>
+          <input type="number" step="0.01" name="over_five_years" value="{{ dmd.over_five_years if dmd else '0.00' }}">
+        </label>
+      </div>
+      <label style="display: flex; align-items: center; gap: 8px; margin: 12px 0">
+        <input type="checkbox" name="current_accounts_reassessed" {% if dmd %}checked{% endif %}>
+        <span>{{ _("The classification within one year of the current accounts (shareholder, related companies) was reassessed at the balance-sheet date") }}</span>
+      </label>
+      <label>
+        <span>{{ _("Basis (required) — the written terms behind each debt, or the finding that there are none") }}</span>
+        <textarea name="basis" rows="3" style="width: 100%" required>{{ dmd.basis if dmd else '' }}</textarea>
+      </label>
+      <button type="submit" class="filing-save"><span>{{ _("Record the decision") }}</span></button>
+    </form>
+
+    {% if dmd %}
+    <form method="post" action="/dashboard/export/debt-maturity/clear" class="filing-form" style="margin-top: 8px">
+      <input type="hidden" name="year" value="{{ year }}">
+      <input type="hidden" name="schema" value="{{ schema }}">
+      <label>
+        <span>{{ _("Withdraw the decision — reason (required)") }}</span>
+        <input type="text" name="reason" required style="width: 100%">
+      </label>
+      <button type="submit" class="filing-save" style="background: #8a5a00"><span>{{ _("Withdraw") }}</span></button>
+    </form>
+    {% endif %}
+  </details>
+  {% endif %}
+
+  {% if schema == "abridged" %}
+
+  {# Section 6.3 — Debts maturity allocation (abridged only) #}
+  <details class="filing-section">
+    <summary>{{ display_map.debts }} — <span>{{ _("Statement of debts") }}</span></summary>
+    <form method="post" action="/dashboard/export/filing/debts" class="filing-form">
+      <input type="hidden" name="year" value="{{ year }}">
+      <input type="hidden" name="schema" value="{{ schema }}">
+
+
+      <div style="margin-bottom: 16px; padding: 10px 12px; background: var(--bg-1, #f8f9fa); border-radius: 4px; font-size: 12px; line-height: 1.6">
+        <span>{{ _("Split the debts by maturity. Reference amounts from the balance sheet:") }}</span>
+        <br>
+        <strong>17</strong>
+        <span>{{ _("Debts payable after more than one year:") }}</span>
+        <strong>{{ bs_passiva.get('17', '0.00') }}</strong>
+        &nbsp;·&nbsp;
+        <strong>42/48</strong>
+        <span>{{ _("Debts payable within one year:") }}</span>
+        <strong>{{ bs_passiva.get('42/48', '0.00') }}</strong>
+      </div>
+
+      {% set d63 = fd.get('debts', {}) %}
+      <div class="filing-grid" style="grid-template-columns: 1fr">
+        <label>
+          <span><strong>(42)</strong> {{ _("Debts payable after more than one year falling due within the year") }}</span>
+          <input type="number" step="0.01" name="(42)" value="{{ d63.get('(42)', debts_section.get('(42)', '0')) }}">
+        </label>
+      </div>
+
+      <div style="margin: 12px 0 6px; font-weight: 600; font-size: 12px">
+        <span>8912 — {{ _("Remaining term of more than one year but not more than 5 years") }}</span>
+      </div>
+      <div class="filing-grid">
+        <label>
+          <span>8802 — {{ _("Financial debts") }}</span>
+          <input type="number" step="0.01" name="8802" value="{{ d63.get('8802', '0') }}">
+        </label>
+        <label>
+          <span>8862 — {{ _("Trade debts") }}</span>
+          <input type="number" step="0.01" name="8862" value="{{ d63.get('8862', '0') }}">
+        </label>
+        <label>
+          <span>8892 — {{ _("Advances received on orders") }}</span>
+          <input type="number" step="0.01" name="8892" value="{{ d63.get('8892', '0') }}">
+        </label>
+        <label>
+          <span>8902 — {{ _("Other debts") }}</span>
+          <input type="number" step="0.01" name="8902" value="{{ d63.get('8902', '0') }}">
+        </label>
+      </div>
+
+      <div style="margin: 12px 0 6px; font-weight: 600; font-size: 12px">
+        <span>8913 — {{ _("Remaining term of more than 5 years") }}</span>
+      </div>
+      <div class="filing-grid">
+        <label>
+          <span>8803 — {{ _("Financial debts") }}</span>
+          <input type="number" step="0.01" name="8803" value="{{ d63.get('8803', '0') }}">
+        </label>
+        <label>
+          <span>8863 — {{ _("Trade debts") }}</span>
+          <input type="number" step="0.01" name="8863" value="{{ d63.get('8863', '0') }}">
+        </label>
+        <label>
+          <span>8893 — {{ _("Advances received on orders") }}</span>
+          <input type="number" step="0.01" name="8893" value="{{ d63.get('8893', '0') }}">
+        </label>
+        <label>
+          <span>8903 — {{ _("Other debts") }}</span>
+          <input type="number" step="0.01" name="8903" value="{{ d63.get('8903', '0') }}">
+        </label>
+      </div>
+
+      {# Guaranteed debts sub-section #}
+      <div style="margin: 20px 0 6px; font-weight: 700; font-size: 13px; border-top: 1px solid var(--border, #dee2e6); padding-top: 12px">
+        <span>{{ _("Guaranteed debts") }}</span>
+      </div>
+
+      <div style="margin: 12px 0 6px; font-weight: 600; font-size: 12px">
+        <span>9061 — {{ _("Guaranteed by Belgian public authorities") }}</span>
+      </div>
+      <div class="filing-grid">
+        <label>
+          <span>891 — {{ _("Credit institutions, leasing debts") }}</span>
+          <input type="number" step="0.01" name="891" value="{{ d63.get('891', '0') }}">
+        </label>
+        <label>
+          <span>901 — {{ _("Other loans") }}</span>
+          <input type="number" step="0.01" name="901" value="{{ d63.get('901', '0') }}">
+        </label>
+        <label>
+          <span>8991 — {{ _("Suppliers") }}</span>
+          <input type="number" step="0.01" name="8991" value="{{ d63.get('8991', '0') }}">
+        </label>
+        <label>
+          <span>9001 — {{ _("Bills of exchange payable") }}</span>
+          <input type="number" step="0.01" name="9001" value="{{ d63.get('9001', '0') }}">
+        </label>
+        <label>
+          <span>9011 — {{ _("Advances received on orders") }}</span>
+          <input type="number" step="0.01" name="9011" value="{{ d63.get('9011', '0') }}">
+        </label>
+        <label>
+          <span>9021 — {{ _("Remuneration and social security debts") }}</span>
+          <input type="number" step="0.01" name="9021" value="{{ d63.get('9021', '0') }}">
+        </label>
+        <label>
+          <span>9051 — {{ _("Other debts") }}</span>
+          <input type="number" step="0.01" name="9051" value="{{ d63.get('9051', '0') }}">
+        </label>
+      </div>
+
+      <div style="margin: 12px 0 6px; font-weight: 600; font-size: 12px">
+        <span>9062 — {{ _("Guaranteed by real securities on assets") }}</span>
+      </div>
+      <div class="filing-grid">
+        <label>
+          <span>892 — {{ _("Credit institutions") }}</span>
+          <input type="number" step="0.01" name="892" value="{{ d63.get('892', '0') }}">
+        </label>
+        <label>
+          <span>902 — {{ _("Other loans") }}</span>
+          <input type="number" step="0.01" name="902" value="{{ d63.get('902', '0') }}">
+        </label>
+        <label>
+          <span>8992 — {{ _("Suppliers") }}</span>
+          <input type="number" step="0.01" name="8992" value="{{ d63.get('8992', '0') }}">
+        </label>
+        <label>
+          <span>9002 — {{ _("Bills of exchange payable") }}</span>
+          <input type="number" step="0.01" name="9002" value="{{ d63.get('9002', '0') }}">
+        </label>
+        <label>
+          <span>9012 — {{ _("Advances received on orders") }}</span>
+          <input type="number" step="0.01" name="9012" value="{{ d63.get('9012', '0') }}">
+        </label>
+        <label>
+          <span>9032 — {{ _("Taxes") }}</span>
+          <input type="number" step="0.01" name="9032" value="{{ d63.get('9032', '0') }}">
+        </label>
+        <label>
+          <span>9042 — {{ _("Remuneration and social charges") }}</span>
+          <input type="number" step="0.01" name="9042" value="{{ d63.get('9042', '0') }}">
+        </label>
+        <label>
+          <span>9052 — {{ _("Other debts") }}</span>
+          <input type="number" step="0.01" name="9052" value="{{ d63.get('9052', '0') }}">
+        </label>
+      </div>
+
+      <button type="submit" class="filing-save"><span>{{ _("Save") }}</span></button>
+    </form>
+  </details>
+  {% endif %}{# /abridged-only debts section #}
+
+  {# Section 6.5 — Off-balance sheet #}
+  {% set d65 = fd.get('obs', {}) %}
+  <details class="filing-section">
+    <summary>{{ display_map.obs }} — <span>{{ _("Off-balance-sheet rights and commitments") }}</span></summary>
+    <form method="post" action="/dashboard/export/filing/obs" class="filing-form">
+      <input type="hidden" name="year" value="{{ year }}">
+      <input type="hidden" name="schema" value="{{ schema }}">
+
+      <label style="display: flex; align-items: center; gap: 8px; margin-bottom: 12px">
+        <input type="checkbox" name="sans_objet" {% if d65.get('sans_objet') %}checked{% endif %}>
+        <span>{{ _("Not applicable") }}</span>
+      </label>
+
+      <h4 style="margin: 12px 0 6px; font-size: 11px; text-transform: uppercase; color: var(--ink-3)">
+        <span>{{ _("Personal guarantees") }}</span>
+      </h4>
+      <div class="filing-grid">
+        {% for code, label in [
+          ('9149', _("Total personal guarantees given as security for third-party debts")),
+          ('9150', _("Of which endorsed trade bills")),
+        ] %}
+        <label>
+          <span>{{ code }} — {{ label }}</span>
+          <input type="number" step="0.01" name="{{ code }}" value="{{ d65.get(code, '') }}">
+        </label>
+        {% endfor %}
+      </div>
+
+      <h4 style="margin: 12px 0 6px; font-size: 11px; text-transform: uppercase; color: var(--ink-3)">
+        <span>{{ _("Real guarantees — own debts") }}</span>
+      </h4>
+      <div class="filing-grid">
+        {% for code, label in [
+          ('91611', _("Mortgages — book value of the encumbered property")),
+          ('91621', _("Mortgages — registered amount")),
+          ('91631', _("Mortgages — irrevocable mandate")),
+          ('91711', _("Pledge on the business — maximum amount")),
+          ('91721', _("Pledge on the business — irrevocable mandate")),
+          ('91811', _("Pledge on other assets — book value")),
+          ('91821', _("Pledge on other assets — maximum amount")),
+          ('91911', _("Security on future assets — amount of the assets")),
+          ('91921', _("Security on future assets — maximum amount")),
+          ('92011', _("Vendor's privilege — book value")),
+          ('92021', _("Vendor's privilege — unpaid price")),
+        ] %}
+        <label>
+          <span>{{ code }} — {{ label }}</span>
+          <input type="number" step="0.01" name="{{ code }}" value="{{ d65.get(code, '') }}">
+        </label>
+        {% endfor %}
+      </div>
+
+      <h4 style="margin: 12px 0 6px; font-size: 11px; text-transform: uppercase; color: var(--ink-3)">
+        <span>{{ _("Real guarantees — third-party debts") }}</span>
+      </h4>
+      <div class="filing-grid">
+        {% for code, label in [
+          ('91612', _("Mortgages — book value of the encumbered property")),
+          ('91622', _("Mortgages — registered amount")),
+          ('91632', _("Mortgages — irrevocable mandate")),
+          ('91712', _("Pledge on the business — maximum amount")),
+          ('91722', _("Pledge on the business — irrevocable mandate")),
+          ('91812', _("Pledge on other assets — book value")),
+          ('91822', _("Pledge on other assets — maximum amount")),
+          ('91912', _("Security on future assets — amount of the assets")),
+          ('91922', _("Security on future assets — maximum amount")),
+          ('92012', _("Vendor's privilege — book value")),
+          ('92022', _("Vendor's privilege — unpaid price")),
+        ] %}
+        <label>
+          <span>{{ code }} — {{ label }}</span>
+          <input type="number" step="0.01" name="{{ code }}" value="{{ d65.get(code, '') }}">
+        </label>
+        {% endfor %}
+      </div>
+
+      <h4 style="margin: 12px 0 6px; font-size: 11px; text-transform: uppercase; color: var(--ink-3)">
+        <span>{{ _("Pensions") }}</span>
+      </h4>
+      <div class="filing-grid">
+        <label>
+          <span>9220 — {{ _("Estimated amount of pension commitments") }}</span>
+          <input type="number" step="0.01" name="9220" value="{{ d65.get('9220', '') }}">
+        </label>
+      </div>
+      <label style="display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--ink-3); margin-bottom: 12px">
+        <span>{{ _("Basis and methods of the estimate") }}</span>
+        <textarea name="pension_text" rows="3" style="width: 100%">{{ d65.get('pension_text', '') }}</textarea>
+      </label>
+
+      <h4 style="margin: 12px 0 6px; font-size: 11px; text-transform: uppercase; color: var(--ink-3)">
+        <span>{{ _("Other off-balance-sheet rights and commitments") }}</span>
+      </h4>
+      <label style="display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--ink-3); margin-bottom: 12px">
+        <span>{{ _("Nature and purpose of operations not recorded in the balance sheet") }}</span>
+        <textarea name="obs_nature" rows="3" style="width: 100%">{{ d65.get('obs_nature', '') }}</textarea>
+      </label>
+      <label style="display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--ink-3); margin-bottom: 12px">
+        <span>{{ _("Other off-balance-sheet rights and commitments") }}</span>
+        <textarea name="obs_rights" rows="3" style="width: 100%">{{ d65.get('obs_rights', '') }}</textarea>
+      </label>
+
+      <button type="submit" class="filing-save"><span>{{ _("Save") }}</span></button>
+    </form>
+  </details>
+
+  {% if schema == "micro" %}
+  {# Admin relations (micro 6.4) #}
+  <details class="filing-section">
+    <summary>{{ display_map.admin }} — <span>{{ _("Relations with directors and managers") }}</span></summary>
+    <form method="post" action="/dashboard/export/filing/admin" class="filing-form">
+      <input type="hidden" name="year" value="{{ year }}">
+      <input type="hidden" name="schema" value="{{ schema }}">
+
+      {% set d_admin = fd.get('admin', {}) %}
+      <label style="display: flex; align-items: center; gap: 8px; margin-bottom: 12px">
+        <input type="checkbox" name="sans_objet" {% if d_admin.get('sans_objet') %}checked{% endif %}>
+        <span>{{ _("Not applicable") }}</span>
+      </label>
+      <div class="filing-grid">
+        <label>
+          <span>9500 — <span>{{ _("Outstanding receivables from directors") }}</span></span>
+          <input type="number" step="0.01" name="9500" value="{{ d_admin.get('9500', '0') }}">
+        </label>
+        <label>
+          <span>9501 — <span>{{ _("Guarantees given in favour of directors") }}</span></span>
+          <input type="number" step="0.01" name="9501" value="{{ d_admin.get('9501', '0') }}">
+        </label>
+        <label>
+          <span>9502 — <span>{{ _("Other commitments to directors") }}</span></span>
+          <input type="number" step="0.01" name="9502" value="{{ d_admin.get('9502', '0') }}">
+        </label>
+      </div>
+      <button type="submit" class="filing-save"><span>{{ _("Save") }}</span></button>
+    </form>
+  </details>
+  {% endif %}
+
+  {% if schema == "abridged" %}
+  {# Related enterprises (abridged only) #}
+  <details class="filing-section">
+    <summary>{{ display_map.related }} — <span>{{ _("Related enterprises") }}</span></summary>
+    <form method="post" action="/dashboard/export/filing/related" class="filing-form">
+      <input type="hidden" name="year" value="{{ year }}">
+      <input type="hidden" name="schema" value="{{ schema }}">
+
+      <label style="display: flex; align-items: center; gap: 8px; margin-bottom: 12px">
+        <input type="checkbox" name="sans_objet" {% if fd.get('related', {}).get('sans_objet') %}checked{% endif %}>
+        <span>{{ _("Not applicable") }}</span>
+      </label>
+
+      {% set d66 = fd.get('related', {}) %}
+
+      <div style="margin: 0 0 6px; font-weight: 600; font-size: 12px">
+        <span>{{ _("Affiliated enterprises or enterprises linked by participating interests") }}</span>
+      </div>
+      <div class="filing-grid">
+        <label>
+          <span>9294 — {{ _("Participating interests") }}</span>
+          <input type="number" step="0.01" name="9294" value="{{ d66.get('9294', '') }}">
+        </label>
+        <label>
+          <span>9295 — {{ _("Receivables") }}</span>
+          <input type="number" step="0.01" name="9295" value="{{ d66.get('9295', '') }}">
+        </label>
+      </div>
+
+      <div style="margin: 12px 0 6px; font-weight: 600; font-size: 12px">
+        <span>{{ _("Directors, managers and auditors") }}</span>
+      </div>
+      <div class="filing-grid">
+        <label>
+          <span>9500 — {{ _("Receivables") }}</span>
+          <input type="number" step="0.01" name="9500" value="{{ d66.get('9500', '') }}">
+        </label>
+        <label>
+          <span>9501 — {{ _("Guarantees") }}</span>
+          <input type="number" step="0.01" name="9501" value="{{ d66.get('9501', '') }}">
+        </label>
+        <label>
+          <span>9502 — {{ _("Other significant commitments") }}</span>
+          <input type="number" step="0.01" name="9502" value="{{ d66.get('9502', '') }}">
+        </label>
+      </div>
+
+      <div style="margin: 12px 0 6px; font-weight: 600; font-size: 12px">
+        <span>{{ _("Transactions not at arm's length") }}</span>
+      </div>
+      <label style="display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--ink-3); margin-bottom: 8px">
+        <span>{{ _("With shareholders") }}</span>
+        <textarea name="text_shareholders" rows="2" style="width: 100%">{{ d66.get('text_shareholders', '') }}</textarea>
+      </label>
+      <label style="display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--ink-3); margin-bottom: 8px">
+        <span>{{ _("With subsidiaries") }}</span>
+        <textarea name="text_subsidiaries" rows="2" style="width: 100%">{{ d66.get('text_subsidiaries', '') }}</textarea>
+      </label>
+      <label style="display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--ink-3); margin-bottom: 12px">
+        <span>{{ _("With directors") }}</span>
+        <textarea name="text_directors" rows="2" style="width: 100%">{{ d66.get('text_directors', '') }}</textarea>
+      </label>
+      <button type="submit" class="filing-save"><span>{{ _("Save") }}</span></button>
+    </form>
+  </details>
+  {% endif %}{# /abridged-only section 6.6 #}
+
+  {# Section 6.7 — Consolidation declaration (abridged only) #}
+  {% if schema == "abridged" %}
+  <details class="filing-section">
+    <summary>{{ display_map.consolidation }} — <span>{{ _("Statement on consolidated accounts") }}</span></summary>
+    <form method="post" action="/dashboard/export/filing/consolidation" class="filing-form">
+      <input type="hidden" name="year" value="{{ year }}">
+      <input type="hidden" name="schema" value="{{ schema }}">
+
+      <input type="hidden" name="schema" value="{{ schema }}">
+
+      <label style="display: flex; align-items: center; gap: 8px; margin-bottom: 12px">
+        <input type="checkbox" name="sans_objet" {% if fd.get('consolidation', {}).get('sans_objet') %}checked{% endif %}>
+        <span>{{ _("Not applicable") }}</span>
+      </label>
+      <label>
+        <textarea name="text" rows="4" style="width: 100%">{{ fd.get('consolidation', {}).get('text', '') }}</textarea>
+      </label>
+      <button type="submit" class="filing-save"><span>{{ _("Save") }}</span></button>
+    </form>
+  </details>
+  {% endif %}
+
+  {# Valuation rules + other info (both schemas, different display numbers) #}
+  {% for sec_key, sec_label in [
+      ('valuation', _("Valuation rules")),
+      ('other_info', _("Other information in the notes")),
+  ] %}
+  <details class="filing-section">
+    <summary>{{ display_map[sec_key] }} — <span>{{ sec_label }}</span></summary>
+    <form method="post" action="/dashboard/export/filing/{{ sec_key }}" class="filing-form">
+      <input type="hidden" name="year" value="{{ year }}">
+      <input type="hidden" name="schema" value="{{ schema }}">
+
+      <label style="display: flex; align-items: center; gap: 8px; margin-bottom: 12px">
+        <input type="checkbox" name="sans_objet" {% if fd.get(sec_key, {}).get('sans_objet') %}checked{% endif %}>
+        <span>{{ _("Not applicable") }}</span>
+      </label>
+      <label>
+        <textarea name="text" rows="4" style="width: 100%">{{ fd.get(sec_key, {}).get('text', '') }}</textarea>
+      </label>
+      <button type="submit" class="filing-save"><span>{{ _("Save") }}</span></button>
+    </form>
+  </details>
+  {% endfor %}
+
+  {# Section 7.1 — Participations #}
+  <details class="filing-section">
+    <summary>{{ display_map['7.1'] }} — <span>{{ _("Participating interests") }}</span></summary>
+    <form method="post" action="/dashboard/export/filing/7.1" class="filing-form">
+      <input type="hidden" name="year" value="{{ year }}">
+      <input type="hidden" name="schema" value="{{ schema }}">
+
+      <label style="display: flex; align-items: center; gap: 8px; margin-bottom: 12px">
+        <input type="checkbox" name="sans_objet" {% if fd.get('7.1', {}).get('sans_objet') %}checked{% endif %}>
+        <span>{{ _("Not applicable") }}</span>
+      </label>
+      <div class="filing-repeater" data-section="7.1">
+        {% for p in fd.get('7.1', {}).get('participations', []) %}
+        <fieldset class="filing-repeater-row" style="border: 1px solid var(--rule); border-radius: 4px; padding: 10px; margin-bottom: 8px">
+          <div class="filing-grid">
+            <label><span>{{ _("Company name") }}</span>
+              <input type="text" name="part_name" value="{{ p.get('name', '') if p is mapping else '' }}">
+            </label>
+            <label><span>{{ _("Enterprise no.") }}</span>
+              <input type="text" name="part_enterprise_nr" value="{{ p.get('enterprise_nr', '') if p is mapping else '' }}">
+            </label>
+            <label><span>{{ _("% held") }}</span>
+              <input type="number" step="0.01" name="part_pct" value="{{ p.get('pct', '') if p is mapping else '' }}">
+            </label>
+            <label><span>{{ _("Equity (€)") }}</span>
+              <input type="number" step="0.01" name="part_equity" value="{{ p.get('equity', '') if p is mapping else '' }}">
+            </label>
+            <label><span>{{ _("Result (€)") }}</span>
+              <input type="number" step="0.01" name="part_result" value="{{ p.get('result', '') if p is mapping else '' }}">
+            </label>
+            <label><span>{{ _("Book value (€)") }}</span>
+              <input type="number" step="0.01" name="part_book_value" value="{{ p.get('book_value', '') if p is mapping else '' }}">
+            </label>
+          </div>
+          <button type="button" class="filing-remove-row" onclick="this.closest('fieldset').remove()" style="font-size: 11px; color: var(--red, #c5221f); background: none; border: none; cursor: pointer; margin-top: 4px">
+            <span>{{ _("Delete") }}</span>
+          </button>
+        </fieldset>
+        {% endfor %}
+      </div>
+      <button type="button" class="filing-add-row" data-section="7.1" style="font-size: 12px; color: var(--accent); background: none; border: 1px dashed var(--rule); border-radius: 4px; padding: 6px 12px; cursor: pointer; margin-bottom: 12px; width: 100%">
+        + <span>{{ _("Add a participating interest") }}</span>
+      </button>
+      <button type="submit" class="filing-save"><span>{{ _("Save") }}</span></button>
+    </form>
+  </details>
+
+  {# Section 7.2 — Unlimited liability enterprises #}
+  <details class="filing-section">
+    <summary>{{ display_map['7.2'] }} — <span>{{ _("Unlimited liability") }}</span></summary>
+    <form method="post" action="/dashboard/export/filing/7.2" class="filing-form">
+      <input type="hidden" name="year" value="{{ year }}">
+      <input type="hidden" name="schema" value="{{ schema }}">
+
+      <label style="display: flex; align-items: center; gap: 8px; margin-bottom: 12px">
+        <input type="checkbox" name="sans_objet" {% if fd.get('7.2', {}).get('sans_objet') %}checked{% endif %}>
+        <span>{{ _("Not applicable") }}</span>
+      </label>
+      <div class="filing-repeater" data-section="7.2">
+        {% for e in fd.get('7.2', {}).get('unlimited_liability', []) %}
+        <fieldset class="filing-repeater-row" style="border: 1px solid var(--rule); border-radius: 4px; padding: 10px; margin-bottom: 8px">
+          <div class="filing-grid">
+            <label><span>{{ _("Company name") }}</span>
+              <input type="text" name="ul_name" value="{{ e.get('name', '') if e is mapping else '' }}">
+            </label>
+            <label><span>{{ _("Legal form") }}</span>
+              <input type="text" name="ul_legal_form" value="{{ e.get('legal_form', '') if e is mapping else '' }}">
+            </label>
+            <label><span>{{ _("Address") }}</span>
+              <input type="text" name="ul_address" value="{{ e.get('address', '') if e is mapping else '' }}">
+            </label>
+            <label><span>{{ _("Enterprise no.") }}</span>
+              <input type="text" name="ul_enterprise_nr" value="{{ e.get('enterprise_nr', '') if e is mapping else '' }}">
+            </label>
+            <label><span>{{ _("Code (A/B/D)") }}</span>
+              <select name="ul_code">
+                {% for val, label in [
+                  ('A', _("Partner with unlimited liability")),
+                  ('B', _("Jointly and severally liable partner")),
+                  ('D', _("Other")),
+                ] %}
+                <option value="{{ val }}" {% if (e.get('code', '') if e is mapping else '') == val %}selected{% endif %}>
+                  {{ val }} — {{ label }}
+                </option>
+                {% endfor %}
+              </select>
+            </label>
+          </div>
+          <button type="button" class="filing-remove-row" onclick="this.closest('fieldset').remove()" style="font-size: 11px; color: var(--red, #c5221f); background: none; border: none; cursor: pointer; margin-top: 4px">
+            <span>{{ _("Delete") }}</span>
+          </button>
+        </fieldset>
+        {% endfor %}
+      </div>
+      <button type="button" class="filing-add-row" data-section="7.2" style="font-size: 12px; color: var(--accent); background: none; border: 1px dashed var(--rule); border-radius: 4px; padding: 6px 12px; cursor: pointer; margin-bottom: 12px; width: 100%">
+        + <span>{{ _("Add an enterprise") }}</span>
+      </button>
+      <button type="submit" class="filing-save"><span>{{ _("Save") }}</span></button>
+    </form>
+  </details>
+
+  {# Section 8/9 — CSA info #}
+  <details class="filing-section">
+    <summary>{{ display_map.csa }} — <span>{{ _("Other information (CSA)") }}</span></summary>
+    <form method="post" action="/dashboard/export/filing/csa" class="filing-form">
+      <input type="hidden" name="year" value="{{ year }}">
+      <input type="hidden" name="schema" value="{{ schema }}">
+
+      <label style="display: flex; align-items: center; gap: 8px; margin-bottom: 12px">
+        <input type="checkbox" name="sans_objet" {% if fd.get('csa', {}).get('sans_objet') %}checked{% endif %}>
+        <span>{{ _("Not applicable") }}</span>
+      </label>
+      {% set d9 = fd.get('csa', {}) %}
+      <div class="filing-grid">
+        <label>9072 — <span>{{ _("Overdue tax debts") }}</span>
+          <input type="number" step="0.01" name="9072" value="{{ d9.get('9072', '') }}">
+        </label>
+        <label>9076 — <span>{{ _("Overdue debts to the ONSS") }}</span>
+          <input type="number" step="0.01" name="9076" value="{{ d9.get('9076', '') }}">
+        </label>
+        <label>9061 — <span>{{ _("Debts guaranteed by Belgian public authorities") }}</span>
+          <input type="number" step="0.01" name="9061" value="{{ d9.get('9061', '') }}">
+        </label>
+        <label>9078 — <span>{{ _("Capital and interest subsidies from public authorities") }}</span>
+          <input type="number" step="0.01" name="9078" value="{{ d9.get('9078', '') }}">
+        </label>
+      </div>
+      <button type="submit" class="filing-save"><span>{{ _("Save") }}</span></button>
+    </form>
+  </details>
+
+  {# Section 12 — Bilan social #}
+  <details class="filing-section">
+    <summary>{{ display_map.social }} — <span>{{ _("Social balance sheet") }}</span></summary>
+    <form method="post" action="/dashboard/export/filing/social" class="filing-form">
+      <input type="hidden" name="year" value="{{ year }}">
+      <input type="hidden" name="schema" value="{{ schema }}">
+
+      <label style="display: flex; align-items: center; gap: 8px; margin-bottom: 12px">
+        <input type="checkbox" name="sans_objet" {% if fd.get('social', {}).get('sans_objet') %}checked{% endif %}>
+        <span>{{ _("Not applicable") }}</span>
+      </label>
+
+      {% set d12 = fd.get('social', {}) %}
+
+      {# Commissions paritaires #}
+      <label style="display: flex; flex-direction: column; gap: 4px; font-size: 12px; margin-bottom: 12px">
+        <span>
+          <span>{{ _("Joint committee numbers (comma-separated, e.g. 200)") }}</span>
+        </span>
+        <input type="text" name="joint_committees" value="{{ d12.get('joint_committees', '') }}" style="max-width: 240px; padding: 4px 6px; border: 1px solid var(--rule); border-radius: 4px; font-size: 12px">
+      </label>
+
+      {# I.A — Averages during the fiscal year (cell codes: rubric + column 1/2/3) #}
+      <div style="margin: 0 0 6px; font-weight: 600; font-size: 12px">
+        <span>{{ _("I.A — Averages for the financial year") }}</span>
+      </div>
+      <table style="width: 100%; border-collapse: collapse; font-size: 12px; margin-bottom: 16px">
+        <thead>
+          <tr>
+            <th style="text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--rule); font-size: 10px; text-transform: uppercase; color: var(--ink-3)">{{ _("Ref.") }}</th>
+            <th style="text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--rule); font-size: 10px; text-transform: uppercase; color: var(--ink-3)"></th>
+            <th style="text-align: right; padding: 4px 6px; border-bottom: 1px solid var(--rule); font-size: 10px; text-transform: uppercase; color: var(--ink-3)">
+              <span>{{ _("Full-time") }}</span>
+            </th>
+            <th style="text-align: right; padding: 4px 6px; border-bottom: 1px solid var(--rule); font-size: 10px; text-transform: uppercase; color: var(--ink-3)">
+              <span>{{ _("Part-time") }}</span>
+            </th>
+            <th style="text-align: right; padding: 4px 6px; border-bottom: 1px solid var(--rule); font-size: 10px; text-transform: uppercase; color: var(--ink-3)">
+              <span>{{ _("Total (T/FTE)") }}</span>
+            </th>
+            <th style="text-align: right; padding: 4px 6px; border-bottom: 1px solid var(--rule); font-size: 10px; text-transform: uppercase; color: var(--ink-3)">
+              <span>{{ _("Prior year (T/FTE)") }}</span>
+            </th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for code, label in [
+            ('100', _("Average number of employees")),
+            ('101', _("Number of hours actually worked")),
+            ('102', _("Personnel costs (€)")),
+          ] %}
+          <tr>
+            <td style="padding: 3px 6px; border-bottom: 1px solid var(--rule); color: var(--ink-3); font-family: monospace; font-size: 10px; width: 50px">{{ code }}</td>
+            <td style="padding: 3px 6px; border-bottom: 1px solid var(--rule)"><span>{{ label }}</span></td>
+            {% for col in ['1', '2', '3', '3_prior'] %}
+            <td style="padding: 3px 6px; border-bottom: 1px solid var(--rule); width: 90px"><input type="number" step="0.01" name="{{ code }}{{ col }}" value="{{ d12.get(code ~ col, '') }}" style="width: 100%; padding: 4px 6px; border: 1px solid var(--rule); border-radius: 4px; font-size: 12px; text-align: right"></td>
+            {% endfor %}
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+
+      {# I.B — Workers at year-end #}
+      <div style="margin: 0 0 6px; font-weight: 600; font-size: 12px">
+        <span>{{ _("I.B — At the closing date") }}</span>
+      </div>
+      <table style="width: 100%; border-collapse: collapse; font-size: 12px; margin-bottom: 16px">
+        <thead>
+          <tr>
+            <th style="text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--rule); font-size: 10px; text-transform: uppercase; color: var(--ink-3)">{{ _("Ref.") }}</th>
+            <th style="text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--rule); font-size: 10px; text-transform: uppercase; color: var(--ink-3)"></th>
+            <th style="text-align: right; padding: 4px 6px; border-bottom: 1px solid var(--rule); font-size: 10px; text-transform: uppercase; color: var(--ink-3)">
+              <span>{{ _("Full-time") }}</span>
+            </th>
+            <th style="text-align: right; padding: 4px 6px; border-bottom: 1px solid var(--rule); font-size: 10px; text-transform: uppercase; color: var(--ink-3)">
+              <span>{{ _("Part-time") }}</span>
+            </th>
+            <th style="text-align: right; padding: 4px 6px; border-bottom: 1px solid var(--rule); font-size: 10px; text-transform: uppercase; color: var(--ink-3)">
+              <span>{{ _("Total FTE") }}</span>
+            </th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for code, indent, label in [
+            ('105', 0, _("Number of employees")),
+            ('110', 1, _("Open-ended contract")),
+            ('111', 1, _("Fixed-term contract")),
+            ('112', 1, _("Contract for a clearly defined work")),
+            ('113', 1, _("Replacement contract")),
+            ('120', 0, _("Men")),
+            ('1200', 1, _("Primary education")),
+            ('1201', 1, _("Secondary education")),
+            ('1202', 1, _("Higher non-university education")),
+            ('1203', 1, _("University education")),
+            ('121', 0, _("Women")),
+            ('1210', 1, _("Primary education")),
+            ('1211', 1, _("Secondary education")),
+            ('1212', 1, _("Higher non-university education")),
+            ('1213', 1, _("University education")),
+            ('130', 0, _("Management staff")),
+            ('134', 0, _("White-collar workers")),
+            ('132', 0, _("Blue-collar workers")),
+            ('133', 0, _("Others")),
+          ] %}
+          <tr>
+            <td style="padding: 3px 6px; border-bottom: 1px solid var(--rule); color: var(--ink-3); font-family: monospace; font-size: 10px; width: 50px">{{ code }}</td>
+            <td style="padding: 3px 6px; border-bottom: 1px solid var(--rule); padding-left: {{ 6 + indent * 16 }}px"><span>{{ label }}</span></td>
+            <td style="padding: 3px 6px; border-bottom: 1px solid var(--rule); width: 80px"><input type="number" step="0.01" name="{{ code }}_ft" value="{{ d12.get(code ~ '_ft', '') }}" style="width: 100%; padding: 4px 6px; border: 1px solid var(--rule); border-radius: 4px; font-size: 12px; text-align: right"></td>
+            <td style="padding: 3px 6px; border-bottom: 1px solid var(--rule); width: 80px"><input type="number" step="0.01" name="{{ code }}_pt" value="{{ d12.get(code ~ '_pt', '') }}" style="width: 100%; padding: 4px 6px; border: 1px solid var(--rule); border-radius: 4px; font-size: 12px; text-align: right"></td>
+            <td style="padding: 3px 6px; border-bottom: 1px solid var(--rule); width: 80px"><input type="number" step="0.01" name="{{ code }}_fte" value="{{ d12.get(code ~ '_fte', '') }}" style="width: 100%; padding: 4px 6px; border: 1px solid var(--rule); border-radius: 4px; font-size: 12px; text-align: right"></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+
+      {# II — Staff movements #}
+      <div style="margin: 0 0 6px; font-weight: 600; font-size: 12px">
+        <span>{{ _("II — Staff movements") }}</span>
+      </div>
+      <table style="width: 100%; border-collapse: collapse; font-size: 12px; margin-bottom: 16px">
+        <thead>
+          <tr>
+            <th style="text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--rule); font-size: 10px; text-transform: uppercase; color: var(--ink-3)">{{ _("Ref.") }}</th>
+            <th style="text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--rule); font-size: 10px; text-transform: uppercase; color: var(--ink-3)"></th>
+            <th style="text-align: right; padding: 4px 6px; border-bottom: 1px solid var(--rule); font-size: 10px; text-transform: uppercase; color: var(--ink-3)">
+              <span>{{ _("Full-time") }}</span>
+            </th>
+            <th style="text-align: right; padding: 4px 6px; border-bottom: 1px solid var(--rule); font-size: 10px; text-transform: uppercase; color: var(--ink-3)">
+              <span>{{ _("Part-time") }}</span>
+            </th>
+            <th style="text-align: right; padding: 4px 6px; border-bottom: 1px solid var(--rule); font-size: 10px; text-transform: uppercase; color: var(--ink-3)">
+              <span>{{ _("Total FTE") }}</span>
+            </th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for code, label in [
+            ('205', _("Employees hired")),
+            ('305', _("Employees who left")),
+          ] %}
+          <tr>
+            <td style="padding: 3px 6px; border-bottom: 1px solid var(--rule); color: var(--ink-3); font-family: monospace; font-size: 10px; width: 50px">{{ code }}</td>
+            <td style="padding: 3px 6px; border-bottom: 1px solid var(--rule)"><span>{{ label }}</span></td>
+            <td style="padding: 3px 6px; border-bottom: 1px solid var(--rule); width: 80px"><input type="number" step="0.01" name="{{ code }}_ft" value="{{ d12.get(code ~ '_ft', '') }}" style="width: 100%; padding: 4px 6px; border: 1px solid var(--rule); border-radius: 4px; font-size: 12px; text-align: right"></td>
+            <td style="padding: 3px 6px; border-bottom: 1px solid var(--rule); width: 80px"><input type="number" step="0.01" name="{{ code }}_pt" value="{{ d12.get(code ~ '_pt', '') }}" style="width: 100%; padding: 4px 6px; border: 1px solid var(--rule); border-radius: 4px; font-size: 12px; text-align: right"></td>
+            <td style="padding: 3px 6px; border-bottom: 1px solid var(--rule); width: 80px"><input type="number" step="0.01" name="{{ code }}_fte" value="{{ d12.get(code ~ '_fte', '') }}" style="width: 100%; padding: 4px 6px; border: 1px solid var(--rule); border-radius: 4px; font-size: 12px; text-align: right"></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+
+      {# III — Training #}
+      <div style="margin: 0 0 6px; font-weight: 600; font-size: 12px">
+        <span>{{ _("III — Training") }}</span>
+      </div>
+      <table style="width: 100%; border-collapse: collapse; font-size: 12px; margin-bottom: 16px">
+        <thead>
+          <tr>
+            <th style="text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--rule); font-size: 10px; text-transform: uppercase; color: var(--ink-3)"></th>
+            <th style="text-align: right; padding: 4px 6px; border-bottom: 1px solid var(--rule); font-size: 10px; text-transform: uppercase; color: var(--ink-3)">
+              <span>{{ _("Men") }}</span>
+            </th>
+            <th style="text-align: right; padding: 4px 6px; border-bottom: 1px solid var(--rule); font-size: 10px; text-transform: uppercase; color: var(--ink-3)">
+              <span>{{ _("Women") }}</span>
+            </th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for cm, cw, indent, label in [
+            ('5801', '5811', 0, _("Formal training: employees")),
+            ('5802', '5812', 0, _("Formal training: hours")),
+            ('5803', '5813', 0, _("Formal training: net cost")),
+            ('58031', '58131', 1, _("Gross direct cost")),
+            ('58032', '58132', 1, _("Contributions to collective funds")),
+            ('58033', '58133', 1, _("Subsidies received (-)")),
+            ('5821', '5831', 0, _("Less formal training: employees")),
+            ('5822', '5832', 0, _("Less formal training: hours")),
+            ('5823', '5833', 0, _("Less formal training: cost")),
+            ('5841', '5851', 0, _("Initial training: employees")),
+            ('5842', '5852', 0, _("Initial training: hours")),
+            ('5843', '5853', 0, _("Initial training: cost")),
+          ] %}
+          <tr>
+            <td style="padding: 3px 6px; border-bottom: 1px solid var(--rule); padding-left: {{ 6 + indent * 16 }}px"><span>{{ label }}</span></td>
+            <td style="padding: 3px 6px; border-bottom: 1px solid var(--rule); width: 100px"><input type="number" step="0.01" name="{{ cm }}" value="{{ d12.get(cm, '') }}" style="width: 100%; padding: 4px 6px; border: 1px solid var(--rule); border-radius: 4px; font-size: 12px; text-align: right"></td>
+            <td style="padding: 3px 6px; border-bottom: 1px solid var(--rule); width: 100px"><input type="number" step="0.01" name="{{ cw }}" value="{{ d12.get(cw, '') }}" style="width: 100%; padding: 4px 6px; border: 1px solid var(--rule); border-radius: 4px; font-size: 12px; text-align: right"></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+
+      <button type="submit" class="filing-save"><span>{{ _("Save") }}</span></button>
+    </form>
+  </details>
+
+  {# Free-text sections (9-16 micro, 10-17 abridged) — "le cas échéant" #}
+  {% set free_text_sections = [] %}
+  {% for s in filing_sections %}
+    {% if s.section_type == 'manual' and s.key not in ('valuation', 'other_info', 'consolidation') %}
+      {% set _ = free_text_sections.append(s) %}
+    {% endif %}
+  {% endfor %}
+  {% for s in free_text_sections %}
+  <details class="filing-section">
+    <summary>{{ s.display_key }} — <span class="lang-nl">{{ s.label_nl }}</span><span class="lang-fr">{{ s.label_fr }}</span></summary>
+    <form method="post" action="/dashboard/export/filing/{{ s.key }}" class="filing-form">
+      <input type="hidden" name="year" value="{{ year }}">
+      <input type="hidden" name="schema" value="{{ schema }}">
+
+      <label style="display: flex; align-items: center; gap: 8px; margin-bottom: 12px">
+        <input type="checkbox" name="sans_objet" {% if fd.get(s.key, {}).get('sans_objet') %}checked{% endif %}>
+        <span>{{ _("Not applicable") }}</span>
+      </label>
+      <label>
+        <textarea name="text" rows="4" style="width: 100%">{{ fd.get(s.key, {}).get('text', '') }}</textarea>
+      </label>
+      <button type="submit" class="filing-save"><span>{{ _("Save") }}</span></button>
+    </form>
+  </details>
+  {% endfor %}
+
+  {% endif %}
+  </div>{# /xbrl-section #}
+
+</div>
+
+<style>
+.export-card {
+  display: block;
+  padding: 16px;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  text-decoration: none;
+  color: var(--ink);
+  transition: border-color .15s, background .15s;
+}
+.export-card:hover {
+  border-color: var(--accent);
+  background: var(--paper-alt);
+}
+.export-card-title {
+  font-weight: 600;
+  font-size: 13px;
+  margin-bottom: 4px;
+}
+.export-card-desc {
+  font-size: 12px;
+  color: var(--ink-3);
+  line-height: 1.4;
+}
+
+/* Filing sections table */
+.filing-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.filing-table th {
+  text-align: left;
+  padding: 6px 8px;
+  border-bottom: 2px solid var(--rule);
+  font-size: 11px;
+  color: var(--ink-3);
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+.filing-table td {
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--rule);
+}
+.filing-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+}
+.filing-badge-auto { background: var(--green-bg, #e6f4ea); color: var(--green, #1a7431); }
+.filing-badge-semi { background: var(--yellow-bg, #fef7e0); color: var(--yellow, #8a6d00); }
+.filing-badge-manual { background: var(--bg-2, #f0f0f0); color: var(--ink-3); }
+.filing-status {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 600;
+}
+.filing-status-ok { background: var(--green-bg, #e6f4ea); color: var(--green, #1a7431); }
+.filing-status-na { background: var(--bg-2, #f0f0f0); color: var(--ink-3); }
+.filing-status-empty { background: var(--red-bg, #fce8e6); color: var(--red, #c5221f); }
+
+/* Filing entry forms */
+.filing-section {
+  margin-bottom: 8px;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+}
+.filing-section summary {
+  padding: 10px 14px;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  user-select: none;
+}
+.filing-section summary:hover {
+  background: var(--paper-alt);
+}
+.filing-section[open] summary {
+  border-bottom: 1px solid var(--rule);
+}
+.filing-form {
+  padding: 14px;
+}
+.filing-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.filing-grid label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--ink-3);
+}
+.filing-grid input, .filing-grid textarea, .filing-grid select {
+  padding: 6px 8px;
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+  font-size: 13px;
+  font-family: inherit;
+}
+.filing-save {
+  padding: 6px 16px;
+  background: var(--accent);
+  color: white;
+  border: none;
+  border-radius: 4px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.filing-save:hover {
+  opacity: 0.9;
+}
+
+/* Schema toggle */
+.schema-toggle {
+  display: inline-flex;
+  gap: 2px;
+  background: var(--bg-2, #f0f0f0);
+  border-radius: 4px;
+  padding: 2px;
+}
+.schema-btn {
+  padding: 2px 10px;
+  border: none;
+  border-radius: 3px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  text-decoration: none;
+  color: var(--ink-3);
+  transition: background .15s, color .15s;
+}
+.schema-btn.active {
+  background: var(--accent, #1a73e8);
+  color: white;
+}
+
+/* Language toggle */
+.lang-toggle {
+  display: inline-flex;
+  gap: 2px;
+  background: var(--bg-2, #f0f0f0);
+  border-radius: 4px;
+  padding: 2px;
+}
+.lang-btn {
+  padding: 2px 10px;
+  border: none;
+  border-radius: 3px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  background: transparent;
+  color: var(--ink-3);
+  transition: background .15s, color .15s;
+}
+.lang-btn.active {
+  background: var(--accent, #1a73e8);
+  color: white;
+}
+.filing-lang-nl .lang-fr,
+.filing-lang-fr .lang-nl { display: none; }
+</style>
+
+<script>
+(function() {
+  var KEY = '{{ name_slug() }}-filing-lang';
+  var saved = localStorage.getItem(KEY) || 'fr';
+  var section = document.getElementById('xbrl-section');
+  var btns = document.querySelectorAll('.lang-btn');
+  var dlLinks = document.querySelectorAll('a[href*="annual-accounts.xbrl"], a[href*="annual-accounts.html"]');
+
+  function setLang(lang) {
+    if (section) {
+      section.className = 'filing-lang-' + lang;
+    }
+    btns.forEach(function(b) {
+      b.classList.toggle('active', b.dataset.lang === lang);
+    });
+    dlLinks.forEach(function(link) {
+      var base = link.href.split('?')[0];
+      var params = new URLSearchParams(link.href.split('?')[1] || '');
+      params.set('lang', lang);
+      link.href = base + '?' + params.toString();
+    });
+    localStorage.setItem(KEY, lang);
+  }
+
+  btns.forEach(function(b) {
+    b.addEventListener('click', function() { setLang(b.dataset.lang); });
+  });
+
+  setLang(saved);
+})();
+
+// XBRL / iXBRL download: fetch with a spinner instead of a bare download link.
+// Generating a filing recomputes the whole exercise, so the click needs visible
+// feedback; and a 409 (identification incomplete) is shown in place rather than
+// navigating away from the form the user still has to fill in.
+(function() {
+  var errBox = document.getElementById('xbrl-dl-error');
+
+  function filenameFrom(disposition, fallback) {
+    if (!disposition) return fallback;
+    var utf8 = /filename\*=UTF-8''([^;]+)/i.exec(disposition);
+    if (utf8) {
+      try { return decodeURIComponent(utf8[1]); } catch (e) { /* fall through */ }
+    }
+    var plain = /filename="?([^";]+)"?/i.exec(disposition);
+    return plain ? plain[1] : fallback;
+  }
+
+  function setBusy(card, busy) {
+    card.classList.toggle('is-busy', busy);
+    card.style.pointerEvents = busy ? 'none' : '';
+    card.style.opacity = busy ? '0.7' : '';
+    card.querySelectorAll('.xbrl-dl-spinner').forEach(function(el) {
+      el.style.display = busy ? 'inline-block' : 'none';
+    });
+    card.querySelectorAll('.xbrl-dl-idle').forEach(function(el) {
+      el.style.display = busy ? 'none' : '';
+    });
+    card.querySelectorAll('.xbrl-dl-busy').forEach(function(el) {
+      el.style.display = busy ? '' : 'none';
+    });
+  }
+
+  document.querySelectorAll('.js-xbrl-download').forEach(function(card) {
+    card.addEventListener('click', function(e) {
+      // Let the browser handle modified clicks (new tab / save as) natively.
+      if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || e.button !== 0) return;
+      e.preventDefault();
+      if (card.classList.contains('is-busy')) return;
+
+      var url = card.href;
+      var fallbackName = url.split('?')[0].split('/').pop();
+      errBox.style.display = 'none';
+      errBox.textContent = '';
+      setBusy(card, true);
+      showLoading();
+
+      fetch(url, { credentials: 'same-origin' })
+        .then(function(res) {
+          if (!res.ok) {
+            return res.text().then(function(body) {
+              throw new Error(
+                'HTTP ' + res.status + (body ? '\n\n' + body : '')
+              );
+            });
+          }
+          var name = filenameFrom(
+            res.headers.get('Content-Disposition'), fallbackName
+          );
+          return res.blob().then(function(blob) {
+            var href = URL.createObjectURL(blob);
+            var a = document.createElement('a');
+            a.href = href;
+            a.download = name;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            URL.revokeObjectURL(href);
+          });
+        })
+        .catch(function(err) {
+          errBox.textContent = String(err.message || err);
+          errBox.style.display = '';
+        })
+        .then(function() {
+          setBusy(card, false);
+          hideLoading();
+        });
+    });
+  });
+})();
+
+// Repeater: add-row buttons for sections 2.1, 7.1, 8
+(function() {
+  var T = {
+    firstName: {{ _("First name") | tojson }},
+    lastName: {{ _("Last name") | tojson }},
+    fn: {{ _("Function") | tojson }},
+    start: {{ _("Start of mandate") | tojson }},
+    end: {{ _("End of mandate") | tojson }},
+    dateFormat: {{ _("yyyy-mm-dd") | tojson }},
+    del: {{ _("Delete") | tojson }},
+    companyName: {{ _("Company name") | tojson }},
+    enterpriseNo: {{ _("Enterprise no.") | tojson }},
+    held: {{ _("% held") | tojson }},
+    equity: {{ _("Equity (€)") | tojson }},
+    result: {{ _("Result (€)") | tojson }},
+    bookValue: {{ _("Book value (€)") | tojson }},
+    legalForm: {{ _("Legal form") | tojson }},
+    address: {{ _("Address") | tojson }},
+    code: {{ _("Code (A/B/D)") | tojson }},
+    codeA: {{ _("Partner with unlimited liability") | tojson }},
+    codeB: {{ _("Jointly and severally liable partner") | tojson }},
+    codeD: {{ _("Other") | tojson }},
+    shareholder: {{ _("Shareholder name") | tojson }},
+    shareholderId: {{ _("Enterprise no. / National register no.") | tojson }},
+    shares: {{ _("Number of shares") | tojson }}
+  };
+  // A label of a repeated row: the translated text, escaped.
+  function lbl(text) { return '<span>' + escHtml(text) + '</span>'; }
+  var removeBtn = '<button type="button" class="filing-remove-row" onclick="this.closest(\'fieldset\').remove()" style="font-size: 11px; color: var(--red, #c5221f); background: none; border: none; cursor: pointer; margin-top: 4px">' + lbl(T.del) + '</button>';
+  var templates = {
+    '2.1': '<fieldset class="filing-repeater-row" style="border: 1px solid var(--rule); border-radius: 4px; padding: 10px; margin-bottom: 8px"><div class="filing-grid"><label>' + lbl(T.firstName) + '<input type="text" name="dir_first_name" value=""></label><label>' + lbl(T.lastName) + '<input type="text" name="dir_last_name" value=""></label><label>' + lbl(T.fn) + '<select name="dir_function"><option value="bestuurder">Bestuurder / Administrateur</option><option value="gedelegeerd_bestuurder">Gedelegeerd bestuurder / Administrateur délégué</option><option value="voorzitter">Voorzitter / Président</option><option value="zaakvoerder">Zaakvoerder / Gérant</option></select></label><label>' + lbl(T.start) + '<input type="text" name="dir_start" placeholder="' + escHtml(T.dateFormat) + '" pattern="\\d{4}-\\d{2}-\\d{2}" value=""></label><label>' + lbl(T.end) + '<input type="text" name="dir_end" placeholder="' + escHtml(T.dateFormat) + '" pattern="\\d{4}-\\d{2}-\\d{2}" value=""></label></div>' + removeBtn + '</fieldset>',
+    '7.1': '<fieldset class="filing-repeater-row" style="border: 1px solid var(--rule); border-radius: 4px; padding: 10px; margin-bottom: 8px"><div class="filing-grid"><label>' + lbl(T.companyName) + '<input type="text" name="part_name" value=""></label><label>' + lbl(T.enterpriseNo) + '<input type="text" name="part_enterprise_nr" value=""></label><label>' + lbl(T.held) + '<input type="number" step="0.01" name="part_pct" value=""></label><label>' + lbl(T.equity) + '<input type="number" step="0.01" name="part_equity" value=""></label><label>' + lbl(T.result) + '<input type="number" step="0.01" name="part_result" value=""></label><label>' + lbl(T.bookValue) + '<input type="number" step="0.01" name="part_book_value" value=""></label></div>' + removeBtn + '</fieldset>',
+    '7.2': '<fieldset class="filing-repeater-row" style="border: 1px solid var(--rule); border-radius: 4px; padding: 10px; margin-bottom: 8px"><div class="filing-grid"><label>' + lbl(T.companyName) + '<input type="text" name="ul_name" value=""></label><label>' + lbl(T.legalForm) + '<input type="text" name="ul_legal_form" value=""></label><label>' + lbl(T.address) + '<input type="text" name="ul_address" value=""></label><label>' + lbl(T.enterpriseNo) + '<input type="text" name="ul_enterprise_nr" value=""></label><label>' + lbl(T.code) + '<select name="ul_code"><option value="A">A — ' + escHtml(T.codeA) + '</option><option value="B">B — ' + escHtml(T.codeB) + '</option><option value="D">D — ' + escHtml(T.codeD) + '</option></select></label></div>' + removeBtn + '</fieldset>',
+    '8': '<fieldset class="filing-repeater-row" style="border: 1px solid var(--rule); border-radius: 4px; padding: 10px; margin-bottom: 8px"><div class="filing-grid"><label>' + lbl(T.shareholder) + '<input type="text" name="sh_name" value=""></label><label>' + lbl(T.shareholderId) + '<input type="text" name="sh_id_number" value=""></label><label>' + lbl(T.shares) + '<input type="number" name="sh_shares" value=""></label><label>' + lbl(T.held) + '<input type="number" step="0.01" name="sh_pct" value=""></label></div>' + removeBtn + '</fieldset>'
+  };
+
+  document.querySelectorAll('.filing-add-row').forEach(function(btn) {
+    btn.addEventListener('click', function() {
+      var sec = btn.dataset.section;
+      var tpl = templates[sec];
+      if (!tpl) return;
+      var container = btn.previousElementSibling;
+      var tmp = document.createElement('div');
+      tmp.innerHTML = tpl;
+      container.appendChild(tmp.firstElementChild);
+      // Re-apply language visibility
+      var lang = localStorage.getItem('{{ name_slug() }}-filing-lang') || 'fr';
+      var section = document.getElementById('xbrl-section');
+      if (section) section.className = 'filing-lang-' + lang;
+    });
+  });
+})();
+</script>
+{% endblock %}

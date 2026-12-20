@@ -1,0 +1,1145 @@
+{% extends "base.html" %}
+{% block title %}{{ _("Intercompany") }} · {{ company }}{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1>{{ _("Intercompany Reconciliation") }}</h1>
+    {% if report %}
+    <p class="page-sub">{{ report.local_company }} &harr; {{ report.remote_company }} &middot; {{ _("All years") }}</p>
+    {% else %}
+    <p class="page-sub">{{ _("Cross-company transaction verification") }}</p>
+    {% endif %}
+  </div>
+</div>
+
+{% if error %}
+<div class="card" style="border-left:3px solid #d97706;margin-bottom:24px">
+  <p style="color:#d97706;margin:0">{{ error }}</p>
+</div>
+{% endif %}
+
+{# ── Account Mappings (always visible) ───────────────────── #}
+{% if mappings is defined %}
+{% set can_edit = is_canonical | default(true) %}
+<div class="card" style="margin-bottom:24px">
+  <div style="display:flex;align-items:center;justify-content:space-between;cursor:pointer" onclick="toggleDetail('sec-map')">
+    <div>
+      <h2 style="margin:0;font-size:16px">{{ _("Account Mappings") }}</h2>
+      <p style="margin:4px 0 0;font-size:12px;color:var(--ink-3)">{{ _("{n} mapping(s) configured", n=mappings|length) }}{% if not can_edit %} &middot; {{ _("managed in the canonical database") }}{% endif %}</p>
+    </div>
+    <span style="font-size:14px;color:var(--ink-3)">&#9660;</span>
+  </div>
+
+  <div id="sec-map" class="{% if mappings %}hidden{% endif %}" style="margin-top:16px">
+    {% if mappings %}
+    <table class="ledger-table" style="font-size:12px;margin-bottom:16px">
+      <thead><tr><th>{{ _("Type") }}</th><th>{{ _("Local Account") }}</th><th>{{ _("Remote Account") }}</th><th>{{ _("Label") }}</th><th></th></tr></thead>
+      <tbody>
+      {% for m in mappings %}
+      <tr>
+        <td><span style="font-size:11px;padding:1px 6px;border-radius:4px;background:{% if m.mapping_type == 'cc' %}#dbeafe{% elif m.mapping_type == 'interest' %}#fef3c7{% elif m.mapping_type == 'pnl' %}#dcfce7{% else %}#e0e7ff{% endif %}">{{ m.mapping_type }}</span></td>
+        <td class="cell-ident">{{ m.local_account_code }}</td>
+        <td class="cell-ident">{{ m.remote_account_code }}</td>
+        <td>{{ m.label or '—' }}</td>
+        <td>
+          {% if can_edit %}
+          <form method="POST" action="/dashboard/intercompany/remove-mapping" style="margin:0">
+            <input type="hidden" name="local_account_code" value="{{ m.local_account_code }}">
+            <input type="hidden" name="remote_account_code" value="{{ m.remote_account_code }}">
+            <input type="hidden" name="mapping_type" value="{{ m.mapping_type }}">
+            <button type="submit" class="btn btn-sm" style="font-size:11px;padding:2px 8px;color:#dc2626;background:none;border:1px solid #dc2626" onclick="return confirm({{ _("Remove this mapping?") | tojson | forceescape }})">{{ _("Remove") }}</button>
+          </form>
+          {% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <p style="font-size:12px;color:var(--ink-3);margin-bottom:16px">{% if can_edit %}{{ _("No mappings configured. Add mappings to enable C/C and position symmetry checks.") }}{% else %}{{ _("No mappings configured in the canonical database.") }}{% endif %}</p>
+    {% endif %}
+
+    {% if can_edit %}
+    <details style="margin-top:8px">
+      <summary style="font-size:13px;cursor:pointer;color:var(--ink-2)">{{ _("Add mapping") }}</summary>
+      <form method="POST" action="/dashboard/intercompany/add-mapping" style="display:grid;grid-template-columns:auto 1fr 1fr 2fr auto;gap:8px;align-items:end;margin-top:8px;font-size:12px">
+        <div>
+          <label style="display:block;font-size:11px;color:var(--ink-3);margin-bottom:2px">{{ _("Type") }}</label>
+          <select name="mapping_type" style="padding:4px 6px;font-size:12px;border:1px solid var(--ink-4,#ccc);border-radius:4px">
+            <option value="cc">C/C</option>
+            <option value="interest">{{ _("Interest") }}</option>
+            <option value="balance">{{ _("Balance") }}</option>
+            <option value="pnl">{{ _("P&L (booking)") }}</option>
+          </select>
+        </div>
+        <div>
+          <label style="display:block;font-size:11px;color:var(--ink-3);margin-bottom:2px">{{ _("Local account") }}</label>
+          <input type="text" name="local_account_code" required placeholder="{{ _("e.g. {code}", code="416") }}" style="width:100%;padding:4px 6px;font-size:12px;border:1px solid var(--ink-4,#ccc);border-radius:4px">
+        </div>
+        <div>
+          <label style="display:block;font-size:11px;color:var(--ink-3);margin-bottom:2px">{{ _("Remote account") }}</label>
+          <input type="text" name="remote_account_code" required placeholder="{{ _("e.g. {code}", code="489") }}" style="width:100%;padding:4px 6px;font-size:12px;border:1px solid var(--ink-4,#ccc);border-radius:4px">
+        </div>
+        <div>
+          <label style="display:block;font-size:11px;color:var(--ink-3);margin-bottom:2px">{{ _("Label (optional)") }}</label>
+          <input type="text" name="label" placeholder="{{ _("Description") }}" style="width:100%;padding:4px 6px;font-size:12px;border:1px solid var(--ink-4,#ccc);border-radius:4px">
+        </div>
+        <button type="submit" class="btn btn-sm" style="padding:4px 12px;font-size:12px">{{ _("Add") }}</button>
+      </form>
+    </details>
+    {% endif %}
+  </div>
+</div>
+{% endif %}
+
+{% if report %}
+{% set s = report.summary %}
+
+{# ── Entity Cross-References ─────────────────────────────── #}
+<div class="card" style="margin-bottom:24px">
+  <h2 style="margin:0 0 12px;font-size:16px">{{ _("Entity Cross-References") }}</h2>
+  <div style="display:grid;grid-template-columns:1fr 1fr;gap:24px;font-size:13px">
+    <div>
+      {{ _("<strong>{company}</strong> in {owner}'s books:", company=report.remote_company, owner=report.local_company) }}<br>
+      {{ _("Entity #{id}", id=report.local_entity_id) }} &mdash; {{ report.local_entity_name }}
+      {% if report.current_accounts.local_cc_accounts %}
+      <div style="margin-top:4px;font-size:12px;color:var(--ink-3)">
+        {{ _("Accounts:") }} {% for a in report.current_accounts.local_cc_accounts %}{{ a.code }} ({{ a.label }}){% if not loop.last %}, {% endif %}{% endfor %}
+      </div>
+      {% endif %}
+    </div>
+    <div>
+      {{ _("<strong>{company}</strong> in {owner}'s books:", company=report.local_company, owner=report.remote_company) }}<br>
+      {{ _("Entity #{id}", id=report.remote_entity_id) }} &mdash; {{ report.remote_entity_name }}
+      {% if report.current_accounts.remote_cc_accounts %}
+      <div style="margin-top:4px;font-size:12px;color:var(--ink-3)">
+        {{ _("Accounts:") }} {% for a in report.current_accounts.remote_cc_accounts %}{{ a.code }} ({{ a.label }}){% if not loop.last %}, {% endif %}{% endfor %}
+      </div>
+      {% endif %}
+    </div>
+  </div>
+</div>
+
+{# ── Summary ──────────────────────────────────────────────── #}
+<div class="card" style="margin-bottom:24px">
+  <h2 style="margin:0 0 16px;font-size:16px">{{ _("Summary") }}</h2>
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px">
+    <div style="padding:12px;border-radius:8px;background:{% if s.transaction_issues == 0 %}#f0fdf4{% else %}#fef2f2{% endif %}" title="{{ _("Matches bank transactions between the two companies by amount and date (within 3 days). Unmatched transactions appear on one side but not the other.") }}">
+      <div style="font-size:24px;font-weight:600;color:{% if s.transaction_issues == 0 %}#16a34a{% else %}#dc2626{% endif %}">{{ s.transaction_issues }}</div>
+      <div style="font-size:12px;color:var(--ink-3)">{{ _("TX mismatches") }}</div>
+    </div>
+    <div style="padding:12px;border-radius:8px;background:{% if s.document_issues == 0 %}#f0fdf4{% else %}#fef2f2{% endif %}" title="{{ _("Compares documents (invoices, credit notes) linked to the intercompany entity. Checks that the same file hash exists in both databases, that document types are correctly flipped (sale ↔ purchase), and that amounts match.") }}">
+      <div style="font-size:24px;font-weight:600;color:{% if s.document_issues == 0 %}#16a34a{% else %}#dc2626{% endif %}">{{ s.document_issues }}</div>
+      <div style="font-size:12px;color:var(--ink-3)">{{ _("Doc issues") }}</div>
+    </div>
+    <div style="padding:12px;border-radius:8px;background:{% if s.allocation_issues == 0 %}#f0fdf4{% else %}#fef2f2{% endif %}" title="{{ _("For each matched bank transaction pair, checks that the same document (by file hash) is allocated on both sides. Flags when one side has an allocation but the other does not, or when they link to different documents. Note: intercompany invoices often have different file hashes (seller's copy vs buyer's copy).") }}">
+      <div style="font-size:24px;font-weight:600;color:{% if s.allocation_issues == 0 %}#16a34a{% else %}#dc2626{% endif %}">{{ s.allocation_issues }}</div>
+      <div style="font-size:12px;color:var(--ink-3)">{{ _("Alloc asymmetry") }}</div>
+    </div>
+    <div style="padding:12px;border-radius:8px;background:{% if s.undocumented_payments == 0 %}#f0fdf4{% else %}#fffbeb{% endif %}" title="{{ _("Matched bank transaction pairs where neither side has any document allocation and neither side is marked N/A (no document required). These payments have no supporting invoice on either company.") }}">
+      <div style="font-size:24px;font-weight:600;color:{% if s.undocumented_payments == 0 %}#16a34a{% else %}#d97706{% endif %}">{{ s.undocumented_payments }}</div>
+      <div style="font-size:12px;color:var(--ink-3)">{{ _("Undocumented") }}</div>
+    </div>
+    <div style="padding:12px;border-radius:8px;background:{% if s.accrual_issues == 0 %}#f0fdf4{% else %}#fef2f2{% endif %}" title="{{ _("For matched bank transaction pairs, checks that year-end accruals (deferrals/prepayments) exist on both sides. Flags when one company has an accrual for the transaction but the other does not.") }}">
+      <div style="font-size:24px;font-weight:600;color:{% if s.accrual_issues == 0 %}#16a34a{% else %}#dc2626{% endif %}">{{ s.accrual_issues }}</div>
+      <div style="font-size:12px;color:var(--ink-3)">{{ _("Accrual issues") }}</div>
+    </div>
+    <div style="padding:12px;border-radius:8px;background:{% if s.vat_issues == 0 %}#f0fdf4{% else %}#fef2f2{% endif %}" title="{{ _("For documents shared by file hash, compares VAT lines between the two companies. Checks that base amounts, VAT amounts, and grid code families (sale grids 01/02/03 vs purchase grids 81/82/83) are consistent.") }}">
+      <div style="font-size:24px;font-weight:600;color:{% if s.vat_issues == 0 %}#16a34a{% else %}#dc2626{% endif %}">{{ s.vat_issues }}</div>
+      <div style="font-size:12px;color:var(--ink-3)">{{ _("VAT issues") }}</div>
+    </div>
+    <div style="padding:12px;border-radius:8px;background:{% if s.cc_issues == 0 and s.cc_balance_ok %}#f0fdf4{% else %}#fef2f2{% endif %}" title="{{ _("Compares journal entries on mapped intercompany current-account (C/C) accounts. A debit on one side should have a matching credit on the other (same amount, within 5 days). Also checks that the total C/C balance sums to zero across both companies.") }}">
+      <div style="font-size:24px;font-weight:600;color:{% if s.cc_issues == 0 and s.cc_balance_ok %}#16a34a{% else %}#dc2626{% endif %}">{{ s.cc_issues }}</div>
+      <div style="font-size:12px;color:var(--ink-3)">{{ _("C/C issues") }}</div>
+    </div>
+    <div style="padding:12px;border-radius:8px;background:{% if s.position_issues == 0 %}#f0fdf4{% else %}#fef2f2{% endif %}" title="{{ _("Matches FX positions (loans, interest accruals) on mapped intercompany accounts by currency, quantity, and EUR cost. Verifies that revaluation rules (frozen, mark-to-market) and remaining quantities are consistent between the two companies.") }}">
+      <div style="font-size:24px;font-weight:600;color:{% if s.position_issues == 0 %}#16a34a{% else %}#dc2626{% endif %}">{{ s.position_issues }}</div>
+      <div style="font-size:12px;color:var(--ink-3)">{{ _("Position issues") }}</div>
+    </div>
+    <div style="padding:12px;border-radius:8px;background:{% if s.interest_issues == 0 %}#f0fdf4{% else %}#fef2f2{% endif %}" title="{{ _("Compares interest income on one side against interest expense on the other (per year) using 'interest' account mappings. The aggregate amounts should be mirror images.") }}">
+      <div style="font-size:24px;font-weight:600;color:{% if s.interest_issues == 0 %}#16a34a{% else %}#dc2626{% endif %}">{{ s.interest_issues }}</div>
+      <div style="font-size:12px;color:var(--ink-3)">{{ _("Interest issues") }}</div>
+    </div>
+    <div style="padding:12px;border-radius:8px;background:{% if s.bs_issues == 0 %}#f0fdf4{% else %}#fef2f2{% endif %}" title="{{ _("Compares asset balances on one side against liability balances on the other using 'balance' account mappings. A local receivable should match the remote payable.") }}">
+      <div style="font-size:24px;font-weight:600;color:{% if s.bs_issues == 0 %}#16a34a{% else %}#dc2626{% endif %}">{{ s.bs_issues }}</div>
+      <div style="font-size:12px;color:var(--ink-3)">{{ _("B/S issues") }}</div>
+    </div>
+    <div style="padding:12px;border-radius:8px;background:{% if s.booking_issues == 0 %}#f0fdf4{% else %}#fef2f2{% endif %}" title="{{ _("For each matched bank transaction pair, checks that the GL account each side books the entry to forms a recognized mirror pair from the account mappings (e.g. a sale on 70x mirrors a purchase on 61x; a current-account movement on 41x mirrors 48x). Flags pairs booked to accounts with no recognized mapping between them.") }}">
+      <div style="font-size:24px;font-weight:600;color:{% if s.booking_issues == 0 %}#16a34a{% else %}#dc2626{% endif %}">{{ s.booking_issues }}</div>
+      <div style="font-size:12px;color:var(--ink-3)">{{ _("Booking issues") }}</div>
+    </div>
+    <div style="padding:12px;border-radius:8px;background:{% if s.balance_ok %}#f0fdf4{% else %}#fef2f2{% endif %}" title="{{ _("Computes the outstanding intercompany balance from both perspectives. Local: sales issued minus purchases received minus payments. Remote: purchases from local minus sales to local plus payments. The two should agree within 0.02 EUR.") }}">
+      <div style="font-size:24px;font-weight:600;color:{% if s.balance_ok %}#16a34a{% else %}#dc2626{% endif %}">{% if s.balance_ok %}OK{% else %}!!{% endif %}</div>
+      <div style="font-size:12px;color:var(--ink-3)">{{ _("Balance") }}</div>
+    </div>
+  </div>
+</div>
+
+{# ── 1. Bank Transaction Pairing ─────────────────────────── #}
+<div class="card" style="margin-bottom:24px">
+  <div style="display:flex;align-items:center;justify-content:space-between;cursor:pointer" onclick="toggleDetail('sec-tx')">
+    <div>
+      <h2 style="margin:0;font-size:16px" title="{{ _("Matches bank transactions attributed to the intercompany entity between the two databases. Pairing is by absolute amount (exact match) and date (within 3 days). Prefers exact date matches, then close dates. Each transaction can only match once.") }}">{{ _("1. Bank Transaction Pairing") }}</h2>
+      <p style="margin:4px 0 0;font-size:12px;color:var(--ink-3)">
+        {{ _("{matched} matched, {local_n} unmatched on {local}, {remote_n} unmatched on {remote}", matched=report.transactions.matched|length, local_n=report.transactions.unmatched_local|length, local=report.local_company, remote_n=report.transactions.unmatched_remote|length, remote=report.remote_company) }}
+      </p>
+    </div>
+    <span style="font-size:20px;color:{% if s.transaction_issues == 0 %}#16a34a{% else %}#dc2626{% endif %}">{% if s.transaction_issues == 0 %}&#10003;{% else %}&#10007;{% endif %}</span>
+  </div>
+
+  <div id="sec-tx" class="{% if s.transaction_issues == 0 %}hidden{% endif %}" style="margin-top:16px">
+    {% if report.transactions.unmatched_local %}
+    <h3 style="font-size:13px;margin:0 0 8px;color:#dc2626">{{ _("Unmatched on {company}", company=report.local_company) }}</h3>
+    <table class="ledger-table" style="font-size:12px;margin-bottom:16px">
+      <thead><tr><th>ID</th><th>{{ _("Date") }}</th><th>{{ _("Amount") }}</th><th>{{ _("Counterparty") }}</th><th>{{ _("Comm") }}</th></tr></thead>
+      <tbody>
+      {% for tx in report.transactions.unmatched_local %}
+      <tr>
+        <td><a href="/dashboard/bank/{{ tx.id }}" class="cell-ident">#{{ tx.id }}</a></td>
+        <td style="white-space:nowrap">{{ tx.tx_date }}</td>
+        <td class="amount">{{ tx.amount }}</td>
+        <td>{{ tx.counterparty_name or '—' }}</td>
+        <td style="max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="{{ tx.free_comm or '' }}">{{ tx.free_comm or '—' }}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+
+    {% if report.transactions.unmatched_remote %}
+    <h3 style="font-size:13px;margin:0 0 8px;color:#dc2626">{{ _("Unmatched on {company}", company=report.remote_company) }}</h3>
+    <table class="ledger-table" style="font-size:12px;margin-bottom:16px">
+      <thead><tr><th>ID</th><th>{{ _("Date") }}</th><th>{{ _("Amount") }}</th><th>{{ _("Counterparty") }}</th><th>{{ _("Comm") }}</th></tr></thead>
+      <tbody>
+      {% for tx in report.transactions.unmatched_remote %}
+      <tr>
+        <td class="cell-ident">#{{ tx.id }}</td>
+        <td style="white-space:nowrap">{{ tx.tx_date }}</td>
+        <td class="amount">{{ tx.amount }}</td>
+        <td>{{ tx.counterparty_name or '—' }}</td>
+        <td style="max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="{{ tx.free_comm or '' }}">{{ tx.free_comm or '—' }}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+
+    {% if report.transactions.matched %}
+    <h3 style="font-size:13px;margin:0 0 8px;color:#16a34a">{{ _("Matched pairs ({n})", n=report.transactions.matched|length) }}</h3>
+    <table class="ledger-table" style="font-size:12px">
+      <thead><tr>
+        <th>{{ _("{company} ID", company=report.local_company) }}</th><th>{{ _("Date") }}</th><th>{{ _("Amount") }}</th>
+        <th>{{ _("{company} ID", company=report.remote_company) }}</th><th>{{ _("Date") }}</th><th>{{ _("Amount") }}</th>
+        <th>{{ _("Comm") }}</th>
+      </tr></thead>
+      <tbody>
+      {% for p in report.transactions.matched %}
+      <tr>
+        <td><a href="/dashboard/bank/{{ p.local.id }}" class="cell-ident">#{{ p.local.id }}</a></td>
+        <td style="white-space:nowrap">{{ p.local.tx_date }}</td>
+        <td class="amount">{{ p.local.amount }}</td>
+        <td class="cell-ident">#{{ p.remote.id }}</td>
+        <td style="white-space:nowrap">{{ p.remote.tx_date }}</td>
+        <td class="amount">{{ p.remote.amount }}</td>
+        <td style="max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="{{ p.local.free_comm or '' }}">{{ p.local.free_comm or '—' }}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+  </div>
+</div>
+
+{# ── 2-4. Documents ──────────────────────────────────────── #}
+<div class="card" style="margin-bottom:24px">
+  <div style="display:flex;align-items:center;justify-content:space-between;cursor:pointer" onclick="toggleDetail('sec-doc')">
+    <div>
+      <h2 style="margin:0;font-size:16px" title="{{ _("Compares documents linked to the intercompany entity on both sides. 'Shared by hash' means both companies imported the exact same file. Checks document type flips (sale_invoice should be purchase_invoice on the other side) and amount consistency. Documents only on one side may indicate missing imports.") }}">{{ _("2. Documents") }}</h2>
+      <p style="margin:4px 0 0;font-size:12px;color:var(--ink-3)">
+        {% if report.documents.type_issues %}{{ _("{n} type issue(s)", n=report.documents.type_issues|length) }}{% else %}{{ _("No type mismatches") }}{% endif %}{% if report.documents.date_issues %}, {{ _("{n} date mismatch(es)", n=report.documents.date_issues|length) }}{% endif %}
+      </p>
+    </div>
+    <span style="font-size:20px;color:{% if s.document_issues == 0 %}#16a34a{% else %}#dc2626{% endif %}">{% if s.document_issues == 0 %}&#10003;{% else %}&#10007;{% endif %}</span>
+  </div>
+
+  <div id="sec-doc" class="{% if s.document_issues == 0 %}hidden{% endif %}" style="margin-top:16px">
+    {% if report.documents.type_issues %}
+    <h3 style="font-size:13px;margin:0 0 8px;color:#dc2626">{{ _("Document type mismatches") }}</h3>
+    <table class="ledger-table" style="font-size:12px;margin-bottom:16px">
+      <thead><tr><th>{{ _("Hash") }}</th><th>{{ _("Doc #") }}</th><th>{{ _("{company} type", company=report.local_company) }}</th><th>{{ _("{company} type", company=report.remote_company) }}</th><th>{{ _("Expected") }}</th></tr></thead>
+      <tbody>
+      {% for i in report.documents.type_issues %}
+      <tr>
+        <td class="cell-ident" style="font-size:11px"><a href="/dashboard/document/{{ i.hash }}">{{ i.hash[:12] }}…</a></td>
+        <td>{{ i.document_number or '—' }}</td>
+        <td>{{ i.local_type }}</td>
+        <td>{{ i.remote_type }}</td>
+        <td>{{ i.expected_remote_type }}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+
+    {% if not report.documents.type_issues %}
+    <p style="font-size:12px;color:#16a34a">{{ _("No document type mismatches.") }}</p>
+    {% endif %}
+
+    {% if report.documents.date_issues %}
+    <h3 style="font-size:13px;margin:16px 0 8px;color:#dc2626">{{ _("Document date mismatches") }}</h3>
+    <table class="ledger-table" style="font-size:12px;margin-bottom:16px">
+      <thead><tr><th>{{ _("Hash") }}</th><th>{{ _("Doc #") }}</th><th>{{ _("{company} date", company=report.local_company) }}</th><th>{{ _("{company} date", company=report.remote_company) }}</th></tr></thead>
+      <tbody>
+      {% for i in report.documents.date_issues %}
+      <tr>
+        <td class="cell-ident" style="font-size:11px"><a href="/dashboard/document/{{ i.hash }}">{{ i.hash[:12] }}…</a></td>
+        <td>{{ i.document_number or '—' }}</td>
+        <td style="white-space:nowrap">{{ i.local_date }}</td>
+        <td style="white-space:nowrap">{{ i.remote_date }}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+  </div>
+</div>
+
+{# ── 5. Allocation Symmetry ──────────────────────────────── #}
+{% set vat_discrepancies = report.allocations.symmetric|selectattr('vat_ok', 'false')|list %}
+<div class="card" style="margin-bottom:24px">
+  <div style="display:flex;align-items:center;justify-content:space-between;cursor:pointer" onclick="toggleDetail('sec-alloc')">
+    <div>
+      <h2 style="margin:0;font-size:16px" title="{{ _("For each matched bank transaction pair, compares which documents are allocated (linked) on each side and their parsed VAT amounts. 'One-sided' = only one company has a document allocation. 'Mismatched' = both have allocations but to different documents. 'Undocumented' = neither side has any allocation.") }}">{{ _("3. Allocation Symmetry") }}</h2>
+      <p style="margin:4px 0 0;font-size:12px;color:var(--ink-3)">
+        {% if vat_discrepancies %}{{ _("{symmetric} symmetric ({vat} VAT mismatch), {one_sided} one-sided, {mismatched} mismatched, {undocumented} undocumented", symmetric=report.allocations.symmetric|length, vat=vat_discrepancies|length, one_sided=report.allocations.one_sided|length, mismatched=report.allocations.mismatched|length, undocumented=report.allocations.undocumented|length) }}{% else %}{{ _("{symmetric} symmetric, {one_sided} one-sided, {mismatched} mismatched, {undocumented} undocumented", symmetric=report.allocations.symmetric|length, one_sided=report.allocations.one_sided|length, mismatched=report.allocations.mismatched|length, undocumented=report.allocations.undocumented|length) }}{% endif %}
+      </p>
+    </div>
+    <span style="font-size:20px;color:{% if s.allocation_issues == 0 and s.undocumented_payments == 0 %}#16a34a{% elif s.allocation_issues > 0 %}#dc2626{% else %}#d97706{% endif %}">
+      {% if s.allocation_issues == 0 and s.undocumented_payments == 0 %}&#10003;{% elif s.allocation_issues > 0 %}&#10007;{% else %}&#9888;{% endif %}
+    </span>
+  </div>
+
+  <div id="sec-alloc" style="margin-top:16px">
+
+    {# ── Symmetric allocations ── #}
+    {% if report.allocations.symmetric %}
+    <div style="margin-bottom:16px">
+      <h3 style="font-size:13px;margin:0 0 8px;color:#16a34a;cursor:pointer" onclick="toggleDetail('sec-alloc-sym')">{{ _("Symmetric allocations ({n})", n=report.allocations.symmetric|length) }}</h3>
+      <div id="sec-alloc-sym" class="hidden">
+      <table class="ledger-table" style="font-size:12px">
+        <thead><tr>
+          <th>{{ _("{company} TX", company=report.local_company) }}</th>
+          <th>{{ _("{company} TX", company=report.remote_company) }}</th>
+          <th>{{ _("Date") }}</th><th>{{ _("Amount") }}</th>
+          <th class="amount">{{ _("{company} base", company=report.local_company) }}</th><th class="amount">{{ _("VAT") }}</th>
+          <th class="amount">{{ _("{company} base", company=report.remote_company) }}</th><th class="amount">{{ _("VAT") }}</th>
+          <th>{{ _("Match", ctx="column") }}</th>
+        </tr></thead>
+        <tbody>
+        {% for a in report.allocations.symmetric %}
+        <tr{% if not a.vat_ok %} style="color:#dc2626"{% endif %}>
+          <td><a href="/dashboard/bank/{{ a.local_tx.id }}" class="cell-ident">#{{ a.local_tx.id }}</a></td>
+          <td class="cell-ident">#{{ a.remote_tx.id }}</td>
+          <td style="white-space:nowrap">{{ a.local_tx.tx_date }}</td>
+          <td class="amount">{{ a.local_tx.amount }}</td>
+          <td class="amount">{{ a.local_base }}</td>
+          <td class="amount">{{ a.local_vat }}</td>
+          <td class="amount">{{ a.remote_base }}</td>
+          <td class="amount">{{ a.remote_vat }}</td>
+          <td style="font-size:11px">{{ a.match_type }}{% if not a.vat_ok %} <span style="color:#dc2626;font-weight:600">{{ _("VAT!") }}</span>{% endif %}</td>
+        </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+      </div>
+    </div>
+    {% endif %}
+
+    {# ── One-sided allocations ── #}
+    {% if report.allocations.one_sided %}
+    <div style="margin-bottom:16px">
+      <h3 style="font-size:13px;margin:0 0 8px;color:#dc2626;cursor:pointer" onclick="toggleDetail('sec-alloc-one')">{{ _("One-sided allocations ({n})", n=report.allocations.one_sided|length) }}</h3>
+      <div id="sec-alloc-one">
+      <table class="ledger-table" style="font-size:12px">
+        <thead><tr>
+          <th>{{ _("{company} TX", company=report.local_company) }}</th>
+          <th>{{ _("{company} TX", company=report.remote_company) }}</th>
+          <th>{{ _("Date") }}</th><th>{{ _("Amount") }}</th>
+          <th>{{ _("Documented side") }}</th><th>{{ _("Doc(s)") }}</th>
+          <th class="amount">{{ _("Base") }}</th><th class="amount">{{ _("VAT") }}</th>
+        </tr></thead>
+        <tbody>
+        {% for a in report.allocations.one_sided %}
+        <tr>
+          <td><a href="/dashboard/bank/{{ a.local_tx.id }}" class="cell-ident">#{{ a.local_tx.id }}</a></td>
+          <td class="cell-ident">#{{ a.remote_tx.id }}</td>
+          <td style="white-space:nowrap">{{ a.local_tx.tx_date }}</td>
+          <td class="amount">{{ a.local_tx.amount }}</td>
+          <td>{{ report.local_company if a.documented_side == 'local' else report.remote_company }}</td>
+          <td style="font-size:11px">
+            {% for h in a.doc_hashes %}
+              {% if a.documented_side == 'local' %}<a href="/dashboard/document/{{ h }}" class="cell-ident">{{ h[:8] }}</a>{% else %}<span class="cell-ident">{{ h[:8] }}</span>{% endif %}{% if not loop.last %}, {% endif %}
+            {% endfor %}
+          </td>
+          <td class="amount">{{ a.base }}</td>
+          <td class="amount">{{ a.vat }}</td>
+        </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+      </div>
+    </div>
+    {% endif %}
+
+    {# ── Mismatched allocations (both sides, different docs) ── #}
+    {% if report.allocations.mismatched %}
+    <div style="margin-bottom:16px">
+      <h3 style="font-size:13px;margin:0 0 8px;color:#dc2626;cursor:pointer" onclick="toggleDetail('sec-alloc-mis')">{{ _("Mismatched allocations ({n})", n=report.allocations.mismatched|length) }}</h3>
+      <div id="sec-alloc-mis">
+      <table class="ledger-table" style="font-size:12px">
+        <thead><tr>
+          <th>{{ _("{company} TX", company=report.local_company) }}</th>
+          <th>{{ _("{company} TX", company=report.remote_company) }}</th>
+          <th>{{ _("Date") }}</th><th>{{ _("Amount") }}</th>
+          <th>{{ _("{company} docs", company=report.local_company) }}</th><th class="amount">{{ _("Base") }}</th><th class="amount">{{ _("VAT") }}</th>
+          <th>{{ _("{company} docs", company=report.remote_company) }}</th><th class="amount">{{ _("Base") }}</th><th class="amount">{{ _("VAT") }}</th>
+        </tr></thead>
+        <tbody>
+        {% for a in report.allocations.mismatched %}
+        <tr>
+          <td><a href="/dashboard/bank/{{ a.local_tx.id }}" class="cell-ident">#{{ a.local_tx.id }}</a></td>
+          <td class="cell-ident">#{{ a.remote_tx.id }}</td>
+          <td style="white-space:nowrap">{{ a.local_tx.tx_date }}</td>
+          <td class="amount">{{ a.local_tx.amount }}</td>
+          <td style="font-size:11px">
+            {% for h in a.local_doc_hashes %}<a href="/dashboard/document/{{ h }}" class="cell-ident">{{ h[:8] }}</a>{% if not loop.last %}, {% endif %}{% endfor %}
+          </td>
+          <td class="amount">{{ a.local_base }}</td>
+          <td class="amount">{{ a.local_vat }}</td>
+          <td style="font-size:11px">
+            {% for h in a.remote_doc_hashes %}<span class="cell-ident">{{ h[:8] }}</span>{% if not loop.last %}, {% endif %}{% endfor %}
+          </td>
+          <td class="amount">{{ a.remote_base }}</td>
+          <td class="amount">{{ a.remote_vat }}</td>
+        </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+      </div>
+    </div>
+    {% endif %}
+
+    {# ── Undocumented (neither side) ── #}
+    {% if report.allocations.undocumented %}
+    <div style="margin-bottom:16px">
+      <h3 style="font-size:13px;margin:0 0 8px;color:#d97706;cursor:pointer" onclick="toggleDetail('sec-alloc-undoc')">{{ _("Undocumented payments ({n})", n=report.allocations.undocumented|length) }}</h3>
+      <div id="sec-alloc-undoc">
+      <table class="ledger-table" style="font-size:12px">
+        <thead><tr>
+          <th>{{ _("{company} TX", company=report.local_company) }}</th><th>{{ _("Date") }}</th><th class="amount">{{ _("Amount") }}</th><th>{{ _("Comm") }}</th>
+          <th>{{ _("{company} TX", company=report.remote_company) }}</th><th>{{ _("Date") }}</th><th class="amount">{{ _("Amount") }}</th><th>{{ _("Comm") }}</th>
+        </tr></thead>
+        <tbody>
+        {% for u in report.allocations.undocumented %}
+        <tr>
+          <td><a href="/dashboard/bank/{{ u.local_tx.id }}" class="cell-ident">#{{ u.local_tx.id }}</a></td>
+          <td style="white-space:nowrap">{{ u.local_tx.tx_date }}</td>
+          <td class="amount">{{ u.local_tx.amount }}</td>
+          <td style="max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="{{ u.local_tx.free_comm or '' }}">{{ u.local_tx.free_comm or '—' }}</td>
+          <td class="cell-ident">#{{ u.remote_tx.id }}</td>
+          <td style="white-space:nowrap">{{ u.remote_tx.tx_date }}</td>
+          <td class="amount">{{ u.remote_tx.amount }}</td>
+          <td style="max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="{{ u.remote_tx.free_comm or '' }}">{{ u.remote_tx.free_comm or '—' }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+      </table>
+      </div>
+    </div>
+    {% endif %}
+
+    {% if not report.allocations.symmetric and not report.allocations.one_sided and not report.allocations.mismatched and not report.allocations.undocumented %}
+    <p style="font-size:12px;color:var(--ink-3)">{{ _("No matched bank transaction pairs to compare.") }}</p>
+    {% endif %}
+  </div>
+</div>
+
+{# ── 6. Accrual Symmetry ─────────────────────────────────── #}
+<div class="card" style="margin-bottom:24px">
+  <div style="display:flex;align-items:center;justify-content:space-between;cursor:pointer" onclick="toggleDetail('sec-acc')">
+    <div>
+      <h2 style="margin:0;font-size:16px" title="{{ _("Checks that year-end accruals (deferrals/prepayments) are created on both sides for matched intercompany bank transactions. If one company defers revenue/expense to the next year, the other should too. Asymmetric accruals cause period mismatches in intercompany P&L.") }}">{{ _("4. Accrual Symmetry") }}</h2>
+      <p style="margin:4px 0 0;font-size:12px;color:var(--ink-3)">
+        {{ _("{symmetric} symmetric, {asymmetric} asymmetric", symmetric=report.accruals.symmetric|length, asymmetric=report.accruals.asymmetric|length) }}
+      </p>
+    </div>
+    <span style="font-size:20px;color:{% if s.accrual_issues == 0 %}#16a34a{% else %}#dc2626{% endif %}">{% if s.accrual_issues == 0 %}&#10003;{% else %}&#10007;{% endif %}</span>
+  </div>
+
+  <div id="sec-acc" style="margin-top:16px">
+    {% if report.accruals.asymmetric %}
+    <h3 style="font-size:13px;margin:0 0 8px;color:#dc2626">{{ _("Asymmetric accruals ({n})", n=report.accruals.asymmetric|length) }}</h3>
+    <table class="ledger-table" style="font-size:12px;margin-bottom:16px">
+      <thead><tr>
+        <th>{{ _("{company} TX", company=report.local_company) }}</th><th>{{ _("Date") }}</th><th>{{ _("Amount") }}</th><th>{{ _("Side with accrual") }}</th><th>{{ _("Direction") }}</th><th>%</th>
+      </tr></thead>
+      <tbody>
+      {% for a in report.accruals.asymmetric %}
+      {% set acc = a.local_accrual or a.remote_accrual %}
+      <tr>
+        <td><a href="/dashboard/bank/{{ a.local_tx.id }}" class="cell-ident">#{{ a.local_tx.id }}</a></td>
+        <td style="white-space:nowrap">{{ a.local_tx.tx_date }}</td>
+        <td class="amount">{{ a.local_tx.amount }}</td>
+        <td>{{ a.side_with_accrual }}</td>
+        <td>{{ acc.direction }}</td>
+        <td class="amount">{{ acc.percentage }}%</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+
+    {% if report.accruals.symmetric %}
+    <h3 style="font-size:13px;margin:0 0 8px;color:#16a34a;cursor:pointer" onclick="toggleDetail('sec-acc-sym')">{{ _("Symmetric accruals ({n})", n=report.accruals.symmetric|length) }}</h3>
+    <div id="sec-acc-sym" class="hidden">
+    <table class="ledger-table" style="font-size:12px">
+      <thead><tr>
+        <th>{{ _("{company} TX", company=report.local_company) }}</th><th>{{ _("Date") }}</th><th>{{ _("Amount") }}</th>
+        <th>{{ report.local_company }}</th><th>{{ report.remote_company }}</th>
+      </tr></thead>
+      <tbody>
+      {% for a in report.accruals.symmetric %}
+      <tr>
+        <td><a href="/dashboard/bank/{{ a.local_tx.id }}" class="cell-ident">#{{ a.local_tx.id }}</a></td>
+        <td style="white-space:nowrap">{{ a.local_tx.tx_date }}</td>
+        <td class="amount">{{ a.local_tx.amount }}</td>
+        <td style="font-size:11px">{{ a.local_accrual.direction }} {{ a.local_accrual.percentage }}% &rarr; {{ a.local_accrual.accrual_account }}</td>
+        <td style="font-size:11px">{{ a.remote_accrual.direction }} {{ a.remote_accrual.percentage }}% &rarr; {{ a.remote_accrual.accrual_account }}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    </div>
+    {% endif %}
+
+    {% if not report.accruals.symmetric and not report.accruals.asymmetric %}
+    <p style="font-size:12px;color:var(--ink-3)">{{ _("No accruals on matched intercompany transactions.") }}</p>
+    {% endif %}
+  </div>
+</div>
+
+{# ── 7. VAT Symmetry ─────────────────────────────────────── #}
+<div class="card" style="margin-bottom:24px">
+  <div style="display:flex;align-items:center;justify-content:space-between;cursor:pointer" onclick="toggleDetail('sec-vat')">
+    <div>
+      <h2 style="margin:0;font-size:16px" title="{{ _("For documents shared by file hash between the two companies, compares their VAT lines. Checks that total base amounts and VAT amounts match, and that grid codes are from the correct family (sale side: 01/02/03, purchase side: 81/82/83). Mismatches indicate data entry errors or incorrect VAT classification.") }}">{{ _("5. VAT Symmetry") }}</h2>
+      <p style="margin:4px 0 0;font-size:12px;color:var(--ink-3)">
+        {{ _("{consistent} consistent, {inconsistent} inconsistent", consistent=report.vat.consistent|length, inconsistent=report.vat.inconsistent|length) }}
+      </p>
+    </div>
+    <span style="font-size:20px;color:{% if s.vat_issues == 0 %}#16a34a{% else %}#dc2626{% endif %}">{% if s.vat_issues == 0 %}&#10003;{% else %}&#10007;{% endif %}</span>
+  </div>
+
+  <div id="sec-vat" style="margin-top:16px">
+
+    {# ── Inconsistent ── #}
+    {% if report.vat.inconsistent %}
+    <div style="margin-bottom:16px">
+      <h3 style="font-size:13px;margin:0 0 8px;color:#dc2626">{{ _("VAT inconsistencies ({n})", n=report.vat.inconsistent|length) }}</h3>
+      {% for v in report.vat.inconsistent %}
+      <div style="padding:12px;background:var(--bg-2, #f9fafb);border-radius:8px;margin-bottom:12px">
+        <div style="font-size:13px;font-weight:500;margin-bottom:8px">
+          <a href="/dashboard/document/{{ v.hash }}" class="cell-ident">{{ v.hash[:12] }}…</a>
+          &mdash; {{ v.local_doc.document_type }} ({{ report.local_company }}) / {{ v.remote_doc.document_type }} ({{ report.remote_company }})
+        </div>
+        {% for issue in v.issues %}
+        <div style="font-size:12px;color:#dc2626;margin-left:12px">&bull; {{ issue }}</div>
+        {% endfor %}
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:8px;font-size:12px">
+          <div>
+            <strong>{{ _("{company} VAT lines:", company=report.local_company) }}</strong>
+            {% for vl in v.local_vat_lines %}
+            <div style="margin-left:12px">rate={{ vl.vat_rate }} base={{ vl.base_amount }} vat={{ vl.vat_amount }} grid={{ vl.vat_grid_code or 'NULL' }}</div>
+            {% endfor %}
+          </div>
+          <div>
+            <strong>{{ _("{company} VAT lines:", company=report.remote_company) }}</strong>
+            {% for vl in v.remote_vat_lines %}
+            <div style="margin-left:12px">rate={{ vl.vat_rate }} base={{ vl.base_amount }} vat={{ vl.vat_amount }} grid={{ vl.vat_grid_code or 'NULL' }}</div>
+            {% endfor %}
+          </div>
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+    {% endif %}
+
+    {# ── Consistent ── #}
+    {% if report.vat.consistent %}
+    <div style="margin-bottom:16px">
+      <h3 style="font-size:13px;margin:0 0 8px;color:#16a34a;cursor:pointer" onclick="toggleDetail('sec-vat-ok')">{{ _("Consistent ({n})", n=report.vat.consistent|length) }}</h3>
+      <div id="sec-vat-ok" class="hidden">
+      <table class="ledger-table" style="font-size:12px">
+        <thead><tr>
+          <th>{{ _("Document") }}</th>
+          <th>{{ _("{company} type", company=report.local_company) }}</th>
+          <th>{{ _("{company} type", company=report.remote_company) }}</th>
+          <th class="amount">{{ _("Base") }}</th>
+          <th class="amount">{{ _("VAT") }}</th>
+          <th>{{ _("Grids") }}</th>
+        </tr></thead>
+        <tbody>
+        {% for v in report.vat.consistent %}
+        <tr>
+          <td><a href="/dashboard/document/{{ v.hash }}" class="cell-ident">{{ v.hash[:12] }}…</a></td>
+          <td>{{ v.local_doc.document_type }}</td>
+          <td>{{ v.remote_doc.document_type }}</td>
+          <td class="amount">{{ v.local_vat_lines|map(attribute='base_amount')|map('float')|sum|round(2) }}</td>
+          <td class="amount">{{ v.local_vat_lines|map(attribute='vat_amount')|map('float')|sum|round(2) }}</td>
+          <td style="font-size:11px">
+            {% for vl in v.local_vat_lines %}{{ vl.vat_grid_code or '—' }}{% if not loop.last %}, {% endif %}{% endfor %}
+            /
+            {% for vl in v.remote_vat_lines %}{{ vl.vat_grid_code or '—' }}{% if not loop.last %}, {% endif %}{% endfor %}
+          </td>
+        </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+      </div>
+    </div>
+    {% endif %}
+
+    {% if not report.vat.consistent and not report.vat.inconsistent %}
+    <p style="font-size:12px;color:var(--ink-3)">{{ _("No shared documents with VAT lines to compare.") }}</p>
+    {% endif %}
+
+    {# ── Totals ── #}
+    {% set all_vat_items = (report.vat.consistent + report.vat.inconsistent) %}
+    {% if all_vat_items %}
+    {% set ns = namespace(l_base=0, l_vat=0, r_base=0, r_vat=0) %}
+    {% for v in all_vat_items %}
+      {% for vl in v.local_vat_lines %}
+        {% set ns.l_base = ns.l_base + vl.base_amount|float %}
+        {% set ns.l_vat = ns.l_vat + vl.vat_amount|float %}
+      {% endfor %}
+      {% for vl in v.remote_vat_lines %}
+        {% set ns.r_base = ns.r_base + vl.base_amount|float %}
+        {% set ns.r_vat = ns.r_vat + vl.vat_amount|float %}
+      {% endfor %}
+    {% endfor %}
+    <div style="margin-top:16px;padding:12px;background:var(--bg-2, #f9fafb);border-radius:8px;font-size:12px">
+      <h3 style="font-size:13px;margin:0 0 8px">{{ _("Totals ({n} shared documents)", n=all_vat_items|length) }}</h3>
+      <table class="ledger-table" style="font-size:12px">
+        <thead><tr><th></th><th class="amount">{{ _("Base") }}</th><th class="amount">{{ _("VAT") }}</th><th class="amount">{{ _("Total incl.") }}</th></tr></thead>
+        <tbody>
+        <tr>
+          <td>{{ report.local_company }}</td>
+          <td class="amount">{{ '%.2f'|format(ns.l_base) }}</td>
+          <td class="amount">{{ '%.2f'|format(ns.l_vat) }}</td>
+          <td class="amount">{{ '%.2f'|format(ns.l_base + ns.l_vat) }}</td>
+        </tr>
+        <tr>
+          <td>{{ report.remote_company }}</td>
+          <td class="amount">{{ '%.2f'|format(ns.r_base) }}</td>
+          <td class="amount">{{ '%.2f'|format(ns.r_vat) }}</td>
+          <td class="amount">{{ '%.2f'|format(ns.r_base + ns.r_vat) }}</td>
+        </tr>
+        <tr style="font-weight:600;border-top:2px solid var(--ink-4,#ccc)">
+          <td>{{ _("Difference") }}</td>
+          <td class="amount"{% if (ns.l_base - ns.r_base)|abs > 0.02 %} style="color:#dc2626"{% endif %}>{{ '%.2f'|format(ns.l_base - ns.r_base) }}</td>
+          <td class="amount"{% if (ns.l_vat - ns.r_vat)|abs > 0.02 %} style="color:#dc2626"{% endif %}>{{ '%.2f'|format(ns.l_vat - ns.r_vat) }}</td>
+          <td class="amount"{% if (ns.l_base + ns.l_vat - ns.r_base - ns.r_vat)|abs > 0.02 %} style="color:#dc2626"{% endif %}>{{ '%.2f'|format(ns.l_base + ns.l_vat - ns.r_base - ns.r_vat) }}</td>
+        </tr>
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+  </div>
+</div>
+
+{# ── 9. Current-Account (C/C) Symmetry ──────────────────── #}
+{% set cc = report.current_accounts %}
+{% if cc.local_cc_accounts or cc.remote_cc_accounts %}
+<div class="card" style="margin-bottom:24px">
+  <div style="display:flex;align-items:center;justify-content:space-between;cursor:pointer" onclick="toggleDetail('sec-cc')">
+    <div>
+      <h2 style="margin:0;font-size:16px" title="{{ _("Uses the explicit account mappings table to find all journal entries on intercompany C/C accounts (receivables, payables, loans, interest). Matches entries cross-company: a debit on one side should appear as a credit on the other with the same amount and close date (within 5 days). Catches flows that bypass bank transactions, like expenses paid on behalf of the other company.") }}">{{ _("6. Current-Account (C/C) Symmetry") }}</h2>
+      <p style="margin:4px 0 0;font-size:12px;color:var(--ink-3)">
+        {{ _("{matched} matched, {local_n} unmatched on {local}, {remote_n} unmatched on {remote}", matched=cc.matched|length, local_n=cc.unmatched_local|length, local=report.local_company, remote_n=cc.unmatched_remote|length, remote=report.remote_company) }}
+        &middot; {{ _("{local} balance: {local_balance}, {remote} balance: {remote_balance}", local=report.local_company, local_balance=cc.local_balance, remote=report.remote_company, remote_balance=cc.remote_balance) }}
+      </p>
+    </div>
+    <span style="font-size:20px;color:{% if s.cc_issues == 0 and s.cc_balance_ok %}#16a34a{% else %}#dc2626{% endif %}">
+      {% if s.cc_issues == 0 and s.cc_balance_ok %}&#10003;{% else %}&#10007;{% endif %}
+    </span>
+  </div>
+
+  <div id="sec-cc" class="{% if s.cc_issues == 0 and s.cc_balance_ok %}hidden{% endif %}" style="margin-top:16px">
+    {% if not cc.is_balanced %}
+    <div style="margin-bottom:16px;padding:8px 12px;background:#fef2f2;border-radius:8px;font-size:12px;color:#dc2626">
+      {{ _("C/C balance difference: {difference} ({local}: {local_balance}, {remote}: {remote_balance}; should sum to zero)", difference=cc.balance_difference, local=report.local_company, local_balance=cc.local_balance, remote=report.remote_company, remote_balance=cc.remote_balance) }}
+    </div>
+    {% endif %}
+
+    {% if cc.unmatched_local %}
+    <h3 style="font-size:13px;margin:0 0 8px;color:#dc2626">{{ _("Unmatched on {company}", company=report.local_company) }}</h3>
+    <table class="ledger-table" style="font-size:12px;margin-bottom:16px">
+      <thead><tr><th>{{ _("Entry") }}</th><th>{{ _("Date") }}</th><th>{{ _("Account") }}</th><th>{{ _("Debit") }}</th><th>{{ _("Credit") }}</th><th>{{ _("Journal") }}</th><th>{{ _("Description") }}</th></tr></thead>
+      <tbody>
+      {% for e in cc.unmatched_local %}
+      <tr>
+        <td><a href="/dashboard/journal/{{ e.entry_id }}" class="cell-ident">#{{ e.entry_id }}</a></td>
+        <td style="white-space:nowrap">{{ e.entry_date }}</td>
+        <td class="cell-ident">{{ e.account_code }}</td>
+        <td class="amount">{% if e.debit != '0' and e.debit != 0 %}{{ e.debit }}{% endif %}</td>
+        <td class="amount">{% if e.credit != '0' and e.credit != 0 %}{{ e.credit }}{% endif %}</td>
+        <td>{{ e.journal_code }}</td>
+        <td style="max-width:250px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="{{ e.entry_desc }}">{{ e.entry_desc }}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+
+    {% if cc.unmatched_remote %}
+    <h3 style="font-size:13px;margin:0 0 8px;color:#dc2626">{{ _("Unmatched on {company}", company=report.remote_company) }}</h3>
+    <table class="ledger-table" style="font-size:12px;margin-bottom:16px">
+      <thead><tr><th>{{ _("Entry") }}</th><th>{{ _("Date") }}</th><th>{{ _("Account") }}</th><th>{{ _("Debit") }}</th><th>{{ _("Credit") }}</th><th>{{ _("Journal") }}</th><th>{{ _("Description") }}</th></tr></thead>
+      <tbody>
+      {% for e in cc.unmatched_remote %}
+      <tr>
+        <td class="cell-ident">#{{ e.entry_id }}</td>
+        <td style="white-space:nowrap">{{ e.entry_date }}</td>
+        <td class="cell-ident">{{ e.account_code }}</td>
+        <td class="amount">{% if e.debit != '0' and e.debit != 0 %}{{ e.debit }}{% endif %}</td>
+        <td class="amount">{% if e.credit != '0' and e.credit != 0 %}{{ e.credit }}{% endif %}</td>
+        <td>{{ e.journal_code }}</td>
+        <td style="max-width:250px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="{{ e.entry_desc }}">{{ e.entry_desc }}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+
+    {% if cc.matched %}
+    <h3 style="font-size:13px;margin:0 0 8px;color:#16a34a">{{ _("Matched C/C entries ({n})", n=cc.matched|length) }}</h3>
+    <table class="ledger-table" style="font-size:12px">
+      <thead><tr>
+        <th>{{ report.local_company }}</th><th>{{ _("Date") }}</th><th>{{ _("Acct") }}</th><th>D/C</th><th>{{ _("Amount") }}</th>
+        <th>{{ report.remote_company }}</th><th>{{ _("Date") }}</th><th>{{ _("Acct") }}</th><th>D/C</th>
+      </tr></thead>
+      <tbody>
+      {% for p in cc.matched %}
+      <tr>
+        <td><a href="/dashboard/journal/{{ p.local.entry_id }}" class="cell-ident">#{{ p.local.entry_id }}</a></td>
+        <td style="white-space:nowrap">{{ p.local.entry_date }}</td>
+        <td class="cell-ident">{{ p.local.account_code }}</td>
+        <td>{% if p.local.debit != '0' and p.local.debit != 0 %}D{% else %}C{% endif %}</td>
+        <td class="amount">{% if p.local.debit != '0' and p.local.debit != 0 %}{{ p.local.debit }}{% else %}{{ p.local.credit }}{% endif %}</td>
+        <td class="cell-ident">#{{ p.remote.entry_id }}</td>
+        <td style="white-space:nowrap">{{ p.remote.entry_date }}</td>
+        <td class="cell-ident">{{ p.remote.account_code }}</td>
+        <td>{% if p.remote.debit != '0' and p.remote.debit != 0 %}D{% else %}C{% endif %}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+  </div>
+</div>
+{% endif %}
+
+{# ── 7. Position Symmetry (Loans & FX) ─────────────────── #}
+{% set pos = report.positions %}
+{% if pos.matched or pos.unmatched_local or pos.unmatched_remote %}
+<div class="card" style="margin-bottom:24px">
+  <div style="display:flex;align-items:center;justify-content:space-between;cursor:pointer" onclick="toggleDetail('sec-pos')">
+    <div>
+      <h2 style="margin:0;font-size:16px" title="{{ _("Compares FX positions on mapped intercompany accounts. Positions are matched by (currency, quantity, cost in EUR). For each matched pair, verifies that the revaluation rule (frozen for loans, mark-to-market for interest) and remaining quantity (for partial closures) are consistent. Unmatched positions indicate missing or extra positions on one side.") }}">{{ _("7. Position Symmetry (Loans & FX)") }}</h2>
+      <p style="margin:4px 0 0;font-size:12px;color:var(--ink-3)">
+        {{ _("{matched} matched, {local_n} unmatched on {local}, {remote_n} unmatched on {remote}", matched=pos.matched|length, local_n=pos.unmatched_local|length, local=report.local_company, remote_n=pos.unmatched_remote|length, remote=report.remote_company) }}
+        {% if pos.inconsistent %} &middot; {{ _("{n} inconsistent", n=pos.inconsistent|length) }}{% endif %}
+      </p>
+    </div>
+    <span style="font-size:20px;color:{% if s.position_issues == 0 %}#16a34a{% else %}#dc2626{% endif %}">
+      {% if s.position_issues == 0 %}&#10003;{% else %}&#10007;{% endif %}
+    </span>
+  </div>
+
+  <div id="sec-pos" class="{% if s.position_issues == 0 %}hidden{% endif %}" style="margin-top:16px">
+    {% if pos.inconsistent %}
+    <h3 style="font-size:13px;margin:0 0 8px;color:#dc2626">{{ _("Inconsistent positions") }}</h3>
+    {% for m in pos.inconsistent %}
+    <div style="padding:8px 12px;background:#fef2f2;border-radius:8px;margin-bottom:8px;font-size:12px">
+      <strong>{{ m.local.currency }} {{ m.local.quantity }}</strong> {{ _("(cost €{amount})", amount=m.local.cost_eur) }}
+      &mdash; {{ report.local_company }}: {{ m.local.account_code }} #{{ m.local.id }}
+      / {{ report.remote_company }}: {{ m.remote.account_code }} #{{ m.remote.id }}
+      {% for issue in m.issues %}
+      <div style="color:#dc2626;margin-top:4px">&bull; {{ issue }}</div>
+      {% endfor %}
+    </div>
+    {% endfor %}
+    {% endif %}
+
+    {% if pos.unmatched_local %}
+    <h3 style="font-size:13px;margin:0 0 8px;color:#dc2626">{{ _("Unmatched on {company}", company=report.local_company) }}</h3>
+    <table class="ledger-table" style="font-size:12px;margin-bottom:16px">
+      <thead><tr><th>ID</th><th>{{ _("Account") }}</th><th>{{ _("Currency") }}</th><th>{{ _("Qty") }}</th><th>{{ _("Remaining") }}</th><th>{{ _("Cost EUR") }}</th><th>{{ _("Rule") }}</th></tr></thead>
+      <tbody>
+      {% for p in pos.unmatched_local %}
+      <tr>
+        <td class="cell-ident">#{{ p.id }}</td>
+        <td class="cell-ident">{{ p.account_code }}</td>
+        <td>{{ p.currency }}</td>
+        <td class="amount">{{ p.quantity }}</td>
+        <td class="amount">{{ p.remaining_quantity }}</td>
+        <td class="amount">{{ p.cost_eur }}</td>
+        <td>{{ p.revaluation_rule }}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+
+    {% if pos.unmatched_remote %}
+    <h3 style="font-size:13px;margin:0 0 8px;color:#dc2626">{{ _("Unmatched on {company}", company=report.remote_company) }}</h3>
+    <table class="ledger-table" style="font-size:12px;margin-bottom:16px">
+      <thead><tr><th>ID</th><th>{{ _("Account") }}</th><th>{{ _("Currency") }}</th><th>{{ _("Qty") }}</th><th>{{ _("Remaining") }}</th><th>{{ _("Cost EUR") }}</th><th>{{ _("Rule") }}</th></tr></thead>
+      <tbody>
+      {% for p in pos.unmatched_remote %}
+      <tr>
+        <td class="cell-ident">#{{ p.id }}</td>
+        <td class="cell-ident">{{ p.account_code }}</td>
+        <td>{{ p.currency }}</td>
+        <td class="amount">{{ p.quantity }}</td>
+        <td class="amount">{{ p.remaining_quantity }}</td>
+        <td class="amount">{{ p.cost_eur }}</td>
+        <td>{{ p.revaluation_rule }}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+
+    {% if pos.matched %}
+    <h3 style="font-size:13px;margin:0 0 8px;color:#16a34a">{{ _("Matched positions ({n})", n=pos.matched|length) }}</h3>
+    <table class="ledger-table" style="font-size:12px">
+      <thead><tr>
+        <th>{{ _("Currency") }}</th><th>{{ _("Qty") }}</th><th>{{ _("Remaining") }}</th><th>{{ _("Cost EUR") }}</th><th>{{ _("Rule") }}</th>
+        <th>{{ report.local_company }}</th><th>{{ report.remote_company }}</th><th>{{ _("Status") }}</th>
+      </tr></thead>
+      <tbody>
+      {% for m in pos.matched %}
+      <tr>
+        <td>{{ m.local.currency }}</td>
+        <td class="amount">{{ m.local.quantity }}</td>
+        <td class="amount">{{ m.local.remaining_quantity }}</td>
+        <td class="amount">{{ m.local.cost_eur }}</td>
+        <td>{{ m.local.revaluation_rule }}</td>
+        <td class="cell-ident">{{ m.local.account_code }} #{{ m.local.id }}</td>
+        <td class="cell-ident">{{ m.remote.account_code }} #{{ m.remote.id }}</td>
+        <td>{% if m.issues %}<span style="color:#dc2626">{{ _("{n} issue(s)", n=m.issues|length) }}</span>{% else %}<span style="color:#16a34a">OK</span>{% endif %}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+  </div>
+</div>
+{% endif %}
+
+{# ── 8. Interest Income/Expense Symmetry ────────────────── #}
+{% set intr = report.interest %}
+{% if intr.pairs %}
+<div class="card" style="margin-bottom:24px">
+  <div style="display:flex;align-items:center;justify-content:space-between;cursor:pointer" onclick="toggleDetail('sec-interest')">
+    <div>
+      <h2 style="margin:0;font-size:16px" title="{{ _("Compares interest income on one side against interest expense on the other per year, using 'interest' account mappings. The aggregate amounts (debit minus credit) should sum to zero: local income (negative net) + remote expense (positive net) ≈ 0.") }}">{{ _("8. Interest Income/Expense") }}</h2>
+      <p style="margin:4px 0 0;font-size:12px;color:var(--ink-3)">
+        {{ _("{n} mapping pair(s)", n=intr.pairs|length) }} &middot;
+        {% if intr.has_issues %}<span style="color:#dc2626">{{ _("Asymmetry detected") }}</span>{% else %}<span style="color:#16a34a">{{ _("Symmetric") }}</span>{% endif %}
+      </p>
+    </div>
+    <span style="font-size:20px;color:{% if not intr.has_issues %}#16a34a{% else %}#dc2626{% endif %}">
+      {% if not intr.has_issues %}&#10003;{% else %}&#10007;{% endif %}
+    </span>
+  </div>
+
+  <div id="sec-interest" class="{% if not intr.has_issues %}hidden{% endif %}" style="margin-top:16px">
+    {% for pair in intr.pairs %}
+    <div style="margin-bottom:16px">
+      <h3 style="font-size:13px;margin:0 0 8px">
+        {{ report.local_company }}: <span class="cell-ident">{{ pair.local_code }}</span> {{ pair.local_label }}
+        &harr;
+        {{ report.remote_company }}: <span class="cell-ident">{{ pair.remote_code }}</span> {{ pair.remote_label }}
+        {% if pair.label %}<span style="color:var(--ink-3);font-weight:400">({{ pair.label }})</span>{% endif %}
+      </h3>
+      {% if pair.years %}
+      <table class="ledger-table" style="font-size:12px">
+        <thead><tr>
+          <th>{{ _("Year") }}</th>
+          <th class="amount">{{ _("{company} net", company=report.local_company) }}</th>
+          <th class="amount">{{ _("{company} net", company=report.remote_company) }}</th>
+          <th class="amount">{{ _("Difference") }}</th>
+          <th>{{ _("Status") }}</th>
+        </tr></thead>
+        <tbody>
+        {% for y in pair.years %}
+        <tr{% if not y.ok %} style="color:#dc2626"{% endif %}>
+          <td>{{ y.year }}</td>
+          <td class="amount">{{ y.local_net }}</td>
+          <td class="amount">{{ y.remote_net }}</td>
+          <td class="amount">{{ y.difference }}</td>
+          <td>{% if y.ok %}<span style="color:#16a34a">OK</span>{% else %}<span style="color:#dc2626">{{ _("Mismatch") }}</span>{% endif %}</td>
+        </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+      {% else %}
+      <p style="font-size:12px;color:var(--ink-3)">{{ _("No journal entries on these accounts.") }}</p>
+      {% endif %}
+    </div>
+    {% endfor %}
+  </div>
+</div>
+{% endif %}
+
+{# ── 9. Balance-Sheet (Asset/Liability) Symmetry ──────── #}
+{% set bs = report.balance_sheet %}
+{% if bs.pairs %}
+<div class="card" style="margin-bottom:24px">
+  <div style="display:flex;align-items:center;justify-content:space-between;cursor:pointer" onclick="toggleDetail('sec-bs')">
+    <div>
+      <h2 style="margin:0;font-size:16px" title="{{ _("Compares asset and liability balances on mapped accounts between the two companies. A receivable (debit balance) on one side should match a payable (credit balance) on the other: local_net + remote_net ≈ 0.") }}">{{ _("9. Asset/Liability Symmetry") }}</h2>
+      <p style="margin:4px 0 0;font-size:12px;color:var(--ink-3)">
+        {{ _("{n} mapping pair(s)", n=bs.pairs|length) }} &middot;
+        {% set bs_bad = bs.pairs|selectattr('ok', 'false')|list %}
+        {% if bs_bad %}<span style="color:#dc2626">{{ _("{n} pair(s) out of balance", n=bs_bad|length) }}</span>{% else %}<span style="color:#16a34a">{{ _("All balanced") }}</span>{% endif %}
+      </p>
+    </div>
+    <span style="font-size:20px;color:{% if not bs.has_issues %}#16a34a{% else %}#dc2626{% endif %}">
+      {% if not bs.has_issues %}&#10003;{% else %}&#10007;{% endif %}
+    </span>
+  </div>
+
+  <div id="sec-bs" class="{% if not bs.has_issues %}hidden{% endif %}" style="margin-top:16px">
+    {% for pair in bs.pairs %}
+    <div style="margin-bottom:16px;padding:12px;background:{% if pair.ok %}var(--bg-2, #f9fafb){% else %}#fef2f2{% endif %};border-radius:8px">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+        <h3 style="font-size:13px;margin:0">
+          {{ report.local_company }}: <span class="cell-ident">{{ pair.local_code }}</span> {{ pair.local_label }}
+          &harr;
+          {{ report.remote_company }}: <span class="cell-ident">{{ pair.remote_code }}</span> {{ pair.remote_label }}
+          {% if pair.label %}<span style="color:var(--ink-3);font-weight:400">({{ pair.label }})</span>{% endif %}
+        </h3>
+        <span style="font-size:13px;font-weight:600;color:{% if pair.ok %}#16a34a{% else %}#dc2626{% endif %}">
+          {% if pair.ok %}OK{% else %}{{ _("Diff: {amount}", amount=pair.difference) }}{% endif %}
+        </span>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;font-size:12px;margin-bottom:8px">
+        <div>{{ _("{company} balance: <strong>{amount}</strong>", company=report.local_company, amount=pair.local_balance) }}</div>
+        <div>{{ _("{company} balance: <strong>{amount}</strong>", company=report.remote_company, amount=pair.remote_balance) }}</div>
+      </div>
+      {% if pair.years %}
+      <details style="font-size:12px">
+        <summary style="cursor:pointer;color:var(--ink-2)">{{ _("Year-by-year movement") }}</summary>
+        <table class="ledger-table" style="font-size:11px;margin-top:6px">
+          <thead><tr>
+            <th>{{ _("Year") }}</th>
+            <th class="amount">{{ _("{company} net", company=report.local_company) }}</th>
+            <th class="amount">{{ _("{company} net", company=report.remote_company) }}</th>
+          </tr></thead>
+          <tbody>
+          {% for y in pair.years %}
+          <tr>
+            <td>{{ y.year }}</td>
+            <td class="amount">{{ y.local_net }}</td>
+            <td class="amount">{{ y.remote_net }}</td>
+          </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </details>
+      {% endif %}
+    </div>
+    {% endfor %}
+  </div>
+</div>
+{% endif %}
+
+{# ── 10. Net Balance ─────────────────────────────────────── #}
+<div class="card" style="margin-bottom:24px">
+  <div style="display:flex;align-items:center;justify-content:space-between;cursor:pointer" onclick="toggleDetail('sec-bal')">
+    <div>
+      <h2 style="margin:0;font-size:16px" title="{{ _("Intercompany balance driven by bank transactions and their matched documents. The cross-check compares the sum of local bank TXs against the negated sum of remote bank TXs — both sides should agree within 0.02 EUR.") }}">{{ _("10. Net Balance") }}</h2>
+      <p style="margin:4px 0 0;font-size:12px;color:var(--ink-3)">
+        {% if report.balance.is_balanced %}{{ _("Balanced") }}{% else %}{{ _("Cross-difference: {amount}", amount=report.balance.cross_difference) }}{% endif %}
+      </p>
+    </div>
+    <span style="font-size:20px;color:{% if report.balance.is_balanced %}#16a34a{% else %}#dc2626{% endif %}">{% if report.balance.is_balanced %}&#10003;{% else %}&#10007;{% endif %}</span>
+  </div>
+
+  <div id="sec-bal" style="margin-top:16px">
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:24px;font-size:13px">
+      <div>
+        <h3 style="font-size:13px;margin:0 0 8px">{{ report.local_company }}</h3>
+        <table class="ledger-table" style="font-size:12px">
+          <tr><td>{{ _("Bank total") }}</td><td class="amount">{{ report.balance.local_bank_total }}</td></tr>
+          <tr><td>{{ _("Documented (matched)") }}</td><td class="amount">{{ report.balance.local_doc_total }}</td></tr>
+          <tr><td>{{ _("Undocumented TXs") }}</td><td class="amount">{{ report.balance.local_undocumented }}</td></tr>
+          <tr style="font-weight:600;border-top:2px solid var(--ink-4,#ccc)"><td>{{ _("Diff (bank − doc)") }}</td><td class="amount"{% if report.balance.local_diff != '0' %} style="color:#dc2626"{% endif %}>{{ report.balance.local_diff }}</td></tr>
+        </table>
+      </div>
+      <div>
+        <h3 style="font-size:13px;margin:0 0 8px">{{ report.remote_company }}</h3>
+        <table class="ledger-table" style="font-size:12px">
+          <tr><td>{{ _("Bank total") }}</td><td class="amount">{{ report.balance.remote_bank_total }}</td></tr>
+          <tr><td>{{ _("Documented (matched)") }}</td><td class="amount">{{ report.balance.remote_doc_total }}</td></tr>
+          <tr><td>{{ _("Undocumented TXs") }}</td><td class="amount">{{ report.balance.remote_undocumented }}</td></tr>
+          <tr style="font-weight:600;border-top:2px solid var(--ink-4,#ccc)"><td>{{ _("Diff (bank − doc)") }}</td><td class="amount"{% if report.balance.remote_diff != '0' %} style="color:#dc2626"{% endif %}>{{ report.balance.remote_diff }}</td></tr>
+        </table>
+      </div>
+    </div>
+    {% if not report.balance.is_balanced %}
+    <div style="margin-top:12px;padding:8px 12px;background:#fef2f2;border-radius:8px;font-size:12px;color:#dc2626">
+      {{ _("Cross-difference: {amount} (local bank + remote bank should be 0)", amount=report.balance.cross_difference) }}
+    </div>
+    {% endif %}
+
+    {# Paired detail table #}
+    <div style="margin-top:16px;overflow-x:auto">
+      <table class="ledger-table" style="font-size:11px;width:100%">
+        <thead><tr>
+          <th colspan="5" style="text-align:center;border-bottom:2px solid var(--ink-4,#ccc)">{{ report.local_company }}</th>
+          <th colspan="5" style="text-align:center;border-bottom:2px solid var(--ink-4,#ccc)">{{ report.remote_company }}</th>
+        </tr>
+        <tr>
+          <th>{{ _("TX") }}</th><th>{{ _("Date") }}</th><th class="amount">{{ _("Amount") }}</th><th class="amount">{{ _("Diff") }}</th><th>{{ _("Doc(s)") }}</th>
+          <th>{{ _("TX") }}</th><th>{{ _("Date") }}</th><th class="amount">{{ _("Amount") }}</th><th class="amount">{{ _("Diff") }}</th><th>{{ _("Doc(s)") }}</th>
+        </tr></thead>
+        <tbody>
+        {% for pair in report.balance.paired_detail %}
+        {% set l = pair.local %}
+        {% set r = pair.remote %}
+        <tr{% if (l and l.undocumented) or (r and r.undocumented) %} style="color:#dc2626"{% endif %}>
+          {% if l %}
+          <td><a href="/dashboard/bank/{{ l.tx_id }}" class="cell-ident">#{{ l.tx_id }}</a></td>
+          <td style="white-space:nowrap">{{ l.date }}</td>
+          <td class="amount">{{ l.tx_amount }}</td>
+          <td class="amount"{% if l.diff != '0' %} style="color:#dc2626"{% endif %}>{{ l.diff }}</td>
+          <td style="max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="{{ l.docs | join(', ') }}">{% if l.docs %}{{ l.docs | join(', ') }}{% else %}—{% endif %}</td>
+          {% else %}
+          <td colspan="5" style="color:var(--ink-3);text-align:center">—</td>
+          {% endif %}
+          {% if r %}
+          <td><span class="cell-ident">#{{ r.tx_id }}</span></td>
+          <td style="white-space:nowrap">{{ r.date }}</td>
+          <td class="amount">{{ r.tx_amount }}</td>
+          <td class="amount"{% if r.diff != '0' %} style="color:#dc2626"{% endif %}>{{ r.diff }}</td>
+          <td style="max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="{{ r.docs | join(', ') }}">{% if r.docs %}{{ r.docs | join(', ') }}{% else %}—{% endif %}</td>
+          {% else %}
+          <td colspan="5" style="color:var(--ink-3);text-align:center">—</td>
+          {% endif %}
+        </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+{# ── 11. Booking-Account Consistency ─────────────────────── #}
+{% set bk = report.booking %}
+<div class="card" style="margin-bottom:24px">
+  <div style="display:flex;align-items:center;justify-content:space-between;cursor:pointer" onclick="toggleDetail('sec-booking')">
+    <div>
+      <h2 style="margin:0;font-size:16px" title="{{ _("For each matched bank transaction pair, checks that the GL account each side books its journal entry to forms a recognized mirror pair from the account mappings (any type). A sale booked to 70x on one side should mirror a purchase booked to 61x on the other; a current-account movement on 41x should mirror 48x. Pairs whose booked accounts have no recognized mapping between them are flagged — register the missing pair as a 'pnl' (or cc/balance) mapping above.") }}">{{ _("11. Booking-Account Consistency") }}</h2>
+      <p style="margin:4px 0 0;font-size:12px;color:var(--ink-3)">
+        {% if bk.unbooked %}{{ _("{consistent} consistent, {inconsistent} inconsistent, {unbooked} unbooked", consistent=bk.consistent|length, inconsistent=bk.inconsistent|length, unbooked=bk.unbooked|length) }}{% else %}{{ _("{consistent} consistent, {inconsistent} inconsistent", consistent=bk.consistent|length, inconsistent=bk.inconsistent|length) }}{% endif %}
+      </p>
+    </div>
+    <span style="font-size:20px;color:{% if s.booking_issues == 0 %}#16a34a{% else %}#dc2626{% endif %}">{% if s.booking_issues == 0 %}&#10003;{% else %}&#10007;{% endif %}</span>
+  </div>
+
+  <div id="sec-booking" class="{% if s.booking_issues == 0 %}hidden{% endif %}" style="margin-top:16px">
+    {% if bk.inconsistent %}
+    <h3 style="font-size:13px;margin:0 0 8px;color:#dc2626">{{ _("Inconsistent booking ({n})", n=bk.inconsistent|length) }}</h3>
+    <p style="font-size:12px;color:var(--ink-3);margin:0 0 8px">{{ _("Both sides are booked, but no recognized account mapping connects them. Register the correct mirror pair as a mapping above.") }}</p>
+    <table class="ledger-table" style="font-size:12px;margin-bottom:16px">
+      <thead><tr>
+        <th>{{ _("{company} TX", company=report.local_company) }}</th><th>{{ _("{company} account(s)", company=report.local_company) }}</th>
+        <th>{{ _("{company} TX", company=report.remote_company) }}</th><th>{{ _("{company} account(s)", company=report.remote_company) }}</th>
+      </tr></thead>
+      <tbody>
+      {% for b in bk.inconsistent %}
+      <tr>
+        <td><a href="/dashboard/bank/{{ b.local_tx.id }}" class="cell-ident">#{{ b.local_tx.id }}</a></td>
+        <td class="cell-ident" style="color:#dc2626">{{ b.local_accounts | join(', ') }}</td>
+        <td class="cell-ident">#{{ b.remote_tx.id }}</td>
+        <td class="cell-ident" style="color:#dc2626">{{ b.remote_accounts | join(', ') }}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+
+    {% if bk.unbooked %}
+    <h3 style="font-size:13px;margin:16px 0 8px;color:#d97706">{{ _("Unbooked side ({n})", n=bk.unbooked|length) }}</h3>
+    <p style="font-size:12px;color:var(--ink-3);margin:0 0 8px">{{ _("One side has no journal entry yet, so its booking account cannot be compared.") }}</p>
+    <table class="ledger-table" style="font-size:12px;margin-bottom:16px">
+      <thead><tr>
+        <th>{{ _("{company} TX", company=report.local_company) }}</th><th>{{ _("{company} account(s)", company=report.local_company) }}</th>
+        <th>{{ _("{company} TX", company=report.remote_company) }}</th><th>{{ _("{company} account(s)", company=report.remote_company) }}</th>
+      </tr></thead>
+      <tbody>
+      {% for b in bk.unbooked %}
+      <tr>
+        <td><a href="/dashboard/bank/{{ b.local_tx.id }}" class="cell-ident">#{{ b.local_tx.id }}</a></td>
+        <td class="cell-ident">{% if b.local_accounts %}{{ b.local_accounts | join(', ') }}{% else %}<span style="color:#d97706">{{ _("unbooked") }}</span>{% endif %}</td>
+        <td class="cell-ident">#{{ b.remote_tx.id }}</td>
+        <td class="cell-ident">{% if b.remote_accounts %}{{ b.remote_accounts | join(', ') }}{% else %}<span style="color:#d97706">{{ _("unbooked") }}</span>{% endif %}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+
+    {% if bk.consistent %}
+    <h3 style="font-size:13px;margin:16px 0 8px;color:#16a34a;cursor:pointer" onclick="toggleDetail('sec-booking-ok')">{{ _("Consistent booking ({n})", n=bk.consistent|length) }}</h3>
+    <div id="sec-booking-ok" class="hidden">
+    <table class="ledger-table" style="font-size:12px">
+      <thead><tr>
+        <th>{{ _("{company} TX", company=report.local_company) }}</th><th>{{ _("{company} account(s)", company=report.local_company) }}</th>
+        <th>{{ _("{company} TX", company=report.remote_company) }}</th><th>{{ _("{company} account(s)", company=report.remote_company) }}</th><th>{{ _("Mirror pair") }}</th>
+      </tr></thead>
+      <tbody>
+      {% for b in bk.consistent %}
+      <tr>
+        <td><a href="/dashboard/bank/{{ b.local_tx.id }}" class="cell-ident">#{{ b.local_tx.id }}</a></td>
+        <td class="cell-ident">{{ b.local_accounts | join(', ') }}</td>
+        <td class="cell-ident">#{{ b.remote_tx.id }}</td>
+        <td class="cell-ident">{{ b.remote_accounts | join(', ') }}</td>
+        <td class="cell-ident" style="color:#16a34a">{% for p in b.recognized_pairs %}{{ p[0] }}&rarr;{{ p[1] }}{% if not loop.last %}, {% endif %}{% endfor %}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    </div>
+    {% endif %}
+
+    {% if not bk.consistent and not bk.inconsistent and not bk.unbooked %}
+    <p style="font-size:12px;color:var(--ink-3)">{{ _("No matched bank transaction pairs to compare.") }}</p>
+    {% endif %}
+  </div>
+</div>
+
+{% endif %}
+
+<script>
+function toggleDetail(id) {
+    var el = document.getElementById(id);
+    if (el) el.classList.toggle('hidden');
+}
+</script>
+{% endblock %}

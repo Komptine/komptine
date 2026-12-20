@@ -1,0 +1,314 @@
+{% extends "base.html" %}
+{% block title %}{{ _("Vehicles") }} · {{ company }}{% endblock %}
+
+{% block content %}
+{# The fuel type is a fixed value of the register (vehicles.fuel_type): shown by its label. #}
+{% set fuel_labels = {
+  "diesel": _("Diesel"),
+  "gasoline": _("Gasoline"),
+  "electric": _("Electric"),
+  "hybrid_diesel": _("Hybrid (diesel)"),
+  "hybrid_gasoline": _("Hybrid (gasoline)"),
+} %}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ _("Close", ctx="closing") }} · {{ _("Tax") }}</div>
+    <h1>{{ _("Vehicle Register") }}</h1>
+    <div class="subtitle">
+      {{ company }}{% if year %} · {{ _("Fiscal year {year}", year=year) }}{% endif %}
+    </div>
+  </div>
+  <div class="page-actions">
+    <a href="/dashboard/dna?year={{ year }}" class="btn-ghost">{{ _("DNA detail") }}</a>
+    <a href="/dashboard/biztax?year={{ year }}" class="btn-ghost">{{ _("Biztax") }}</a>
+  </div>
+</div>
+
+<div style="padding: 0 32px 40px; max-width: 1000px">
+
+  {# ── Add vehicle form ───────────────────────────────────── #}
+  <details class="bt-section">
+    <summary>
+      <span class="bt-cadre-num">+</span>
+      {{ _("Add vehicle") }}
+    </summary>
+    <div class="bt-section-body">
+      <form method="post" action="/dashboard/vehicles/add" class="bt-form">
+        <input type="hidden" name="year" value="{{ year }}">
+        <div class="filing-grid">
+          <label>{{ _("Description") }}
+            <input type="text" name="description" required placeholder="Renault Kangoo">
+          </label>
+          <label>{{ _("License plate") }}
+            <input type="text" name="license_plate" placeholder="1-ABC-234">
+          </label>
+          <label>{{ _("Fuel type") }}
+            <select name="fuel_type" required>
+              {% for value, label in fuel_labels.items() %}
+              <option value="{{ value }}">{{ label }}</option>
+              {% endfor %}
+            </select>
+          </label>
+          <label>{{ _("CO2 (g/km)") }}
+            <input type="number" name="co2_gkm" min="0" max="999" placeholder="{{ _("Leave blank for electric") }}">
+          </label>
+          <label>{{ _("Acquisition date") }}
+            <input type="date" name="acquisition_date" required>
+          </label>
+        </div>
+        <button type="submit" class="filing-save">{{ _("Add vehicle") }}</button>
+      </form>
+    </div>
+  </details>
+
+  {# ── Vehicle list ───────────────────────────────────────── #}
+  {% if vehicles %}
+  {% for v in vehicles %}
+  <details class="bt-section"{% if vehicles | length == 1 %} open{% endif %}>
+    <summary>
+      <span class="bt-cadre-num" style="font-size:9px">{{ v.fuel_type[:3].upper() }}</span>
+      {{ v.description }}
+      {% if v.license_plate %}<span style="color:var(--ink-3);font-size:11px;margin-left:4px">({{ v.license_plate }})</span>{% endif %}
+      {% if not v.is_active %}<span style="color:var(--bad);font-size:10px;margin-left:4px">{{ _("INACTIVE") }}</span>{% endif %}
+      {% if v.deductibility_pct is defined %}
+      <span style="margin-left:auto;font-size:12px;font-weight:600;color:var(--accent)">
+        {{ _("{pct}% deductible", pct=(v.deductibility_pct * 100) | round(1)) }}
+      </span>
+      {% endif %}
+    </summary>
+    <div class="bt-section-body">
+      <table class="bt-table" style="margin-bottom:14px">
+        <tbody>
+          <tr>
+            <td style="width:160px;color:var(--ink-3)">{{ _("Vehicle ID") }}</td>
+            <td><code>{{ v.id }}</code></td>
+          </tr>
+          <tr>
+            <td style="color:var(--ink-3)">{{ _("Fuel type") }}</td>
+            <td>{{ fuel_labels.get(v.fuel_type, v.fuel_type) }}</td>
+          </tr>
+          {% if v.co2_gkm is not none %}
+          <tr>
+            <td style="color:var(--ink-3)">{{ _("CO2 emissions") }}</td>
+            <td>{{ v.co2_gkm }} g/km</td>
+          </tr>
+          {% endif %}
+          <tr>
+            <td style="color:var(--ink-3)">{{ _("Acquisition date") }}</td>
+            <td>{{ v.acquisition_date }}</td>
+          </tr>
+          {% if v.disposal_date %}
+          <tr>
+            <td style="color:var(--ink-3)">{{ _("Disposal date") }}</td>
+            <td>{{ v.disposal_date }}</td>
+          </tr>
+          {% endif %}
+          {% if v.deductibility_pct is defined %}
+          <tr>
+            <td style="color:var(--ink-3)">{{ _("Income deductibility ({year})", year=year) }}</td>
+            <td style="font-weight:600">{{ (v.deductibility_pct * 100) | round(1) }}%</td>
+          </tr>
+          {% endif %}
+        </tbody>
+      </table>
+
+      {# Expense accounts #}
+      <div style="margin-bottom:14px">
+        <div style="font-weight:600;font-size:12px;margin-bottom:6px;color:var(--ink-2)">
+          {{ _("Mapped expense accounts") }}
+        </div>
+        {% if v.expense_accounts %}
+        <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px">
+          {% for acct in v.expense_accounts %}
+          <form method="post" action="/dashboard/vehicles/{{ v.id }}/remove-account" style="display:inline">
+            <input type="hidden" name="year" value="{{ year }}">
+            <input type="hidden" name="account_code" value="{{ acct }}">
+            <button type="submit" class="veh-chip">{{ acct }} &times;</button>
+          </form>
+          {% endfor %}
+        </div>
+        {% else %}
+        <div style="font-size:12px;color:var(--ink-3);margin-bottom:8px">{{ _("No accounts mapped yet.") }}</div>
+        {% endif %}
+        <form method="post" action="/dashboard/vehicles/{{ v.id }}/add-account" style="display:flex;gap:6px;align-items:center">
+          <input type="hidden" name="year" value="{{ year }}">
+          <select name="account_code" style="padding:4px 8px;border:1px solid var(--rule);border-radius:4px;font-size:12px">
+            {% for opt in expense_account_options %}
+            <option value="{{ opt.code }}">{{ opt.code }} — {{ opt.label }}</option>
+            {% endfor %}
+          </select>
+          <button type="submit" class="filing-save" style="padding:4px 10px;font-size:11px">{{ _("Add") }}</button>
+        </form>
+      </div>
+
+      {# Delete #}
+      <form method="post" action="/dashboard/vehicles/{{ v.id }}/delete"
+            data-description="{{ v.description }}"
+            onsubmit="return confirm({{ _("Delete vehicle {name}?", name="{name}") | tojson | forceescape }}.replace('{name}', () => this.dataset.description))">
+        <input type="hidden" name="year" value="{{ year }}">
+        <button type="submit" style="padding:4px 10px;font-size:11px;color:var(--bad);background:none;border:1px solid var(--bad);border-radius:4px;cursor:pointer">
+          {{ _("Delete vehicle") }}
+        </button>
+      </form>
+    </div>
+  </details>
+  {% endfor %}
+  {% else %}
+  <div style="padding:24px;text-align:center;color:var(--ink-3);font-size:13px">
+    {{ _("No vehicles registered yet.") }} {{ _("Use the form above to add one.") }}
+  </div>
+  {% endif %}
+
+  {# ── Vehicle DNA summary ──────────────────────────────── #}
+  {% if vehicle_dna and vehicle_dna.rows %}
+  <div class="bt-summary" style="margin-top:24px">
+    <div class="bt-summary-title">{{ _("Vehicle DNA Breakdown ({year})", year=year) }}</div>
+    <table class="bt-table">
+      <thead>
+        <tr>
+          <th>{{ _("Vehicle") }}</th>
+          <th>{{ _("Account") }}</th>
+          <th class="right" style="width:100px">{{ _("Expense") }}</th>
+          <th class="right" style="width:80px">{{ _("Deduct. %") }}</th>
+          <th class="right" style="width:110px">{{ _("Non-deductible") }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for r in vehicle_dna.rows %}
+        <tr>
+          <td>{{ r.vehicle_description }}</td>
+          <td>{{ r.account_code }} — {{ r.account_label }}</td>
+          <td class="amount">{{ r.expense_amount | euros }}</td>
+          <td class="amount">{{ (r.deductibility_pct * 100) | round(1) }}%</td>
+          <td class="amount">{{ r.non_deductible_amount | euros }}</td>
+        </tr>
+        {% endfor %}
+        <tr class="bt-total-row">
+          <td colspan="2">{{ _("Total vehicle DNA") }}</td>
+          <td class="amount">{{ vehicle_dna.total_expense | euros }}</td>
+          <td></td>
+          <td class="amount">{{ vehicle_dna.total_non_deductible | euros }}</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+
+</div>
+
+<style>
+.bt-section {
+  margin-bottom: 8px;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+}
+.bt-section summary {
+  padding: 10px 14px;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  user-select: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.bt-section summary:hover { background: var(--paper-alt); }
+.bt-section[open] summary { border-bottom: 1px solid var(--rule); }
+.bt-section-body { padding: 14px; }
+.bt-cadre-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 22px;
+  padding: 0 6px;
+  background: var(--ink);
+  color: var(--paper);
+  border-radius: 3px;
+  font-size: 11px;
+  font-weight: 700;
+  font-family: var(--font-mono, monospace);
+}
+.bt-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.bt-table th {
+  text-align: left;
+  padding: 6px 8px;
+  border-bottom: 2px solid var(--rule);
+  font-size: 11px;
+  color: var(--ink-3);
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+.bt-table th.right { text-align: right; }
+.bt-table td {
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--rule);
+}
+.bt-total-row {
+  font-weight: 700;
+  border-top: 2px solid var(--ink);
+}
+.bt-summary {
+  border: 2px solid var(--ink);
+  border-radius: var(--radius);
+  padding: 14px;
+}
+.bt-summary-title {
+  font-weight: 700;
+  font-size: 14px;
+  margin-bottom: 10px;
+}
+.bt-form { padding: 0; }
+.bt-form .filing-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.bt-form .filing-grid label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--ink-3);
+}
+.bt-form .filing-grid input,
+.bt-form .filing-grid select {
+  padding: 6px 8px;
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+  font-size: 13px;
+  font-family: inherit;
+}
+.filing-save {
+  padding: 6px 16px;
+  background: var(--accent);
+  color: white;
+  border: none;
+  border-radius: 4px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.filing-save:hover { opacity: 0.9; }
+.veh-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border: 1px solid var(--rule);
+  border-radius: 3px;
+  font-size: 11px;
+  font-family: var(--font-mono, monospace);
+  background: var(--paper-alt, #f5f5f5);
+  cursor: pointer;
+}
+.veh-chip:hover {
+  border-color: var(--bad);
+  color: var(--bad);
+}
+</style>
+{% endblock %}

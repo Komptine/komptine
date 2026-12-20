@@ -1,0 +1,96 @@
+{% extends "base.html" %}
+{% block title %}{{ _("Account", ctx="user") }} — {{ company }}{% endblock %}
+{% block content %}
+{# ── Page header ─────────────────────────────────────────── #}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ _("Extras · Account") }}</div>
+    <h1>{{ _("My account") }}</h1>
+    <div class="subtitle">{{ _("Signed in as <strong>{user}</strong> — change your password and manage your active sessions.", user=auth_user) }}</div>
+  </div>
+</div>
+
+<div style="padding: 20px 32px 40px; max-width: 860px">
+
+  {% if msg %}
+  <div style="margin-bottom:16px;padding:10px 14px;border:1px solid var(--ok, #2e7d32);border-radius:var(--radius);font-size:13px;color:var(--ok, #2e7d32)">{{ msg }}</div>
+  {% endif %}
+  {% if error %}
+  <div style="margin-bottom:16px;padding:10px 14px;border:1px solid var(--bad, #c62828);border-radius:var(--radius);font-size:13px;color:var(--bad, #c62828)">{{ error }}</div>
+  {% endif %}
+
+  {% if auth_disabled %}
+  <p style="font-size:13px;color:var(--ink-3)">{{ _("Authentication is disabled on this instance (<code>KOMPTINE_AUTH=0</code> or empty user store) — accounts are managed via the CLI (<code>komptine auth add-user</code>).") }}</p>
+  {% else %}
+
+  {# ── Change password ─────────────────────────────────────── #}
+  <h2 style="font-size:15px;margin:0 0 10px">{{ _("Change password") }}</h2>
+  <form method="post" action="/dashboard/account/change-password" style="max-width:420px">
+    <label style="display:block;font-size:12.5px;margin-bottom:10px">{{ _("Current password") }}
+      <input type="password" name="current_password" required autocomplete="current-password"
+        style="display:block;width:100%;margin-top:4px;font-size:13px;padding:8px 10px;border:1px solid var(--rule);border-radius:var(--radius);background:transparent;color:var(--ink)">
+    </label>
+    <label style="display:block;font-size:12.5px;margin-bottom:10px">{{ _("New password") }} <span style="color:var(--ink-3)">{{ _("(min. 12 characters)") }}</span>
+      <input type="password" name="new_password" required minlength="12" autocomplete="new-password"
+        style="display:block;width:100%;margin-top:4px;font-size:13px;padding:8px 10px;border:1px solid var(--rule);border-radius:var(--radius);background:transparent;color:var(--ink)">
+    </label>
+    <label style="display:block;font-size:12.5px;margin-bottom:12px">{{ _("Confirm new password") }}
+      <input type="password" name="confirm_password" required minlength="12" autocomplete="new-password"
+        style="display:block;width:100%;margin-top:4px;font-size:13px;padding:8px 10px;border:1px solid var(--rule);border-radius:var(--radius);background:transparent;color:var(--ink)">
+    </label>
+    <button type="submit" class="btn-primary">{{ _("Change password") }}</button>
+    <p style="font-size:11.5px;color:var(--ink-3);margin-top:8px">{{ _("Changing your password signs out all your other sessions (this one stays active).") }}</p>
+  </form>
+
+  {% endif %}
+
+  {# ── Active sessions ─────────────────────────────────────── #}
+  <h2 style="font-size:15px;margin:28px 0 10px">{{ _("Active sessions") }}</h2>
+  {% if sessions %}
+  <table class="bt-table">
+    <thead>
+      <tr>
+        <th style="text-align:left">{{ _("Device") }}</th>
+        <th style="text-align:left">IP</th>
+        <th style="text-align:left">{{ _("Signed in") }}</th>
+        <th style="text-align:left">{{ _("Last activity") }}</th>
+        <th style="text-align:left">{{ _("Expires") }}</th>
+        <th></th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for s in sessions %}
+      <tr>
+        <td>
+          {{ s.device }}
+          {% if s.id == current_session_id %}
+          <span style="margin-left:6px;font-size:10.5px;padding:1px 7px;border:1px solid var(--ok, #2e7d32);border-radius:9px;color:var(--ok, #2e7d32)">{{ _("this session") }}</span>
+          {% endif %}
+        </td>
+        <td><code style="font-size:12px">{{ s.ip or "—" }}</code></td>
+        <td style="white-space:nowrap">{{ s.created_at }}</td>
+        <td style="white-space:nowrap">{{ s.last_seen_at or s.created_at }}</td>
+        <td style="white-space:nowrap">{{ s.expires_at }}</td>
+        <td style="text-align:right">
+          <form method="post" action="/dashboard/account/sessions/{{ s.id }}/revoke" style="display:inline">
+            <button type="submit" class="btn-danger"
+              {% if s.id == current_session_id %}onclick="return confirm({{ _("This is your current session — revoking it signs you out. Continue?") | tojson | forceescape }})"{% endif %}
+            >{{ _("Revoke") }}</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <p style="font-size:11.5px;color:var(--ink-3);margin-top:6px">{{ _("All times are UTC.") }}</p>
+  {% if sessions | length > 1 %}
+  <form method="post" action="/dashboard/account/sessions/revoke-others" style="margin-top:10px">
+    <button type="submit" class="btn-ghost">{{ _("Sign out all other sessions") }}</button>
+  </form>
+  {% endif %}
+  {% else %}
+  <p style="font-size:13px;color:var(--ink-3)">{% if not auth_disabled %}{{ _("No active browser sessions (you may be authenticated via Basic auth or an API token).") }}{% else %}{{ _("No active browser sessions.") }}{% endif %}</p>
+  {% endif %}
+
+</div>
+{% endblock %}

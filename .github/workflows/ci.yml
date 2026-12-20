@@ -1,0 +1,54 @@
+# Lint and tests on every pull request and on master (CONTRIBUTING.md).
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: ruff + pytest
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install
+        run: python -m pip install -e . "pytest==9.1.1" "ruff==0.15.22"
+      - name: Lint
+        run: ruff check src tests .github/scripts
+      # A file formatted on the base stays formatted and a new file is formatted; a file
+      # that was not formatted yet is left alone, so touching one line of it does not
+      # force a reformat of the whole file.
+      - name: Format of the Python files this pull request changes
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          base=$(git merge-base "origin/$BASE_REF" HEAD)
+          status=0
+          while IFS= read -r -d '' file; do
+            if git cat-file -e "$base:$file" 2>/dev/null \
+              && ! git show "$base:$file" | ruff format --check --stdin-filename "$file" - >/dev/null 2>&1; then
+              echo "not checked: $file is not formatted on the base either"
+              continue
+            fi
+            ruff format --check "$file" || status=1
+          done < <(git diff --name-only --diff-filter=ACMR -z "$base" HEAD -- '*.py')
+          exit $status
+      - name: Tests
+        run: python -m pytest -q

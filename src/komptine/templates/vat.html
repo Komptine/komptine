@@ -1,0 +1,517 @@
+{% extends "base.html" %}
+{% from "_macros/status.html" import stat_item, status_tag %}
+{% block title %}{{ _("VAT reconciliation") }} — {{ company }}{% endblock %}
+
+{% macro grid_link(year, period, period_type, grid, value) -%}
+<a href="/dashboard/vat/grid-detail?year={{ year }}&period={{ period }}&period_type={{ period_type }}&grid={{ grid }}"
+   style="color:inherit;text-decoration:none;border-bottom:1px dotted var(--ink-3)"
+   title="{{ _("Grid {grid} detail", grid=grid) }}">{{ value | euros }}</a>
+{%- endmacro %}
+
+{# A submitted figure exists only for a filed quarter (vat.submission_is_filed):
+   no row, or the not-filed marker, shows —, never a 0.00 filing. #}
+{% macro submitted_amount(filed, value, on_dark=False) -%}
+{% if filed %}{{ value | euros }}{% elif on_dark %}<span style="opacity:0.5">—</span>{% else %}<span class="text-muted">—</span>{% endif %}
+{%- endmacro %}
+
+{% macro delta_cell(computed, submitted) -%}
+{% set d = computed - submitted -%}
+<td class="amount {% if d == zero %}{% elif d > zero %}text-ok{% else %}text-bad{% endif %}">
+  {{ d | euros }}
+</td>
+{%- endmacro %}
+
+{% block content %}
+{# ── Page header ─────────────────────────────────────────── #}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ _("Close", ctx="closing") }} · {{ _("VAT") }}</div>
+    <h1>{{ _("VAT reconciliation") }}</h1>
+    <div class="subtitle">
+      {{ _("Computed VAT (from matched documents) vs submitted returns · cumulative delta should trend toward zero") }}
+    </div>
+  </div>
+  <div class="page-actions">
+    <div class="tab-switcher">
+      <span class="pill is-active" id="btn-vat" onclick="showView('vat')">{{ _("VAT amounts") }}</span>
+      <span class="pill" id="btn-bases" onclick="showView('bases')">{{ _("Base amounts") }}</span>
+      <span class="pill" id="btn-trend" onclick="showView('trend')">{{ _("411/451 trend") }}</span>
+    </div>
+    <span style="width:1px;background:var(--rule);margin:0 4px;align-self:stretch"></span>
+    {# A company whose returns komptine prepares: they are on their own page. #}
+    {% if vat_filing_mode and not is_fiscaliste %}
+    <a href="/dashboard/vat/filing" class="btn-ghost">{{ _("VAT returns (since {start})", start=vat_filing_mode.start_label) }}</a>
+    {% endif %}
+    <a href="/dashboard/vat/reclamation" class="btn-ghost">{{ _("Prepare the VAT refund claim") }}</a>
+    <a href="#discrepancies" class="btn-ghost">{{ _("Date discrepancies") }}</a>
+    <button type="button" class="btn-ghost" id="btn-accrual" onclick="loadAccrualComparison()">{{ _("Cash vs accrual") }}</button>
+  </div>
+</div>
+
+{# ── Stat strip ────────────────────────────────────────────── #}
+<div class="stat-strip" style="grid-template-columns: repeat(4, 1fr)">
+  {{ stat_item(_("Cumulative submitted"), (total_submitted | euros) ~ ' €') }}
+  {{ stat_item(_("Cumulative computed"), (total_computed | euros) ~ ' €') }}
+  {% set delta_color = 'var(--ok)' if cumulative_delta == zero else 'var(--bad)' %}
+  {{ stat_item(_("Cumulative Δ"), (cumulative_delta | euros) ~ ' €', '', delta_color) }}
+  {% set vat_color = 'var(--ok)' if net_vat_balance == zero else 'var(--bad)' %}
+  {{ stat_item(_("Net VAT balance"), (net_vat_balance | euros) ~ ' €', '', vat_color) }}
+</div>
+
+{# ── VAT amounts table (default) ────────────────────────── #}
+<div style="padding: 0 32px 24px; overflow-x: auto" id="view-vat">
+  <style>
+  #tbl-vat { width: auto; }
+  #tbl-vat td:nth-child(5) { border-left: 2px solid var(--ink); }
+  th[title] { cursor: help; text-decoration: underline dotted var(--ink-3); text-underline-offset: 3px; }
+  .ledger-table tbody tr.year-total,
+  .ledger-table tbody tr.year-total td { background: #d9c9a8 !important; }
+  .ledger-table tbody tr.year-total { font-weight: 600; }
+  .ledger-table tbody tr.grand-total,
+  .ledger-table tbody tr.grand-total td { background: #151310 !important; color: #faf8f4 !important; }
+  .ledger-table tbody tr.grand-total { font-weight: 700; }
+  .ledger-table tbody tr.grand-total .text-ok { color: #8fd47e !important; }
+  .ledger-table tbody tr.grand-total .text-bad { color: #f19b8a !important; }
+  </style>
+  <table class="ledger-table" id="tbl-vat" style="margin-top:16px">
+    <thead>
+      <tr>
+        <th rowspan="2">{{ _("Period") }}</th>
+        <th colspan="3" class="right" style="text-align:center;border-bottom:1px solid var(--rule)">{{ _("Submitted") }}</th>
+        <th colspan="3" class="right" style="text-align:center;border-bottom:1px solid var(--rule);border-left:2px solid var(--ink)">{{ _("Computed") }}</th>
+        <th class="right" rowspan="2" title="{{ _("Computed − Submitted. Positive = computed more VAT owed than declared (under-declared). Negative = computed less than declared (over-declared).") }}">Δ</th>
+        <th class="right" rowspan="2" title="{{ _("Running total of Δ across all periods. Should trend toward zero.") }}">{{ _("Cum. Δ") }}</th>
+      </tr>
+      <tr>
+        <th class="right">{{ _("54 · Output") }}</th>
+        <th class="right">{{ _("59 · Input") }}</th>
+        <th class="right">{{ _("Net") }}</th>
+        <th class="right" style="border-left:2px solid var(--ink)">{{ _("54 · Output") }}</th>
+        <th class="right">{{ _("59 · Input") }}</th>
+        <th class="right">{{ _("Net") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% set ns = namespace(prev_year=None) %}
+      {% for r in rows %}
+      {% if ns.prev_year is not none and r.year != ns.prev_year %}
+      {% set ys = year_subtotals[ns.prev_year] %}
+      <tr class="year-total" style="border-top:2px solid #151310;background:#d9c9a8 !important;font-weight:600">
+        <td>{{ _("{year} total", year=ns.prev_year) }}</td>
+        <td class="amount">{% if ys.has_submitted %}{{ ys.submitted_pay | euros }}{% else %}<span class="text-muted">—</span>{% endif %}</td>
+        <td class="amount">{% if ys.has_submitted %}{{ ys.submitted_recover | euros }}{% else %}<span class="text-muted">—</span>{% endif %}</td>
+        <td class="amount">{% if ys.has_submitted %}{{ ys.submitted_net | euros }}{% else %}<span class="text-muted">—</span>{% endif %}</td>
+        <td class="amount">{{ ys.computed_pay | euros }}</td>
+        <td class="amount">{{ ys.computed_recover | euros }}</td>
+        <td class="amount">{{ ys.computed_net | euros }}</td>
+        <td class="amount {% if ys.period_delta == zero %}{% elif ys.period_delta > zero %}text-ok{% else %}text-bad{% endif %}">
+          {{ ys.period_delta | euros }}
+        </td>
+        <td class="amount"></td>
+      </tr>
+      {% endif %}
+      <tr>
+        <td>
+          <a href="/dashboard/vat/detail?year={{ r.year }}&period={{ r.period }}&period_type={{ r.period_type }}"
+             style="color:var(--accent);text-decoration:none;font-weight:500">{{ r.year }}-Q{{ r.period }}</a>
+        </td>
+        <td class="amount">{% if r.submitted_pay is not none %}{{ r.submitted_pay | euros }}{% else %}<span class="text-muted">—</span>{% endif %}</td>
+        <td class="amount">{% if r.submitted_recover is not none %}{{ r.submitted_recover | euros }}{% else %}<span class="text-muted">—</span>{% endif %}</td>
+        <td class="amount">{% if r.submitted_net is not none %}{{ r.submitted_net | euros }}{% else %}<span class="text-muted">—</span>{% endif %}</td>
+        <td class="amount">{{ grid_link(r.year, r.period, r.period_type, '54', r.computed_pay) }}</td>
+        <td class="amount">{{ grid_link(r.year, r.period, r.period_type, '59', r.computed_recover) }}</td>
+        <td class="amount">{{ r.computed_net | euros }}</td>
+        <td class="amount {% if r.period_delta is not none %}{% if r.period_delta == zero %}{% elif r.period_delta > zero %}text-ok{% else %}text-bad{% endif %}{% endif %}">
+          {% if r.period_delta is not none %}{{ r.period_delta | euros }}{% else %}<span class="text-muted">—</span>{% endif %}
+        </td>
+        <td class="amount {% if r.cumulative_delta == zero %}{% elif r.cumulative_delta > zero %}text-ok{% else %}text-bad{% endif %}">
+          {{ r.cumulative_delta | euros }}
+        </td>
+      </tr>
+      {% set ns.prev_year = r.year %}
+      {% endfor %}
+      {% if rows %}
+      {% set ys = year_subtotals[ns.prev_year] %}
+      <tr class="year-total" style="border-top:2px solid #151310;background:#d9c9a8 !important;font-weight:600">
+        <td>{{ _("{year} total", year=ns.prev_year) }}</td>
+        <td class="amount">{% if ys.has_submitted %}{{ ys.submitted_pay | euros }}{% else %}<span class="text-muted">—</span>{% endif %}</td>
+        <td class="amount">{% if ys.has_submitted %}{{ ys.submitted_recover | euros }}{% else %}<span class="text-muted">—</span>{% endif %}</td>
+        <td class="amount">{% if ys.has_submitted %}{{ ys.submitted_net | euros }}{% else %}<span class="text-muted">—</span>{% endif %}</td>
+        <td class="amount">{{ ys.computed_pay | euros }}</td>
+        <td class="amount">{{ ys.computed_recover | euros }}</td>
+        <td class="amount">{{ ys.computed_net | euros }}</td>
+        <td class="amount {% if ys.period_delta == zero %}{% elif ys.period_delta > zero %}text-ok{% else %}text-bad{% endif %}">
+          {{ ys.period_delta | euros }}
+        </td>
+        <td class="amount"></td>
+      </tr>
+      {# ── Grand total ── #}
+      {% set gt = grand_total %}
+      <tr class="grand-total" style="border-top:3px solid #151310;background:#151310 !important;color:#faf8f4;font-weight:700">
+        <td>{{ _("Grand total") }}</td>
+        <td class="amount">{% if gt.has_submitted %}{{ gt.submitted_pay | euros }}{% else %}<span style="opacity:0.5">—</span>{% endif %}</td>
+        <td class="amount">{% if gt.has_submitted %}{{ gt.submitted_recover | euros }}{% else %}<span style="opacity:0.5">—</span>{% endif %}</td>
+        <td class="amount">{% if gt.has_submitted %}{{ gt.submitted_net | euros }}{% else %}<span style="opacity:0.5">—</span>{% endif %}</td>
+        <td class="amount">{{ gt.computed_pay | euros }}</td>
+        <td class="amount">{{ gt.computed_recover | euros }}</td>
+        <td class="amount">{{ gt.computed_net | euros }}</td>
+        <td class="amount {% if gt.period_delta == zero %}{% elif gt.period_delta > zero %}text-ok{% else %}text-bad{% endif %}">
+          {{ gt.period_delta | euros }}
+        </td>
+        <td class="amount {% if cumulative_delta == zero %}{% elif cumulative_delta > zero %}text-ok{% else %}text-bad{% endif %}">
+          {{ cumulative_delta | euros }}
+        </td>
+      </tr>
+      {% endif %}
+      {% if not rows %}
+      <tr><td colspan="9" style="text-align:center;color:var(--ink-3);padding:2rem">{{ _("No data found.") }}</td></tr>
+      {% endif %}
+    </tbody>
+  </table>
+    {% if submission_notes %}
+    <details><summary>{{ _("Original notes on the returns") }}</summary>
+      <ul>{% for s in submission_notes %}<li>{{ s.year }}-Q{{ s.period }} · {{ s.notes }}</li>{% endfor %}</ul>
+    </details>
+    {% endif %}
+</div>
+
+{# ── Base amounts table ──────────────────────────────────── #}
+<div style="padding: 0 32px 24px;display:none" id="view-bases">
+  <style>
+  #tbl-bases .col-sep { border-left: 2px solid var(--ink); }
+  #tbl-bases td:nth-child(16) { border-left: 2px solid var(--ink); }
+  #tbl-bases td:nth-child(20) { border-left: 1px solid var(--rule); }
+  </style>
+  <table class="ledger-table" id="tbl-bases" style="margin-top:16px">
+    <thead>
+      <tr>
+        <th rowspan="2">{{ _("Period") }}</th>
+        <th colspan="4" class="right" style="text-align:center;border-bottom:1px solid var(--rule)">{{ _("Submitted · Output") }}</th>
+        <th colspan="3" class="right" style="text-align:center;border-bottom:1px solid var(--rule);border-left:1px solid var(--rule)">{{ _("Submitted · Input") }}</th>
+        <th colspan="4" class="right col-sep" style="text-align:center;border-bottom:1px solid var(--rule)">{{ _("Computed · Output") }}</th>
+        <th colspan="3" class="right" style="text-align:center;border-bottom:1px solid var(--rule);border-left:1px solid var(--rule)">{{ _("Computed · Input") }}</th>
+        <th colspan="4" class="right col-sep" style="text-align:center;border-bottom:1px solid var(--rule)" title="{{ _("Computed − Submitted per grid. Positive = computed higher base than declared.") }}">{{ _("Δ · Output") }}</th>
+        <th colspan="3" class="right" style="text-align:center;border-bottom:1px solid var(--rule);border-left:1px solid var(--rule)" title="{{ _("Computed − Submitted per grid. Positive = computed higher base than declared.") }}">{{ _("Δ · Input") }}</th>
+      </tr>
+      <tr>
+        <th class="right">01·6%</th>
+        <th class="right">02·12%</th>
+        <th class="right">03·21%</th>
+        <th class="right">46·IC</th>
+        <th class="right" style="border-left:1px solid var(--rule)">{{ _("81·Gds") }}</th>
+        <th class="right">{{ _("82·Svc") }}</th>
+        <th class="right">{{ _("83·Cap") }}</th>
+        <th class="right col-sep">01·6%</th>
+        <th class="right">02·12%</th>
+        <th class="right">03·21%</th>
+        <th class="right">46·IC</th>
+        <th class="right" style="border-left:1px solid var(--rule)">{{ _("81·Gds") }}</th>
+        <th class="right">{{ _("82·Svc") }}</th>
+        <th class="right">{{ _("83·Cap") }}</th>
+        <th class="right col-sep" title="{{ _("Computed − Submitted. Positive = computed higher base than declared.") }}">01·6%</th>
+        <th class="right" title="{{ _("Computed − Submitted. Positive = computed higher base than declared.") }}">02·12%</th>
+        <th class="right" title="{{ _("Computed − Submitted. Positive = computed higher base than declared.") }}">03·21%</th>
+        <th class="right" title="{{ _("Computed − Submitted. Positive = computed higher base than declared.") }}">46·IC</th>
+        <th class="right" style="border-left:1px solid var(--rule)" title="{{ _("Computed − Submitted. Positive = computed higher base than declared.") }}">{{ _("81·Gds") }}</th>
+        <th class="right" title="{{ _("Computed − Submitted. Positive = computed higher base than declared.") }}">{{ _("82·Svc") }}</th>
+        <th class="right" title="{{ _("Computed − Submitted. Positive = computed higher base than declared.") }}">{{ _("83·Cap") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% set ns2 = namespace(prev_year=None) %}
+      {% for r in rows %}
+      {% if ns2.prev_year is not none and r.year != ns2.prev_year %}
+      {% set sy = submitted_grid_yr.get(ns2.prev_year, zero_grids) %}
+      {% set y_filed = year_subtotals[ns2.prev_year].has_submitted %}
+      {% set cy = computed_grid_yr[ns2.prev_year] %}
+      <tr class="year-total" style="border-top:2px solid #151310;background:#d9c9a8 !important;font-weight:600">
+        <td>{{ _("{year} total", year=ns2.prev_year) }}</td>
+        <td class="amount">{{ submitted_amount(y_filed, sy['01']) }}</td>
+        <td class="amount">{{ submitted_amount(y_filed, sy['02']) }}</td>
+        <td class="amount">{{ submitted_amount(y_filed, sy['03']) }}</td>
+        <td class="amount">{{ submitted_amount(y_filed, sy['46']) }}</td>
+        <td class="amount" style="border-left:1px solid var(--rule)">{{ submitted_amount(y_filed, sy['81']) }}</td>
+        <td class="amount">{{ submitted_amount(y_filed, sy['82']) }}</td>
+        <td class="amount">{{ submitted_amount(y_filed, sy['83']) }}</td>
+        <td class="amount col-sep">{{ cy['01'] | euros }}</td>
+        <td class="amount">{{ cy['02'] | euros }}</td>
+        <td class="amount">{{ cy['03'] | euros }}</td>
+        <td class="amount">{{ cy['46'] | euros }}</td>
+        <td class="amount" style="border-left:1px solid var(--rule)">{{ cy['81'] | euros }}</td>
+        <td class="amount">{{ cy['82'] | euros }}</td>
+        <td class="amount">{{ cy['83'] | euros }}</td>
+        {{ delta_cell(cy['01'], sy['01']) }}
+        {{ delta_cell(cy['02'], sy['02']) }}
+        {{ delta_cell(cy['03'], sy['03']) }}
+        {{ delta_cell(cy['46'], sy['46']) }}
+        {{ delta_cell(cy['81'], sy['81']) }}
+        {{ delta_cell(cy['82'], sy['82']) }}
+        {{ delta_cell(cy['83'], sy['83']) }}
+      </tr>
+      {% endif %}
+      {% set q_filed = (r.year ~ '-' ~ r.period) in submitted_grids %}
+      {% set sg = submitted_grids.get(r.year ~ '-' ~ r.period, zero_grids) %}
+      {% set cg = computed_grids[r.year ~ '-' ~ r.period] %}
+      <tr>
+        <td>
+          <a href="/dashboard/vat/detail?year={{ r.year }}&period={{ r.period }}&period_type={{ r.period_type }}"
+             style="color:var(--accent);text-decoration:none;font-weight:500">{{ r.year }}-Q{{ r.period }}</a>
+        </td>
+        <td class="amount">{{ submitted_amount(q_filed, sg['01']) }}</td>
+        <td class="amount">{{ submitted_amount(q_filed, sg['02']) }}</td>
+        <td class="amount">{{ submitted_amount(q_filed, sg['03']) }}</td>
+        <td class="amount">{{ submitted_amount(q_filed, sg['46']) }}</td>
+        <td class="amount" style="border-left:1px solid var(--rule)">{{ submitted_amount(q_filed, sg['81']) }}</td>
+        <td class="amount">{{ submitted_amount(q_filed, sg['82']) }}</td>
+        <td class="amount">{{ submitted_amount(q_filed, sg['83']) }}</td>
+        <td class="amount col-sep">{{ grid_link(r.year, r.period, r.period_type, '01', cg['01']) }}</td>
+        <td class="amount">{{ grid_link(r.year, r.period, r.period_type, '02', cg['02']) }}</td>
+        <td class="amount">{{ grid_link(r.year, r.period, r.period_type, '03', cg['03']) }}</td>
+        <td class="amount">{{ grid_link(r.year, r.period, r.period_type, '46', cg['46']) }}</td>
+        <td class="amount" style="border-left:1px solid var(--rule)">{{ grid_link(r.year, r.period, r.period_type, '81', cg['81']) }}</td>
+        <td class="amount">{{ grid_link(r.year, r.period, r.period_type, '82', cg['82']) }}</td>
+        <td class="amount">{{ grid_link(r.year, r.period, r.period_type, '83', cg['83']) }}</td>
+        {{ delta_cell(cg['01'], sg['01']) }}
+        {{ delta_cell(cg['02'], sg['02']) }}
+        {{ delta_cell(cg['03'], sg['03']) }}
+        {{ delta_cell(cg['46'], sg['46']) }}
+        {{ delta_cell(cg['81'], sg['81']) }}
+        {{ delta_cell(cg['82'], sg['82']) }}
+        {{ delta_cell(cg['83'], sg['83']) }}
+      </tr>
+      {% set ns2.prev_year = r.year %}
+      {% endfor %}
+      {% if rows %}
+      {% set sy = submitted_grid_yr.get(ns2.prev_year, zero_grids) %}
+      {% set y_filed = year_subtotals[ns2.prev_year].has_submitted %}
+      {% set cy = computed_grid_yr[ns2.prev_year] %}
+      <tr class="year-total" style="border-top:2px solid #151310;background:#d9c9a8 !important;font-weight:600">
+        <td>{{ _("{year} total", year=ns2.prev_year) }}</td>
+        <td class="amount">{{ submitted_amount(y_filed, sy['01']) }}</td>
+        <td class="amount">{{ submitted_amount(y_filed, sy['02']) }}</td>
+        <td class="amount">{{ submitted_amount(y_filed, sy['03']) }}</td>
+        <td class="amount">{{ submitted_amount(y_filed, sy['46']) }}</td>
+        <td class="amount" style="border-left:1px solid var(--rule)">{{ submitted_amount(y_filed, sy['81']) }}</td>
+        <td class="amount">{{ submitted_amount(y_filed, sy['82']) }}</td>
+        <td class="amount">{{ submitted_amount(y_filed, sy['83']) }}</td>
+        <td class="amount col-sep">{{ cy['01'] | euros }}</td>
+        <td class="amount">{{ cy['02'] | euros }}</td>
+        <td class="amount">{{ cy['03'] | euros }}</td>
+        <td class="amount">{{ cy['46'] | euros }}</td>
+        <td class="amount" style="border-left:1px solid var(--rule)">{{ cy['81'] | euros }}</td>
+        <td class="amount">{{ cy['82'] | euros }}</td>
+        <td class="amount">{{ cy['83'] | euros }}</td>
+        {{ delta_cell(cy['01'], sy['01']) }}
+        {{ delta_cell(cy['02'], sy['02']) }}
+        {{ delta_cell(cy['03'], sy['03']) }}
+        {{ delta_cell(cy['46'], sy['46']) }}
+        {{ delta_cell(cy['81'], sy['81']) }}
+        {{ delta_cell(cy['82'], sy['82']) }}
+        {{ delta_cell(cy['83'], sy['83']) }}
+      </tr>
+      {# ── Grand total ── #}
+      {% set sg_gt = submitted_grid_grand %}
+      {% set cg_gt = computed_grid_grand %}
+      <tr class="grand-total" style="border-top:3px solid #151310;background:#151310 !important;color:#faf8f4;font-weight:700">
+        <td>{{ _("Grand total") }}</td>
+        <td class="amount">{{ submitted_amount(grand_total.has_submitted, sg_gt['01'], on_dark=True) }}</td>
+        <td class="amount">{{ submitted_amount(grand_total.has_submitted, sg_gt['02'], on_dark=True) }}</td>
+        <td class="amount">{{ submitted_amount(grand_total.has_submitted, sg_gt['03'], on_dark=True) }}</td>
+        <td class="amount">{{ submitted_amount(grand_total.has_submitted, sg_gt['46'], on_dark=True) }}</td>
+        <td class="amount" style="border-left:1px solid var(--rule)">{{ submitted_amount(grand_total.has_submitted, sg_gt['81'], on_dark=True) }}</td>
+        <td class="amount">{{ submitted_amount(grand_total.has_submitted, sg_gt['82'], on_dark=True) }}</td>
+        <td class="amount">{{ submitted_amount(grand_total.has_submitted, sg_gt['83'], on_dark=True) }}</td>
+        <td class="amount col-sep">{{ cg_gt['01'] | euros }}</td>
+        <td class="amount">{{ cg_gt['02'] | euros }}</td>
+        <td class="amount">{{ cg_gt['03'] | euros }}</td>
+        <td class="amount">{{ cg_gt['46'] | euros }}</td>
+        <td class="amount" style="border-left:1px solid var(--rule)">{{ cg_gt['81'] | euros }}</td>
+        <td class="amount">{{ cg_gt['82'] | euros }}</td>
+        <td class="amount">{{ cg_gt['83'] | euros }}</td>
+        {{ delta_cell(cg_gt['01'], sg_gt['01']) }}
+        {{ delta_cell(cg_gt['02'], sg_gt['02']) }}
+        {{ delta_cell(cg_gt['03'], sg_gt['03']) }}
+        {{ delta_cell(cg_gt['46'], sg_gt['46']) }}
+        {{ delta_cell(cg_gt['81'], sg_gt['81']) }}
+        {{ delta_cell(cg_gt['82'], sg_gt['82']) }}
+        {{ delta_cell(cg_gt['83'], sg_gt['83']) }}
+      </tr>
+      {% endif %}
+      {% if not rows %}
+      <tr><td colspan="22" style="text-align:center;color:var(--ink-3);padding:2rem">{{ _("No data found.") }}</td></tr>
+      {% endif %}
+    </tbody>
+  </table>
+</div>
+
+{# ── 411/451 balance trend ───────────────────────────────── #}
+<div style="padding: 0 32px 24px;display:none" id="view-trend">
+  <p style="color:var(--ink-2);font-size:12px;margin:16px 0 8px">
+    {{ _("Synthetic accruals from VAT expansion vs real bank payments to 411/451.") }}
+    {{ _("Running balance should trend to zero after each period's settlement.") }}
+  </p>
+  <table class="ledger-table" style="margin-top:8px">
+    <thead>
+      <tr>
+        <th rowspan="2">{{ _("Period") }}</th>
+        <th colspan="3" class="right" style="text-align:center;border-bottom:1px solid var(--rule)">{{ _("Net VAT (411/451)") }}</th>
+      </tr>
+      <tr>
+        <th class="right">{{ _("Accrual", ctx="vat") }}</th>
+        <th class="right">{{ _("Payment") }}</th>
+        <th class="right">{{ _("Balance") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for t in trend_rows %}
+      <tr>
+        <td style="font-weight:500">{{ t.year }}-Q{{ t.period }}</td>
+        <td class="amount">{{ t.accrual | euros }}</td>
+        <td class="amount">{{ t.payment | euros }}</td>
+        <td class="amount {% if t.balance == zero %}{% else %}text-bad{% endif %}">{{ t.balance | euros }}</td>
+      </tr>
+      {% endfor %}
+      {% if not trend_rows %}
+      <tr><td colspan="4" style="text-align:center;color:var(--ink-3);padding:2rem">{{ _("No data found.") }}</td></tr>
+      {% endif %}
+    </tbody>
+  </table>
+</div>
+
+<script>
+function showView(view) {
+  [['view-vat', 'vat'], ['view-bases', 'bases'], ['view-trend', 'trend']].forEach(function(p) {
+    var el = document.getElementById(p[0]);
+    if (el) el.style.display = view === p[1] ? '' : 'none';
+  });
+  [['btn-vat', 'vat'], ['btn-bases', 'bases'], ['btn-trend', 'trend']].forEach(function(p) {
+    var el = document.getElementById(p[0]);
+    if (el) el.classList.toggle('is-active', view === p[1]);
+  });
+}
+var _accrualLoaded = false;
+function loadAccrualComparison() {
+  var section = document.getElementById('accrual-comparison');
+  if (section.style.display !== 'none') {
+    section.style.display = 'none';
+    return;
+  }
+  section.style.display = '';
+  section.scrollIntoView({behavior: 'smooth', block: 'start'});
+  if (_accrualLoaded) return;
+
+  fetch('/vat/accrual-comparison')
+    .then(function(r) { return r.json(); })
+    .then(function(data) {
+      var tbody = document.getElementById('accrual-tbody');
+      tbody.innerHTML = '';
+      var cumDelta = 0;
+      data.quarters.forEach(function(q) {
+        var cash = parseFloat(q.cash_71);
+        var accrual = parseFloat(q.accrual_71);
+        var delta = parseFloat(q.delta);
+        cumDelta += delta;
+        var cls = Math.abs(delta) < 0.005 ? '' : (delta > 0 ? 'text-ok' : 'text-bad');
+        var cumCls = Math.abs(cumDelta) < 0.005 ? '' : (cumDelta > 0 ? 'text-ok' : 'text-bad');
+        var tr = document.createElement('tr');
+        tr.innerHTML =
+          '<td style="font-weight:500">' + escHtml(q.quarter) + '</td>' +
+          '<td class="amount">' + cash.toFixed(2) + '</td>' +
+          '<td class="amount">' + accrual.toFixed(2) + '</td>' +
+          '<td class="amount ' + cls + '">' + delta.toFixed(2) + '</td>' +
+          '<td class="amount ' + cumCls + '">' + cumDelta.toFixed(2) + '</td>';
+        tbody.appendChild(tr);
+      });
+      // Total row
+      var tr = document.createElement('tr');
+      tr.style.cssText = 'font-weight:600;border-top:2px solid var(--ink)';
+      var totalDelta = parseFloat(data.delta);
+      var totalCls = Math.abs(totalDelta) < 0.005 ? '' : (totalDelta > 0 ? 'text-ok' : 'text-bad');
+      tr.innerHTML =
+        '<td style="font-weight:600">' + escHtml({{ _("Total") | tojson }}) + '</td>' +
+        '<td class="amount">' + parseFloat(data.cash_total).toFixed(2) + '</td>' +
+        '<td class="amount">' + parseFloat(data.accrual_total).toFixed(2) + '</td>' +
+        '<td class="amount ' + totalCls + '">' + totalDelta.toFixed(2) + '</td>' +
+        '<td class="amount ' + totalCls + '">' + totalDelta.toFixed(2) + '</td>';
+      tbody.appendChild(tr);
+      document.getElementById('accrual-loading').style.display = 'none';
+      document.getElementById('tbl-accrual').style.display = '';
+      document.getElementById('accrual-summary').textContent = data.mismatched_count === 1
+        ? {{ _("1 VAT line falls in a different quarter on accrual vs cash basis.") | tojson }}
+        : {{ _("{n} VAT lines fall in a different quarter on accrual vs cash basis.", n="{n}") | tojson }}
+            .replace('{n}', () => data.mismatched_count);
+      _accrualLoaded = true;
+    })
+    .catch(function(err) {
+      document.getElementById('accrual-loading').textContent =
+        {{ _("Error: {error}", error="{error}") | tojson }}.replace('{error}', () => err.message);
+    });
+}
+</script>
+
+{# ── Accrual vs cash comparison ─────────────────────────── #}
+<div id="accrual-comparison" style="padding: 0 32px 24px;display:none;border-top:1px solid var(--rule)">
+  <div class="eyebrow" style="margin:16px 0 8px">{{ _("Cash basis vs accrual basis — net VAT (grid 71) per quarter") }}</div>
+  <p style="color:var(--ink-2);font-size:12px;margin-bottom:12px">
+    {{ _("Same allocated documents, different period assignment.") }}
+    {{ _("Cash = VAT assigned to the quarter of the bank transaction.") }}
+    {{ _("Accrual = VAT assigned to the quarter of the invoice date (the chargeability rule).") }}
+    {{ _("Δ shows the timing mismatch per quarter; the all-time total should converge toward zero.") }}
+  </p>
+  <div id="accrual-loading" style="color:var(--ink-3);padding:1rem;text-align:center">{{ _("Loading…") }}</div>
+  <table class="ledger-table" id="tbl-accrual" style="margin-top:8px;display:none">
+    <thead>
+      <tr>
+        <th>{{ _("Quarter") }}</th>
+        <th class="right">{{ _("Cash (grid 71)") }}</th>
+        <th class="right">{{ _("Accrual (grid 71)") }}</th>
+        <th class="right" title="{{ _("Cash − Accrual. Positive = more VAT owed on cash basis than accrual (timing brought VAT forward). Negative = less on cash basis (timing deferred VAT).") }}">Δ</th>
+        <th class="right" title="{{ _("Running total of Δ. Should converge toward zero over time.") }}">{{ _("Cumulative Δ") }}</th>
+      </tr>
+    </thead>
+    <tbody id="accrual-tbody"></tbody>
+  </table>
+  <div id="accrual-summary" style="margin-top:12px;font-size:13px;color:var(--ink-2)"></div>
+</div>
+
+{# ── Date discrepancies ─────────────────────────────────────── #}
+{% if discrepancies %}
+<div id="discrepancies" style="padding: 0 32px 40px;border-top:1px solid var(--rule)">
+  <div class="eyebrow" style="margin:16px 0 8px">{% if discrepancies | length == 1 %}{{ _("Date discrepancies — 1 document") }}{% else %}{{ _("Date discrepancies — {n} documents", n=discrepancies | length) }}{% endif %}</div>
+  <p style="color:var(--ink-2);font-size:12px;margin-bottom:12px">
+    {{ _("Documents where the invoice date falls in a different accounting period than the bank transaction date.") }}
+  </p>
+  <table class="ledger-table">
+    <thead>
+      <tr>
+        <th>{{ _("Bank date") }}</th>
+        <th>{{ _("Bank Q") }}</th>
+        <th>{{ _("Doc date") }}</th>
+        <th>{{ _("Doc Q") }}</th>
+        <th class="right" title="{{ _("Bank quarter − Doc quarter. Positive = payment later than invoice.") }}">{{ _("Gap") }}</th>
+        <th>{{ _("Counterparty") }}</th>
+        <th>{{ _("Document #") }}</th>
+        <th class="right">{{ _("VAT") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for d in discrepancies %}
+      <tr>
+        <td class="cell-ident">{{ d.tx_date }}</td>
+        <td class="cell-muted">{{ d.tx_quarter }}</td>
+        <td class="cell-ident">{{ d.document_date }}</td>
+        <td class="cell-muted">{{ d.doc_quarter }}</td>
+        <td class="amount {% if d.quarter_gap|abs > 1 %}text-bad{% else %}text-muted{% endif %}">{{ d.quarter_gap }}Q</td>
+        <td style="font-weight:500">{{ d.supplier_or_customer }}</td>
+        <td>
+          <a href="/dashboard/document/{{ d.document_id }}"
+             class="ident" style="color:var(--accent)">{{ d.document_number }}</a>
+        </td>
+        <td class="amount">{{ d.vat_amount | euros }}&nbsp;€</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+{% endblock %}

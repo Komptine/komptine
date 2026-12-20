@@ -1,0 +1,147 @@
+{% extends "base.html" %}
+{% block title %}{{ _("BizTax fill sheet") }} — {{ _("AY {year}", year=sheet.assessment_year) }} — {{ company }}{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ _("BizTax · fill sheet") }}</div>
+    <h1>{{ _("Corporate income tax return — official codes") }}</h1>
+    <div class="subtitle">{{ company }} · {{ _("assessment year {year}", year=sheet.assessment_year) }} ·
+      {{ _("period from {start} to {end}", start=sheet.period_from, end=sheet.period_to) }}</div>
+  </div>
+  <div class="page-actions">
+    <a href="/dashboard/biztax?year={{ year }}" class="btn-ghost">{{ _("Computation (BizTax)") }}</a>
+    <a href="/dashboard/form-275u?year={{ year }}" class="btn-ghost">{{ _("Form 275 U") }}</a>
+  </div>
+</div>
+
+<div class="fs-body">
+  <p class="fs-lead">
+    {{ _("Every amount is in the website's format: <b>1234,56</b> &mdash; decimal comma, no thousands separator.") }}
+    {{ _("One click selects the whole amount.") }}
+  </p>
+  <p class="fs-lead">
+    <span class="fs-act fs-act-type">{{ _("enter") }}</span> {{ _("to be typed on the website") }} &nbsp;·&nbsp;
+    <span class="fs-act fs-act-check">{{ _("computed") }}</span> {{ _("the website computes it itself: type nothing, check that it shows this amount.") }}
+  </p>
+
+  {% if sheet.blockers %}
+  <div class="fs-alert fs-alert-bad">
+    <div class="fs-alert-title">{{ _("Resolve before filing") }}</div>
+    <ul>{% for b in sheet.blockers %}<li>{{ b }}</li>{% endfor %}</ul>
+  </div>
+  {% endif %}
+
+  {% set ns = namespace(tab=None) %}
+  {% for section in sheet.sections %}
+  {% if section.tab != ns.tab %}
+  <h2 class="fs-tab">{{ _("Tab {tab}", tab=section.tab) }}</h2>
+  {% set ns.tab = section.tab %}
+  {% endif %}
+  <h3 class="fs-section">{{ section.title }}</h3>
+  <table class="fs-table">
+    <thead>
+      <tr>
+        <th class="fs-act-col">{{ _("Action") }}</th>
+        <th class="fs-code">{{ _("Code") }}</th>
+        <th>{{ _("Label") }}</th>
+        {% if section.two_columns %}
+        <th class="right">{{ _("At the start of the period") }}</th>
+        <th class="right">{{ _("At the end of the period") }}</th>
+        {% else %}
+        <th class="right">{{ _("Amount / answer") }}</th>
+        {% endif %}
+        <th>{{ _("Source") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for line in section.lines %}
+      <tr{% if line.computed %} class="fs-computed"{% endif %}>
+        <td class="fs-act-col">{% if line.computed %}<span class="fs-act fs-act-check">{{ _("computed") }}</span>{% else %}<span class="fs-act fs-act-type">{{ _("enter") }}</span>{% endif %}</td>
+        <td class="fs-code">{{ line.code }}</td>
+        <td>{{ line.label }}</td>
+        {% if section.two_columns %}
+        <td class="right"><span class="fs-value">{{ line.start_text }}</span></td>
+        <td class="right"><span class="fs-value">{{ line.amount_text }}</span></td>
+        {% else %}
+        <td class="right">
+          {% if line.answer is not none %}<span class="fs-value">{{ line.answer }}</span>
+          {% elif line.amount is not none %}<span class="fs-value">{{ line.amount_text }}</span>
+          {% else %}<span class="fs-todo">{{ _("to complete") }}</span>{% endif %}
+        </td>
+        {% endif %}
+        <td class="fs-source">{{ line.source }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% if section.note %}<p class="fs-note">{{ section.note }}</p>{% endif %}
+  {% endfor %}
+
+  {% if sheet.fx %}
+  <h2 class="fs-tab">{{ _("Exchange results included in the result") }}</h2>
+  <p class="fs-note">{{ _("None is a line of the return: they are already in the accounting result the base starts from.") }}
+    {{ _("Their tax treatment, nature by nature:") }}</p>
+  <table class="fs-table">
+    <thead><tr><th>{{ _("Nature") }}</th><th>{{ _("Accounts") }}</th><th class="right">{{ _("Effect on the result") }}</th><th>{{ _("Tax treatment") }}</th></tr></thead>
+    <tbody>
+      {% for c in sheet.fx %}
+      <tr>
+        <td>{{ c.label }}</td>
+        <td class="fs-code">{{ c.accounts }}</td>
+        <td class="right"><span class="fs-value">{{ c.effect_text }}</span></td>
+        <td class="fs-source">{{ c.treatment }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+
+  <h2 class="fs-tab">{{ _("BizTax tabs") }}</h2>
+  <table class="fs-table">
+    <thead><tr><th>{{ _("Tab") }}</th><th>{{ _("Subject") }}</th><th>{{ _("Status") }}</th><th>{{ _("Detail") }}</th></tr></thead>
+    <tbody>
+      {% for t in sheet.tabs %}
+      <tr{% if t.status == 'vide' or t.status == 'non applicable' %} class="fs-computed"{% endif %}>
+        <td class="fs-code">{{ t.tab }}</td>
+        <td>{{ t.title }}</td>
+        <td>{{ t.status }}</td>
+        <td class="fs-source">{{ t.detail }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  {% if sheet.notes %}
+  <h2 class="fs-tab">{{ _("Notes") }}</h2>
+  <ul class="fs-notes">{% for n in sheet.notes %}<li>{{ n }}</li>{% endfor %}</ul>
+  {% endif %}
+</div>
+
+<style>
+.fs-body { padding: 16px 32px 48px; max-width: 1200px; }
+.fs-lead { font-size: 13px; margin: 0 0 16px; }
+.fs-alert { border-left: 3px solid var(--bad, #b91c1c); background: rgba(185, 28, 28, .06);
+  padding: 10px 14px; margin: 0 0 20px; font-size: 12px; }
+.fs-alert-title { font-weight: 600; color: var(--bad, #b91c1c); }
+.fs-alert ul { margin: 6px 0 0; padding-left: 18px; }
+.fs-tab { font-size: 17px; font-weight: 600; margin: 28px 0 6px; }
+.fs-section { font-size: 13px; font-weight: 600; margin: 16px 0 6px; color: var(--text-muted, #555); }
+.fs-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.fs-table th, .fs-table td { padding: 5px 8px; border-bottom: 1px solid var(--border, #e5e5e5);
+  text-align: left; vertical-align: top; }
+.fs-table th.right, .fs-table td.right { text-align: right; white-space: nowrap; }
+.fs-code { font-family: var(--font-mono, monospace); white-space: nowrap; width: 70px; }
+.fs-value { font-family: var(--font-mono, monospace); font-size: 13px; user-select: all;
+  cursor: text; }
+.fs-computed td { color: var(--text-muted, #777); }
+.fs-act-col { width: 64px; white-space: nowrap; }
+.fs-act { font-size: 10px; border-radius: 3px; padding: 1px 5px; white-space: nowrap; }
+.fs-act-type { font-weight: 600; color: #fff; background: var(--accent, #1d4ed8); }
+.fs-act-check { border: 1px solid var(--border, #ccc); color: var(--text-muted, #777); }
+.fs-source { color: var(--text-muted, #666); font-size: 11px; }
+.fs-todo { color: var(--warn, #b45309); font-style: italic; }
+.fs-note { font-size: 11px; color: var(--text-muted, #666); margin: 6px 0 0; }
+.fs-notes { font-size: 12px; padding-left: 18px; }
+</style>
+{% endblock %}

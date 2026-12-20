@@ -1,0 +1,95 @@
+# 05 — Match payments to documents and book them
+
+**Goal:** every bank movement booked on the right account, and every movement that needs a
+supporting document linked to one.
+
+## Match
+
+```bash
+uv run compta <slug> match auto --year <year> --dry-run   # preview
+uv run compta <slug> match auto --year <year> --yes       # apply
+uv run compta <slug> match manual <bank_tx_id> <document_id>
+uv run compta <slug> match report
+uv run compta <slug> report unmatched   # movements not booked, documents allocated to no payment
+```
+
+The automatic matcher uses, in order: structured communication, payment reference, document
+number, then amount with entity and date windows; it only matches when exactly one candidate fits
+(see `design/bank-and-matching.md`). A candidate it cannot apply is skipped and printed with its
+reason. Most often the movement has no party yet: give it its document's party
+(`uv run compta <slug> bank set-entity <tx_id> <entity_id> --username agent`) and run it again. Look at what remains
+with `report unmatched`: the movements not booked yet and the documents allocated to no payment. A
+booked payment still waiting for its document is not in it: `doctor` counts them (step 05) and the
+coverage page lists them (`/dashboard/coverage?year=<year>`). A customer paying several invoices at
+once, or one invoice in several payments, is matched by hand.
+
+## Book
+
+- **Rules first:** `uv run compta <slug> rules add <entity_id> <account_code>` for recurring
+  counterparties (fuel cards, insurers, telecom, social insurance fund…); `--incoming` /
+  `--outgoing` give the money received from a party, or paid to it, an account of its own. Then
+  `uv run compta <slug> journal auto-book-bank-to-account --year <year> --dry-run`, then without
+  `--dry-run`. It refuses while a movement of that year carries a counterparty name no entity
+  has: give each one its party first (`entity add-alias`, then `entity backfill`, or
+  `bank set-entity`). A movement without a counterparty name (a bank's own fee) never blocks it:
+  it is listed `NO PARTY` and left unbooked. Give it a party with `bank set-entity`, or — for a
+  fee that comes back every month — add to the bank's entity an alias its communication carries
+  (`entity add-alias <id> "Frais de tenue de compte"`) and run `entity backfill`.
+- **One movement at a time** (a contribution: an SRL's apport on `1109`, an SA's capital on
+  `100`; a one-off purchase): `uv run compta <slug> bank book <tx_id> <account_code> --username agent`, with
+  `--document <document_id>` to link the document it pays. A rule would book that party's
+  later movements the same way: keep rules for the recurring ones.
+- **Entries without a bank movement** (depreciation, accruals, corrections, cash):
+  `POST /journal/entries`; link their documents with `POST /journal/entries/{id}/link-document`
+  (the playbook's README, « Using the API »).
+- **Two movements that cancel each other** (a refund of a double payment):
+  `uv run compta <slug> bank offset <tx_id> <offset_tx_id>`.
+
+## Choosing accounts (Belgian PCMN)
+
+| Kind | Account |
+|---|---|
+| Goods for resale, raw materials | 60x |
+| Services, rent, fees, insurance, telecom, fuel | 61x (fees to the accountant 6180, lawyers 6181…) |
+| Director's remuneration (and social contributions the company pays for them) | 6185 |
+| Employees' wages and social charges | 62x (documented through the payroll ventilation, `komptine wage status`) |
+| Depreciation | 630x |
+| Taxes other than income tax, fines | 640–643 (fines are not deductible) |
+| Bank charges and interest | 65x |
+| Corporate income tax | 670 (prepayments on 412 during the year) |
+| Sales | 70x |
+| Customers / suppliers | 400 / 440 |
+| VAT | read from the documents; never booked by hand |
+| Dividends and directors' shares to pay | 471 / 472 |
+| Director's current account | 489 (or a dedicated 48x) |
+| Fixed assets | 2x; the register entry is created from the booking (`POST /fixed-assets/from-booking`) |
+
+Accounts that never need a document (transfers, taxes paid to the administration, loan
+repayments) are exempt from the coverage checks by komptine's rules; a single movement that has no
+document and never will is marked with a written reason:
+`uv run compta <slug> bank set-doc-not-required <tx_id> --reason "…" --username agent` (`--clear`
+withdraws the mark).
+
+## Known limits
+
+- komptine counts an invoice once it is linked to a booked payment or a journal entry. Invoices
+  unpaid at 31 December are therefore not yet in the books: list them now (customers and
+  suppliers), they are handled in step 07.
+- **Card settlements:** a credit card's monthly debit pays many purchases. With the card's
+  detailed statement, link each purchase's document to that one movement (`match manual`, once
+  per document). Without it, book the debit on `499` and ask the human for the statement.
+- **An invoice paid net of a credit note** in one transfer: link the invoice only. A credit note
+  allocated to an outgoing payment is an audit error (sign mismatch) and shrinks the invoice's
+  share. Write it down in `decisions.md`.
+- **A cash discount** (escompte: the total less 1–2 % of the base) never matches automatically:
+  match it by hand.
+
+## Checks
+
+- `uv run compta <slug> report unmatched` (movements not booked, documents allocated to no
+  payment) and `uv run compta <slug> doctor --year <year>`, step 05 (booked movements still
+  without their document): what is left is understood and written down.
+- `uv run compta <slug> audit`: no error-level finding left unexplained.
+- Bank coverage by month: every movement booked; every movement needing a document has one.
+
+Next: [`06-review.md`](06-review.md).

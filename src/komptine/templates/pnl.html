@@ -1,0 +1,232 @@
+{% extends "base.html" %}
+{% from "_macros/status.html" import stat_item %}
+{% block title %}{{ _("Income Statement {year}", year=year) }} — {{ company }}{% endblock %}
+
+{% block content %}
+{# ── Page header ─────────────────────────────────────────── #}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ _("Close", ctx="closing") }} · {{ _("Annual accounts") }}</div>
+    <h1>{{ _("Income statement") }}</h1>
+    <div class="subtitle">{{ company }} · {% if fy_start %}{{ _("{start} to {end}", start=fy_start, end=year ~ '-12-31') }}{% else %}{{ year }}-12-31{% endif %}</div>
+  </div>
+  <div class="page-actions">
+    {# Tab switcher #}
+    <div class="tab-switcher">
+      {# The balance sheet is a point-in-time report at year-end: fy_start has no
+         meaning there and the route ignores it, so it is not propagated. #}
+      <a href="/dashboard/balance-sheet?year={{ year }}" class="pill">{{ _("Balance sheet") }}</a>
+      <span class="pill is-active">{{ _("Income statement") }}</span>
+    </div>
+    <span style="width:1px;background:var(--rule);margin:0 4px;align-self:stretch"></span>
+    {# Links carry the YEAR: _parse_fy_start accepts YYYY only, so re-emitting
+       the resolved date would 400 on the page's own navigation. #}
+    <a href="/dashboard/pnl-by-entity?year={{ year }}{% if fy_start_year %}&fy_start={{ fy_start_year }}{% endif %}" class="btn-ghost">{{ _("By entity") }}</a>
+    <a href="/dashboard/pnl-by-year" class="btn-ghost">{{ _("By year") }}</a>
+    <a href="/export/pnl.xlsx?from={% if fy_start %}{{ fy_start }}{% else %}{{ year }}-01-01{% endif %}&to={{ year }}-12-31" class="btn-ghost" download>{{ _("Export Excel") }}</a>
+  </div>
+</div>
+
+{# ── Hero strip ──────────────────────────────────────────── #}
+<div class="hero-strip" style="grid-template-columns: repeat(3, auto); max-width: 640px">
+  <div class="hero-strip-item">
+    <div class="eyebrow">{{ _("Total income") }}</div>
+    <div class="hero-strip-value text-ok">{{ pnl.total_income | euros }}&nbsp;€</div>
+    <div class="hero-strip-sub">{{ _("Revenue classes 7x") }}</div>
+  </div>
+  <div class="hero-strip-item">
+    <div class="eyebrow">{{ _("Total expenses") }}</div>
+    <div class="hero-strip-value">{{ pnl.total_expenses | euros }}&nbsp;€</div>
+    <div class="hero-strip-sub">{{ _("Expense classes 6x") }}</div>
+  </div>
+  <div class="hero-strip-item {% if pnl.net_result >= zero %}is-highlight{% endif %}">
+    <div class="eyebrow">{{ _("Net result for the period") }}</div>
+    <div class="hero-strip-value is-bold {% if pnl.net_result >= zero %}text-ok{% else %}text-bad{% endif %}">
+      {{ pnl.net_result | euros }}&nbsp;€
+    </div>
+    <div class="hero-strip-sub">{{ _("After tax") }}</div>
+  </div>
+</div>
+
+{# ── Income section ──────────────────────────────────────── #}
+<div style="padding: 24px 32px 40px; max-width: 640px">
+  <div class="report-section-title">
+    <span>{{ _("Operating revenue") }}</span>
+    <span class="subtotal num text-ok">{{ pnl.total_income | euros }}&nbsp;€</span>
+  </div>
+  <table class="vat-grid" style="margin-top:4px">
+    <tbody>
+      {% for row in income_rows %}
+      <tr>
+        <td class="grid-code">{{ row.account_code }}</td>
+        <td class="{% if row.amount != zero %}has-value{% else %}zero{% endif %}">
+          <a href="/dashboard/ledger/{{ row.account_code }}?year={{ year }}{% if fy_start %}&from_date={{ fy_start }}{% endif %}"
+             style="color:inherit;text-decoration:none">{{ row.account_label }}</a>
+        </td>
+        <td class="grid-amount {% if row.amount != zero %}has-value{% else %}zero{% endif %}" style="width:120px">
+          {% if row.amount == zero %}—{% else %}{{ row.amount | euros }}{% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  {# ── Expenses section ────────────────────────────────────── #}
+  <div class="report-section-title" style="margin-top:24px">
+    <span>{{ _("Operating expenses") }}</span>
+    <span class="subtotal num">{{ pnl.total_expenses | euros }}&nbsp;€</span>
+  </div>
+  <table class="vat-grid" style="margin-top:4px">
+    <tbody>
+      {% for row in expense_rows %}
+      <tr>
+        <td class="grid-code">{{ row.account_code }}</td>
+        <td class="{% if row.amount != zero %}has-value{% else %}zero{% endif %}">
+          <a href="/dashboard/ledger/{{ row.account_code }}?year={{ year }}{% if fy_start %}&from_date={{ fy_start }}{% endif %}"
+             style="color:inherit;text-decoration:none">{{ row.account_label }}</a>
+        </td>
+        <td class="grid-amount {% if row.amount != zero %}has-value{% else %}zero{% endif %}" style="width:120px">
+          {% if row.amount == zero %}—{% else %}{{ row.amount | euros }}{% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  {# ── Subtotal before the estimated tax provision ────────────
+       Deliberately NOT labelled 9903: BNB rubric 9903 puts every 67x charge
+       BELOW the pre-tax line, while this subtotal carries real 67x postings
+       (prior-year tax supplements) as ordinary expenses — the fiscal engine
+       needs them here, because it adds them back as DNA to reach the base.
+       The two therefore differ by the period's real 67x total whenever one
+       exists, and naming the rubric
+       here claimed a figure the deposited accounts do not carry. #}
+  <div style="margin-top:20px;display:flex;justify-content:space-between;align-items:baseline;padding:8px 0;border-top:1px solid var(--rule)">
+    <div>
+      <span class="eyebrow">{{ _("Result before tax provision") }}</span>
+    </div>
+    <div class="num" style="width:120px;text-align:right;font-weight:600">
+      {{ pnl.result_before_tax | euros }}&nbsp;€
+    </div>
+  </div>
+
+  {# ── Impôt sur le résultat — dérivation fiscale (BizTax) ── #}
+  {% for d in pnl.tax_details %}
+  <table class="vat-grid" style="margin-top:4px;color:var(--ink-2);font-size:13px">
+    <tbody>
+      {% if d.exercise_years | length > 1 %}
+      <tr>
+        <td class="grid-code"></td>
+        <td>{{ _("Fiscal year {first}–{last} — result before tax", first=d.exercise_years | first, last=d.exercise_years | last) }}</td>
+        <td class="grid-amount" style="width:120px">{{ d.pretax_result | euros }}</td>
+      </tr>
+      {% endif %}
+      {% if d.non_tax_dna != zero %}
+      <tr>
+        <td class="grid-code"></td>
+        <td>+ {{ _("Disallowed expenses (excluding tax)") }}</td>
+        <td class="grid-amount" style="width:120px">{{ d.non_tax_dna | euros }}</td>
+      </tr>
+      {% endif %}
+      {% if d.taxed_write_downs_change != zero %}
+      <tr>
+        <td class="grid-code">1020</td>
+        <td>+ {{ _("Taxable write-downs (bonds) — change for the year") }}</td>
+        <td class="grid-amount" style="width:120px">{{ d.taxed_write_downs_change | euros }}</td>
+      </tr>
+      {% endif %}
+      {% if d.investment_deduction != zero %}
+      <tr>
+        <td class="grid-code"></td>
+        <td>− {{ _("Investment deduction") }}</td>
+        <td class="grid-amount" style="width:120px">-{{ d.investment_deduction | euros }}</td>
+      </tr>
+      {% endif %}
+      {% if d.opening_fiscal_losses > zero %}
+      <tr>
+        <td class="grid-code"></td>
+        <td>− {{ _("Prior tax losses applied (available: {amount})", amount=d.opening_fiscal_losses | euros) }}</td>
+        <td class="grid-amount" style="width:120px">-{{ d.losses_consumed | euros }}</td>
+      </tr>
+      {% endif %}
+      <tr>
+        <td class="grid-code"></td>
+        <td>= {% if d.is_sme %}{{ _("Taxable base — tax at the SME rate (20/25%)") }}{% else %}{{ _("Taxable base — tax at 25%") }}{% endif %}</td>
+        <td class="grid-amount" style="width:120px">{{ d.taxable_base | euros }}</td>
+      </tr>
+    </tbody>
+  </table>
+  {% endfor %}
+  {% if pnl.tax_provision != zero %}
+  <table class="vat-grid" style="margin-top:4px">
+    <tbody>
+      {# The prior-period catch-up rides on 670 with the exercise's own charge. Split it here: a reader must be able to tell the
+         correction of exercices déposés apart from this exercise's own tax. #}
+      {% if pnl.tax_catchup != zero %}
+      <tr>
+        <td class="grid-code"></td>
+        <td style="color:var(--ink-2)">{{ _("Tax for the year") }}</td>
+        <td class="grid-amount" style="width:120px;color:var(--ink-2)">{{ (pnl.tax_provision - pnl.tax_catchup) | euros }}</td>
+      </tr>
+      <tr>
+        <td class="grid-code"></td>
+        <td style="color:var(--ink-2)">{{ _("Tax adjustment for prior years") }}</td>
+        <td class="grid-amount" style="width:120px;color:var(--ink-2)">{{ pnl.tax_catchup | euros }}</td>
+      </tr>
+      {% endif %}
+      <tr>
+        <td class="grid-code">670</td>
+        <td class="has-value">{{ _("Income taxes (derived)") }}</td>
+        <td class="grid-amount has-value" style="width:120px">{{ pnl.tax_provision | euros }}</td>
+      </tr>
+    </tbody>
+  </table>
+  {% endif %}
+  {% if pnl.tax_catchup != zero %}
+  <div style="margin-top:4px;color:var(--ink-2);font-size:12px;font-style:italic">
+    {{ _("The adjustment corrects the provisions of exercises <strong>already filed</strong> with the NBB, whose accounts are not restated: it is recognised in the first exercise not yet filed.") }}
+    {{ _("It is DNA at 0% — the taxable base of the year is not affected.") }}
+  </div>
+  {% endif %}
+  {% if pnl.tax_details %}
+  <div style="margin-top:4px;color:var(--ink-2);font-size:12px;font-style:italic">
+    {{ _("Tax derived from the BizTax computation (taxable base, tax losses) — <a href=\"/dashboard/biztax?year={year}\">details on the BizTax page</a>.", year=pnl.tax_details[-1].year) }}
+  </div>
+  {% endif %}
+
+  {# ── Final total — double rule (9904) ──────────────────── #}
+  <div class="income-final" style="margin-top:28px">
+    <div>
+      <div class="eyebrow">9904 — {{ _("Net result for the period") }}</div>
+      <div style="font-family:var(--font-serif);font-size:16px;margin-top:2px;font-style:italic;color:var(--ink-2)">
+        {{ _("To be carried forward to retained earnings") }}
+      </div>
+    </div>
+    <div class="final-amount {% if pnl.net_result >= zero %}text-ok{% else %}text-bad{% endif %}">
+      {{ pnl.net_result | euros }}&nbsp;€
+    </div>
+  </div>
+
+  {# Classes 69/79 appropriate the result: shown below it, never inside it. #}
+  {% if pnl.appropriation_rows %}
+  <table class="vat-grid" style="margin-top:20px">
+    <thead>
+      <tr>
+        <th class="grid-code"></th>
+        <th>{{ _("Appropriations and withdrawals (69/79) — outside the result") }}</th>
+        <th class="grid-amount" style="width:120px"></th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for r in pnl.appropriation_rows %}
+      <tr>
+        <td class="grid-code">{{ r.account_code }}</td>
+        <td>{{ r.account_label }}</td>
+        <td class="grid-amount" style="width:120px">{{ r.amount | euros }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</div>
+{% endblock %}

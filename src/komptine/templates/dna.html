@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+{% block title %}{{ _("DNA") }} · {{ company }}{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ _("Close", ctx="closing") }} · {{ _("Tax") }}</div>
+    <h1>{{ _("Disallowed expenses") }}</h1>
+    <div class="subtitle">
+      {{ _("Non-deductible expenses for income tax — amounts added back to taxable income") }}
+    </div>
+  </div>
+  <div class="page-actions">
+    <a href="/dashboard/biztax?year={{ dna.year if dna else '' }}" class="btn-ghost">{{ _("Biztax") }}</a>
+  </div>
+</div>
+
+{% if dna and dna.rows %}
+<div style="padding: 0 32px 40px">
+  <table class="ledger-table" style="margin-top:8px">
+    <thead>
+      <tr>
+        <th>{{ _("Account") }}</th>
+        <th></th>
+        <th class="right">{{ _("P&L expense") }}</th>
+        <th class="right">{{ _("VAT ded.") }}</th>
+        <th class="right">{{ _("Income ded.") }}</th>
+        <th class="right">{{ _("Deductible") }}</th>
+        <th class="right" style="font-weight:700">{{ _("DNA") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for r in dna.rows %}
+      <tr>
+        <td style="font-family:var(--font-mono);font-size:12px">
+          <a href="/dashboard/ledger/{{ r.account_code }}?year={{ dna.year }}" style="color:inherit">{{ r.account_code }}</a>
+        </td>
+        <td>{{ r.account_label }}</td>
+        <td class="amount">{{ r.expense_amount | euros }}</td>
+        <td class="amount" style="color:var(--ink-3)">{{ (r.vat_deductibility_pct * 100) | int }}%</td>
+        <td class="amount" style="color:var(--ink-3)">{{ (r.income_deductibility_pct * 100) | int }}%</td>
+        <td class="amount">{{ r.deductible_amount | euros }}</td>
+        <td class="amount" style="font-weight:600;{% if r.non_deductible_amount > zero %}color:var(--bad){% endif %}">
+          {{ r.non_deductible_amount | euros }}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+    <tfoot>
+      <tr style="font-weight:700;border-top:2px solid var(--ink)">
+        <td colspan="2">{{ _("Total") }}</td>
+        <td class="amount">{{ dna.total_expense | euros }}</td>
+        <td></td>
+        <td></td>
+        <td class="amount">{{ dna.total_deductible | euros }}</td>
+        <td class="amount" style="{% if dna.total_non_deductible > zero %}color:var(--bad){% endif %}">
+          {{ dna.total_non_deductible | euros }}
+        </td>
+      </tr>
+    </tfoot>
+  </table>
+</div>
+{% elif dna %}
+<div style="padding:32px;text-align:center;color:var(--ink-3)">
+  <p>{{ _("No DNA account activity for {year}.", year=dna.year) }}</p>
+</div>
+{% else %}
+<div style="padding:32px;text-align:center;color:var(--ink-3)">
+  <p>{{ _("Select a specific year to view the DNA report.") }}</p>
+</div>
+{% endif %}
+{% endblock %}

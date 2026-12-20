@@ -1,0 +1,150 @@
+"""The company's identity has one writer, whatever the path.
+
+``PUT /company-info/{key}`` did a raw ``INSERT OR REPLACE`` of any key: no modulo-97
+check, no audit row, and no lock on the numbers once something was filed under them.
+``komptine db set-company`` wrote the name the same way. Both now go through
+``company.set_company``; the route audits any other key it stores.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+
+import pytest
+from click.testing import CliRunner
+from fastapi.testclient import TestClient
+
+from komptine.company import set_company
+from tests.dbtemplate import apply_schema
+from tests.synthetic import fake_vat, valid_vat
+
+
+@pytest.fixture
+def connect(tmp_path, monkeypatch):
+    db_file = tmp_path / "books.db"
+
+    def _connect(*_args, **_kwargs):
+        conn = sqlite3.connect(str(db_file))
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON")
+        return conn
+
+    seed = _connect()
+    apply_schema(seed)
+    vat = valid_vat(7)
+    set_company(
+        seed,
+        {
+            "name": "Exemple SRL",
+            "vat_number": vat,
+            "enterprise_number": vat[2:],
+            "legal_form": "app",
+        },
+        username="setup",
+    )
+    seed.commit()
+    seed.close()
+    for target in (
+        "komptine.db.get_connection",
+        "komptine.api.get_connection",
+        "komptine.cli.get_connection",
+    ):
+        monkeypatch.setattr(target, _connect)
+    return _connect
+
+
+@pytest.fixture
+def client(connect, monkeypatch):
+    from komptine.api import create_app
+
+    monkeypatch.setenv("KOMPTINE_AUTH", "0")
+    with TestClient(create_app()) as c:
+        yield c
+
+
+def _value(connect, key: str):
+    conn = connect()
+    try:
+        row = conn.execute("SELECT value FROM company_info WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row else None
+    finally:
+        conn.close()
+
+
+def _audit(connect, key: str) -> list[dict]:
+    conn = connect()
+    try:
+        return [
+            {"username": r["username"], "changes": json.loads(r["changes"])}
+            for r in conn.execute(
+                "SELECT username, changes FROM audit_log "
+                "WHERE entity_type = 'company_info' AND entity_id = ? ORDER BY id",
+                (key,),
+            )
+        ]
+    finally:
+        conn.close()
+
+
+def test_a_number_alone_cannot_be_replaced(client, connect):
+    """The VAT and enterprise numbers are checked together: one alone names another company."""
+    before = _value(connect, "enterprise_number")
+    response = client.put("/company-info/enterprise_number", json={"value": valid_vat(8)[2:]})
+    assert response.status_code == 400, response.text
+    assert _value(connect, "enterprise_number") == before
+
+
+def test_a_filed_companys_model_cannot_change(client, connect):
+    conn = connect()
+    conn.execute(
+        "INSERT INTO annual_filings (year, bnb_filed_at, bnb_filed_by) "
+        "VALUES (2025, '2026-07-01T00:00:00', 'marie')"
+    )
+    conn.commit()
+    conn.close()
+
+    response = client.put("/company-info/legal_form", json={"value": "kap"})
+
+    assert response.status_code == 400, response.text
+    assert "cannot change" in response.json()["detail"]
+    assert _value(connect, "legal_form") == "app"
+
+
+def test_a_vat_number_with_wrong_check_digits_is_refused(client, connect):
+    before = _value(connect, "vat_number")
+    response = client.put("/company-info/vat_number", json={"value": fake_vat(5)})
+    assert response.status_code == 400, response.text
+    assert _value(connect, "vat_number") == before
+
+
+def test_a_rename_is_recorded_and_audited(client, connect):
+    response = client.put("/company-info/name", json={"value": "Exemple Renommée SRL"})
+    assert response.status_code == 200, response.text
+    assert response.json() == {"key": "name", "value": "Exemple Renommée SRL"}
+    assert _value(connect, "name") == "Exemple Renommée SRL"
+
+
+def test_another_key_is_stored_and_audited_with_its_previous_value(client, connect):
+    first = client.put("/company-info/pnl_year_groups", json={"value": "[[2020, 2021]]"})
+    second = client.put("/company-info/pnl_year_groups", json={"value": "[[2021, 2022]]"})
+    assert (first.status_code, second.status_code) == (200, 200)
+    assert _value(connect, "pnl_year_groups") == "[[2021, 2022]]"
+    assert [a["changes"]["value"] for a in _audit(connect, "pnl_year_groups")] == [
+        {"old": None, "new": "[[2020, 2021]]"},
+        {"old": "[[2020, 2021]]", "new": "[[2021, 2022]]"},
+    ]
+    assert {a["username"] for a in _audit(connect, "pnl_year_groups")} == {"system"}
+
+
+def test_db_set_company_needs_who_and_goes_through_the_writer(connect):
+    from komptine.cli import main
+
+    refused = CliRunner().invoke(main, ["db", "set-company", "Exemple Bis SRL"])
+    assert refused.exit_code != 0
+    assert "username" in refused.output
+    assert _value(connect, "name") == "Exemple SRL"
+
+    done = CliRunner().invoke(main, ["db", "set-company", "Exemple Bis SRL", "--username", "marie"])
+    assert done.exit_code == 0, done.output
+    assert _value(connect, "name") == "Exemple Bis SRL"

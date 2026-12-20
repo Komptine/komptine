@@ -1,0 +1,314 @@
+{% extends "base.html" %}
+{% block title %}{{ _("Unparsed Files") }} — {{ company }}{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ _("Capture") }} · {{ _("Files") }}</div>
+    <h1>{{ _("Files") }}</h1>
+    <div class="subtitle" id="subtitle">{% if files | length == 1 %}{{ _("1 file awaiting review") }}{% else %}{{ _("{n} files awaiting review", n=files | length) }}{% endif %} · {% if skipped_count == 1 %}{{ _("1 skipped") }}{% else %}{{ _("{n} skipped", n=skipped_count) }}{% endif %}</div>
+  </div>
+  <div class="page-actions">
+    <div class="tab-switcher">
+      <span class="pill is-active">{{ _("Unparsed") }}</span>
+      <a href="/dashboard/files/parsed" class="pill">{{ _("Parsed") }}</a>
+    </div>
+    <button id="btn-backfill-pages" class="btn-ghost" onclick="backfillPages(this)">{{ _("Backfill pages") }}</button>
+    <span style="width:1px;background:var(--rule);margin:0 4px;align-self:stretch"></span>
+    <a href="/dashboard/documents?year={{ year }}" class="btn-ghost">&larr; {{ _("Documents") }}</a>
+  </div>
+</div>
+
+<div style="padding: 0 20px 40px">
+{% if files %}
+  <div style="margin-bottom:12px">
+    <input type="text" id="search-files" placeholder="{{ _("Search by hash or filename…") }}"
+           style="width:320px;padding:6px 10px;border:1px solid var(--rule);border-radius:var(--radius);font:inherit;background:var(--bg-2);color:inherit">
+  </div>
+  <div id="batch-bar" style="display:none;margin-bottom:12px;padding:8px 12px;background:var(--bg-2);border:1px solid var(--accent);border-radius:var(--radius);align-items:center;gap:12px;flex-wrap:wrap">
+    <span id="batch-count" style="font-weight:600"></span>
+    <button id="btn-parse-selected" class="btn-batch-parse" style="font-size:13px;padding:4px 14px">{{ _("Parse selected in new tabs") }}</button>
+    <button id="btn-clear-selection" class="btn-ghost" style="font-size:12px;padding:4px 10px">{{ _("Clear") }}</button>
+    <div id="batch-links" style="display:none;width:100%;margin-top:4px;font-size:12px"></div>
+  </div>
+  <table class="ledger-table" id="files-table" style="width:100%;table-layout:fixed">
+    <thead>
+      <tr>
+        <th style="width:28px;text-align:center"><input type="checkbox" id="select-all" style="width:16px;height:16px;cursor:pointer"></th>
+        <th style="width:68px">{{ _("Hash") }}</th>
+        <th class="sortable" data-sort="filename" style="cursor:pointer">{{ _("Filename") }} <span class="sort-arrow"></span></th>
+        <th style="width:52px"></th>
+        <th style="width:40px;text-align:center">XML</th>
+        <th class="right sortable" data-sort="size" style="width:60px;cursor:pointer">{{ _("Size") }} <span class="sort-arrow">▼</span></th>
+        <th class="right sortable" data-sort="pages" style="width:50px;cursor:pointer">{{ _("Pg") }} <span class="sort-arrow"></span></th>
+        <th class="sortable" data-sort="uploaded" style="width:80px;cursor:pointer">{{ _("Uploaded") }} <span class="sort-arrow"></span></th>
+        <th class="right sortable" data-sort="attempts" style="width:36px;cursor:pointer">{{ _("Att") }} <span class="sort-arrow"></span></th>
+        <th style="width:140px">{{ _("Parse error") }}</th>
+        <th style="width:160px">{{ _("Notes") }}</th>
+        <th class="sortable" data-sort="skip" style="width:36px;text-align:center;cursor:pointer">{{ _("Skip") }} <span class="sort-arrow"></span></th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for f in files %}
+      <tr data-file-id="{{ f.id }}" data-size="{{ f.file_size }}" data-pages="{{ f.page_count if f.page_count is not none else -1 }}" data-skip="{{ 1 if f.skip_parse else 0 }}" data-attempts="{{ f.parse_attempt_count }}" data-filename="{{ f.filename | lower }}" data-uploaded="{{ f.created_at or '' }}"{% if f.skip_parse %} style="opacity:0.4"{% endif %}>
+        <td style="text-align:center"><input type="checkbox" class="select-file" data-file-id="{{ f.id }}"{% if f.skip_parse %} disabled{% endif %} style="width:16px;height:16px;cursor:pointer"></td>
+        <td class="cell-muted" style="font-size:11px;font-family:monospace"><a href="/files/{{ f.id }}" target="_blank" title="{{ f.id }}">{{ f.id[:8] }}</a></td>
+        <td style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><a href="/files/{{ f.id }}" target="_blank" title="{{ f.filename }}">{{ f.filename }}</a></td>
+        <td>
+          <button class="btn-parse" data-file-id="{{ f.id }}"{% if f.skip_parse %} disabled{% endif %}>{{ _("Parse") }}</button>
+        </td>
+        <td style="text-align:center">{% if f.has_xml %}<span style="color:var(--ok)">✓</span>{% else %}—{% endif %}</td>
+        <td class="right cell-ident">{{ f.file_size | filesize }}</td>
+        <td class="right cell-ident">{{ f.page_count if f.page_count is not none else '—' }}</td>
+        <td class="cell-muted">{{ f.created_at[:10] if f.created_at else '—' }}</td>
+        <td class="right cell-ident">{% if f.parse_attempt_count > 0 %}<span{% if f.parse_attempt_count >= 2 %} style="color:var(--warn)"{% endif %}>{{ f.parse_attempt_count }}</span>{% else %}—{% endif %}</td>
+        <td class="cell-muted" style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{% if f.parse_error %}<span style="color:var(--warn)" title="{{ f.parse_error }}">{{ f.parse_error }}</span>{% else %}—{% endif %}</td>
+        <td>
+          <input type="text" class="notes-input" data-file-id="{{ f.id }}"
+                 value="{{ f.notes }}" placeholder="—"
+                 style="width:100%;border:none;background:transparent;padding:2px 4px;font:inherit;color:inherit">
+        </td>
+        <td style="text-align:center">
+          <input type="checkbox" data-file-id="{{ f.id }}" onchange="toggleSkip(this)"
+                 {% if f.skip_parse %}checked{% endif %}
+                 style="width:16px;height:16px;cursor:pointer">
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+{% else %}
+  <div style="text-align:center;color:var(--ink-3);padding:3rem">
+    {{ _("No unparsed files.") }} {{ _("Upload files via <code>POST /files</code> or the import page.") }}
+  </div>
+{% endif %}
+</div>
+{% endblock %}
+
+{% block extra_scripts %}
+<style>
+.notes-input:focus { outline: 1px solid var(--accent); background: var(--bg-2) !important; border-radius: 3px; }
+.notes-input.saving { opacity: 0.5; }
+.btn-parse { font-size:11px; padding:3px 8px; border:1px solid var(--accent); background:transparent; color:var(--accent); border-radius:var(--radius); cursor:pointer; white-space:nowrap; }
+.btn-parse:hover:not(:disabled) { background:var(--accent); color:#fff; }
+.btn-parse:disabled { opacity:0.3; cursor:not-allowed; }
+.btn-batch-parse { font-size:11px; padding:3px 8px; border:1px solid var(--accent); background:transparent; color:var(--accent); border-radius:var(--radius); cursor:pointer; white-space:nowrap; }
+.btn-batch-parse:hover { background:var(--accent); color:#fff; }
+</style>
+<script>
+const T = {
+  error: {{ _("Error") | tojson }},
+  errorMsg: {{ _("Error: {error}", error="{error}") | tojson }},
+  backfilling: {{ _("Backfilling…") | tojson }},
+  backfillDone: {{ _("Done ({n} updated)", n="{n}") | tojson }},
+  backfill: {{ _("Backfill pages") | tojson }},
+  notesError: {{ _("Error saving notes: {error}", error="{error}") | tojson }},
+  oneSelected: {{ _("1 file selected") | tojson }},
+  nSelected: {{ _("{n} files selected", n="{n}") | tojson }},
+  popupsBlocked: {{ _("Browser blocked {n} popup(s). Ctrl+click or middle-click to open:", n="{n}") | tojson }},
+  oneAwaiting: {{ _("1 file awaiting review") | tojson }},
+  nAwaiting: {{ _("{n} files awaiting review", n="{n}") | tojson }},
+  oneSkipped: {{ _("1 skipped") | tojson }},
+  nSkipped: {{ _("{n} skipped", n="{n}") | tojson }}
+};
+function backfillPages(btn) {
+  btn.disabled = true;
+  btn.textContent = T.backfilling;
+  fetch('/files/backfill-page-counts', {method: 'POST'})
+    .then(function(resp) {
+      if (!resp.ok) return resp.json().then(function(e) { throw new Error(apiError(e, T.error)); });
+      return resp.json();
+    })
+    .then(function(data) {
+      btn.textContent = T.backfillDone.replace('{n}', data.updated);
+      if (data.updated > 0) setTimeout(function() { location.reload(); }, 800);
+    })
+    .catch(function(err) {
+      btn.textContent = T.backfill;
+      btn.disabled = false;
+      alert(T.errorMsg.replace('{error}', err.message));
+    });
+}
+
+function toggleSkip(cb) {
+  var fileId = cb.dataset.fileId;
+  cb.disabled = true;
+  fetch('/dashboard/files/' + fileId + '/toggle-skip', {method: 'PUT'})
+    .then(function(resp) {
+      if (!resp.ok) return resp.json().then(function(e) { throw new Error(apiError(e, T.error)); });
+      return resp.json();
+    })
+    .then(function(data) {
+      var row = cb.closest('tr');
+      row.dataset.skip = data.skip_parse ? '1' : '0';
+      row.style.opacity = data.skip_parse ? '0.4' : '1';
+      cb.checked = data.skip_parse;
+      cb.disabled = false;
+      var parseBtn = row.querySelector('.btn-parse');
+      if (parseBtn) parseBtn.disabled = data.skip_parse;
+      var selectCb = row.querySelector('.select-file');
+      if (selectCb) { selectCb.disabled = data.skip_parse; if (data.skip_parse) selectCb.checked = false; }
+      updateBatchBar();
+      updateSubtitle();
+    })
+    .catch(function(err) {
+      alert(T.errorMsg.replace('{error}', err.message));
+      cb.checked = !cb.checked;
+      cb.disabled = false;
+    });
+}
+
+function saveNotes(input) {
+  var fileId = input.dataset.fileId;
+  var notes = input.value.trim();
+  input.classList.add('saving');
+  fetch('/dashboard/files/' + fileId + '/notes', {
+    method: 'PUT',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({notes: notes})
+  })
+    .then(function(resp) {
+      if (!resp.ok) return resp.json().then(function(e) { throw new Error(apiError(e, T.error)); });
+      return resp.json();
+    })
+    .then(function() { input.classList.remove('saving'); })
+    .catch(function(err) {
+      alert(T.notesError.replace('{error}', err.message));
+      input.classList.remove('saving');
+    });
+}
+
+document.querySelectorAll('.notes-input').forEach(function(input) {
+  var timer;
+  input.addEventListener('input', function() {
+    clearTimeout(timer);
+    timer = setTimeout(function() { saveNotes(input); }, 600);
+  });
+  input.addEventListener('blur', function() {
+    clearTimeout(timer);
+    saveNotes(input);
+  });
+});
+
+document.querySelectorAll('.btn-parse').forEach(function(btn) {
+  btn.addEventListener('click', function() {
+    window.open('/dashboard/documents/upload?file_id=' + btn.dataset.fileId, '_blank');
+  });
+});
+
+function getSelectedFileIds() {
+  var ids = [];
+  document.querySelectorAll('.select-file:checked').forEach(function(cb) {
+    ids.push(cb.dataset.fileId);
+  });
+  return ids;
+}
+
+function updateBatchBar() {
+  var ids = getSelectedFileIds();
+  var bar = document.getElementById('batch-bar');
+  if (ids.length > 0) {
+    bar.style.display = 'flex';
+    document.getElementById('batch-count').textContent = ids.length === 1 ? T.oneSelected : T.nSelected.replace('{n}', ids.length);
+  } else {
+    bar.style.display = 'none';
+  }
+}
+
+document.querySelectorAll('.select-file').forEach(function(cb) {
+  cb.addEventListener('change', updateBatchBar);
+});
+
+document.getElementById('select-all').addEventListener('change', function() {
+  var checked = this.checked;
+  document.querySelectorAll('.select-file:not(:disabled)').forEach(function(cb) {
+    var row = cb.closest('tr');
+    if (row.style.display !== 'none') cb.checked = checked;
+  });
+  updateBatchBar();
+});
+
+document.getElementById('btn-parse-selected').addEventListener('click', function() {
+  var ids = getSelectedFileIds();
+  if (ids.length === 0) return;
+  var blocked = [];
+  ids.forEach(function(id) {
+    var w = window.open('/dashboard/documents/upload?file_id=' + id, '_blank');
+    if (!w || w.closed) blocked.push(id);
+  });
+  if (blocked.length > 0) {
+    var linksDiv = document.getElementById('batch-links');
+    var nameMap = {};
+    document.querySelectorAll('.select-file:checked').forEach(function(cb) {
+      var row = cb.closest('tr');
+      var fn = row.querySelector('td:nth-child(3) a');
+      nameMap[cb.dataset.fileId] = fn ? fn.textContent : cb.dataset.fileId.substring(0, 8);
+    });
+    linksDiv.innerHTML = '<span style="color:var(--warn)">' + escHtml(T.popupsBlocked.replace('{n}', blocked.length)) + '</span><br>' +
+      blocked.map(function(id) {
+        return '<a href="/dashboard/documents/upload?file_id=' + encodeURIComponent(id) + '" target="_blank" style="color:var(--accent);margin-right:12px">' + escHtml(nameMap[id] || id.substring(0, 8)) + '</a>';
+      }).join('');
+    linksDiv.style.display = 'block';
+  }
+});
+
+document.getElementById('btn-clear-selection').addEventListener('click', function() {
+  document.querySelectorAll('.select-file:checked').forEach(function(cb) { cb.checked = false; });
+  document.getElementById('select-all').checked = false;
+  document.getElementById('batch-links').style.display = 'none';
+  updateBatchBar();
+});
+
+function updateSubtitle() {
+  var rows = document.querySelectorAll('tbody tr');
+  var total = rows.length;
+  var skipped = 0;
+  rows.forEach(function(r) { if (r.dataset.skip === '1') skipped++; });
+  var el = document.getElementById('subtitle');
+  el.textContent = (total === 1 ? T.oneAwaiting : T.nAwaiting.replace('{n}', total)) + ' · ' + (skipped === 1 ? T.oneSkipped : T.nSkipped.replace('{n}', skipped));
+}
+
+(function() {
+  var currentSort = 'size';
+  var currentDir = -1;
+
+  document.querySelectorAll('.sortable').forEach(function(th) {
+    th.addEventListener('click', function() {
+      var key = th.dataset.sort;
+      if (key === currentSort) {
+        currentDir *= -1;
+      } else {
+        currentSort = key;
+        currentDir = key === 'filename' ? 1 : -1;
+      }
+      sortTable(key, currentDir);
+      document.querySelectorAll('.sort-arrow').forEach(function(a) { a.textContent = ''; });
+      th.querySelector('.sort-arrow').textContent = currentDir === -1 ? '▼' : '▲';
+    });
+  });
+
+  function sortTable(key, dir) {
+    var tbody = document.querySelector('#files-table tbody');
+    var rows = Array.from(tbody.querySelectorAll('tr'));
+    rows.sort(function(a, b) {
+      if (key === 'filename' || key === 'uploaded') {
+        var va = a.dataset[key];
+        var vb = b.dataset[key];
+        return va < vb ? -dir : va > vb ? dir : 0;
+      }
+      return (Number(a.dataset[key]) - Number(b.dataset[key])) * dir;
+    });
+    rows.forEach(function(r) { tbody.appendChild(r); });
+  }
+})();
+
+document.getElementById('search-files').addEventListener('input', function() {
+  var q = this.value.toLowerCase();
+  document.querySelectorAll('#files-table tbody tr').forEach(function(row) {
+    var hash = row.dataset.fileId.toLowerCase();
+    var name = row.dataset.filename;
+    row.style.display = (!q || hash.indexOf(q) !== -1 || name.indexOf(q) !== -1) ? '' : 'none';
+  });
+});
+</script>
+{% endblock %}

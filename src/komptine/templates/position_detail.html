@@ -1,0 +1,167 @@
+{% extends "base.html" %}
+{% block title %}{{ _("Position #{id}", id=pos.id) }} — {{ company }}{% endblock %}
+
+{% block content %}
+{# ── Page header ─────────────────────────────────────────── #}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ _("Close", ctx="closing") }} · {{ _("Positions") }} · {{ _("Detail") }}</div>
+    <h1>{{ _("Position #{id}", id=pos.id) }}</h1>
+    <div class="subtitle">{{ pos.description or _("{currency} position on {account}", currency=pos.currency, account=pos.account_code) }}</div>
+  </div>
+  <div class="page-actions">
+    <a href="/dashboard/positions" class="btn-ghost">&larr; {{ _("Back to positions") }}</a>
+  </div>
+</div>
+
+{# ── Position metadata ───────────────────────────────────── #}
+<div style="padding: 20px 32px 0">
+  <table class="ledger-table" style="max-width:600px">
+    <tbody>
+      <tr>
+        <td style="width:180px;font-weight:500">{{ _("Account") }}</td>
+        <td class="cell-ident">
+          <a href="/dashboard/ledger/{{ pos.account_code }}" style="color:var(--ink-2)">{{ pos.account_code }}</a>
+          {% if acct_label %}<span style="color:var(--ink-3)"> — {{ acct_label }}</span>{% endif %}
+        </td>
+      </tr>
+      <tr>
+        <td style="font-weight:500">{{ _("Currency") }}</td>
+        <td>{{ pos.currency }}</td>
+      </tr>
+      <tr>
+        <td style="font-weight:500">{{ _("Original quantity") }}</td>
+        <td class="amount">{{ pos.quantity }}</td>
+      </tr>
+      <tr>
+        <td style="font-weight:500">{{ _("Remaining") }}</td>
+        <td class="amount">{% if pos.remaining_quantity != pos.quantity %}<strong>{{ pos.remaining_quantity }}</strong>{% else %}{{ pos.remaining_quantity }}{% endif %}</td>
+      </tr>
+      <tr>
+        <td style="font-weight:500">{{ _("Cost rate") }}</td>
+        <td class="amount">{{ pos.cost_rate_eur }} EUR</td>
+      </tr>
+      <tr>
+        <td style="font-weight:500">{{ _("Cost EUR") }}</td>
+        <td class="amount">{{ pos.cost_eur | euros }}</td>
+      </tr>
+      <tr>
+        <td style="font-weight:500">{{ _("Revaluation rule") }}</td>
+        <td>
+          {% if pos.revaluation_rule == 'frozen' %}
+            <span style="color:var(--ink-4)">{{ _("frozen") }}</span>
+          {% elif pos.revaluation_rule == 'impairment_only' %}
+            <span style="color:var(--warn)">{{ _("impairment only") }}</span>
+          {% else %}
+            <span style="color:var(--ok)">{{ _("mark to market") }}</span>
+          {% endif %}
+        </td>
+      </tr>
+      <tr>
+        <td style="font-weight:500">{{ _("Opened") }}</td>
+        <td>{{ pos.open_date }}</td>
+      </tr>
+      <tr>
+        <td style="font-weight:500">{{ _("Status") }}</td>
+        <td>
+          {% if pos.is_void %}<span class="text-bad">{{ _("void") }}</span>
+          {% elif pos.closed_date %}{{ _("closed {date}", date=pos.closed_date) }}
+          {% else %}<span class="text-ok">{{ _("open") }}</span>{% endif %}
+        </td>
+      </tr>
+      {% if paired %}
+      <tr>
+        <td style="font-weight:500">{{ _("Paired with") }}</td>
+        <td>
+          <a href="/dashboard/position/{{ paired.id }}" style="color:var(--ink-2)">#{{ paired.id }}</a>
+          <span style="color:var(--ink-3)">{{ paired.account_code }} — {{ paired.description or '' }}</span>
+        </td>
+      </tr>
+      {% endif %}
+      {% if pos.journal_entry_id %}
+      <tr>
+        <td style="font-weight:500">{{ _("Journal entry") }}</td>
+        <td><a href="/dashboard/journal/{{ pos.journal_entry_id }}" style="color:var(--ink-2)">#{{ pos.journal_entry_id }}</a></td>
+      </tr>
+      {% endif %}
+      {% if pos.notes %}
+      <tr>
+        <td style="font-weight:500">{{ _("Notes") }}</td>
+        <td>{{ pos.notes }}</td>
+      </tr>
+      {% endif %}
+    </tbody>
+  </table>
+</div>
+
+{# ── Closures ────────────────────────────────────────────── #}
+{% if closures %}
+<div style="padding: 24px 32px 0">
+  <div class="report-section-title" style="margin-bottom:8px">
+    <span>{{ _("Closures") }}</span>
+  </div>
+  <table class="table" style="font-size:13px; max-width:700px">
+    <thead>
+      <tr>
+        <th>{{ _("Date") }}</th>
+        <th class="amount">{{ _("Quantity consumed") }}</th>
+        <th>{{ _("Journal entry") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for c in closures %}
+      <tr>
+        <td>{{ c.closure_date }}</td>
+        <td class="amount">{{ c.quantity_consumed }}</td>
+        <td>{% if c.journal_entry_id %}<a href="/dashboard/journal/{{ c.journal_entry_id }}" style="color:var(--ink-2)">#{{ c.journal_entry_id }}</a>{% else %}<span style="color:var(--ink-4)">—</span>{% endif %}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+
+{# ── Year-by-year P&L ───────────────────────────────────── #}
+<div style="padding: 24px 32px 32px">
+  <div class="report-section-title" style="margin-bottom:8px">
+    <span>{{ _("Year-by-year valuation & P&L") }}</span>
+  </div>
+
+  {% if yearly %}
+  <table class="table" style="font-size:13px; max-width:900px">
+    <thead>
+      <tr>
+        <th>{{ _("Year") }}</th>
+        <th class="amount">{{ _("Rate EUR") }}</th>
+        <th class="amount">{{ _("Market value") }}</th>
+        <th class="amount">{{ _("Carrying value") }}</th>
+        <th class="amount">{{ _("Period P&L") }}</th>
+        <th>{{ _("Account") }}</th>
+        <th class="amount">{{ _("Cumulative P&L") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for y in yearly %}
+      <tr>
+        <td>{{ y.year }}</td>
+        <td class="amount cell-ident">{% if y.rate_eur is not none %}{{ y.rate_eur }}{% else %}<span style="color:var(--ink-4)">--</span>{% endif %}</td>
+        <td class="amount">{% if y.market_value_eur is not none %}{{ y.market_value_eur | euros }}{% else %}<span style="color:var(--ink-4)">--</span>{% endif %}</td>
+        <td class="amount">{{ y.carrying_value_eur | euros }}</td>
+        <td class="amount {% if y.period_pnl > zero %}text-ok{% elif y.period_pnl < zero %}text-bad{% endif %}">
+          {% if y.period_pnl != zero %}{{ y.period_pnl | euros }}{% else %}<span style="color:var(--ink-4)">--</span>{% endif %}
+        </td>
+        <td class="cell-ident">
+          {% if y.pnl_account %}<a href="/dashboard/ledger/{{ y.pnl_account }}" style="color:var(--ink-2)">{{ y.pnl_account }}</a>{% endif %}
+        </td>
+        <td class="amount {% if y.cumulative_pnl > zero %}text-ok{% elif y.cumulative_pnl < zero %}text-bad{% endif %}">
+          {% if y.cumulative_pnl != zero %}{{ y.cumulative_pnl | euros }}{% else %}<span style="color:var(--ink-4)">--</span>{% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p style="color:var(--ink-3)">{{ _("No yearly data available.") }}</p>
+  {% endif %}
+</div>
+{% endblock %}

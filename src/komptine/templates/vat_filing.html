@@ -1,0 +1,184 @@
+{% extends "base.html" %}
+{% block title %}{{ _("VAT returns") }} · {{ company }}{% endblock %}
+
+{% macro issues(list) -%}
+<ul style="margin:6px 0 0;padding-left:20px">
+  {% for issue in list %}
+  <li><code>{{ issue.code }}</code> {{ issue.message }}{% if issue.document_id %}
+    — <a href="/dashboard/document/{{ issue.document_id }}" style="color:var(--accent)">{{ _("document") }}</a>{% endif %}</li>
+  {% endfor %}
+</ul>
+{%- endmacro %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ _("Close", ctx="closing") }} · {{ _("VAT") }}</div>
+    <h1>{{ _("VAT returns") }}</h1>
+    <div class="subtitle">
+      {% if mode and mode.end %}
+      {{ _("Prepared by {product} from quarter {start} to quarter {last}", product=display_name(), start=mode.start_label, last=mode.last_label) }} · {{ _("from {end}, filed outside {product}", end=mode.end_label, product=display_name()) }} · {{ _("{product} files nothing: you upload the file to Intervat", product=display_name()) }}
+      {% elif mode %}
+      {{ _("Prepared by {product} since quarter {start}", product=display_name(), start=mode.start_label) }} · {{ _("{product} files nothing: you upload the file to Intervat", product=display_name()) }}
+      {% else %}
+      {{ _("{product} does not prepare this company's VAT returns", product=display_name()) }}
+      {% endif %}
+      &nbsp;·&nbsp; <a href="/dashboard/vat" style="color:var(--ink-2);text-decoration:none">{{ _("VAT reconciliation") }}</a>
+    </div>
+  </div>
+</div>
+
+<style>
+  .vat-filing h2 { font-size: 16px; margin: 28px 0 8px; }
+  .vat-filing h3 { font-size: 14px; margin: 22px 0 6px; }
+  .vat-filing .box { margin: 12px 0; padding: 12px 16px; border: 1px solid var(--rule); border-radius: 6px; }
+  .vat-filing .box.bad { border-color: var(--neg, #b42318); }
+  .vat-filing .late { color: var(--neg, #b42318); }
+  .vat-filing .actions { display: flex; gap: 10px; flex-wrap: wrap; margin: 10px 0; }
+</style>
+
+<div class="vat-filing" style="padding: 8px 32px 40px; max-width: 980px; font-size: 13.5px; line-height: 1.6">
+{% if not mode %}
+  <p>{{ _("A company whose VAT {product} prepares turns it on once, with the first quarter {product} prepares: <code>komptine vat enable-filing --start 2026-Q3 --basis \"…\" --username …</code> (<code>docs/playbook/10-vat-quarterly.md</code>).", product=display_name()) }}
+  {{ _("For the other companies, the <a href=\"/dashboard/vat\">VAT reconciliation</a> page compares the computation with the returns filed.") }}</p>
+{% else %}
+  <table class="ledger-table">
+    <thead>
+      <tr><th>{{ _("Quarter") }}</th><th>{{ _("Due date") }}</th><th>{{ _("Status") }}</th><th class="right">{{ _("Balance") }}</th></tr>
+    </thead>
+    <tbody>
+    {% for q in quarters %}
+      {% set label = q.year ~ '-Q' ~ q.quarter %}
+      <tr{% if label == period %} style="background:var(--bg-1, #f8f8f7)"{% endif %}>
+        <td class="cell-ident"><a href="/dashboard/vat/filing?period={{ label }}" style="color:var(--accent);text-decoration:none">{{ label }}</a></td>
+        <td class="cell-ident">{{ q.due_date }}{% if q.overdue %} <span class="late">· {{ _("overdue") }}</span>{% endif %}</td>
+        <td>
+          {% if q.state == 'filed' %}{{ _("Filed on {date}", date=q.filing.filed_on) }}{% if q.filing.reference %} ({{ q.filing.reference }}){% endif %}
+          {% elif q.state == 'current' %}{{ _("In progress") }}{% if q.blockers %} · {% if q.blockers == 1 %}{{ _("1 point to resolve") }}{% else %}{{ _("{n} points to resolve", n=q.blockers) }}{% endif %}{% endif %}
+          {% elif q.state == 'to_file' %}{{ _("To file") }}
+          {% elif q.state == 'blocked' %}{{ _("Blocked") }} · {% if q.blockers == 1 %}{{ _("1 point to resolve") }}{% else %}{{ _("{n} points to resolve", n=q.blockers) }}{% endif %}
+          {% else %}{{ _("After the previous quarter") }}{% endif %}
+        </td>
+        <td class="right">{% if q.balance_grid %}{{ q.balance_grid }} · {{ q.balance | euros }} €{% endif %}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+
+  <h2>{{ period }}
+    {% if prepared.filing %}— {{ _("filed on {date}", date=prepared.filing.filed_on) }}{% if prepared.filing.reference %} ({{ prepared.filing.reference }}){% endif %}
+    {% else %}— {{ _("to be filed and paid by {date} at the latest", date=prepared.due_date) }}{% endif %}
+  </h2>
+
+  {% if prepared.blockers %}
+  <div class="box bad">
+    <strong>{{ _("To resolve before filing") }}</strong>
+    {{ issues(prepared.blockers) }}
+  </div>
+  {% endif %}
+
+  <table class="ledger-table">
+    <thead><tr><th>{{ _("Grid") }}</th><th>{{ _("Label") }}</th><th class="right">{{ _("Amount") }}</th></tr></thead>
+    <tbody>
+    {% for grid, name, amount in grid_rows %}
+      <tr>
+        {# 71 and 72 are the balance of the other grids: they have no detail of their own. #}
+        <td class="cell-ident">{% if grid in ('71', '72') %}{{ grid }}{% else %}<a href="/dashboard/vat/grid-detail?year={{ period_year }}&period={{ period_quarter }}&period_type=quarter&grid={{ grid }}" style="color:var(--accent);text-decoration:none">{{ grid }}</a>{% endif %}</td>
+        <td>{{ name }}</td>
+        <td class="right">{{ amount | euros }}</td>
+      </tr>
+    {% else %}
+      <tr><td colspan="3">{{ _("No transactions in this quarter.") }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% for grid, amount in prepared.carried_in.items() %}
+  <p style="color:var(--ink-3)">{{ _("Credit notes received carried over from the previous return: {amount} € deducted from grid {grid}.", amount=amount | euros, grid=grid) }}</p>
+  {% endfor %}
+
+  {% if prepared.filing is none %}
+    {% if not is_over %}
+    <p>{{ _("The quarter is not over: the figures are those of the documents received so far.") }}</p>
+    {% elif not prepared.blockers %}
+    <div class="box">
+      <strong>{{ _("The file to upload to Intervat") }}</strong>
+      {% set ask_nihil = prepared.warnings | selectattr("code", "equalto", "client_listing_nihil") | list | length > 0 %}
+      {% set refunds = [("yes", _("request the refund")), ("no", _("leave on the provisions account"))] if prepared.grids['72'] > 0 else [(none, none)] %}
+      {% set nihils = [("yes", _("nil client listing")), ("no", _("a client listing follows"))] if ask_nihil else [(none, none)] %}
+      <div class="actions">
+        {% for refund, refund_label in refunds %}{% for nihil, nihil_label in nihils %}
+        <a class="btn-ghost" href="/vat/export.xml?year={{ period_year }}&quarter={{ period_quarter }}{% if refund %}&refund={{ refund }}{% endif %}{% if nihil %}&client_listing_nihil={{ nihil }}{% endif %}" download>{% if refund or nihil %}{{ _("File") }}{% if refund %} · {{ refund_label }}{% endif %}{% if nihil %} · {{ nihil_label }}{% endif %}{% else %}{{ _("Download the Intervat file") }}{% endif %}</a>
+        {% endfor %}{% endfor %}
+      </div>
+      <div>
+        {% if ask_nihil %}
+        {{ _("{product} holds only part of the sales of {year}: choose the file according to whether the year's client listing is nil or not, counting the earlier sales.", product=display_name(), year=period_year) }}
+        {% endif %}
+        {% if prepared.grids['72'] > 0 %}
+        {{ _("The return ends in the company's favour (grid 72): choose between the refund and carrying it over to the provisions account.") }}
+        {% else %}
+        {{ _("Pay {amount} € (grid 71) into the company's VAT current account at the SPF Finances, with the structured communication shown in MyMinfin, by {date} at the latest.", amount=prepared.grids['71'] | euros, date=prepared.due_date) }}
+        {% endif %}
+        {{ _("After filing, give the date and the Intervat reference: the agent records it (<code>komptine vat record-filing --period {period} --xml &lt;the filed file&gt; --filed-on … --reference … --username …</code>).", period=period) }}
+      </div>
+    </div>
+    {% endif %}
+  {% endif %}
+
+  {% if prepared.warnings %}
+  <h3>{{ _("Good to know") }}</h3>
+  {{ issues(prepared.warnings) }}
+  {% endif %}
+
+  {% if intra %}
+  <h3>{{ _("Intra-Community listing {period} — same due date", period=period) }}</h3>
+  {% if intra.blockers %}
+  <div class="box bad"><strong>{{ _("To resolve") }}</strong>{{ issues(intra.blockers) }}</div>
+  {% endif %}
+  {% if intra.clients %}
+  <table class="ledger-table">
+    <thead><tr><th>{{ _("Customer") }}</th><th>{{ _("Code") }}</th><th class="right">{{ _("Amount") }}</th></tr></thead>
+    <tbody>
+    {% for c in intra.clients %}
+      <tr><td class="cell-ident">{{ c.country }} {{ c.vat_number }}</td><td>{{ c.code }}</td><td class="right">{{ c.amount | euros }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% if not intra.blockers and prepared.filing is none and is_over %}
+  <div class="actions"><a class="btn-ghost" href="/vat/intra-listing.xml?year={{ period_year }}&quarter={{ period_quarter }}" download>{{ _("Download the intra-Community listing") }}</a></div>
+  {% endif %}
+  {% endif %}
+  {% if intra.warnings %}{{ issues(intra.warnings) }}{% endif %}
+  {% endif %}
+
+  {% if client %}
+  <h3>{{ _("Annual client listing {year} — by {date} at the latest", year=client.year, date=client.due_date) }}</h3>
+  {% if client.blockers %}
+  <div class="box bad"><strong>{{ _("To resolve") }}</strong>{{ issues(client.blockers) }}</div>
+  {% endif %}
+  {% if client.clients %}
+  <table class="ledger-table">
+    <thead><tr><th>{{ _("Customer") }}</th><th class="right">{{ _("Turnover") }}</th><th class="right">{{ _("VAT") }}</th></tr></thead>
+    <tbody>
+    {% for c in client.clients %}
+      <tr><td class="cell-ident">{{ c.vat_number }}</td><td class="right">{{ c.turnover | euros }}</td><td class="right">{{ c.vat | euros }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% elif client.file_due and not client.blockers %}
+  <p>{{ _("The 4th-quarter return was filed without ticking “nil client listing”, but no client remains to be listed: the listing to file is empty.") }}</p>
+  {% elif not client.blockers %}
+  <p>{{ _("No Belgian VAT-registered client above 250 €: no listing to file, the 4th-quarter return ticks “nil client listing”.") }}</p>
+  {% endif %}
+  {% if client.file_due and not client.blockers %}
+    {% if year_over %}
+  <div class="actions"><a class="btn-ghost" href="/vat/client-listing.xml?year={{ client.year }}" download>{{ _("Download the client listing") }}</a></div>
+    {% else %}
+  <p>{{ _("The year is not over: the listing can be downloaded from 1 January {year}, with the whole year's sales.", year=client.year + 1) }}</p>
+    {% endif %}
+  {% endif %}
+  {% if client.warnings %}{{ issues(client.warnings) }}{% endif %}
+  {% endif %}
+{% endif %}
+</div>
+{% endblock %}

@@ -1,0 +1,185 @@
+{# Entity autocomplete widget with fuzzy matching.
+   Replace the plain <select> for entity_id editing.
+
+   Usage:
+     {% from "_macros/entity_autocomplete.html" import entity_autocomplete, entity_autocomplete_js with context %}
+     {{ entity_autocomplete(current_id, current_name, all_entities) }}
+     ... later, inside <script>:
+     {{ entity_autocomplete_js() }}
+#}
+
+{% macro entity_autocomplete(current_id, current_name, all_entities) %}
+<div class="ea-wrap ef-edit" data-field="entity_id" style="display:none;position:relative;width:100%">
+  <input type="hidden" class="ea-value" value="{{ current_id or '' }}">
+  <div style="display:flex;align-items:center;gap:4px">
+    <input type="text" class="ea-input" autocomplete="off" spellcheck="false"
+           placeholder="{{ _("Search entities…") }}"
+           value="{{ current_name or '' }}"
+           style="font-family:var(--font-sans);font-size:13px;padding:4px 8px;border:1px solid var(--rule);border-radius:var(--radius);background:transparent;color:var(--ink);width:100%;min-width:180px">
+    <button type="button" class="ea-clear" title="{{ _("Clear entity") }}"
+            style="border:none;background:none;cursor:pointer;font-size:14px;color:var(--ink-3);padding:2px 4px;flex-shrink:0{% if not current_id %};display:none{% endif %}">&times;</button>
+  </div>
+  <div class="ea-dropdown" style="display:none;position:absolute;top:100%;left:0;right:0;z-index:50;max-height:240px;overflow-y:auto;background:var(--paper);border:1px solid var(--rule);border-top:none;border-radius:0 0 var(--radius) var(--radius);box-shadow:0 4px 12px rgba(0,0,0,.12)"></div>
+  <script type="application/json" class="ea-data">{{ all_entities | tojson }}</script>
+</div>
+{% endmacro %}
+
+
+{% macro entity_autocomplete_js() %}
+(function() {
+  document.querySelectorAll('.ea-wrap').forEach(function(wrap) {
+    var input = wrap.querySelector('.ea-input');
+    var hidden = wrap.querySelector('.ea-value');
+    var dropdown = wrap.querySelector('.ea-dropdown');
+    var clearBtn = wrap.querySelector('.ea-clear');
+    var entities = JSON.parse(wrap.querySelector('.ea-data').textContent);
+    var activeIdx = -1;
+
+    Object.defineProperty(wrap, 'value', {
+      get: function() { return hidden.value; },
+      set: function(v) { hidden.value = v; }
+    });
+
+    function normalize(s) { return (s || '').toLowerCase().replace(/[^a-z0-9]/g, ''); }
+
+    function fuzzyMatch(query, name) {
+      var q = normalize(query);
+      var n = normalize(name);
+      if (!q) return true;
+      if (n.indexOf(q) !== -1) return true;
+      var qi = 0;
+      for (var ni = 0; ni < n.length && qi < q.length; ni++) {
+        if (n[ni] === q[qi]) qi++;
+      }
+      return qi === q.length;
+    }
+
+    function score(query, name) {
+      var q = normalize(query);
+      var n = normalize(name);
+      if (n === q) return 100;
+      if (n.indexOf(q) === 0) return 90;
+      if (n.indexOf(q) !== -1) return 80;
+      return 50;
+    }
+
+    function render(query) {
+      var matches = [];
+      for (var i = 0; i < entities.length; i++) {
+        if (fuzzyMatch(query, entities[i].name)) {
+          matches.push(entities[i]);
+        }
+      }
+      if (query) {
+        matches.sort(function(a, b) { return score(query, b.name) - score(query, a.name); });
+      }
+      matches = matches.slice(0, 30);
+
+      if (!matches.length) {
+        dropdown.innerHTML = '<div style="padding:8px 10px;color:var(--ink-3);font-size:12px">' + escHtml({{ _("No matches") | tojson }}) + '</div>';
+        dropdown.style.display = '';
+        activeIdx = -1;
+        return;
+      }
+
+      var html = '';
+      for (var j = 0; j < matches.length; j++) {
+        html += '<div class="ea-option" data-id="' + matches[j].id + '" data-name="' + escHtml(matches[j].name) + '" style="padding:6px 10px;cursor:pointer;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + escapeHtml(matches[j].name) + '</div>';
+      }
+      dropdown.innerHTML = html;
+      dropdown.style.display = '';
+      activeIdx = -1;
+    }
+
+    function selectEntity(id, name) {
+      hidden.value = id;
+      input.value = name;
+      dropdown.style.display = 'none';
+      clearBtn.style.display = '';
+      activeIdx = -1;
+    }
+
+    function clearEntity() {
+      hidden.value = '';
+      input.value = '';
+      clearBtn.style.display = 'none';
+      dropdown.style.display = 'none';
+      input.focus();
+    }
+
+    function highlightIdx(idx) {
+      var opts = dropdown.querySelectorAll('.ea-option');
+      for (var i = 0; i < opts.length; i++) {
+        opts[i].style.background = i === idx ? 'var(--paper-alt, #f0f0f0)' : '';
+      }
+      activeIdx = idx;
+      if (idx >= 0 && opts[idx]) opts[idx].scrollIntoView({block: 'nearest'});
+    }
+
+    input.addEventListener('input', function() {
+      hidden.value = '';
+      clearBtn.style.display = 'none';
+      render(input.value);
+    });
+
+    input.addEventListener('focus', function() {
+      if (!hidden.value) render(input.value);
+    });
+
+    input.addEventListener('keydown', function(e) {
+      var opts = dropdown.querySelectorAll('.ea-option');
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        if (dropdown.style.display === 'none') { render(input.value); return; }
+        highlightIdx(Math.min(activeIdx + 1, opts.length - 1));
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        highlightIdx(Math.max(activeIdx - 1, 0));
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        if (activeIdx >= 0 && opts[activeIdx]) {
+          selectEntity(opts[activeIdx].dataset.id, opts[activeIdx].dataset.name);
+        }
+      } else if (e.key === 'Escape') {
+        dropdown.style.display = 'none';
+        activeIdx = -1;
+      }
+    });
+
+    dropdown.addEventListener('mousedown', function(e) {
+      var opt = e.target.closest('.ea-option');
+      if (opt) {
+        e.preventDefault();
+        selectEntity(opt.dataset.id, opt.dataset.name);
+      }
+    });
+
+    dropdown.addEventListener('mouseover', function(e) {
+      var opt = e.target.closest('.ea-option');
+      if (opt) {
+        var opts = dropdown.querySelectorAll('.ea-option');
+        for (var i = 0; i < opts.length; i++) {
+          if (opts[i] === opt) { highlightIdx(i); break; }
+        }
+      }
+    });
+
+    clearBtn.addEventListener('click', function(e) {
+      e.preventDefault();
+      clearEntity();
+    });
+
+    document.addEventListener('click', function(e) {
+      if (!wrap.contains(e.target)) {
+        dropdown.style.display = 'none';
+        activeIdx = -1;
+        if (!hidden.value && input.value) input.value = '';
+      }
+    });
+  });
+
+  function escapeHtml(s) {
+    return escHtml(s);  // quote-safe (base_ledger.html)
+  }
+})();
+{% endmacro %}

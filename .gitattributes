@@ -1,0 +1,2 @@
+# The official SPF Finances schemas, byte for byte: their SHA-256 is pinned in SOURCES.md.
+src/komptine/schemas/intervat/*.xsd -text

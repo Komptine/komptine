@@ -1,0 +1,786 @@
+"""The VAT return of a company whose returns komptine prepares (``komptine.vat_filing``).
+
+Synthetic company, quarter 2026-Q3. The grid rules under test are those of the SPF
+Finances explanatory notice for the periodic return (numbers quoted per test).
+"""
+
+from __future__ import annotations
+
+import datetime
+import json
+from decimal import Decimal
+
+import pytest
+from click.testing import CliRunner
+
+from komptine.accounts import add_account
+from komptine.cli import main
+from komptine.documents import validate_vat_lines
+from komptine.entities import create_entity, ensure_own_entity
+from komptine.exceptions import ValidationError
+from komptine.journal import JournalEntryLine, create_journal_entry
+from komptine.matching import add_rule
+from komptine.vat import compute_vat_return, vat_grid_detail
+from komptine.vat_filing import (
+    add_regularisation,
+    delete_regularisation,
+    enable_vat_filing,
+    filing_mode,
+    prepare_return,
+)
+
+Q3 = (2026, 3)
+
+
+class Books:
+    """A synthetic company and helpers to add its documents."""
+
+    def __init__(self, conn):
+        self.conn = conn
+        self.own = ensure_own_entity(conn, "Exemple SRL")
+        for code, label, kind in (
+            ("2400", "Mobilier", "asset"),
+            ("550", "Banque", "asset"),
+            ("6040", "Achats de marchandises", "expense"),
+            ("6100", "Services et biens divers", "expense"),
+            ("6130", "Restaurant", "expense"),
+            ("700", "Ventes", "income"),
+        ):
+            add_account(conn, code, label, kind)
+        self.customer = create_entity(conn, "Client SA", "customer").id
+        self.supplier = create_entity(conn, "Fournisseur SRL").id
+        self.restaurant = create_entity(conn, "Restaurant Le Coin").id
+        self.eu_supplier = create_entity(conn, "EU Software GmbH").id
+        self.unknown = create_entity(conn, "Sans Règle SPRL").id
+        add_rule(conn, entity_id=self.supplier, account_code="6100")
+        add_rule(conn, entity_id=self.restaurant, account_code="6130")
+        add_rule(conn, entity_id=self.eu_supplier, account_code="6100")
+        self.count = 0
+
+    def doc(
+        self,
+        doc_type: str,
+        lines: list[tuple[str, str, str, str]],
+        *,
+        on: str = "2026-08-15",
+        entity: int | None = None,
+        addressee: int | None | str = "own",
+        currency: str = "EUR",
+        duplicate_of: str | None = None,
+    ) -> str:
+        """Insert a document; ``lines`` are (rate, base, vat, grid)."""
+        self.count += 1
+        doc_id = f"doc{self.count:03d}"
+        base = sum(Decimal(b) for _, b, _, _ in lines)
+        vat = sum(Decimal(v) for _, _, v, _ in lines)
+        self.conn.execute(
+            "INSERT INTO documents (id, composite_hash, document_type, supplier_or_customer,"
+            " document_number, document_date, amount_excl_vat, vat_amount, amount_incl_vat,"
+            " currency, source_file, entity_id, addressee_entity_id, duplicate_of)"
+            " VALUES (?, ?, ?, 'X', ?, ?, ?, ?, ?, ?, 'x.pdf', ?, ?, ?)",
+            (
+                doc_id,
+                f"h-{doc_id}",
+                doc_type,
+                f"N-{self.count}",
+                on,
+                str(base),
+                str(vat),
+                str(base + vat),
+                currency,
+                entity,
+                self.own if addressee == "own" else addressee,
+                duplicate_of,
+            ),
+        )
+        for rate, line_base, line_vat, grid in lines:
+            self.conn.execute(
+                "INSERT INTO document_vat_lines (document_id, vat_rate, base_amount, vat_amount,"
+                " vat_grid_code) VALUES (?, ?, ?, ?, ?)",
+                (doc_id, rate, line_base, line_vat, grid),
+            )
+        return doc_id
+
+
+@pytest.fixture
+def books(db_conn):
+    b = Books(db_conn)
+    enable_vat_filing(db_conn, start="2026-Q3", basis="test company", username="tester")
+    db_conn.commit()
+    return b
+
+
+def grids(conn, year=2026, quarter=3) -> dict[str, str]:
+    """The non-zero grids, as strings, for compact assertions."""
+    result = prepare_return(conn, year, quarter)
+    return {g: str(v) for g, v in result.grids.items() if v}
+
+
+# ---------------------------------------------------------------------------
+# Placement, one document type at a time
+# ---------------------------------------------------------------------------
+
+
+def test_sale_invoice_and_credit_note(books):
+    books.doc("sale_invoice", [("0.21", "1000.00", "210.00", "03")], entity=books.customer)
+    books.doc("credit_note_sale_reversal", [("0.21", "100.00", "21.00", "03")])
+    # n° 98: a credit note issued is not deducted from 01-03; base in 49, VAT in 64.
+    assert grids(books.conn) == {
+        "03": "1000.00",
+        "54": "210.00",
+        "49": "100.00",
+        "64": "21.00",
+        "71": "189.00",
+    }
+
+
+def test_zero_rate_sales_keep_their_grid(books):
+    books.doc("sale_invoice", [("0", "500.00", "0", "44")])
+    books.doc("sale_invoice", [("0", "300.00", "0", "47")])
+    books.doc("sale_invoice", [("0", "200.00", "0", "46")])
+    books.doc("credit_note_sale_reversal", [("0", "50.00", "0", "44")])
+    # n° 141: credit notes on 44/46 go to 48, on 00/01-03/45/47 to 49.
+    assert grids(books.conn) == {"44": "500.00", "47": "300.00", "46": "200.00", "48": "50.00"}
+
+
+def test_domestic_purchases_by_nature_with_non_deductible_vat(books):
+    books.doc("purchase_invoice", [("0.21", "200.00", "42.00", "82")], entity=books.supplier)
+    # Restaurant (6130): its VAT is not deductible, so 82 carries it (n° 161).
+    books.doc("purchase_invoice", [("0.12", "100.00", "12.00", "82")], entity=books.restaurant)
+    assert grids(books.conn) == {"82": "312.00", "59": "42.00", "72": "42.00"}
+
+
+def test_reverse_charge_purchase_is_also_declared_by_nature(books):
+    books.doc("purchase_invoice", [("0", "1000.00", "0", "88")], entity=books.eu_supplier)
+    # n° 149/162: every incoming operation is in 81-83; 88 + 55, deducted in 59.
+    assert grids(books.conn) == {"82": "1000.00", "88": "1000.00", "55": "210.00", "59": "210.00"}
+
+
+def test_purchase_credit_notes(books):
+    books.doc("purchase_invoice", [("0.21", "400.00", "84.00", "82")], entity=books.supplier)
+    books.doc("purchase_invoice", [("0", "1000.00", "0", "88")], entity=books.eu_supplier)
+    books.doc(
+        "credit_note_purchase_reversal",
+        [("0.21", "50.00", "10.50", "82")],
+        entity=books.supplier,
+    )
+    books.doc(
+        "credit_note_purchase_reversal", [("0", "100.00", "0", "88")], entity=books.eu_supplier
+    )
+    result = grids(books.conn)
+    # n° 163/171: deducted from 82 and also declared in 85 (84 for 88); VAT in 63.
+    assert result["82"] == "1250.00"  # 400 + 1000 - 50 - 100
+    assert result["88"] == "900.00"
+    assert (result["85"], result["84"], result["63"]) == ("50.00", "100.00", "10.50")
+    # n° 230: no VAT on a reverse-charge credit note; deduction back in 61, VAT paid in 62.
+    assert (result["61"], result["62"]) == ("21.00", "21.00")
+
+
+def test_credit_notes_beyond_the_quarter_purchases_leave_the_grid_at_zero(books):
+    books.doc(
+        "credit_note_purchase_reversal",
+        [("0.21", "80.00", "16.80", "82")],
+        entity=books.supplier,
+    )
+    result = prepare_return(books.conn, *Q3)
+    assert result.grids["82"] == Decimal("0")
+    assert result.grids["85"] == Decimal("80.00")
+    assert result.unabsorbed == {"82": Decimal("80.00")}
+    assert any(w.code == "credit_notes_exceed_purchases" for w in result.warnings)
+
+
+def test_balance_in_favour_of_the_company_goes_to_72(books):
+    books.doc("sale_invoice", [("0.21", "100.00", "21.00", "03")])
+    books.doc("purchase_invoice", [("0.21", "1000.00", "210.00", "83")], entity=books.supplier)
+    result = prepare_return(books.conn, *Q3)
+    assert (result.grids["71"], result.grids["72"]) == (Decimal("0"), Decimal("189.00"))
+
+
+def test_regularisations_go_to_61_and_62(books):
+    books.doc("sale_invoice", [("0.21", "1000.00", "210.00", "03")])
+    reg = add_regularisation(
+        books.conn,
+        *Q3,
+        grid="61",
+        amount=Decimal("15.00"),
+        basis="sale of 2026-Q2 omitted",
+        username="tester",
+    )
+    assert grids(books.conn)["61"] == "15.00"
+    assert grids(books.conn)["71"] == "225.00"
+    delete_regularisation(books.conn, reg.id, reason="recorded twice", username="tester")
+    assert "61" not in grids(books.conn)
+    actions = [
+        r["action"]
+        for r in books.conn.execute(
+            "SELECT action FROM audit_log WHERE entity_type = 'vat_regularisation' ORDER BY id"
+        )
+    ]
+    assert actions == ["create", "delete"]
+
+
+# ---------------------------------------------------------------------------
+# What counts: the invoice basis
+# ---------------------------------------------------------------------------
+
+
+def test_an_unpaid_invoice_counts_and_a_paid_one_counts_once(books):
+    paid = books.doc("sale_invoice", [("0.21", "1000.00", "210.00", "03")], entity=books.customer)
+    books.doc("sale_invoice", [("0.21", "500.00", "105.00", "03")], entity=books.customer)
+    entry_id = create_journal_entry(
+        books.conn,
+        "2026-10-05",
+        "OD",
+        "Paid",
+        [
+            JournalEntryLine("550", Decimal("1210"), Decimal("0")),
+            JournalEntryLine("700", Decimal("0"), Decimal("1210")),
+        ],
+    )
+    books.conn.execute(
+        "INSERT INTO entry_document_links (entry_id, document_id, allocated_amount, vat_date)"
+        " VALUES (?, ?, '1210.00', '2026-10-05')",
+        (entry_id, paid),
+    )
+    result = prepare_return(books.conn, *Q3)
+    assert result.grids["03"] == Decimal("1500.00")  # both, the paid one once
+    assert any(w.code == "link_vat_date" for w in result.warnings)
+
+
+def test_what_is_not_counted(books):
+    first = books.doc("sale_invoice", [("0.21", "100.00", "21.00", "03")])
+    books.doc("sale_invoice", [("0.21", "100.00", "21.00", "03")], duplicate_of=first)
+    pending = books.doc("sale_invoice", [("0.21", "70.00", "14.70", "03")], addressee=None)
+    unknown = books.doc(
+        "purchase_invoice", [("0.21", "60.00", "12.60", "82")], entity=books.unknown
+    )
+    result = prepare_return(books.conn, *Q3)
+    assert result.grids["03"] == Decimal("100.00")
+    blockers = {(b.code, b.document_id) for b in result.blockers}
+    assert ("pending_addressee", pending) in blockers
+    assert ("no_rate", unknown) in blockers
+    assert any(w.code == "duplicate" for w in result.warnings)
+
+
+def test_a_zero_rate_sale_without_its_grid_blocks(books):
+    doc = books.doc("sale_invoice", [("0", "100.00", "0", "03")])
+    assert ("zero_rate_sale_grid", doc) in {
+        (b.code, b.document_id) for b in prepare_return(books.conn, *Q3).blockers
+    }
+
+
+def test_foreign_currency_at_the_rate_of_the_document_date(books):
+    books.conn.execute(
+        "INSERT INTO exchange_rates (from_currency, to_currency, rate_date, rate, source)"
+        " VALUES ('USD', 'EUR', '2026-08-14', '0.9000', 'ECB')"
+    )
+    books.doc(
+        "purchase_invoice",
+        [("0", "100.00", "0", "87")],
+        entity=books.eu_supplier,
+        currency="USD",
+    )
+    stale = books.doc(
+        "purchase_invoice",
+        [("0", "100.00", "0", "87")],
+        entity=books.eu_supplier,
+        currency="USD",
+        on="2026-09-30",
+    )
+    result = prepare_return(books.conn, *Q3)
+    assert result.grids["87"] == Decimal("90.00")
+    assert result.grids["56"] == Decimal("18.90")
+    assert ("fx", stale) in {(b.code, b.document_id) for b in result.blockers}
+
+
+def test_payroll_documents_are_left_to_the_wage_records(books):
+    books.conn.execute(
+        "INSERT INTO company_info (key, value) VALUES ('payroll_entity_id', ?)",
+        (str(books.supplier),),
+    )
+    books.doc("purchase_invoice", [("0.21", "200.00", "42.00", "82")], entity=books.supplier)
+    assert grids(books.conn) == {}
+
+
+def test_grid_detail_is_made_of_the_contributions(books):
+    first = books.doc(
+        "purchase_invoice", [("0.21", "200.00", "42.00", "82")], entity=books.supplier
+    )
+    books.doc("purchase_invoice", [("0", "1000.00", "0", "88")], entity=books.eu_supplier)
+    items = vat_grid_detail(books.conn, 2026, 3, "82")
+    assert sorted(i.grid_contribution for i in items) == [Decimal("200.00"), Decimal("1000.00")]
+    assert first in {i.document_id for i in items}
+
+
+# ---------------------------------------------------------------------------
+# The mode
+# ---------------------------------------------------------------------------
+
+
+def test_quarters_before_the_start_keep_the_payment_linked_engine(books):
+    books.doc("sale_invoice", [("0.21", "1000.00", "210.00", "03")], on="2026-05-10")
+    books.doc("sale_invoice", [("0.21", "1000.00", "210.00", "03")])
+    assert compute_vat_return(books.conn, 2026, 2).grids["03"] == Decimal("0")  # unpaid
+    assert compute_vat_return(books.conn, 2026, 3).grids["03"] == Decimal("1000.00")
+
+
+def test_a_company_without_the_mode_is_untouched(db_conn):
+    b = Books(db_conn)
+    b.doc("sale_invoice", [("0.21", "1000.00", "210.00", "03")])
+    assert filing_mode(db_conn) is None
+    vat_return = compute_vat_return(db_conn, 2026, 3)
+    assert vat_return.grids["03"] == Decimal("0")  # payment-linked: unpaid is absent
+    assert "72" not in vat_return.grids  # the existing grid set
+
+
+def test_enabling_is_audited_and_refused_over_a_closed_year(db_conn):
+    Books(db_conn)
+    db_conn.execute(
+        "INSERT INTO year_snapshots (year, closed_at, balance_sheet_json, pnl_json,"
+        " trial_balance_json, vat_snapshots_json)"
+        " VALUES (2026, '2027-01-02', '{}', '{}', '[]', '[]')"
+    )
+    with pytest.raises(ValidationError, match="2026 is closed"):
+        enable_vat_filing(db_conn, start="2026-Q3", basis="test", username="tester")
+    mode = enable_vat_filing(db_conn, start="2027-Q1", basis="takes over", username="tester")
+    assert mode.start == (2027, 1)
+    row = db_conn.execute(
+        "SELECT changes FROM audit_log"
+        " WHERE entity_type = 'company_info' AND entity_id = 'vat_filing'"
+    ).fetchone()
+    assert json.loads(row["changes"])["vat_filing_start"]["new"] == "2027-Q1"
+
+
+def test_a_filed_quarter_takes_no_regularisation(books):
+    books.conn.execute(
+        "INSERT INTO vat_submissions (period_type, year, period, submission_date, grid_data)"
+        " VALUES ('quarter', 2026, 3, '2026-10-20', '{\"71\": \"10.00\"}')"
+    )
+    with pytest.raises(ValidationError, match="is filed"):
+        add_regularisation(
+            books.conn, *Q3, grid="62", amount=Decimal("5.00"), basis="x", username="tester"
+        )
+
+
+def test_zero_rate_sale_lines_keep_their_grid_only_in_the_mode():
+    line = [{"vat_rate": "0", "base_amount": "100", "vat_amount": "0", "vat_grid_code": "47"}]
+    assert (
+        validate_vat_lines([dict(line[0])], document_type="sale_invoice")[0]["vat_grid_code"]
+        == "46"
+    )  # forced, as for every company until now
+    kept = validate_vat_lines(
+        [dict(line[0])], document_type="sale_invoice", keep_zero_rate_sale_grid=True
+    )
+    assert kept[0]["vat_grid_code"] == "47"
+    with pytest.raises(ValidationError, match="names its grid"):
+        validate_vat_lines(
+            [{**line[0], "vat_grid_code": "03"}],
+            document_type="sale_invoice",
+            keep_zero_rate_sale_grid=True,
+        )
+
+
+def test_the_start_never_moves_over_a_closed_year_or_a_regularised_quarter(books):
+    """Moving the start later is refused over a closed year or a regularised quarter."""
+    books.doc("sale_invoice", [("0.21", "1000.00", "210.00", "03")])
+    add_regularisation(
+        books.conn, *Q3, grid="61", amount=Decimal("5.00"), basis="omitted", username="tester"
+    )
+    with pytest.raises(ValidationError, match="Komptine regularised 2026-Q3"):
+        enable_vat_filing(books.conn, start="2026-Q4", basis="later", username="tester")
+    books.conn.execute("DELETE FROM vat_regularisations")
+    books.conn.execute(
+        "INSERT INTO year_snapshots (year, closed_at, balance_sheet_json, pnl_json,"
+        " trial_balance_json, vat_snapshots_json)"
+        " VALUES (2026, '2027-03-01', '{}', '{}', '[]', '[]')"
+    )
+    with pytest.raises(ValidationError, match="2026 is closed"):
+        enable_vat_filing(books.conn, start="2027-Q1", basis="later", username="tester")
+    assert filing_mode(books.conn).start == Q3
+    assert compute_vat_return(books.conn, *Q3).grids["03"] == Decimal("1000.00")
+    # The same start again changes nothing, closed year or not.
+    assert enable_vat_filing(books.conn, start="2026-Q3", basis="again", username="t").start == Q3
+
+
+def _filed_elsewhere(
+    conn, year, period, period_type="quarter", grids='{"71": "0.00"}', filed_on="2026-01-20"
+):
+    conn.execute(
+        "INSERT INTO vat_submissions (period_type, year, period, submission_date, grid_data)"
+        " VALUES (?, ?, ?, ?, ?)",
+        (period_type, year, period, filed_on, grids),
+    )
+
+
+def test_the_start_comes_after_the_last_return_filed_outside_komptine(db_conn):
+    """A quarter filed outside Komptine is never recomputed: the start comes after it."""
+    Books(db_conn)
+    _filed_elsewhere(db_conn, 2026, 3)
+    # the not-filed marker (no date, no grids): no obstacle
+    _filed_elsewhere(db_conn, 2026, 4, grids="{}", filed_on="")
+    for start in ("2026-Q3", "2026-Q2"):
+        with pytest.raises(ValidationError, match="2026-Q3 was filed outside Komptine"):
+            enable_vat_filing(db_conn, start=start, basis="takes over", username="tester")
+    mode = enable_vat_filing(db_conn, start="2026-Q4", basis="next", username="tester")
+    assert mode.start == (2026, 4)
+
+
+def test_a_monthly_filer_or_another_regime_is_refused(db_conn):
+    Books(db_conn)
+    _filed_elsewhere(db_conn, 2026, 2)
+    _filed_elsewhere(db_conn, 2026, 7, period_type="month")
+    with pytest.raises(ValidationError, match="2026-07, is monthly"):
+        enable_vat_filing(db_conn, start="2026-Q4", basis="x", username="tester")
+    db_conn.execute("DELETE FROM vat_submissions")
+    db_conn.execute("INSERT INTO company_info (key, value) VALUES ('vat_regime', 'mixed')")
+    with pytest.raises(ValidationError, match="VAT regime is mixed"):
+        enable_vat_filing(db_conn, start="2026-Q4", basis="x", username="tester")
+
+
+def test_a_regularisation_goes_only_to_a_quarter_komptine_prepares(books):
+    """A regularisation before the start (or without the mode) is refused: no return reads it."""
+    with pytest.raises(ValidationError, match="does not prepare the return of 2026-Q2"):
+        add_regularisation(
+            books.conn, 2026, 2, grid="61", amount=Decimal("210.00"), basis="x", username="t"
+        )
+    books.conn.execute("DELETE FROM company_info WHERE key LIKE 'vat_filing%'")
+    with pytest.raises(ValidationError, match="does not prepare the return of 2026-Q3"):
+        add_regularisation(
+            books.conn, *Q3, grid="62", amount=Decimal("50.00"), basis="x", username="t"
+        )
+    assert books.conn.execute("SELECT COUNT(*) FROM vat_regularisations").fetchone()[0] == 0
+
+
+def test_a_zero_rate_sale_forced_to_46_before_the_mode_waits_for_its_grid(db_conn):
+    """An export recorded before `vat enable-filing` is not taken as confirmed on grid 46."""
+    b = Books(db_conn)
+    [line] = validate_vat_lines(
+        [{"vat_rate": "0", "base_amount": "5000.00", "vat_amount": "0", "vat_grid_code": "47"}],
+        document_type="sale_invoice",
+        keep_zero_rate_sale_grid=filing_mode(db_conn) is not None,  # as every write path
+    )
+    assert line["vat_grid_code"] == "46"
+    export = b.doc("sale_invoice", [("0", "5000.00", "0", "46")], on="2026-07-10")
+    # Switched on within the same second as the line was written: still before it.
+    enable_vat_filing(db_conn, start="2026-Q3", basis="files with komptine now", username="t")
+    blocked = prepare_return(db_conn, *Q3)
+    [issue] = blocked.blockers
+    assert (issue.code, issue.document_id) == ("zero_rate_grid_unconfirmed", export)
+    assert f"PUT /documents/{export}/vat-lines" in issue.message
+    assert blocked.grids["46"] == Decimal("0")
+    # An hour later the human confirms: the document's VAT lines saved again, naming the
+    # grid. The new line reuses the old line's id; it is written after the switch.
+    db_conn.execute(
+        "UPDATE audit_log SET created_at = datetime(created_at, '-1 hour') WHERE action = 'enable'"
+    )
+    db_conn.execute("DELETE FROM document_vat_lines WHERE document_id = ?", (export,))
+    db_conn.execute(
+        "INSERT INTO document_vat_lines (document_id, vat_rate, base_amount, vat_amount,"
+        " vat_grid_code) VALUES (?, '0', '5000.00', '0', '47')",
+        (export,),
+    )
+    confirmed = prepare_return(db_conn, *Q3)
+    assert confirmed.blockers == [] and confirmed.grids["47"] == Decimal("5000.00")
+
+
+def test_a_company_with_the_mode_from_the_start_has_no_forced_46(books):
+    books.doc("sale_invoice", [("0", "200.00", "0", "46")])  # written under the mode
+    assert grids(books.conn) == {"46": "200.00"}
+
+
+def _account(conn, code, label, kind):
+    if conn.execute("SELECT 1 FROM accounts WHERE code = ?", (code,)).fetchone() is None:
+        add_account(conn, code, label, kind)
+
+
+def _od(conn, day, lines, doc_id, amount):
+    """An OD entry linked to its document (entry_document_links), like a purchase on credit."""
+    entry = create_journal_entry(
+        conn, day, "OD", "od", [JournalEntryLine(a, Decimal(d), Decimal(c)) for a, d, c in lines]
+    )
+    conn.execute(
+        "INSERT INTO entry_document_links (entry_id, document_id, allocated_amount, vat_date)"
+        " VALUES (?, ?, ?, ?)",
+        (entry, doc_id, amount, day),
+    )
+
+
+def _paid(conn, tx, day, account, amount, doc_id):
+    """A booked bank payment of ``amount`` on ``account``, allocated to the document."""
+    conn.execute(
+        "INSERT INTO bank_transactions (id, bank_account, tx_date, booking_date, amount,"
+        " counterparty_name, bank_ref, import_batch, account_code)"
+        " VALUES (?, 'BE00', ?, ?, ?, 'X', ?, 'b', '550')",
+        (tx, day, day, f"-{amount}", f"R{tx}"),
+    )
+    entry = create_journal_entry(
+        conn,
+        day,
+        "FIN",
+        "pay",
+        [
+            JournalEntryLine(account, Decimal(amount), Decimal("0")),
+            JournalEntryLine("550", Decimal("0"), Decimal(amount)),
+        ],
+        bank_transaction_id=tx,
+    )
+    conn.execute(
+        "INSERT INTO allocations (bank_transaction_id, document_id, allocated_amount,"
+        " journal_entry_id) VALUES (?, ?, ?, ?)",
+        (tx, doc_id, amount, entry),
+    )
+
+
+@pytest.fixture
+def cars(books):
+    """A car (2410, VAT 35 % deductible) and a machine bought in the EU (2300, grid 86)."""
+    for code, label, kind in (
+        ("2300", "Machines", "asset"),
+        ("2410", "Voitures", "asset"),
+        ("406", "Acomptes versés", "asset"),
+        ("440", "Fournisseurs", "liability"),
+    ):
+        _account(books.conn, code, label, kind)
+    books.dealer = create_entity(books.conn, "Garage SA").id
+    books.maker = create_entity(books.conn, "Maschinen GmbH").id
+    books.car = books.doc(
+        "purchase_invoice", [("0.21", "25000.00", "5250.00", "83")], entity=books.dealer
+    )
+    books.machine = books.doc("purchase_invoice", [("0", "1000.00", "0", "86")], entity=books.maker)
+    return books
+
+
+def test_a_purchase_booked_by_od_on_class_2_takes_the_rule_or_blocks(cars):
+    """OD 2410/440 takes the car's rule; OD 2300/440 puts the purchase on grid 86, not 82."""
+    _od(cars.conn, "2026-08-15", [("2410", "30250.00", "0"), ("440", "0", "30250.00")],
+        cars.car, "30250.00")  # fmt: skip
+    _od(cars.conn, "2026-08-15", [("2300", "1000.00", "0"), ("440", "0", "1000.00")],
+        cars.machine, "1000.00")  # fmt: skip
+    blocked = {(b.code, b.document_id) for b in prepare_return(cars.conn, *Q3).blockers}
+    assert blocked == {("no_rate", cars.car), ("no_rate", cars.machine)}
+    add_rule(cars.conn, entity_id=cars.dealer, account_code="2410")
+    add_rule(cars.conn, entity_id=cars.maker, account_code="2300")
+    assert grids(cars.conn) == {
+        "83": "29412.50",  # 25,000 + the 65 % of 5,250 not deducted, + the machine's 1,000
+        "86": "1000.00",
+        "55": "210.00",
+        "59": "2047.50",  # 1,837.50 (35 %) + 210.00
+        "72": "1837.50",
+    }
+
+
+def test_a_deposit_on_406_carries_no_deductibility(cars):
+    """A 30 % deposit on 406 plus the balance on 2410: the balance's account sets the 35 %."""
+    cars.conn.execute("DELETE FROM document_vat_lines WHERE document_id = ?", (cars.machine,))
+    cars.conn.execute("DELETE FROM documents WHERE id = ?", (cars.machine,))
+    _paid(cars.conn, 1, "2026-07-01", "406", "9075.00", cars.car)
+    _paid(cars.conn, 2, "2026-08-20", "2410", "21175.00", cars.car)
+    result = prepare_return(cars.conn, *Q3)
+    assert result.grids["59"] == Decimal("1837.50")  # 35 %, the balance's account
+    assert result.grids["83"] == Decimal("28412.50")
+
+
+def test_a_purchase_settled_on_440_only_takes_its_rule(books):
+    _account(books.conn, "440", "Fournisseurs", "liability")
+    meal = books.doc(
+        "purchase_invoice", [("0.12", "100.00", "12.00", "82")], entity=books.restaurant
+    )
+    _paid(books.conn, 1, "2026-08-20", "440", "112.00", meal)
+    assert grids(books.conn) == {"82": "112.00"}  # the rule's 6130: no deduction
+
+
+def test_every_reverse_charge_names_its_21_percent_assumption(books):
+    """Co-contracting work at 6 % is computed at 21 % (56 = 59 = 210.00), with a warning."""
+    work = books.doc("purchase_invoice", [("0", "1000.00", "0", "87")], entity=books.supplier)
+    result = prepare_return(books.conn, *Q3)
+    assert result.grids["56"] == Decimal("210.00")
+    [warning] = [w for w in result.warnings if w.code == "reverse_charge_rate"]
+    assert warning.document_id == work and "6 % or 12 %" in warning.message
+
+
+# ---------------------------------------------------------------------------
+# CLI and API
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def connect(tmp_path, monkeypatch):
+    import sqlite3
+
+    from tests.dbtemplate import apply_schema
+
+    db_file = tmp_path / "books.db"
+
+    def _connect(*_args, **_kwargs):
+        conn = sqlite3.connect(
+            str(db_file), detect_types=sqlite3.PARSE_DECLTYPES, check_same_thread=False
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON")
+        return conn
+
+    seed = _connect()
+    apply_schema(seed)
+    b = Books(seed)
+    b.doc("sale_invoice", [("0.21", "1000.00", "210.00", "03")])
+    b.doc("purchase_invoice", [("0.21", "60.00", "12.60", "82")], entity=b.unknown)
+    seed.commit()
+    seed.close()
+    # komptine.db last: a module first imported by monkeypatch while komptine.db is already
+    # patched would bind the fake at import, and "restore" the fake after the test.
+    for target in (
+        "komptine.api.get_connection",
+        "komptine.dashboard.get_connection",
+        "komptine.cli.get_connection",
+        "komptine.db.get_connection",
+    ):
+        monkeypatch.setattr(target, _connect)
+    monkeypatch.setenv("KOMPTINE_AUTH", "0")
+    return _connect
+
+
+def test_cli(connect):
+    runner = CliRunner()
+    assert "filed outside Komptine" in runner.invoke(main, ["vat", "filing-mode"]).output
+    enabled = runner.invoke(
+        main,
+        ["vat", "enable-filing", "--start", "2026-Q3", "--basis", "new", "--username", "t"],
+    )
+    assert enabled.exit_code == 0, enabled.output
+    shown = runner.invoke(main, ["vat", "return", "--period", "2026-Q3"])
+    assert "Grid 03:      1000.00" in shown.output
+    assert "! no_rate:" in shown.output
+    reg = runner.invoke(
+        main,
+        [
+            "vat", "regularise", "--period", "2026-Q3", "--grid", "62", "--amount", "12.60",
+            "--basis", "deduction of an invoice of 2026-Q2", "--username", "t",
+        ],
+    )  # fmt: skip
+    assert reg.exit_code == 0, reg.output
+    assert (
+        "Grid 62:        12.60"
+        in runner.invoke(main, ["vat", "return", "--period", "2026-Q3"]).output
+    )
+    stop = ["vat", "disable-filing", "--basis", "the accountant files", "--username", "t"]
+    refused = runner.invoke(main, stop)
+    assert refused.exit_code != 0 and "keeps doing so" in refused.output  # a regularisation
+    runner.invoke(main, ["vat", "drop-regularisation", "1", "--reason", "x", "--username", "t"])
+    stopped = runner.invoke(main, stop)
+    assert stopped.exit_code == 0, stopped.output
+    assert "no longer prepares the VAT returns (it did from 2026-Q3)" in stopped.output
+    assert "filed outside Komptine" in runner.invoke(main, ["vat", "filing-mode"]).output
+
+
+def test_api(connect):
+    from fastapi.testclient import TestClient
+
+    from komptine.api import create_app
+
+    with TestClient(create_app()) as client:
+        off = {"enabled": False, "start": None, "end": None}
+        assert client.get("/vat/filing-mode").json() == off
+        assert client.get("/vat/prepare?year=2026&quarter=3").status_code == 409
+        enabled = client.post("/vat/filing-mode", json={"start": "2026-Q3", "basis": "new"})
+        assert enabled.json() == {"enabled": True, "start": "2026-Q3", "end": None}
+        prepared = client.get("/vat/prepare?year=2026&quarter=3").json()
+        assert prepared["grids"]["03"] == "1000.00"
+        assert [b["code"] for b in prepared["blockers"]] == ["no_rate"]
+        reg = client.post(
+            "/vat/regularisations",
+            json={"period": "2026-Q3", "grid": "61", "amount": "5.00", "basis": "omitted sale"},
+        )
+        assert reg.status_code == 201, reg.text
+        assert client.get("/vat/return?year=2026&period=3").json()["grids"]["61"] == "5.00"
+        gone = client.request(
+            "DELETE", f"/vat/regularisations/{reg.json()['id']}", json={"reason": "duplicate"}
+        )
+        assert gone.status_code == 200
+        stopped = client.request("DELETE", "/vat/filing-mode", json={"basis": "accountant"})
+        assert stopped.json() == off | {"ended": "2026-Q3"}
+        assert client.get("/vat/filing-mode").json() == off
+        no_basis = client.request("DELETE", "/vat/filing-mode", json={"basis": " "})
+        assert no_basis.status_code == 400
+
+
+# ---------------------------------------------------------------------------
+# A period is checked before any loop over quarters: the reads
+# a lecteur token reaches expand the quarters from the start, or from year_from
+# to year_to, one item and one query per quarter.
+# ---------------------------------------------------------------------------
+
+
+def _no_quarter_loop(monkeypatch):
+    """Make both quarter loops fail the test if a call reaches them."""
+    import komptine.vat
+    import komptine.vat_filing
+
+    def reached(*_args, **_kwargs):
+        raise AssertionError("a quarter loop ran over an unchecked period")
+
+    monkeypatch.setattr(komptine.vat, "_iter_quarters", reached)
+    monkeypatch.setattr(komptine.vat_filing, "_covered_quarters", reached)
+
+
+def test_check_vat_period_bounds():
+    import datetime
+
+    from komptine.vat import check_vat_period
+
+    today = datetime.date(2026, 11, 21)
+    for year, period, period_type in (
+        (1971, 1, "quarter"),
+        (2031, 4, "quarter"),
+        (2026, 12, "month"),
+    ):
+        check_vat_period(year, period, period_type, today=today)
+    for year, period, period_type in (
+        (1970, 4, "quarter"),  # before Belgian VAT
+        (2032, 1, "quarter"),  # more than five years ahead
+        (999999, 1, "quarter"),
+        (2026, 0, "quarter"),
+        (2026, 5, "quarter"),
+        (2026, 13, "month"),
+        (2026, 1, "year"),
+    ):
+        with pytest.raises(ValidationError):
+            check_vat_period(year, period, period_type, today=today)
+
+
+@pytest.mark.parametrize("year", [999999, 1000, -5])
+def test_an_out_of_range_year_is_refused_before_the_quarters_are_expanded(books, monkeypatch, year):
+    from komptine.vat import reconcile, reconciliation_summary
+    from komptine.vat_filing import record_filing
+
+    _no_quarter_loop(monkeypatch)
+    calls = (
+        lambda: prepare_return(books.conn, year, 1),
+        lambda: compute_vat_return(books.conn, year, 1),
+        lambda: reconcile(books.conn, year, 1),
+        lambda: reconciliation_summary(books.conn, year_to=year),
+        lambda: reconciliation_summary(books.conn, year_from=year),
+        lambda: record_filing(
+            books.conn,
+            year,
+            1,
+            filed_on="2026-10-20",
+            xml_sha256="0" * 64,
+            reference=None,
+            username="tester",
+            today=datetime.date(2026, 10, 20),
+        ),
+    )
+    for call in calls:
+        with pytest.raises(ValidationError, match="year"):
+            call()
+
+
+def test_the_loops_check_their_own_bound():
+    from komptine.vat import _iter_quarters
+    from komptine.vat_filing import FilingMode, _covered_quarters
+
+    with pytest.raises(ValidationError):
+        _iter_quarters(2025, 1, 999999, 4)
+    with pytest.raises(ValidationError):
+        _covered_quarters(FilingMode(start=(2026, 3), end=None), 999999, 1)
+    assert _iter_quarters(2025, 4, 2026, 1) == [(2025, 4), (2026, 1)]

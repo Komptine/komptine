@@ -1,0 +1,5 @@
+# A change to these paths needs the approval of one of their owners (CONTRIBUTING.md): the
+# checks, the workflows that run them, and what the privacy guard lets through. The guard reads
+# this file too: only an owner of the allowlist can approve a change to it.
+/.github/ @cob-rash
+/.github/privacy-allowlist.txt @cob-rash

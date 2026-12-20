@@ -1,0 +1,1450 @@
+"""Journal entry creation, validation, deletion, and VAT expansion.
+
+Entries are hard-deleted when voided.  A snapshot of the original entry and
+its lines is kept in ``entry_deletions`` for audit purposes (no void/reversal
+pairs appear in reports).
+
+VAT expansion: stored entries are 2-line gross (bank ↔ expense/income).
+``expand_entry_vat`` derives 3+ line entries at read time by splitting
+the target line into base amount + 411/451 VAT lines using the linked
+document's ``document_vat_lines``.
+"""
+
+from __future__ import annotations
+
+import itertools
+import json
+import logging
+from collections.abc import Collection
+from dataclasses import dataclass, replace
+from decimal import Decimal
+
+from komptine.db import Connection, OperationalError
+from komptine.exceptions import (
+    AccountInactiveError,
+    AccountNotFoundError,
+    EntryNotFoundError,
+    UnbalancedEntryError,
+    ValidationError,
+)
+from komptine.vat import (
+    load_vat_deductibility_overrides,
+    resolve_vat_deductibility,
+)
+
+logger = logging.getLogger("komptine.journal")
+
+VALID_JOURNAL_CODES = ("ACH", "VEN", "FIN", "OD", "OUV")
+
+
+def detect_journal_code(lines: list[JournalEntryLine]) -> str:
+    """Determine journal code from account codes in the entry lines.
+
+    Rules (first match wins, ignoring 55x/57x bank accounts):
+      - 65x / 75x (financial charges/income) → FIN
+      - 63x (depreciation/provisions) → OD
+      - 5xx non-bank (e.g. 510 securities) → FIN
+      - 6xx (other expenses) or 2xx (capital assets) → ACH
+      - 7xx (other revenue) → VEN
+      - anything else → OD
+    """
+    for line in lines:
+        prefix2 = line.account_code[:2]
+        if prefix2 in ("65", "75"):
+            return "FIN"
+        if prefix2 == "63":
+            return "OD"
+    for line in lines:
+        prefix = line.account_code[:1]
+        prefix2 = line.account_code[:2]
+        if prefix2 in ("55", "57"):
+            continue
+        if prefix == "5":
+            return "FIN"
+        if prefix == "6" or prefix == "2":
+            return "ACH"
+        if prefix == "7":
+            return "VEN"
+    return "OD"
+
+
+class _Keep:
+    """Sentinel: leave a column untouched on update (distinct from ``None``)."""
+
+
+_KEEP = _Keep()
+
+
+@dataclass(frozen=True)
+class JournalEntryLine:
+    """A single line in a journal entry."""
+
+    account_code: str
+    debit: Decimal
+    credit: Decimal
+    description: str | None = None
+    original_currency: str | None = None
+    original_amount: Decimal | None = None
+
+
+@dataclass(frozen=True)
+class JournalEntry:
+    """A complete journal entry with its lines."""
+
+    id: int
+    entry_date: str
+    journal_code: str
+    description: str
+    bank_transaction_id: int | None
+    lines: list[JournalEntryLine]
+
+    @property
+    def year(self) -> int:
+        """Derive fiscal year from entry_date."""
+        return int(self.entry_date[:4])
+
+
+def _check_year_closed(conn: Connection, date: str) -> None:
+    """Raise YearClosedError if the year of the given date has a snapshot."""
+    from komptine.year_close import check_year_closed_for_date
+
+    check_year_closed_for_date(conn, date)
+
+
+_BS_CLASSES = frozenset("12345")
+
+
+def _validate_bs_currency(conn: Connection, lines: list[JournalEntryLine]) -> None:
+    """Enforce single-currency constraint on balance sheet accounts.
+
+    Each B/S account (class 1-5) is locked to the currency of its first
+    entry.  NULL original_currency means EUR.
+    """
+    bs_lines = [ln for ln in lines if ln.account_code[:1] in _BS_CLASSES]
+    if not bs_lines:
+        return
+
+    codes = list({ln.account_code for ln in bs_lines})
+    placeholders = ",".join("?" * len(codes))
+    rows = conn.execute(
+        f"SELECT account_code, original_currency "
+        f"FROM journal_entry_lines "
+        f"WHERE account_code IN ({placeholders}) "
+        f"GROUP BY account_code, original_currency",
+        codes,
+    ).fetchall()
+
+    existing: dict[str, str | None] = {}
+    for r in rows:
+        existing[r["account_code"]] = r["original_currency"]
+
+    for line in bs_lines:
+        if line.account_code not in existing:
+            continue
+        expected = existing[line.account_code]
+        actual = line.original_currency
+        if actual != expected:
+            exp_label = expected or "EUR"
+            act_label = actual or "EUR"
+            msg = (
+                f"Account {line.account_code} is locked to currency "
+                f"{exp_label}; cannot post in {act_label}"
+            )
+            raise ValidationError(msg)
+
+
+def _validate_lines(conn: Connection, lines: list[JournalEntryLine]) -> None:
+    """Validate journal entry lines before insertion."""
+    if not lines:
+        msg = "Journal entry must have at least one line"
+        raise ValidationError(msg)
+
+    total_debit = Decimal("0")
+    total_credit = Decimal("0")
+    currencies: set[str | None] = set()
+
+    for line in lines:
+        if line.debit != Decimal("0") and line.credit != Decimal("0"):
+            msg = (
+                f"Account {line.account_code}: debit and credit are mutually exclusive "
+                f"(debit={line.debit}, credit={line.credit})"
+            )
+            raise ValidationError(msg)
+
+        if line.debit < Decimal("0") or line.credit < Decimal("0"):
+            msg = f"Account {line.account_code}: debit and credit must be non-negative"
+            raise ValidationError(msg)
+
+        # A euro amount must be a whole number of cents.  The balance sheet
+        # quantizes every account balance to the cent while the P&L carries full
+        # precision into the result, so a fractional-cent line lands on one side
+        # only and the sheet silently stops balancing — e.g. a conversion line
+        # written with crypto precision (three or six decimals) leaves a
+        # standing -0.01.  Rejected rather than rounded: money is
+        # never silently altered, and two legs rounding in opposite directions
+        # would unbalance the entry.  Non-EUR lines are exempt — those columns
+        # hold original-currency quantities (BTC to 8 decimals) and their EUR
+        # value comes from the position register.
+        if line.original_currency in (None, "EUR"):
+            for side, value in (("debit", line.debit), ("credit", line.credit)):
+                scaled = value * 100
+                if scaled != scaled.to_integral_value():
+                    msg = (
+                        f"Account {line.account_code}: {side}={value} is not a whole "
+                        f"number of cents. EUR amounts must be exact to the cent "
+                        f"(round to 2 decimals before posting); only non-EUR lines "
+                        f"may carry finer precision."
+                    )
+                    raise ValidationError(msg)
+
+        row = conn.execute(
+            "SELECT code, is_active FROM accounts WHERE code = ?",
+            (line.account_code,),
+        ).fetchone()
+        if row is None:
+            raise AccountNotFoundError(line.account_code)
+        if not row["is_active"]:
+            raise AccountInactiveError(line.account_code)
+
+        total_debit += line.debit
+        total_credit += line.credit
+        # A line tagged EUR is a euro line like an untagged one.
+        currencies.add(None if line.original_currency in (None, "EUR") else line.original_currency)
+
+    _validate_bs_currency(conn, lines)
+
+    # Skip balance check for multi-currency entries — each line carries its
+    # own currency amount; FX gains/losses are derived at year-end. Euro lines,
+    # tagged EUR or untagged, always balance: mixing the two must not read as
+    # multi-currency, or debit 100 / credit 1 would pass.
+    is_multi_currency = currencies != {None}
+    if not is_multi_currency and total_debit != total_credit:
+        raise UnbalancedEntryError(str(total_debit), str(total_credit))
+
+
+def create_journal_entry(
+    conn: Connection,
+    date: str,
+    journal_code: str,
+    description: str,
+    lines: list[JournalEntryLine],
+    bank_transaction_id: int | None = None,
+    allow_closed: bool = False,
+) -> int:
+    """Create a journal entry with validation.  Returns the entry ID.
+
+    ``allow_closed`` skips the application-level closed-year guard. It exists
+    solely for :func:`komptine.year_close.post_closed_year_correction`, which posts
+    sanctioned correction entries into a published year while holding the
+    matching DB-trigger override. Do not set it from ordinary code paths.
+    """
+    logger.debug(
+        "create_journal_entry: date=%s code=%s bank_tx=%s lines=%d desc=%.60s",
+        date,
+        journal_code,
+        bank_transaction_id,
+        len(lines),
+        description,
+    )
+    if journal_code not in VALID_JOURNAL_CODES:
+        msg = f"Invalid journal_code: {journal_code!r}. Must be one of {VALID_JOURNAL_CODES}"
+        raise ValidationError(msg)
+
+    _validate_lines(conn, lines)
+    if not allow_closed:
+        _check_year_closed(conn, date)
+
+    cursor = conn.execute(
+        "INSERT INTO journal_entries "
+        "(entry_date, journal_code, description, bank_transaction_id) VALUES (?, ?, ?, ?)",
+        (date, journal_code, description, bank_transaction_id),
+    )
+    entry_id = cursor.lastrowid
+
+    for line in lines:
+        conn.execute(
+            "INSERT INTO journal_entry_lines "
+            "(entry_id, account_code, debit, credit, description, "
+            "original_currency, original_amount) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                entry_id,
+                line.account_code,
+                str(line.debit),
+                str(line.credit),
+                line.description,
+                line.original_currency,
+                str(line.original_amount) if line.original_amount is not None else None,
+            ),
+        )
+
+    logger.debug("create_journal_entry: created entry_id=%d", entry_id)
+    return entry_id
+
+
+def lines_snapshot(lines: list[JournalEntryLine]) -> list[dict]:
+    """Every field a line stores, as ``entry_deletions`` and the audit rows keep it."""
+    return [
+        {
+            "account_code": ln.account_code,
+            "debit": str(ln.debit),
+            "credit": str(ln.credit),
+            "description": ln.description,
+            "original_currency": ln.original_currency,
+            "original_amount": (
+                str(ln.original_amount) if ln.original_amount is not None else None
+            ),
+        }
+        for ln in lines
+    ]
+
+
+def delete_journal_entry(
+    conn: Connection,
+    entry_id: int,
+    reason: str,
+    deleted_by: str | None = None,
+) -> None:
+    """Hard-delete an entry.
+
+    Snapshots the original entry + its lines into ``entry_deletions`` for
+    audit purposes, then removes the entry and its lines.  Any allocation
+    referencing this entry has ``journal_entry_id`` cleared (the allocation
+    itself is preserved — it still links the bank tx to the document).
+    A blank ``reason`` is refused: the snapshot is only worth its why.
+    """
+    logger.info("delete_journal_entry: entry_id=%d reason=%s", entry_id, reason)
+    if not (reason or "").strip():
+        raise ValidationError(f"Deleting entry {entry_id} requires a reason")
+    entry = get_journal_entry(conn, entry_id)
+    if entry is None:
+        raise EntryNotFoundError(entry_id)
+
+    _check_year_closed(conn, entry.entry_date)
+
+    snapshot = lines_snapshot(entry.lines)
+
+    conn.execute(
+        "INSERT INTO entry_deletions "
+        "(original_entry_id, entry_date, journal_code, description, "
+        "bank_transaction_id, lines_json, reason, deleted_by) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            entry.id,
+            entry.entry_date,
+            entry.journal_code,
+            entry.description,
+            entry.bank_transaction_id,
+            json.dumps(snapshot, ensure_ascii=False),
+            reason,
+            deleted_by,
+        ),
+    )
+
+    conn.execute(
+        "UPDATE allocations SET journal_entry_id = NULL WHERE journal_entry_id = ?",
+        (entry_id,),
+    )
+    conn.execute("DELETE FROM entry_document_links WHERE entry_id = ?", (entry_id,))
+    conn.execute("DELETE FROM journal_entry_lines WHERE entry_id = ?", (entry_id,))
+    conn.execute("DELETE FROM journal_entries WHERE id = ?", (entry_id,))
+
+
+def delete_entry_by_hand(conn: Connection, entry_id: int, *, username: str, reason: str) -> None:
+    """A person deleting an entry: who and why go to ``entry_deletions`` and an audit row.
+
+    The API's ``DELETE /journal/entries/{id}`` and ``komptine journal delete``
+    share it, so neither can drop the author, the reason or the audit row. Does not commit.
+    """
+    from komptine.audit import log_audit, require_audit_identity
+
+    username, reason = require_audit_identity(
+        "delete_journal_entry", username=username, reason=reason
+    )
+    entry = get_journal_entry(conn, entry_id)
+    if entry is None:
+        raise EntryNotFoundError(entry_id)
+    delete_journal_entry(conn, entry_id, reason, deleted_by=username)
+    log_audit(
+        conn,
+        username,
+        "delete",
+        "journal_entry",
+        entry_id,
+        {
+            "reason": {"old": None, "new": reason},
+            "journal_code": {"old": entry.journal_code, "new": None},
+            "entry_date": {"old": entry.entry_date, "new": None},
+            "description": {"old": entry.description, "new": None},
+            "lines": {"old": lines_snapshot(entry.lines), "new": None},
+        },
+    )
+
+
+def update_journal_entry(
+    conn: Connection,
+    entry_id: int,
+    date: str,
+    journal_code: str,
+    description: str,
+    lines: list[JournalEntryLine],
+) -> None:
+    """Update an existing journal entry's metadata and lines.
+
+    Replaces all lines and updates header fields.  The entry ID, bank
+    transaction link, and allocation references are preserved.
+    """
+    logger.info(
+        "update_journal_entry: entry_id=%d date=%s code=%s lines=%d",
+        entry_id,
+        date,
+        journal_code,
+        len(lines),
+    )
+    entry = get_journal_entry(conn, entry_id)
+    if entry is None:
+        raise EntryNotFoundError(entry_id)
+
+    _check_year_closed(conn, entry.entry_date)
+
+    if journal_code not in VALID_JOURNAL_CODES:
+        msg = f"Invalid journal_code: {journal_code!r}. Must be one of {VALID_JOURNAL_CODES}"
+        raise ValidationError(msg)
+
+    _validate_lines(conn, lines)
+    _check_year_closed(conn, date)
+
+    conn.execute(
+        "UPDATE journal_entries SET entry_date = ?, journal_code = ?, description = ? WHERE id = ?",
+        (date, journal_code, description, entry_id),
+    )
+
+    conn.execute("DELETE FROM journal_entry_lines WHERE entry_id = ?", (entry_id,))
+    for line in lines:
+        conn.execute(
+            "INSERT INTO journal_entry_lines "
+            "(entry_id, account_code, debit, credit, description, "
+            "original_currency, original_amount) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                entry_id,
+                line.account_code,
+                str(line.debit),
+                str(line.credit),
+                line.description,
+                line.original_currency,
+                str(line.original_amount) if line.original_amount is not None else None,
+            ),
+        )
+
+    _resync_accrual_pnl_account(conn, entry_id, lines)
+
+
+def _resync_accrual_pnl_account(
+    conn: Connection, entry_id: int, lines: list[JournalEntryLine]
+) -> None:
+    """Keep ``accruals.pnl_account`` in step with a re-accounted entry.
+
+    ``accruals`` stores the P&L account the deferral relates to, and
+    ``accrual_drift_audit`` resolves the current net base *through* it
+    (``_net_pnl_base_for_tx(bank_transaction_id, pnl_account)``). Re-accounting
+    an accrual's bank entry — or either of its two OD legs — would otherwise
+    leave that column pointing at the old account, which surfaces later as
+    phantom drift rather than at the moment of the edit.
+
+    Syncs only when the new P&L account is unambiguous (exactly one line that is
+    neither the accrual 49x account nor a 55x bank account). An ambiguous
+    multi-line edit is left alone and logged: guessing here would be worse than
+    the audit catching it. Tolerates the table being absent (hand-built test
+    schemas), mirroring ``vat.load_vat_deductibility_overrides``.
+    """
+    try:
+        rows = conn.execute(
+            "SELECT id, accrual_account, pnl_account FROM accruals "
+            "WHERE entry_id_source = ? OR entry_id_target = ? "
+            "OR bank_transaction_id = ("
+            "  SELECT bank_transaction_id FROM journal_entries"
+            "  WHERE id = ? AND bank_transaction_id IS NOT NULL)",
+            (entry_id, entry_id, entry_id),
+        ).fetchall()
+    except OperationalError:
+        return
+
+    for row in rows:
+        candidates = [
+            ln.account_code
+            for ln in lines
+            if ln.account_code != row["accrual_account"] and not ln.account_code.startswith("55")
+        ]
+        if len(set(candidates)) != 1:
+            logger.warning(
+                "accrual %d: entry %d has %d candidate P&L lines (%s) — "
+                "pnl_account %s left unchanged; accrual_drift_audit will flag it",
+                row["id"],
+                entry_id,
+                len(set(candidates)),
+                sorted(set(candidates)),
+                row["pnl_account"],
+            )
+            continue
+        new_account = candidates[0]
+        if new_account == row["pnl_account"]:
+            continue
+        logger.info(
+            "accrual %d: pnl_account %s -> %s (entry %d re-accounted)",
+            row["id"],
+            row["pnl_account"],
+            new_account,
+            entry_id,
+        )
+        conn.execute("UPDATE accruals SET pnl_account = ? WHERE id = ?", (new_account, row["id"]))
+
+
+def get_journal_entry(conn: Connection, entry_id: int) -> JournalEntry | None:
+    """Get a journal entry with all its lines."""
+    entries = _read_journal_entries(conn, [entry_id])
+    return entries[0] if entries else None
+
+
+def _read_journal_entries(conn: Connection, entry_ids: list[int]) -> list[JournalEntry]:
+    marks = ",".join("?" * len(entry_ids))
+    rows = conn.execute(
+        "SELECT je.id, je.entry_date, je.journal_code, je.description, "
+        "je.bank_transaction_id, "
+        "jel.id AS line_id, jel.account_code, jel.debit, jel.credit, "
+        "jel.description AS line_description, jel.original_currency, jel.original_amount "
+        "FROM journal_entries je LEFT JOIN journal_entry_lines jel ON jel.entry_id = je.id "
+        f"WHERE je.id IN ({marks}) ORDER BY je.entry_date, je.id, jel.id",
+        entry_ids,
+    ).fetchall()
+    entries = []
+    for row in rows:
+        if not entries or entries[-1].id != row["id"]:
+            entries.append(
+                JournalEntry(
+                    id=row["id"],
+                    entry_date=row["entry_date"],
+                    journal_code=row["journal_code"],
+                    description=row["description"],
+                    bank_transaction_id=row["bank_transaction_id"],
+                    lines=[],
+                )
+            )
+        if row["line_id"] is not None:
+            entries[-1].lines.append(
+                JournalEntryLine(
+                    account_code=row["account_code"],
+                    debit=Decimal(row["debit"]),
+                    credit=Decimal(row["credit"]),
+                    description=row["line_description"],
+                    original_currency=row["original_currency"],
+                    original_amount=Decimal(row["original_amount"])
+                    if row["original_amount"]
+                    else None,
+                )
+            )
+    return entries
+
+
+def list_journal_entries(
+    conn: Connection,
+    journal_code: str | None = None,
+    from_date: str | None = None,
+    to_date: str | None = None,
+    bank_tx_id: int | None = None,
+) -> list[JournalEntry]:
+    """List journal entries with optional filters."""
+    query = "SELECT id FROM journal_entries WHERE 1=1"
+    params: list = []
+
+    if journal_code:
+        query += " AND journal_code = ?"
+        params.append(journal_code)
+    if from_date:
+        query += " AND entry_date >= ?"
+        params.append(from_date)
+    if to_date:
+        query += " AND entry_date <= ?"
+        params.append(to_date)
+    if bank_tx_id is not None:
+        query += " AND bank_transaction_id = ?"
+        params.append(bank_tx_id)
+
+    rows = conn.execute(query + " ORDER BY entry_date, id", params).fetchall()
+    entries = []
+    for batch in _batched([row["id"] for row in rows]):
+        entries.extend(_read_journal_entries(conn, batch))
+    return entries
+
+
+# ---------------------------------------------------------------------------
+# VAT expansion at read time
+# ---------------------------------------------------------------------------
+
+VAT_INPUT_ACCOUNT = "411"  # TVA à récupérer
+VAT_OUTPUT_ACCOUNT = "451"  # TVA due
+
+_PURCHASE_TYPES = ("purchase_invoice", "credit_note_purchase_reversal", "tax_govt")
+_SALE_TYPES = ("sale_invoice", "credit_note_sale_reversal")
+
+_ZERO = Decimal("0")
+_ONE = Decimal("1")
+
+
+def apportion_document_weights(
+    lines: list[tuple[object, Decimal]],
+    docs: list[tuple[str, Decimal]],
+) -> dict[tuple[object, str], Decimal]:
+    """Split each document's base/VAT over the lines VAT expansion may rewrite.
+
+    *lines* is ``(line key, absolute line amount)`` for the entry's expandable
+    lines (everything but the bank leg, or the class 6-7 lines of an OD entry);
+    *docs* is ``(document id, absolute allocated amount)``.  The result gives
+    the fraction of each document that each line carries.
+
+    A bank entry normally books its counterpart to a *single* account, and that
+    line carries the whole document set.  This returns an empty map for that
+    case and callers fall back to a weight of 1, so the ordinary entry — every
+    entry in a normal ledger — expands exactly as it did before apportionment
+    existed.
+
+    When the payment is split over several accounts (partial capitalisation,
+    interest carved out of an invoice) there is no stored document↔line
+    association to read, so the split is inferred:
+
+    1. a document whose allocated amount equals the sum of an unambiguous set of
+       lines is bound to those lines — komptine's own splitting workflow (book the
+       invoice, then carve the extras out) is what makes that equality
+       meaningful.  The search runs smallest set first, so a document equal to
+       one line binds to that line rather than to some larger combination;
+    2. whatever is left over is spread across the still-unbound lines pro rata
+       by their share of the unbound total.
+
+    Both steps distribute every document exactly once and in full, which is what
+    keeps the expanded entry netting to the cash leg.  Binding is skipped as soon
+    as a set size yields more than one candidate, so a coincidence never decides
+    the split — pro rata does.
+    """
+    if len(lines) <= 1:
+        return {}
+
+    bound: dict[str, dict[object, Decimal]] = {}
+    taken: set[object] = set()
+    # Largest document first, so the binding pass does not depend on the order
+    # rows happened to come back in.
+    for doc_id, doc_amount in sorted(docs, key=lambda d: (-d[1], d[0])):
+        free_lines = [(key, amount) for key, amount in lines if key not in taken]
+        subset = _exact_amount_subset(free_lines, doc_amount)
+        if subset is None:
+            continue
+        subset_total = sum((amount for _key, amount in subset), _ZERO)
+        bound[doc_id] = {
+            key: (amount / subset_total if subset_total > _ZERO else _ONE / Decimal(len(subset)))
+            for key, amount in subset
+        }
+        taken.update(key for key, _amount in subset)
+
+    free = [(key, amount) for key, amount in lines if key not in taken] or list(lines)
+    free_keys = {key for key, _ in free}
+    free_total = sum((amount for _key, amount in free), _ZERO)
+
+    weights: dict[tuple[object, str], Decimal] = {}
+    for doc_id, _doc_amount in docs:
+        target = bound.get(doc_id)
+        for key, amount in lines:
+            if target is not None:
+                weight = target.get(key, _ZERO)
+            elif key not in free_keys:
+                weight = _ZERO
+            elif free_total > _ZERO:
+                weight = amount / free_total
+            else:
+                # Every candidate line is zero-valued: pro rata is undefined, so
+                # split equally rather than silently dropping the document.
+                weight = _ONE / Decimal(len(free_keys))
+            weights[(key, doc_id)] = weight
+    return weights
+
+
+# Subsets are enumerated exhaustively, so refuse to try it on an entry with an
+# implausible number of counterpart lines rather than melting on 2**n.
+_MAX_SUBSET_SEARCH_LINES = 12
+
+
+def _exact_amount_subset(
+    free_lines: list[tuple[object, Decimal]],
+    target: Decimal,
+) -> list[tuple[object, Decimal]] | None:
+    """The one set of lines summing exactly to *target*, or None.
+
+    Searched smallest set first — a document equal to a single line binds to
+    that line, never to a larger combination that happens to reach the same
+    total.  Returns None when a size yields several candidates (ambiguous: the
+    caller falls back to pro rata) or when none does.
+    """
+    if target <= _ZERO or not free_lines or len(free_lines) > _MAX_SUBSET_SEARCH_LINES:
+        return None
+    for size in range(1, len(free_lines) + 1):
+        matches = [
+            combo
+            for combo in itertools.combinations(free_lines, size)
+            if sum((amount for _key, amount in combo), _ZERO) == target
+        ]
+        if len(matches) == 1:
+            return list(matches[0])
+        if len(matches) > 1:
+            return None
+    return None
+
+
+# The lines VAT expansion may rewrite: a bank entry's counterpart lines (all but
+# the bank leg) and, for an OD entry carrying entry_document_links, its class 6/7
+# lines.  Shared by the ledger-wide split detection and the entry-scoped share
+# lookup below so the two can never disagree about what an expandable line is.
+_EXPANDABLE_LINES_SQL = (
+    "SELECT je.id AS entry_id, jel.id AS line_id, jel.account_code, "
+    "       jel.debit, jel.credit "
+    "FROM journal_entries je "
+    "JOIN bank_transactions bt ON bt.id = je.bank_transaction_id "
+    "JOIN journal_entry_lines jel ON jel.entry_id = je.id "
+    "WHERE jel.account_code != bt.account_code "
+    "UNION ALL "
+    "SELECT je.id, jel.id, jel.account_code, jel.debit, jel.credit "
+    "FROM journal_entries je "
+    "JOIN journal_entry_lines jel ON jel.entry_id = je.id "
+    "WHERE je.bank_transaction_id IS NULL "
+    "  AND substr(jel.account_code, 1, 1) IN ('6', '7') "
+    "  AND EXISTS ("
+    "    SELECT 1 FROM entry_document_links edl WHERE edl.entry_id = je.id"
+    "  )"
+)
+
+
+def _read_expandable_lines(
+    conn: Connection, where: str, params: list
+) -> dict[int, list[tuple[int, str, Decimal]]]:
+    """Expandable lines matching *where*, as ``(line id, account, |amount|)``."""
+    rows = conn.execute(
+        f"WITH expandable AS ({_EXPANDABLE_LINES_SQL}) "
+        "SELECT entry_id, line_id, account_code, debit, credit FROM expandable "
+        f"WHERE {where} ORDER BY entry_id, line_id",
+        params,
+    ).fetchall()
+
+    lines: dict[int, list[tuple[int, str, Decimal]]] = {}
+    for row in rows:
+        amount = abs(Decimal(str(row["debit"])) - Decimal(str(row["credit"])))
+        lines.setdefault(row["entry_id"], []).append((row["line_id"], row["account_code"], amount))
+    return lines
+
+
+def expandable_line_entry_ids(conn: Connection, where: str, params: list) -> list[int]:
+    """Entries having an expandable line that matches *where* (on ``account_code``).
+
+    Lets a caller narrow a ledger-wide lookup to the entries a rule can actually
+    touch — the VAT-deductibility resolver asks for the entries booked to a
+    capped account — without duplicating the definition of an expandable line.
+    """
+    rows = conn.execute(
+        f"WITH expandable AS ({_EXPANDABLE_LINES_SQL}) "
+        f"SELECT DISTINCT entry_id FROM expandable WHERE {where} ORDER BY entry_id",
+        params,
+    ).fetchall()
+    return [row["entry_id"] for row in rows]
+
+
+def _entry_documents_by_source(
+    conn: Connection, entry_ids: list[int]
+) -> tuple[dict[int, dict[str, Decimal]], dict[int, dict[str, Decimal]]]:
+    """``(direct, implied)`` documents per entry, each ``{document id: amount}``.
+
+    *direct* covers a bank entry's own allocations and an OD entry's
+    ``entry_document_links``; *implied* covers the documents a target entry
+    inherits from the source transaction of a ``bank_transaction_implied_vat``
+    link.
+    """
+    direct: dict[int, dict[str, Decimal]] = {}
+    implied: dict[int, dict[str, Decimal]] = {}
+    # Each branch repeats the id list, so batch on a third of the usual size.
+    for batch in _batched(sorted(set(entry_ids)), _ID_BATCH // 3):
+        placeholders = ",".join("?" * len(batch))
+        rows = conn.execute(
+            "SELECT entry_id, doc_id, amount, source FROM ("
+            "  SELECT je.id AS entry_id, d.id AS doc_id, a.allocated_amount AS amount, "
+            "         'direct' AS source "
+            "  FROM journal_entries je "
+            "  JOIN allocations a ON a.bank_transaction_id = je.bank_transaction_id "
+            "  JOIN documents d ON d.id = a.document_id AND d.is_void = 0 "
+            f"  WHERE je.id IN ({placeholders}) "
+            "  UNION ALL "
+            "  SELECT je.id, d.id, a.allocated_amount, 'implied' "
+            "  FROM journal_entries je "
+            "  JOIN bank_transaction_implied_vat iv "
+            "    ON iv.bank_transaction_id = je.bank_transaction_id "
+            "  JOIN allocations a ON a.bank_transaction_id = iv.source_bank_transaction_id "
+            "  JOIN documents d ON d.id = a.document_id AND d.is_void = 0 "
+            f"  WHERE je.id IN ({placeholders}) "
+            "  UNION ALL "
+            "  SELECT je.id, d.id, edl.allocated_amount, 'direct' "
+            "  FROM journal_entries je "
+            "  JOIN entry_document_links edl ON edl.entry_id = je.id "
+            "  JOIN documents d ON d.id = edl.document_id AND d.is_void = 0 "
+            f"  WHERE je.id IN ({placeholders})"
+            ") ORDER BY entry_id, doc_id",
+            batch * 3,
+        ).fetchall()
+
+        for row in rows:
+            target = direct if row["source"] == "direct" else implied
+            target.setdefault(row["entry_id"], {})[row["doc_id"]] = abs(Decimal(str(row["amount"])))
+    return direct, implied
+
+
+def _split_entry_documents(
+    conn: Connection, entry_ids: list[int]
+) -> dict[int, list[tuple[str, Decimal]]]:
+    """Documents feeding each entry's VAT expansion, keyed by entry id.
+
+    Mirrors :func:`vat_expansion_atoms`:
+    a bank entry's own allocations, falling back to the source transaction's when
+    it only carries implied VAT, and ``entry_document_links`` for OD entries.
+    """
+    direct, implied = _entry_documents_by_source(conn, entry_ids)
+    return {
+        eid: list(direct.get(eid, implied.get(eid, {})).items())
+        for eid in set(direct) | set(implied)
+    }
+
+
+def split_entry_document_weights(
+    conn: Connection, entry_id: int | None = None
+) -> dict[tuple[int, str], Decimal]:
+    """``(journal line id, document id)`` → share of that document the line carries.
+
+    Only entries whose VAT expansion touches more than one line are represented;
+    an absent pair carries weight 1.  Aggregate reports derive VAT with SQL that
+    joins every expandable line to every allocated document, so without this
+    weight a split entry would apply each document to each of its lines and
+    multiply both base and VAT by the number of lines.
+    """
+    return _split_entry_document_weights(conn, [entry_id] if entry_id is not None else None)
+
+
+def _split_entry_document_weights(
+    conn: Connection, entry_ids: list[int] | None
+) -> dict[tuple[int, str], Decimal]:
+    if entry_ids is None:
+        lines = _read_expandable_lines(
+            conn,
+            "entry_id IN (SELECT entry_id FROM expandable GROUP BY entry_id HAVING COUNT(*) > 1)",
+            [],
+        )
+    else:
+        marks = ",".join("?" * len(entry_ids))
+        lines = _read_expandable_lines(conn, f"entry_id IN ({marks})", entry_ids)
+        lines = {eid: rows for eid, rows in lines.items() if len(rows) > 1}
+    if not lines:
+        return {}
+    docs = _split_entry_documents(conn, sorted(lines))
+
+    weights: dict[tuple[int, str], Decimal] = {}
+    for entry_id, entry_lines in lines.items():
+        entry_docs = docs.get(entry_id)
+        if not entry_docs:
+            continue
+        for (line_id, doc_id), weight in apportion_document_weights(
+            [(line_id, amount) for line_id, _account, amount in entry_lines], entry_docs
+        ).items():
+            weights[(int(line_id), doc_id)] = weight  # type: ignore[arg-type]
+    return weights
+
+
+def expansion_document_shares(
+    conn: Connection, entry_ids: Collection[int]
+) -> dict[tuple[int, str], tuple[tuple[Decimal, str], ...]]:
+    """``(entry id, document id)`` → the ``(share, account code)`` its lines carry.
+
+    :func:`split_entry_document_weights` answers the aggregate SQL's question —
+    "how much of this document does *this line* carry" — for the entries that
+    have more than one expandable line.  This answers the document's side of the
+    same apportionment for *any* entry: which accounts a document's base and VAT
+    land on, and in what proportion.  An entry booking its counterpart to a
+    single line yields that one line at a full share, so the two views agree by
+    construction.
+
+    Callers use it to resolve a rule that depends on the *account* — VAT
+    deductibility above all: a document paid by a split entry is
+    deductible at each line's own rate, not at whichever capped line the entry
+    happened to list first.  Lines with a zero share are omitted; an entry with
+    no expandable line at all (an internal transfer, an OD booking outside class
+    6/7) is absent, and callers fall back to their no-restriction default.
+
+    Directly allocated and implied-VAT documents are apportioned separately, so
+    an entry carrying **both** (a transaction with its own invoice that also
+    inherits VAT from another — links the guards refuse) resolves a
+    rate for each.  The aggregate VAT return counts both branches, and a
+    document missing from this map would silently deduct in full.
+    """
+    if not entry_ids:
+        return {}
+
+    lines: dict[int, list[tuple[int, str, Decimal]]] = {}
+    for batch in _batched(sorted(set(entry_ids))):
+        placeholders = ",".join("?" * len(batch))
+        lines.update(_read_expandable_lines(conn, f"entry_id IN ({placeholders})", batch))
+    if not lines:
+        return {}
+    direct, implied = _entry_documents_by_source(conn, sorted(lines))
+
+    shares: dict[tuple[int, str], tuple[tuple[Decimal, str], ...]] = {}
+    for entry_id, entry_lines in lines.items():
+        # Implied first, so an entry holding both lets its own allocation win —
+        # the rule the per-entry expansion follows.
+        for source in (implied, direct):
+            entry_docs = list(source.get(entry_id, {}).items())
+            if not entry_docs:
+                continue
+            # Empty for a single-line entry: that line carries the whole document.
+            weights = apportion_document_weights(
+                [(line_id, amount) for line_id, _account, amount in entry_lines], entry_docs
+            )
+            for doc_id, _amount in entry_docs:
+                parts = tuple(
+                    (weights.get((line_id, doc_id), _ONE), account)
+                    for line_id, account, _amount in entry_lines
+                    if weights.get((line_id, doc_id), _ONE) > _ZERO
+                )
+                if parts:
+                    shares[(entry_id, doc_id)] = parts
+    return shares
+
+
+# Entry-id lists are chunked into IN(...) batches rather than passed whole, so a
+# year-sized export cannot run into the host's bound-parameter limit.
+_ID_BATCH = 400
+
+
+def _batched(items: list[int], size: int = _ID_BATCH):
+    for start in range(0, len(items), size):
+        yield items[start : start + size]
+
+
+def line_documents(conn: Connection, entry_ids: list[int]) -> dict[int, tuple[str, ...]]:
+    """Documents backing each journal line of *entry_ids*, keyed by line id.
+
+    Listings that show a supporting-document reference next to a posting must
+    not join ``allocations`` straight onto the row query.  That join
+    repeats the *line* once per allocated document, so a transaction settling
+    three invoices would print each of its lines three times — and the ledger's
+    running balance would count the amount three times with it.
+
+    Resolving the documents separately keeps one row per posting.  Which
+    documents a line gets is the apportionment already computed for VAT: for a
+    **split** entry only those with a non-zero weight, so a financial-charge line
+    is not credited with the invoice that funded the capitalised line beside it.
+    An entry booking its counterpart to a single line carries every document
+    allocated to it, which is what the weights say too (empty map ⇒ weight 1).
+
+    Only documents allocated through the entry's own bank transaction are
+    resolved, exactly as the replaced join did; ``entry_document_links`` remain
+    out of scope here.
+    """
+    if not entry_ids:
+        return {}
+
+    docs_by_entry: dict[int, list[str]] = {}
+    lines_by_entry: dict[int, list[int]] = {}
+    for batch in _batched(sorted(set(entry_ids))):
+        placeholders = ",".join("?" * len(batch))
+        for row in conn.execute(
+            "SELECT je.id AS entry_id, a.document_id "
+            "FROM journal_entries je "
+            "JOIN allocations a ON a.bank_transaction_id = je.bank_transaction_id "
+            f"WHERE je.id IN ({placeholders}) "
+            "ORDER BY je.id, a.id",
+            batch,
+        ).fetchall():
+            docs_by_entry.setdefault(row["entry_id"], []).append(row["document_id"])
+        for row in conn.execute(
+            "SELECT id AS line_id, entry_id FROM journal_entry_lines "
+            f"WHERE entry_id IN ({placeholders}) ORDER BY entry_id, id",
+            batch,
+        ).fetchall():
+            lines_by_entry.setdefault(row["entry_id"], []).append(row["line_id"])
+
+    if not docs_by_entry:
+        return {}
+    weights = split_entry_document_weights(conn)
+
+    result: dict[int, tuple[str, ...]] = {}
+    for entry_id, entry_docs in docs_by_entry.items():
+        for line_id in lines_by_entry.get(entry_id, []):
+            if any((line_id, doc_id) in weights for doc_id in entry_docs):
+                result[line_id] = tuple(
+                    doc_id for doc_id in entry_docs if weights.get((line_id, doc_id), _ZERO) > _ZERO
+                )
+            else:
+                result[line_id] = tuple(entry_docs)
+    return result
+
+
+def _payroll_entity_id(conn: Connection) -> int | None:
+    try:
+        row = conn.execute(
+            "SELECT value FROM company_info WHERE key = 'payroll_entity_id'"
+        ).fetchone()
+    except Exception:
+        return None
+    return int(row["value"]) if row else None
+
+
+def expand_entry_vat(conn: Connection, entry: JournalEntry) -> JournalEntry:
+    """Render a stored gross entry using the shared deductible-VAT atoms.
+
+    Group the already resolved atoms by posting, VAT account and rate. Each
+    posting keeps its undocumented remainder and non-deductible VAT in its cost;
+    no apportionment, deductibility or register-override rule is repeated here.
+    """
+    return expand_entries_vat(conn, [entry])[0]
+
+
+def _render_entry_vat(
+    entry: JournalEntry, atoms: list[VatExpansionAtom], line_ids: list[int]
+) -> JournalEntry:
+    vat_by_line: dict[int, dict[tuple[str, str], Decimal]] = {}
+    for atom in atoms:
+        amounts = vat_by_line.setdefault(atom.line_id, {})
+        key = (atom.vat_account, atom.vat_rate)
+        amounts[key] = amounts.get(key, _ZERO) + atom.deductible_vat
+
+    new_lines: list[JournalEntryLine] = []
+    for line_id, line in zip(line_ids, entry.lines, strict=True):
+        amounts = vat_by_line.get(line_id, {})
+        total_vat = sum(amounts.values(), _ZERO)
+        is_debit = line.debit > _ZERO
+        new_lines.append(
+            replace(
+                line,
+                debit=line.debit - total_vat if is_debit else line.debit,
+                credit=line.credit if is_debit else line.credit - total_vat,
+            )
+        )
+        for (vat_account, _rate), vat in amounts.items():
+            if vat != _ZERO:
+                new_lines.append(
+                    JournalEntryLine(
+                        account_code=vat_account,
+                        debit=vat if is_debit else _ZERO,
+                        credit=_ZERO if is_debit else vat,
+                        description=line.description,
+                    )
+                )
+    return JournalEntry(
+        id=entry.id,
+        entry_date=entry.entry_date,
+        journal_code=entry.journal_code,
+        description=entry.description,
+        bank_transaction_id=entry.bank_transaction_id,
+        lines=new_lines,
+    )
+
+
+def expand_entries_vat(
+    conn: Connection,
+    entries: list[JournalEntry],
+) -> list[JournalEntry]:
+    """Expand VAT lines for a list of journal entries."""
+    atoms_by_entry: dict[int, list[VatExpansionAtom]] = {}
+    line_ids: dict[int, list[int]] = {}
+    # The atom query binds the selection once per UNION branch.
+    for batch in _batched(sorted({entry.id for entry in entries}), _ID_BATCH // 3):
+        atoms = _vat_expansion_atoms(conn, None, None, True, batch)
+        if not atoms:
+            continue
+        for atom in atoms:
+            atoms_by_entry.setdefault(atom.entry_id, []).append(atom)
+        marks = ",".join("?" * len(batch))
+        # JournalEntryLine has no stored id. Its order is the journal line id order.
+        for row in conn.execute(
+            "SELECT entry_id, id FROM journal_entry_lines "
+            f"WHERE entry_id IN ({marks}) ORDER BY entry_id, id",
+            batch,
+        ).fetchall():
+            line_ids.setdefault(row["entry_id"], []).append(row["id"])
+    return [
+        _render_entry_vat(entry, atoms_by_entry[entry.id], line_ids[entry.id])
+        if entry.id in atoms_by_entry
+        else entry
+        for entry in entries
+    ]
+
+
+@dataclass(frozen=True)
+class VatExpansionAtom:
+    """One per-(journal line, document VAT line) deductible-VAT atom.
+
+    The single source both the aggregate reports
+    (:func:`vat_expansion_adjustments` → trial balance / P&L / balance sheet)
+    and the per-account ledger consume, so their VAT carve-outs cannot drift
+    (the ledger's parallel SQL omitted the deductibility cap,
+    the payroll-entity and OUV exclusions, and the recognition-date window).
+
+    ``deductible_vat`` is cent-quantized after the allocation proportion, the
+    split-entry apportionment weight and the per-account
+    deductibility cap.  ``recognition_date`` is the accrual date the aggregate
+    keys the atom on: the document date (direct allocations), the target
+    entry's date (implied VAT) or the link's ``vat_date``
+    (entry_document_links).  ``entry_date`` is the gross line's own posting
+    date — when the two fall in different report windows the ledger shows the
+    atom as a standalone adjustment row instead of netting it into the line.
+    """
+
+    line_id: int
+    entry_id: int
+    entry_date: str
+    account_code: str
+    document_id: str
+    deductible_vat: Decimal
+    is_debit: bool
+    is_pnl: bool
+    recognition_date: str
+    vat_rate: str
+    vat_account: str
+
+
+def _register_override_lines(
+    conn: Connection, entry_ids: list[int] | None
+) -> dict[tuple[int, str], Decimal]:
+    """``(entry id, account code) → recoverable VAT the register STATES``.
+
+    A fixed-asset row's ``recoverable_vat_override`` is a depreciable-base
+    decision: an override of 0 records that the booking's VAT was never
+    deducted (e.g. works whose VAT was booked as non-deductible) and belongs in
+    the acquisition value (art. 3:13 KB WVV).  The computed expansion must
+    honour it — otherwise the balance sheet nets VAT off an account whose
+    register (and depreciation schedule) carries it gross, the two can never
+    tie, and a phantom 411 receivable appears for VAT that is not recoverable.
+
+    A line is governed by the register only when EVERY non-void asset linked
+    to it carries an override — a mixed line (one asset decided, one not) is
+    left to the computed model, since the override speaks only for its own
+    asset and no stored association apportions the line's VAT between them.
+    Empty (hence byte-identical) on any ledger without overrides.
+    ``entry_ids`` limits the answer to the selected entries.
+    """
+    entry_filter = f"AND je.id IN ({','.join('?' * len(entry_ids))})" if entry_ids else ""
+    try:
+        rows = conn.execute(
+            "SELECT fa.bank_transaction_id AS tx, fa.asset_account AS acct, "
+            "fa.recoverable_vat_override AS ov, je.id AS entry_id "
+            "FROM fixed_assets fa "
+            "JOIN journal_entries je ON je.bank_transaction_id = fa.bank_transaction_id "
+            f"WHERE fa.is_void = 0 AND fa.bank_transaction_id IS NOT NULL {entry_filter}",
+            entry_ids or [],
+        ).fetchall()
+    except OperationalError:
+        return {}
+
+    by_line: dict[tuple[int, str], list] = {}
+    for r in rows:
+        by_line.setdefault((r["entry_id"], r["acct"]), []).append(r["ov"])
+    return {
+        key: sum(Decimal(str(ov)) for ov in ovs)
+        for key, ovs in by_line.items()
+        if all(ov is not None for ov in ovs)
+    }
+
+
+def vat_expansion_atoms(
+    conn: Connection,
+    from_date: str | None = None,
+    to_date: str | None = None,
+    exclude_ouv: bool = True,
+    *,
+    entry_id: int | None = None,
+) -> list[VatExpansionAtom]:
+    """Resolve every deductible-VAT atom recognised in the window.
+
+    Three branches mirror ``expand_entry_vat``: direct bank-TX allocations
+    (keyed on ``d.document_date``), implied VAT (``je.entry_date``) and
+    entry_document_links (``edl.vat_date``).  Atoms with a zero apportionment
+    weight or a zero deductible amount are dropped — exactly the rows the
+    aggregate skips.
+    ``entry_id`` scopes the same resolver to the entry view, without a date
+    window: its documents can be recognised outside the payment's year.
+    """
+    return _vat_expansion_atoms(
+        conn,
+        from_date,
+        to_date,
+        exclude_ouv,
+        [entry_id] if entry_id is not None else None,
+    )
+
+
+def _vat_expansion_atoms(
+    conn: Connection,
+    from_date: str | None,
+    to_date: str | None,
+    exclude_ouv: bool,
+    entry_ids: list[int] | None,
+) -> list[VatExpansionAtom]:
+    base_where = "WHERE 1=1"
+    base_params = entry_ids or []
+    if entry_ids is not None:
+        marks = ",".join("?" * len(entry_ids))
+        base_where += f" AND je.id IN ({marks})"
+    if exclude_ouv:
+        base_where += " AND je.journal_code != 'OUV'"
+
+    # Accrual basis: each branch recognises a document's VAT in the period of
+    # the document's own date — direct allocations key off the invoice date
+    # (d.document_date), OD entry-document links off their explicit edl.vat_date,
+    # and implied-VAT targets (which have no invoice of their own) stay on the
+    # target entry's je.entry_date (its payment period).
+    #
+    # CAVEAT: the gross 2-line journal entry remains payment-dated. For a
+    # document whose invoice date and payment date fall in different periods,
+    # the VAT slice derived here lands in the invoice period while the gross
+    # expense (the journal line) lands in the payment period. This is
+    # deliberate — it makes the periodic VAT return accrual-correct — but it
+    # means sub-annual (and year-boundary) account reports will not internally
+    # reconcile (gross-vs-VAT period skew). Accepted trade-off.
+    def _date_clause(date_col: str) -> tuple[str, list]:
+        clause = ""
+        p: list = []
+        if from_date:
+            clause += f" AND {date_col} >= ?"
+            p.append(from_date)
+        if to_date:
+            clause += f" AND {date_col} <= ?"
+            p.append(to_date)
+        return clause, p
+
+    direct_clause, direct_params = _date_clause("d.document_date")
+    implied_clause, implied_params = _date_clause("je.entry_date")
+    edl_clause, edl_params = _date_clause("edl.vat_date")
+
+    # Exclude payroll entity bank TXs: their payments bundle wages (no VAT)
+    # with service fees into account 62. VAT is handled via the wage breakdown.
+    payroll_eid = _payroll_entity_id(conn)
+
+    def _payroll_filter(date_col: str) -> tuple[str, list]:
+        """Leave the payroll's payments out of one branch, recognised on ``date_col``.
+
+        A payment with no entity is not the payroll's: `!=` alone is NULL there and
+        drops its VAT from the trial balance while the return keeps it. A
+        year deposited before that rule took effect keeps the earlier form
+        (``vat.vat_line_rules_legacy_years``).
+        """
+        if payroll_eid is None:
+            return "", []
+        from komptine.vat import vat_line_rules_legacy_years
+
+        legacy = sorted(vat_line_rules_legacy_years(conn))
+        if not legacy:
+            return "AND (bt.entity_id IS NULL OR bt.entity_id != ?) ", [payroll_eid]
+        marks = ",".join("?" * len(legacy))
+        return (
+            "AND (bt.entity_id != ? OR (bt.entity_id IS NULL "
+            f"AND CAST(substr({date_col}, 1, 4) AS INTEGER) NOT IN ({marks}))) ",
+            [payroll_eid, *legacy],
+        )
+
+    direct_payroll, direct_payroll_params = _payroll_filter("d.document_date")
+    implied_payroll, implied_payroll_params = _payroll_filter("je.entry_date")
+
+    # Proportion-aware: scales VAT by allocated_amount / amount_incl_vat
+    # for partial allocations (matching expand_entry_vat logic).
+    #
+    # The joins pair every expandable line with every allocated document, so a
+    # split entry would otherwise apply each document to each of its lines.
+    # split_entry_document_weights() carries the apportionment; a pair it does
+    # not mention (every entry with a single expandable line) weighs 1.
+    weights = _split_entry_document_weights(conn, entry_ids)
+    rows = conn.execute(
+        "SELECT line_id, entry_id, entry_date, recognition_date, document_id, "
+        "account_code, vat_amount, is_debit, document_type, "
+        "account_type, allocated_amount, amount_incl_vat, vat_rate FROM ("
+        "SELECT jel.id AS line_id, je.id AS entry_id, je.entry_date AS entry_date, "
+        "d.document_date AS recognition_date, "
+        "d.id AS document_id, jel.account_code, dvl.vat_amount, "
+        "CASE WHEN jel.debit > '0' THEN 1 ELSE 0 END AS is_debit, "
+        "d.document_type, acc.account_type, "
+        "a.allocated_amount, d.amount_incl_vat, dvl.vat_rate "
+        "FROM journal_entry_lines jel "
+        "JOIN journal_entries je ON jel.entry_id = je.id "
+        "JOIN accounts acc ON acc.code = jel.account_code "
+        "JOIN bank_transactions bt ON bt.id = je.bank_transaction_id "
+        "JOIN allocations a ON a.bank_transaction_id = je.bank_transaction_id "
+        "JOIN documents d ON d.id = a.document_id AND d.is_void = 0 "
+        "JOIN document_vat_lines dvl ON dvl.document_id = d.id "
+        f"{base_where}{direct_clause} "
+        "AND jel.account_code != bt.account_code "
+        f"{direct_payroll}"
+        "UNION ALL "
+        "SELECT jel.id AS line_id, je.id AS entry_id, je.entry_date AS entry_date, "
+        "je.entry_date AS recognition_date, "
+        "d.id AS document_id, jel.account_code, dvl.vat_amount, "
+        "CASE WHEN jel.debit > '0' THEN 1 ELSE 0 END AS is_debit, "
+        "d.document_type, acc.account_type, "
+        "a.allocated_amount, d.amount_incl_vat, dvl.vat_rate "
+        "FROM journal_entry_lines jel "
+        "JOIN journal_entries je ON jel.entry_id = je.id "
+        "JOIN accounts acc ON acc.code = jel.account_code "
+        "JOIN bank_transactions bt ON bt.id = je.bank_transaction_id "
+        "JOIN bank_transaction_implied_vat iv "
+        "  ON iv.bank_transaction_id = je.bank_transaction_id "
+        "JOIN allocations a ON a.bank_transaction_id = iv.source_bank_transaction_id "
+        "JOIN documents d ON d.id = a.document_id AND d.is_void = 0 "
+        "JOIN document_vat_lines dvl ON dvl.document_id = d.id "
+        f"{base_where}{implied_clause} "
+        "AND jel.account_code != bt.account_code "
+        f"{implied_payroll}"
+        "UNION ALL "
+        "SELECT jel.id AS line_id, je.id AS entry_id, je.entry_date AS entry_date, "
+        "edl.vat_date AS recognition_date, "
+        "d.id AS document_id, jel.account_code, dvl.vat_amount, "
+        "CASE WHEN jel.debit > '0' THEN 1 ELSE 0 END AS is_debit, "
+        "d.document_type, acc.account_type, "
+        "edl.allocated_amount, d.amount_incl_vat, dvl.vat_rate "
+        "FROM journal_entry_lines jel "
+        "JOIN journal_entries je ON jel.entry_id = je.id "
+        "JOIN accounts acc ON acc.code = jel.account_code "
+        "JOIN entry_document_links edl ON edl.entry_id = je.id "
+        "JOIN documents d ON d.id = edl.document_id AND d.is_void = 0 "
+        "JOIN document_vat_lines dvl ON dvl.document_id = d.id "
+        f"{base_where}{edl_clause} "
+        "AND substr(jel.account_code, 1, 1) IN ('6', '7')"
+        ")",
+        base_params
+        + direct_params
+        + direct_payroll_params
+        + base_params
+        + implied_params
+        + implied_payroll_params
+        + base_params
+        + edl_params,
+    ).fetchall()
+    if not rows:
+        return []
+
+    vat_overrides = load_vat_deductibility_overrides(conn)
+    atoms: list[VatExpansionAtom] = []
+    for row in rows:
+        acct = row["account_code"]
+        doc_abs = abs(Decimal(str(row["amount_incl_vat"])))
+        alloc_abs = abs(Decimal(str(row["allocated_amount"])))
+        proportion = alloc_abs / doc_abs if doc_abs else Decimal("1")
+        weight = weights.get((row["line_id"], row["document_id"]), _ONE)
+        if weight == _ZERO:
+            continue
+        vat = (Decimal(str(row["vat_amount"])) * proportion * weight).quantize(Decimal("0.01"))
+        is_purchase = row["document_type"] in _PURCHASE_TYPES
+
+        deductibility = (
+            resolve_vat_deductibility(acct, vat_overrides) if is_purchase else Decimal("1")
+        )
+        deductible_vat = (vat * deductibility).quantize(Decimal("0.01"))
+
+        if deductible_vat == Decimal("0"):
+            continue
+
+        atoms.append(
+            VatExpansionAtom(
+                line_id=row["line_id"],
+                entry_id=row["entry_id"],
+                entry_date=row["entry_date"],
+                account_code=acct,
+                document_id=row["document_id"],
+                deductible_vat=deductible_vat,
+                is_debit=bool(row["is_debit"]),
+                is_pnl=row["account_type"] in ("expense", "income"),
+                recognition_date=row["recognition_date"],
+                vat_rate=str(row["vat_rate"]),
+                vat_account=VAT_INPUT_ACCOUNT if is_purchase else VAT_OUTPUT_ACCOUNT,
+            )
+        )
+
+    # The fixed-asset register's recoverable_vat_override governs its own
+    # booking lines (see _register_override_lines): the stated figure replaces
+    # the computed netting — 0 drops the line's atoms entirely, a positive
+    # figure scales them down to it (never up: an override cannot create VAT
+    # the documents do not carry).
+    override_lines = _register_override_lines(conn, entry_ids)
+    if override_lines:
+        computed: dict[tuple[int, str], Decimal] = {}
+        for atom in atoms:
+            key = (atom.entry_id, atom.account_code)
+            if key in override_lines:
+                computed[key] = computed.get(key, Decimal("0")) + abs(atom.deductible_vat)
+        kept: list[VatExpansionAtom] = []
+        for atom in atoms:
+            key = (atom.entry_id, atom.account_code)
+            target = override_lines.get(key)
+            if target is None:
+                kept.append(atom)
+                continue
+            if target == Decimal("0"):
+                continue
+            factor = min(Decimal("1"), target / computed[key])
+            scaled = (atom.deductible_vat * factor).quantize(Decimal("0.01"))
+            if scaled != Decimal("0"):
+                kept.append(replace(atom, deductible_vat=scaled))
+        atoms = kept
+    return atoms
+
+
+def vat_expansion_adjustments(
+    conn: Connection,
+    from_date: str | None = None,
+    to_date: str | None = None,
+    exclude_ouv: bool = True,
+) -> tuple[
+    dict[str, tuple[Decimal, Decimal]],
+    Decimal,
+    Decimal,
+    Decimal,
+    Decimal,
+]:
+    """Compute per-account VAT adjustments for aggregate reports.
+
+    Returns ``(adjustments, d411, c411, pnl_d411, pnl_c411)`` where:
+
+    - ``adjustments``: maps account_code → (debit_reduction, credit_reduction)
+    - ``d411/c411``: total debit/credit to add to 411 (all VAT — both
+      purchases and sales — consolidated into a single account)
+    - ``pnl_d411/pnl_c411``: same but only from expense/income accounts —
+      use these for P&L net-result corrections
+
+    The reductions should be subtracted from the raw journal line totals.
+    The 411 amounts should be added as the derived VAT balance. At
+    presentation time the net is shown as 411 (asset) or flipped to 451
+    (liability) depending on sign.
+
+    A per-account aggregation of :func:`vat_expansion_atoms` — the ledger
+    consumes the same atoms, so the two views cannot drift.
+    """
+    adjustments: dict[str, list[Decimal]] = {}
+    d411 = Decimal("0")
+    c411 = Decimal("0")
+    pnl_d411 = Decimal("0")
+    pnl_c411 = Decimal("0")
+
+    for atom in vat_expansion_atoms(conn, from_date, to_date, exclude_ouv):
+        acct = atom.account_code
+        if acct not in adjustments:
+            adjustments[acct] = [Decimal("0"), Decimal("0")]
+        if atom.is_debit:
+            adjustments[acct][0] += atom.deductible_vat
+            d411 += atom.deductible_vat
+            if atom.is_pnl:
+                pnl_d411 += atom.deductible_vat
+        else:
+            adjustments[acct][1] += atom.deductible_vat
+            c411 += atom.deductible_vat
+            if atom.is_pnl:
+                pnl_c411 += atom.deductible_vat
+
+    adj_tuples = {k: (v[0], v[1]) for k, v in adjustments.items()}
+    return adj_tuples, d411, c411, pnl_d411, pnl_c411

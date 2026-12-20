@@ -1,0 +1,221 @@
+{% extends "base.html" %}
+{% from "_macros/status.html" import stat_item %}
+{% block title %}{{ _("Fixed assets") }} — {{ year }} — {{ company }}{% endblock %}
+
+{% block content %}
+{# ── Page header ─────────────────────────────────────────── #}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ _("Close", ctx="closing") }} · {{ _("Fixed assets") }}</div>
+    <h1>{{ _("Fixed assets") }}</h1>
+    <div class="subtitle">{{ company }} · {{ _("FY {year}", year=year) }} · {% if rows | length == 1 %}{{ _("1 asset") }}{% else %}{{ _("{n} assets", n=rows | length) }}{% endif %}</div>
+  </div>
+</div>
+
+{# ── Stat strip ──────────────────────────────────────────── #}
+<div class="stat-strip" style="grid-template-columns: repeat(5, 1fr)">
+  {{ stat_item(_("Assets", ctx="fixed_assets"), rows | length) }}
+  {{ stat_item(_("Total cost"), total_cost_net | euros ~ ' €') }}
+  {{ stat_item(_("Depreciation {year}", year=year), total_year_expense | euros ~ ' €') }}
+  {{ stat_item(_("Accumulated"), total_accumulated | euros ~ ' €') }}
+  {{ stat_item(_("Net book value"), total_nbv | euros ~ ' €') }}
+</div>
+
+{% if error %}
+{# ── Registration error (e.g. document VAT not classified as grid 83) ── #}
+<div style="margin: 16px 32px 0; padding: 12px 16px; border: 1px solid var(--bad);
+            border-radius: 6px; color: var(--bad); font-size: 13px" role="alert">
+  {{ error }}
+</div>
+{% endif %}
+
+{% if pending and is_superuser %}
+{# ── Pending registration ──────────────────────────────────
+   Incomplete-bookkeeping working list + a write form — superuser only
+   (the route passes `pending` to the superuser alone). #}
+<div style="padding: 20px 32px 0">
+  <div class="report-section-title" style="margin-bottom:8px">
+    <span>{{ _("Pending — needs lifetime") }}</span>
+  </div>
+  <div class="text-muted" style="margin-bottom:8px;font-size:12px">
+    {{ _("Bank transactions booked to fixed-asset accounts that are not yet in the register.") }}
+  </div>
+  <table class="ledger-table">
+    <thead>
+      <tr>
+        <th>{{ _("Date") }}</th>
+        <th>{{ _("Description") }}</th>
+        <th>{{ _("Account") }}</th>
+        <th class="right">{{ _("Amount") }}</th>
+        <th>{{ _("Action") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for p in pending %}
+      <tr>
+        <td class="cell-ident">{{ p.entry_date }}</td>
+        <td>
+          {% if p.document_id %}
+          <a href="/dashboard/document/{{ p.document_id }}" style="color:inherit">{{ p.description }}</a>
+          {% elif p.bank_transaction_id %}
+          <a href="/dashboard/bank/{{ p.bank_transaction_id }}" style="color:inherit">{{ p.description }}</a>
+          {% else %}{{ p.description }}{% endif %}
+        </td>
+        <td class="cell-ident">
+          <a href="/dashboard/ledger/{{ p.account_code }}?year={{ year }}" style="color:var(--ink-2)">{{ p.account_code }}</a>
+        </td>
+        <td class="amount">{{ p.amount | euros }}&nbsp;€</td>
+        <td>
+          <form method="post" action="/dashboard/fixed-assets/register" style="display:flex;gap:6px;align-items:center">
+            <input type="hidden" name="bank_transaction_id" value="{{ p.bank_transaction_id }}">
+            <select name="useful_life_years" required
+                    style="font-size:12px;padding:4px 6px;border:1px solid var(--rule);border-radius:var(--radius);background:transparent">
+              <option value="">{{ _("years") }}</option>
+              <option value="3">{{ _("{n}y", n=3) }}</option>
+              <option value="5">{{ _("{n}y", n=5) }}</option>
+              <option value="10">{{ _("{n}y", n=10) }}</option>
+            </select>
+            <button type="submit" class="btn-primary" style="font-size:11px;padding:4px 10px">{{ _("Register", ctx="action") }}</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+
+{# ── Register table ──────────────────────────────────────── #}
+<div style="padding: 20px 32px 0">
+  <div class="report-section-title" style="margin-bottom:8px"><span>{{ _("Register") }}</span></div>
+  <table class="ledger-table">
+    <thead>
+      <tr>
+        <th>{{ _("Acquired") }}</th>
+        <th>{{ _("Label") }}</th>
+        <th>{{ _("Asset acct") }}</th>
+        <th>{{ _("Life") }}</th>
+        <th title="{{ _("Cadre VI investment-deduction category") }}">{{ _("Cat.") }}</th>
+        <th style="text-align:center">{{ _("Doc") }}</th>
+        <th class="right">{{ _("Cost (gross)") }}</th>
+        <th class="right">{{ _("Cost (net)") }}</th>
+        <th class="right">{{ _("Annual") }}</th>
+        <th class="right">{{ _("{year} expense", year=year) }}</th>
+        <th class="right">{{ _("Accumulated") }}</th>
+        <th class="right">{{ _("NBV") }}</th>
+        <th></th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for r in rows %}
+      <tr>
+        <td class="cell-ident">{{ r.acquisition_date }}</td>
+        <td>
+          {% if not is_superuser %}
+          {% if r.document_id %}
+          <a href="/dashboard/document/{{ r.document_id }}" style="color:inherit">{{ r.label }}</a>
+          {% elif r.bank_transaction_id %}
+          <a href="/dashboard/bank/{{ r.bank_transaction_id }}" style="color:inherit">{{ r.label }}</a>
+          {% else %}{{ r.label }}{% endif %}
+          {% else %}
+          <form method="post" action="/dashboard/fixed-assets/rename"
+                style="display:flex;gap:4px;align-items:center">
+            <input type="hidden" name="asset_id" value="{{ r.id }}">
+            <input type="text" name="label" value="{{ r.label }}" title="{{ _("Edit asset name") }}"
+                   style="flex:1;min-width:150px;font:inherit;padding:2px 4px;border:1px solid transparent;background:transparent;border-radius:3px"
+                   onfocus="this.style.borderColor='var(--ink-3)';this.style.background='var(--bg-1,#fff)'"
+                   onblur="this.style.borderColor='transparent';this.style.background='transparent'">
+            <button type="submit" title="{{ _("Save name") }}"
+                    style="font-size:11px;padding:2px 7px;white-space:nowrap">{{ _("Save") }}</button>
+          </form>
+          {% if r.document_id %}
+          <a href="/dashboard/document/{{ r.document_id }}" style="font-size:10px;color:var(--ink-3)">{{ _("doc") }}&#8599;</a>
+          {% elif r.bank_transaction_id %}
+          <a href="/dashboard/bank/{{ r.bank_transaction_id }}" style="font-size:10px;color:var(--ink-3)">{{ _("bank") }}&#8599;</a>
+          {% endif %}
+          {% endif %}
+          {% if r.is_void %} <span style="color:var(--bad);font-size:10px;font-weight:600">{{ _("VOID") }}</span>{% endif %}
+        </td>
+        <td class="cell-ident">
+          <a href="/dashboard/ledger/{{ r.asset_account }}?year={{ year }}" style="color:var(--ink-2)">{{ r.asset_account }}</a>
+        </td>
+        <td class="cell-muted">{{ _("{n}y", n=r.life) }}</td>
+        <td class="cell-muted" title="{{ _("Cadre VI investment-deduction category") }}">
+          {%- if r.deduction_category == "none" -%}
+          <span style="color:var(--ink-3)">{{ _("excl.") }}</span>
+          {%- elif r.deduction_category -%}
+          {{ r.deduction_category }}
+          {%- else -%}
+          <span style="color:var(--warn,#b58900)" title="{{ _("Unclassified — ordinary rate for the draft, category required to file the 275U") }}">&#8212;</span>
+          {%- endif -%}
+        </td>
+        <td style="text-align:center">{% if r.document_id %}&#x2713;{% endif %}</td>
+        <td class="amount">{{ r.cost_gross | euros }}</td>
+        <td class="amount{% if r.recoverable_vat %} cell-muted{% endif %}">{{ r.cost_net | euros }}</td>
+        <td class="amount">{{ r.annual | euros }}</td>
+        <td class="amount">{{ r.year_expense | euros }}</td>
+        <td class="amount">{{ r.accumulated | euros }}</td>
+        <td class="amount">{{ r.net_book_value | euros }}</td>
+        <td>
+          {% if r.bank_transaction_id and not r.is_void and is_superuser %}
+          <form method="post" action="/dashboard/fixed-assets/deregister"
+                onsubmit="return confirm({{ _("Deregister this asset and return it to pending?") | tojson | forceescape }})">
+            <input type="hidden" name="asset_id" value="{{ r.id }}">
+            <button type="submit" class="btn-danger" style="font-size:11px;padding:4px 10px;white-space:nowrap">{{ _("Deregister") }}</button>
+          </form>
+          {% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+      {% if not rows %}
+      <tr><td colspan="13" style="text-align:center;color:var(--ink-3);padding:2rem">{{ _("No fixed assets registered yet.") }}</td></tr>
+      {% endif %}
+    </tbody>
+    {% if rows %}
+    <tfoot>
+      <tr class="total-row">
+        <td colspan="6"></td>
+        <td class="total-value">{{ total_cost_gross | euros }}</td>
+        <td class="total-value">{{ total_cost_net | euros }}</td>
+        <td></td>
+        <td class="total-value">{{ total_year_expense | euros }}</td>
+        <td class="total-value">{{ total_accumulated | euros }}</td>
+        <td class="total-value">{{ total_nbv | euros }}</td>
+        <td></td>
+      </tr>
+    </tfoot>
+    {% endif %}
+  </table>
+</div>
+
+{# ── Sanity check ────────────────────────────────────────── #}
+{# What each row checks (dashboard.py writes the key): shown by its label. #}
+{% set check_labels = {"cost": _("cost"), "accum": _("accum")} %}
+<div style="padding: 20px 32px 40px">
+  <div class="report-section-title" style="margin-bottom:8px"><span>{{ _("Sanity check — register vs OUV opening") }}</span></div>
+  <table class="ledger-table" style="max-width:700px">
+    <thead>
+      <tr>
+        <th>{{ _("Account") }}</th>
+        <th>{{ _("Check") }}</th>
+        <th class="right">{{ _("Register") }}</th>
+        <th class="right">OUV</th>
+        <th class="right">{{ _("Difference") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for s in sanity_all %}
+      <tr>
+        <td class="cell-ident">
+          <a href="/dashboard/ledger/{{ s.account }}?year={{ year }}" style="color:var(--ink-2)">{{ s.account }}</a>
+        </td>
+        <td>{{ check_labels.get(s.type, s.type) }}</td>
+        <td class="amount">{{ s.register | euros }}</td>
+        <td class="amount">{{ s.ouv | euros }}</td>
+        <td class="amount {% if s.diff %}text-bad{% endif %}">{{ s.diff | euros }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}

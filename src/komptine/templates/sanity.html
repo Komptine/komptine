@@ -1,0 +1,424 @@
+{% extends "base.html" %}
+{% from "_macros/status.html" import stat_item %}
+{% block title %}{{ _("Sanity checks") }} {{ year }} — {{ company }}{% endblock %}
+
+{% block content %}
+<style>
+.has-tooltip .tooltip {
+  display: none;
+  position: absolute;
+  left: 0; top: 100%;
+  z-index: 10;
+  background: var(--ink);
+  color: var(--paper);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.4;
+  padding: 6px 10px;
+  border-radius: var(--radius);
+  max-width: 320px;
+  white-space: normal;
+  pointer-events: none;
+}
+.has-tooltip:hover .tooltip { display: block; }
+</style>
+{# ── Page header ─────────────────────────────────────────── #}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ _("Extras") }} · {{ _("Sanity") }}</div>
+    <h1>{{ _("Sanity checks") }}</h1>
+    <div class="subtitle">{{ company }} · {{ _("FY {year}", year=year) }}</div>
+  </div>
+</div>
+
+{# ── AI review: document ↔ entry (random human-in-the-loop control) ── #}
+<div style="padding: 20px 32px 0" id="ai-review-card">
+  <div class="report-section-title" style="margin-bottom:8px"><span>{{ _("AI review — documents ↔ entries") }}</span></div>
+  <div class="text-muted" style="margin-bottom:10px;font-size:12px;max-width:840px">
+    {{ _("A <strong>random</strong> draw of document↔entry pairs; Sonnet 5 rereads each original document and compares it with the entry (amount, supplier, addressee, date, VAT, account, document type). An independent second look: flagged pairs are to be <strong>confirmed by a human</strong>, nothing is corrected automatically.") }}
+    <br>{{ _("<strong>{pairs}</strong> documented pair(s) · <strong>{entries}</strong> entry(ies) for FY {year}.", pairs=ai_documented_pairs, entries=ai_total_entries, year=year) }}
+  </div>
+
+  {% if not ai_configured %}
+    <div class="text-bad" style="font-size:12px">{{ _("Review unavailable: Anthropic API key or R2 storage not configured.") }}</div>
+  {% elif is_fiscaliste %}
+    <div class="text-muted" style="font-size:12px">{{ _("Reserved for accounting users.") }}</div>
+  {% else %}
+  <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">
+    <label style="font-size:13px">{{ _("Pairs to review") }}
+      <input id="ai-n" type="number" min="1" max="{{ ai_max_sample }}" value="20"
+             style="width:72px;margin-left:6px;padding:3px 6px"></label>
+    <span class="text-muted" style="font-size:11px">{{ _("(max {n} per batch)", n=ai_max_sample) }}</span>
+    <button id="ai-run-btn" onclick="runAiCheck()"
+            style="padding:6px 14px;font-size:13px;font-weight:600;cursor:pointer;border:1px solid var(--ink);background:var(--ink);color:var(--paper);border-radius:var(--radius)">{{ _("Run the review") }}</button>
+    <span id="ai-status" style="font-size:12px;color:var(--ink-3)"></span>
+  </div>
+
+  {% if ai_recent_runs %}
+  <div class="text-muted" style="font-size:11px;margin-top:8px">{{ _("Recent reviews:") }}
+    {% for r in ai_recent_runs %}<a href="#" onclick="loadAiRun({{ r.id }});return false" style="margin-right:12px">{{ r.created_at[:16] }} · {{ _("{n} pairs", n=r.sampled_n) }}{% if r.wrong_count or r.suspect_count %} · <span class="text-bad">{{ r.wrong_count }}</span>/<span style="color:var(--warn)">{{ r.suspect_count }}</span>{% endif %}</a>{% endfor %}
+  </div>
+  {% endif %}
+
+  <div id="ai-results" style="margin-top:14px"></div>
+  {% endif %}
+</div>
+
+<script>
+(function(){
+  /* The messages this script shows, in the language of the page. */
+  var T = {
+    reviewedOf: {{ _("{n} pair(s) reviewed out of {total} documented", n="{n}", total="{total}") | tojson }},
+    nOk: {{ _("{n} consistent", n="{n}") | tojson }},
+    nSuspect: {{ _("{n} to confirm", n="{n}") | tojson }},
+    nWrong: {{ _("{n} errors", n="{n}") | tojson }},
+    nUnverified: {{ _("{n} not verified", n="{n}") | tojson }},
+    errTypes: {{ _("Discrepancy types:") | tojson }},
+    document: {{ _("document") | tojson }},
+    entry: {{ _("entry {id}", id="{id}") | tojson }},
+    verdict: {{ _("Verdict") | tojson }},
+    link: {{ _("Link", ctx="column") | tojson }},
+    party: {{ _("Supplier/Customer") | tojson }},
+    amount: {{ _("Amount") | tojson }},
+    finding: {{ _("Finding") | tojson }},
+    footer: {{ _("Review #{id} · seed {seed} · {model} · {date}. Reproducible draw; run again for other pairs.", id="{id}", seed="{seed}", model="{model}", date="{date}") | tojson }},
+    running: {{ _("Review running… (the model is reading the documents, ~10–60 s)") | tojson }},
+    failed: {{ _("Failed: {error}", error="{error}") | tojson }},
+    loading: {{ _("Loading…") | tojson }}
+  };
+  function fillMsg(msg, values){return msg.replace(/\{(\w+)\}/g,function(m,k){return k in values?String(values[k]):m;});}
+  var ERR_LABELS = {amount_mismatch:{{ _("Amount") | tojson }},wrong_provider:{{ _("Supplier") | tojson }},wrong_addressee:{{ _("Addressee") | tojson }},date_mismatch:{{ _("Date") | tojson }},vat_mismatch:{{ _("VAT") | tojson }},account_implausible:{{ _("Account") | tojson }},not_an_invoice:{{ _("Document type") | tojson }},wrong_sign:{{ _("Direction") | tojson }},other:{{ _("Other") | tojson }}};
+  var V = {ok:{t:{{ _("CONSISTENT") | tojson }},c:'var(--ok)'},suspect:{t:{{ _("TO CONFIRM") | tojson }},c:'var(--warn)'},wrong:{t:{{ _("ERROR") | tojson }},c:'var(--bad)'},unverifiable:{t:{{ _("NOT VERIFIED") | tojson }},c:'var(--ink-3)'}};
+  function esc(s){return escHtml(s);}  // quote-safe (base_ledger.html)
+  function badge(v){var m=V[v]||V.unverifiable;return '<span style="font-weight:700;font-size:10px;letter-spacing:.05em;color:'+m.c+'">'+esc(m.t)+'</span>';}
+  window.renderAiRun = function(data){
+    var run=data.run, res=data.results||[], out=document.getElementById('ai-results');
+    var et={}; res.forEach(function(r){(r.error_types||[]).forEach(function(t){et[t]=(et[t]||0)+1;});});
+    var chips=Object.keys(et).map(function(t){return '<span style="display:inline-block;background:var(--surface,#f3f3f0);border:1px solid var(--line,#ddd);border-radius:10px;padding:1px 9px;margin:0 6px 4px 0;font-size:11px">'+esc(ERR_LABELS[t]||t)+' · '+et[t]+'</span>';}).join('');
+    // The count is set in bold inside the escaped message: both values are numbers.
+    var head='<div style="font-size:13px;margin-bottom:6px">'+esc(T.reviewedOf).replace('{n}',function(){return '<strong>'+esc(String(run.sampled_n))+'</strong>';}).replace('{total}',function(){return esc(String(run.universe_size));})+' · '
+      +'<span style="color:var(--ok)">'+esc(fillMsg(T.nOk,{n:run.ok_count}))+'</span>, <span style="color:var(--warn)">'+esc(fillMsg(T.nSuspect,{n:run.suspect_count}))+'</span>, '
+      +'<span style="color:var(--bad)">'+esc(fillMsg(T.nWrong,{n:run.wrong_count}))+'</span>, <span style="color:var(--ink-3)">'+esc(fillMsg(T.nUnverified,{n:run.unverifiable_count}))+'</span></div>';
+    if(chips) head+='<div style="margin-bottom:8px">'+esc(T.errTypes)+' '+chips+'</div>';
+    var rows=res.map(function(r){
+      var docLink='<a href="/dashboard/document/'+encodeURIComponent(r.document_id)+'" target="_blank">'+esc(T.document)+'</a>';
+      var entryLink=r.bank_transaction_id?('<a href="/dashboard/bank/'+r.bank_transaction_id+'" target="_blank">'+esc(fillMsg(T.entry,{id:r.entry_id||''}))+'</a>'):esc(fillMsg(T.entry,{id:r.entry_id||'—'}));
+      var amt=r.booked_amount==null?'':parseFloat(r.booked_amount).toLocaleString('de-DE',{minimumFractionDigits:2,maximumFractionDigits:2});
+      return '<tr><td>'+badge(r.verdict)+'</td><td>'+entryLink+' · '+docLink+'</td><td>'+esc(r.supplier)+'</td><td class="amount">'+amt+'</td><td class="cell-muted" style="font-size:12px">'+esc(r.summary)+'</td></tr>';
+    }).join('');
+    out.innerHTML=head+'<table class="ledger-table"><thead><tr><th>'+esc(T.verdict)+'</th><th>'+esc(T.link)+'</th><th>'+esc(T.party)+'</th><th class="right">'+esc(T.amount)+'</th><th>'+esc(T.finding)+'</th></tr></thead><tbody>'+rows+'</tbody></table>'
+      +'<div class="text-muted" style="font-size:11px;margin-top:6px">'+esc(fillMsg(T.footer,{id:run.id,seed:run.seed,model:run.model,date:run.created_at}))+'</div>';
+  };
+  window.runAiCheck = function(){
+    var n=document.getElementById('ai-n').value, btn=document.getElementById('ai-run-btn'), status=document.getElementById('ai-status');
+    document.getElementById('ai-results').innerHTML=''; btn.disabled=true;
+    status.textContent=T.running;
+    var fd=new FormData(); fd.append('year','{{ year }}'); fd.append('n',n);
+    fetch('/dashboard/sanity/ai-check',{method:'POST',body:fd})
+      .then(function(r){if(!r.ok) return r.text().then(function(t){throw new Error(t||('HTTP '+r.status));}); return r.json();})
+      .then(function(run){renderAiRun(run); status.textContent='';})
+      .catch(function(e){status.innerHTML='<span class="text-bad">'+esc(fillMsg(T.failed,{error:String(e)}))+'</span>';})
+      .finally(function(){btn.disabled=false;});
+  };
+  window.loadAiRun = function(id){
+    var status=document.getElementById('ai-status'); status.textContent=T.loading;
+    fetch('/dashboard/sanity/ai-check/'+id).then(function(r){return r.json();})
+      .then(function(run){renderAiRun(run); status.textContent='';})
+      .catch(function(e){status.innerHTML='<span class="text-bad">'+esc(fillMsg(T.failed,{error:String(e)}))+'</span>';});
+  };
+})();
+</script>
+
+{# ── Bank account balances ───────────────────────────────── #}
+<div style="padding: 20px 32px 0">
+  <div class="report-section-title" style="margin-bottom:8px">
+    <span>{{ _("Bank account balances (from transactions)") }}</span>
+  </div>
+  <div class="text-muted" style="margin-bottom:8px;font-size:12px">
+    {{ _("Net movement computed from all imported bank transactions for {year}.", year=year) }}
+    {{ _("Δ vs GL = (opening + net movement) − journal balance of the mapped GL account at year-end; informational — a difference means unimported/unbooked transactions or journal-only movements on the cash account (e.g. transit pairings).") }}
+  </div>
+  <table class="ledger-table">
+    <thead>
+      <tr>
+        <th>{{ _("Bank") }}</th>
+        <th>IBAN</th>
+        <th>{{ _("Ccy") }}</th>
+        <th class="right">{{ _("Txns") }}</th>
+        <th>{{ _("First") }}</th>
+        <th>{{ _("Last") }}</th>
+        <th class="right">{{ _("Opening ({source})", source=opening_source) }}</th>
+        <th class="right">{{ _("Net movement") }}</th>
+        <th class="right">{{ _("Computed closing") }}</th>
+        <th class="right">{{ _("GL closing") }}</th>
+        <th class="right">{{ _("Δ vs GL") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for acct in bank_balances %}
+      <tr>
+        <td>{{ acct.bank_name }}</td>
+        <td class="cell-ident">{{ acct.iban }}</td>
+        <td>{{ acct.currency }}</td>
+        <td class="amount" style="font-size:13px">{{ acct.tx_count }}</td>
+        <td class="cell-ident">{{ acct.first_tx or '—' }}</td>
+        <td class="cell-ident">{{ acct.last_tx or '—' }}</td>
+        <td class="amount">{{ acct.opening | euros }}</td>
+        <td class="amount {% if acct.net_movement >= zero %}text-ok{% else %}text-bad{% endif %}">
+          {{ acct.net_movement | euros }}
+        </td>
+        <td class="amount" style="font-weight:600">{{ acct.closing | euros }}</td>
+        <td class="amount">{{ acct.gl_closing | euros }}</td>
+        <td class="amount {% if acct.delta_warn %}text-warn{% endif %}">{{ acct.delta | euros }}</td>
+      </tr>
+      {% endfor %}
+      {% if not bank_balances %}
+      <tr><td colspan="11" style="text-align:center;color:var(--ink-3);padding:2rem">{{ _("No bank transactions found.") }}</td></tr>
+      {% endif %}
+    </tbody>
+  </table>
+</div>
+
+{# ── Bank transaction documentation status ──────────────── #}
+<div style="padding: 20px 32px 0">
+  <div class="report-section-title" style="margin-bottom:8px">
+    <span>{{ _("Bank transaction documentation status") }}</span>
+  </div>
+  <div class="text-muted" style="margin-bottom:8px;font-size:12px">
+    {{ _("{n} bank transaction(s) for {year}, split by documentation status.", n=doc_status_total_count, year=year) }}
+    <a href="/dashboard/coverage?year={{ year }}">{{ _("Open the document-coverage page →") }}</a>
+  </div>
+  <table class="ledger-table">
+    <thead>
+      <tr>
+        <th colspan="2">{{ _("Status") }}</th>
+        <th class="right">{{ _("Count") }}</th>
+        <th class="right">{{ _("Inflows") }}</th>
+        <th class="right">{{ _("Outflows") }}</th>
+        <th class="right">{{ _("Net") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% set doc_status_labels = {'Documented': _("Documented"), 'Offset': _("Offset"), 'Partial': _("Partial"), 'N/A': _("N/A"), 'Implied': _("Implied"), 'Undocumented': _("Undocumented")} %}
+      {% for row in doc_status_summary %}
+      <tr>
+        <td style="width:4px;padding:0"><div class="bar-{{ row.css_class }}" style="width:4px;height:100%;min-height:20px"></div></td>
+        <td style="font-weight:600">{{ doc_status_labels.get(row.status, row.status) }}</td>
+        <td class="amount" style="font-size:13px">{{ row.count }}</td>
+        <td class="amount text-ok">{{ row.total_in | euros }}</td>
+        <td class="amount text-bad">{{ row.total_out | euros }}</td>
+        <td class="amount" style="font-weight:600">{{ row.net | euros }}</td>
+      </tr>
+      {% endfor %}
+      {% if doc_status_summary | length > 1 %}
+      <tr class="total-row">
+        <td></td>
+        <td style="font-weight:600">{{ _("Total") }}</td>
+        <td class="amount" style="font-size:13px">{{ doc_status_total_count }}</td>
+        <td class="amount text-ok">{{ doc_status_summary | sum(attribute='total_in') | euros }}</td>
+        <td class="amount text-bad">{{ doc_status_summary | sum(attribute='total_out') | euros }}</td>
+        <td class="amount" style="font-weight:600">{{ doc_status_summary | sum(attribute='net') | euros }}</td>
+      </tr>
+      {% endif %}
+    </tbody>
+  </table>
+</div>
+
+{# ── Undocumented + Partial breakdown by bank ──────────── #}
+{% if undoc_by_account %}
+<div style="padding: 20px 32px 0">
+  <div class="report-section-title" style="margin-bottom:8px">
+    <span>{{ _("Undocumented transactions by bank account") }}</span>
+  </div>
+  <div class="text-muted" style="margin-bottom:8px;font-size:12px">
+    {{ _("{n} transaction(s) with status Undocumented or Partial, needing a document.", n=undoc_total_count) }}
+  </div>
+  <table class="ledger-table">
+    <thead>
+      <tr>
+        <th>{{ _("Bank") }}</th>
+        <th>IBAN</th>
+        <th class="right">{{ _("Count") }}</th>
+        <th class="right">{{ _("Inflows") }}</th>
+        <th class="right">{{ _("Outflows") }}</th>
+        <th class="right">{{ _("Net") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in undoc_by_account %}
+      <tr{% if row.iban == 'TOTAL' %} class="total-row"{% endif %}>
+        <td>{{ row.bank_name }}</td>
+        <td class="cell-ident">{{ row.iban }}</td>
+        <td class="amount" style="font-size:13px">{{ row.count }}</td>
+        <td class="amount text-ok">{{ row.total_in | euros }}</td>
+        <td class="amount text-bad">{{ row.total_out | euros }}</td>
+        <td class="amount" style="font-weight:600">{{ row.net | euros }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+
+{# ── Unbooked bank transactions ──────────────────────────── #}
+<div style="padding: 20px 32px 0">
+  <div class="report-section-title" style="margin-bottom:8px">
+    <span>{{ _("Unbooked bank transactions") }}</span>
+  </div>
+  <div class="text-muted" style="margin-bottom:8px;font-size:12px">
+    {{ _("Bank transactions for {year} with no journal entry.", year=year) }}
+    {% if unbooked_total_count %}{{ _("{n} transaction(s) have no account allocation.", n=unbooked_total_count) }}{% endif %}
+  </div>
+  <table class="ledger-table">
+    <thead>
+      <tr>
+        <th>{{ _("Bank") }}</th>
+        <th>IBAN</th>
+        <th class="right">{{ _("Count") }}</th>
+        <th class="right">{{ _("Inflows") }}</th>
+        <th class="right">{{ _("Outflows") }}</th>
+        <th class="right">{{ _("Net") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in unbooked_by_account %}
+      <tr{% if row.iban == 'TOTAL' %} class="total-row"{% endif %}>
+        <td>{{ row.bank_name }}</td>
+        <td class="cell-ident">{{ row.iban }}</td>
+        <td class="amount" style="font-size:13px">{{ row.count }}</td>
+        <td class="amount text-ok">{{ row.total_in | euros }}</td>
+        <td class="amount text-bad">{{ row.total_out | euros }}</td>
+        <td class="amount" style="font-weight:600">{{ row.net | euros }}</td>
+      </tr>
+      {% endfor %}
+      {% if not unbooked_by_account %}
+      <tr><td colspan="6" style="text-align:center;color:var(--ok);padding:2rem">{{ _("All bank transactions are booked.") }}</td></tr>
+      {% endif %}
+    </tbody>
+  </table>
+</div>
+
+{# ── Audit checks — annual ──────────────────────────────── #}
+<div style="padding: 20px 32px 0">
+  <div class="report-section-title" style="margin-bottom:8px"><span>{{ _("Audit checks — FY {year}", year=year) }}</span></div>
+  <table class="ledger-table">
+    <thead>
+      <tr>
+        <th>{{ _("Check") }}</th>
+        <th>{{ _("Severity") }}</th>
+        <th>{{ _("Result") }}</th>
+        <th>{{ _("Details") }}</th>
+      </tr>
+    </thead>
+    <tbody id="audit-annual">
+      <tr><td colspan="4" style="text-align:center;color:var(--ink-3);padding:2rem" class="loading-row">{{ _("Running checks…") }}</td></tr>
+    </tbody>
+  </table>
+</div>
+
+{# ── Audit checks — global ─────────────────────────────── #}
+<div style="padding: 20px 32px 0">
+  <div class="report-section-title" style="margin-bottom:8px"><span>{{ _("Audit checks — all years") }}</span></div>
+  <table class="ledger-table">
+    <thead>
+      <tr>
+        <th>{{ _("Check") }}</th>
+        <th>{{ _("Severity") }}</th>
+        <th>{{ _("Result") }}</th>
+        <th>{{ _("Years") }}</th>
+        <th>{{ _("Details") }}</th>
+      </tr>
+    </thead>
+    <tbody id="audit-global">
+      <tr><td colspan="5" style="text-align:center;color:var(--ink-3);padding:2rem" class="loading-row">{{ _("Running checks…") }}</td></tr>
+    </tbody>
+  </table>
+</div>
+
+{# ── Balance sheet check ─────────────────────────────────── #}
+<div style="padding: 20px 32px 40px">
+  <div class="report-section-title" style="margin-bottom:8px"><span>{{ _("Balance sheet check") }}</span></div>
+  <div id="bs-check" class="income-final" style="margin-top:8px">
+    <div style="color:var(--ink-3);font-size:13px">{{ _("Computing…") }}</div>
+  </div>
+</div>
+
+<script>
+(function() {
+  /* The messages this script shows, in the language of the page. */
+  var T = {
+    error: {{ _("Error") | tojson }},
+    warning: {{ _("Warning") | tojson }},
+    pass: {{ _("PASS") | tojson }},
+    fail: {{ _("FAIL") | tojson }},
+    totalAssets: {{ _("Total Assets:") | tojson }},
+    totalLiabilities: {{ _("Total Liabilities + Equity:") | tojson }},
+    loadFailed: {{ _("Failed to load checks: {error}", error="{error}") | tojson }},
+    failedToLoad: {{ _("Failed to load") | tojson }}
+  };
+  function esc(s) { return escHtml(s); }  // quote-safe (base_ledger.html)
+  function fmtEur(s) {
+    var n = parseFloat(s);
+    if (isNaN(n)) return s;
+    return n.toLocaleString('de-DE', {minimumFractionDigits: 2, maximumFractionDigits: 2});
+  }
+  // showYears: the global table carries a Years column — a global check scans
+  // every exercise at once, so a failure must say which ones it lands in.
+  // A dash means the subject carries no date (an orphaned line lost its entry,
+  // an FX coverage gap is a cumulative balance).
+  function checkRow(c, showYears) {
+    var sev = c.severity === 'error'
+      ? '<span style="color:var(--bad);font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:0.06em">' + esc(T.error) + '</span>'
+      : '<span style="color:var(--warn);font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:0.06em">' + esc(T.warning) + '</span>';
+    var res = c.passed
+      ? '<span style="color:var(--ok);font-weight:600;font-size:11px">' + esc(T.pass) + '</span>'
+      : '<span style="color:var(--bad);font-weight:600;font-size:11px">' + esc(T.fail) + '</span>';
+    var tip = c.description ? '<span class="tooltip">' + esc(c.description) + '</span>' : '';
+    var yearsCell = '';
+    if (showYears) {
+      var ys = c.years || [];
+      yearsCell = ys.length
+        ? '<td style="white-space:nowrap;font-weight:600;color:var(--bad)">' + esc(ys.join(', ')) + '</td>'
+        : '<td class="cell-muted">—</td>';
+    }
+    return '<tr>'
+      + '<td style="cursor:help;position:relative" class="has-tooltip">' + esc(c.name) + tip + '</td>'
+      + '<td>' + sev + '</td>'
+      + '<td>' + res + '</td>'
+      + yearsCell
+      + '<td class="cell-muted">' + esc(c.details) + '</td>'
+      + '</tr>';
+  }
+
+  fetch('/dashboard/sanity/checks?year={{ year }}')
+    .then(function(r) { return r.json(); })
+    .then(function(data) {
+      var annual = data.checks.filter(function(c) { return c.scope === 'annual'; });
+      var global = data.checks.filter(function(c) { return c.scope === 'global'; });
+
+      document.getElementById('audit-annual').innerHTML =
+        annual.map(function(c) { return checkRow(c, false); }).join('');
+      document.getElementById('audit-global').innerHTML =
+        global.map(function(c) { return checkRow(c, true); }).join('');
+
+      var diff = parseFloat(data.bs_diff);
+      var cls = diff === 0 ? 'text-ok' : 'text-bad';
+      document.getElementById('bs-check').innerHTML =
+        '<div>'
+        + '<div style="font-size:13px"><strong>' + esc(T.totalAssets) + '</strong> ' + fmtEur(data.bs_total_assets) + '&nbsp;€</div>'
+        + '<div style="font-size:13px"><strong>' + esc(T.totalLiabilities) + '</strong> ' + fmtEur(data.bs_total_liabilities) + '&nbsp;€</div>'
+        + '</div>'
+        + '<div class="final-amount ' + cls + '" style="font-size:28px">' + fmtEur(data.bs_diff) + '&nbsp;€</div>';
+    })
+    .catch(function(err) {
+      var msg = function(cols) {
+        return '<tr><td colspan="' + cols + '" style="text-align:center;color:var(--bad);padding:2rem">' + esc(T.loadFailed.replace('{error}', function() { return String(err); })) + '</td></tr>';
+      };
+      document.getElementById('audit-annual').innerHTML = msg(4);
+      document.getElementById('audit-global').innerHTML = msg(5);
+      document.getElementById('bs-check').innerHTML = '<div style="color:var(--bad)">' + esc(T.failedToLoad) + '</div>';
+    });
+})();
+</script>
+
+{% endblock %}

@@ -1,0 +1,206 @@
+{% extends "base.html" %}
+{% from "_macros/status.html" import stat_item %}
+{% block title %}{{ _("Balance Sheet {year}", year=year) }} — {{ company }}{% endblock %}
+
+{% block content %}
+{# ── Page header ─────────────────────────────────────────── #}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ _("Close", ctx="closing") }} · {{ _("Annual accounts") }}</div>
+    <h1>{{ _("Balance sheet") }}</h1>
+    <div class="subtitle">{{ company }} · {{ _("as of {date}", date=year ~ '-12-31') }}</div>
+  </div>
+  <div class="page-actions">
+    {# Tab switcher #}
+    <div class="tab-switcher">
+      <span class="pill is-active">{{ _("Balance sheet") }}</span>
+      <a href="/dashboard/pnl?year={{ year }}" class="pill">{{ _("Income statement") }}</a>
+    </div>
+    <span style="width:1px;background:var(--rule);margin:0 4px;align-self:stretch"></span>
+    <a href="/export/balance-sheet.xlsx?date={{ year }}-12-31" class="btn-ghost" download>{{ _("Export Excel") }}</a>
+  </div>
+</div>
+
+{# ── Hero strip ──────────────────────────────────────────── #}
+{% set diff = bs.total_assets - bs.total_liabilities_equity %}
+<div class="hero-strip" style="grid-template-columns: repeat(3, auto); max-width: 640px">
+  <div class="hero-strip-item">
+    <div class="eyebrow">{{ _("Total assets") }}</div>
+    <div class="hero-strip-value">{{ bs.total_assets | euros }}&nbsp;€</div>
+    <div class="hero-strip-sub">{{ _("Classes 2–5") }}</div>
+  </div>
+  <div class="hero-strip-item">
+    <div class="eyebrow">{{ _("Total liabilities & equity") }}</div>
+    <div class="hero-strip-value">{{ bs.total_liabilities_equity | euros }}&nbsp;€</div>
+    <div class="hero-strip-sub">{{ _("Classes 1, 4") }}</div>
+  </div>
+  <div class="hero-strip-item {% if diff == zero %}is-highlight{% endif %}">
+    <div class="eyebrow">{{ _("Difference") }}</div>
+    <div class="hero-strip-value is-bold {% if diff == zero %}text-ok{% else %}text-bad{% endif %}">
+      {{ diff | euros }}&nbsp;€
+    </div>
+    <div class="hero-strip-sub">{% if diff == zero %}{{ _("Balanced") }}{% else %}{{ _("Out of balance") }}{% endif %}</div>
+  </div>
+</div>
+
+{# ── Assets ──────────────────────────────────────────────── #}
+<div style="padding: 24px 32px 40px; max-width: 640px">
+  <div class="report-section-title">
+    <span>{{ _("Assets") }}</span>
+    <span class="subtotal num">{{ bs.total_assets | euros }}&nbsp;€</span>
+  </div>
+  <table class="vat-grid" style="margin-top:4px">
+    <tbody>
+      {% set ns_a = namespace(sum=zero) %}
+      {% for row in bs.assets %}
+      {% set ns_a.sum = ns_a.sum + row.balance %}
+      <tr>
+        <td class="grid-code">{{ row.account_code }}</td>
+        <td class="{% if row.balance != zero %}has-value{% else %}zero{% endif %}"{% if row.subrows %} style="font-weight:600"{% endif %}>
+          {% if row.account_code and row.account_code.isdigit() %}
+          <a href="/dashboard/ledger/{{ row.account_code }}?year={{ year }}"
+             style="color:inherit;text-decoration:none">{{ row.account_label }}{% if row.subrows and row.subrows[0].account_code %} {{ _("(net)") }}{% endif %}</a>
+          {% else %}
+          {{ row.account_label }}{% if row.subrows and row.subrows[0].account_code %} {{ _("(net)") }}{% endif %}
+          {% endif %}
+        </td>
+        <td class="grid-amount {% if row.balance != zero %}has-value{% else %}zero{% endif %}" style="width:120px{% if row.subrows %};font-weight:600{% endif %}">
+          {% if row.balance == zero %}—{% else %}{{ row.balance | euros }}{% endif %}
+        </td>
+      </tr>
+      {% if row.subrows %}
+      {% for sub in row.subrows %}
+      <tr style="color:var(--ink-3);font-size:13px">
+        <td class="grid-code" style="padding-left:16px">{{ sub.account_code }}</td>
+        <td>
+          {% if sub.account_code %}
+          <a href="/dashboard/ledger/{{ sub.account_code }}?year={{ year }}"
+             style="color:inherit;text-decoration:none">{{ sub.account_label }}</a>
+          {% else %}
+          <span style="padding-left:16px">{{ sub.account_label }}</span>
+          {% endif %}
+        </td>
+        <td class="grid-amount" style="width:120px">
+          {% if sub.balance == zero %}—{% else %}{{ sub.balance | euros }}{% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+      {% endif %}
+      {% endfor %}
+    </tbody>
+    <tfoot>
+      {% set a_check = ns_a.sum - bs.total_assets %}
+      <tr style="font-size:11px;color:var(--ink-4)">
+        <td></td>
+        <td>{{ _("Row checksum") }}</td>
+        <td class="grid-amount {% if a_check == zero %}text-ok{% else %}text-bad{% endif %}" style="width:120px">
+          {% if a_check == zero %}OK{% else %}{{ _("{amount} off", amount=a_check | euros) }}{% endif %}
+        </td>
+      </tr>
+    </tfoot>
+  </table>
+
+  {# ── Liabilities & Equity ─────────────────────────────── #}
+  <div class="report-section-title" style="margin-top:24px">
+    <span>{{ _("Liabilities & Equity") }}</span>
+    <span class="subtotal num">{{ bs.total_liabilities_equity | euros }}&nbsp;€</span>
+  </div>
+  <table class="vat-grid" style="margin-top:4px">
+    <tbody>
+      {% set ns_l = namespace(sum=zero) %}
+      {% for row in bs.liabilities_equity %}
+      {% set ns_l.sum = ns_l.sum + row.balance %}
+      <tr>
+        <td class="grid-code">{{ row.account_code }}</td>
+        <td class="{% if row.balance != zero %}has-value{% else %}zero{% endif %}"{% if row.subrows %} style="font-weight:600"{% endif %}>
+          {% if row.account_code and row.account_code.isdigit() %}
+          <a href="/dashboard/ledger/{{ row.account_code }}?year={{ year }}"
+             style="color:inherit;text-decoration:none">{{ row.account_label }}{% if row.subrows and row.subrows[0].account_code %} {{ _("(net)") }}{% endif %}</a>
+          {% else %}
+          {{ row.account_label }}{% if row.subrows and row.subrows[0].account_code %} {{ _("(net)") }}{% endif %}
+          {% endif %}
+        </td>
+        <td class="grid-amount {% if row.balance != zero %}has-value{% else %}zero{% endif %}" style="width:120px{% if row.subrows %};font-weight:600{% endif %}">
+          {% if row.balance == zero %}—{% else %}{{ row.balance | euros }}{% endif %}
+        </td>
+      </tr>
+      {% if row.subrows %}
+      {% for sub in row.subrows %}
+      <tr style="color:var(--ink-3);font-size:13px">
+        <td class="grid-code" style="padding-left:16px">{{ sub.account_code }}</td>
+        <td>
+          {% if sub.account_code %}
+          <a href="/dashboard/ledger/{{ sub.account_code }}?year={{ year }}"
+             style="color:inherit;text-decoration:none">{{ sub.account_label }}</a>
+          {% else %}
+          <span style="padding-left:16px">{{ sub.account_label }}</span>
+          {% endif %}
+        </td>
+        <td class="grid-amount" style="width:120px">
+          {% if sub.balance == zero %}—{% else %}{{ sub.balance | euros }}{% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+      {% endif %}
+      {% endfor %}
+    </tbody>
+    <tfoot>
+      {% set l_check = ns_l.sum - bs.total_liabilities_equity %}
+      <tr style="font-size:11px;color:var(--ink-4)">
+        <td></td>
+        <td>{{ _("Row checksum") }}</td>
+        <td class="grid-amount {% if l_check == zero %}text-ok{% else %}text-bad{% endif %}" style="width:120px">
+          {% if l_check == zero %}OK{% else %}{{ _("{amount} off", amount=l_check | euros) }}{% endif %}
+        </td>
+      </tr>
+    </tfoot>
+  </table>
+
+  {# ── Balance check — double rule ───────────────────────── #}
+  <div class="income-final" style="margin-top:28px">
+    <div>
+      <div class="eyebrow">{{ _("Balance check") }}</div>
+      <div style="font-family:var(--font-serif);font-size:16px;margin-top:2px;font-style:italic;color:var(--ink-2)">
+        {{ _("Assets − (Liabilities + Equity)") }}
+      </div>
+    </div>
+    <div class="final-amount {% if diff == zero %}text-ok{% else %}text-bad{% endif %}">
+      {{ diff | euros }}&nbsp;€
+    </div>
+  </div>
+
+  {# ── Compte courant associé by currency ────────────────── #}
+  {% if cc_rows %}
+  <div style="margin-top:28px;padding:16px 20px;border:1px solid var(--rule);border-radius:6px;max-width:360px">
+    <div class="eyebrow" style="margin-bottom:10px">{{ _("Shareholder current account (416)") }}</div>
+    <table style="width:100%;border-collapse:collapse">
+      {% for r in cc_rows %}
+      <tr>
+        <td style="padding:3px 0;font-weight:500">{{ r.currency }}</td>
+        <td class="num" style="padding:3px 0;text-align:right">
+          {{ r.balance | euros }}&nbsp;{{ r.currency }}
+        </td>
+        {% if r.currency != 'EUR' %}
+        <td class="num" style="padding:3px 0 3px 12px;text-align:right;color:var(--ink-3);font-size:13px">
+          ≈ {{ r.eur_equivalent | euros }}&nbsp;€
+        </td>
+        {% else %}
+        <td></td>
+        {% endif %}
+      </tr>
+      {% endfor %}
+      {% if cc_rows | length > 1 %}
+      <tr style="border-top:1px solid var(--rule)">
+        <td style="padding:6px 0 0;font-weight:600">{{ _("Total EUR") }}</td>
+        <td class="num" style="padding:6px 0 0;text-align:right;font-weight:600" colspan="2">
+          {% set ns = namespace(total=zero) %}
+          {% for r in cc_rows %}{% set ns.total = ns.total + r.eur_equivalent %}{% endfor %}
+          {{ ns.total | euros }}&nbsp;€
+        </td>
+      </tr>
+      {% endif %}
+    </table>
+  </div>
+  {% endif %}
+</div>
+{% endblock %}

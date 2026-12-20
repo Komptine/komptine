@@ -1,0 +1,715 @@
+{% extends "base.html" %}
+{% from "_macros/status.html" import status_bar, status_tag, stat_item %}
+{% set doc_type_labels = {
+  'purchase_invoice': _("Purchase invoice"), 'sale_invoice': _("Sale invoice"),
+  'credit_note_purchase_reversal': _("Credit note (purchase reversal)"),
+  'credit_note_sale_reversal': _("Credit note (sale reversal)"),
+  'tax_govt': _("Tax/Govt"), 'receipt': _("Receipt"), 'other': _("Other")} %}
+{% block title %}{{ _("Documents {year}", year=year) }} — {{ company }}{% endblock %}
+
+{% block extra_params %}
+{% if date_range == 'custom' %}<input type="hidden" name="date_range" value="custom">{% endif %}
+{% if date_range == 'custom' and custom_from %}<input type="hidden" name="from_date" value="{{ custom_from }}">{% endif %}
+{% if date_range == 'custom' and custom_to %}<input type="hidden" name="to_date" value="{{ custom_to }}">{% endif %}
+{% if request.query_params.get('q') %}<input type="hidden" name="q" value="{{ request.query_params.get('q') }}">{% endif %}
+{% endblock %}
+
+{% block content %}
+{# ── Page header ─────────────────────────────────────────── #}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ _("Capture") }} · {{ _("Documents") }}</div>
+    <h1>{{ _("Documents") }}</h1>
+    <div class="subtitle">
+      {% if date_range == 'all' %}{{ _("All years") }}{% elif date_range == 'custom' and custom_from and custom_to %}{{ custom_from }} → {{ custom_to }}{% else %}{{ _("FY {year}", year=date_range | default(year)) }}{% endif %}
+      · {% if stats.total == 1 %}{{ _("1 document") }}{% else %}{{ _("{n} documents", n=stats.total) }}{% endif %}
+    </div>
+  </div>
+  <div class="page-actions">
+    <a href="/dashboard/documents/upload" class="btn-ghost">{{ _("Import CSV") }}</a>
+    <a href="/dashboard/documents/upload" class="btn-primary">+ {{ _("New document") }}</a>
+  </div>
+</div>
+
+{# ── Stat strip ──────────────────────────────────────────── #}
+{% set match_pct = ((stats.matched / stats.total * 100) | round | int) if stats.total > 0 else 0 %}
+<div class="stat-strip" style="grid-template-columns: repeat(6, 1fr)">
+  {{ stat_item(_("Total documents"), stats.total, _("Year to date")) }}
+  {{ stat_item(_("Matched"), stats.matched, match_pct ~ '%', 'var(--ok)') }}
+  {{ stat_item(_("Partial"), stats.partial, _("partially allocated"), 'var(--warn)' if stats.partial > 0 else '') }}
+  {{ stat_item(_("Booked"), stats.booked, _("awaiting reconciliation")) }}
+  <a href="/dashboard/coverage{% if year != 'all' %}?year={{ year }}{% endif %}"
+     class="stat-strip-item" style="text-decoration:none;color:inherit"
+     title="{{ _("Open the document-coverage page: everything still missing a document") }}">
+    <div class="stat-strip-label">{{ _("To process") }}</div>
+    <div class="stat-strip-value" {% if stats.unmatched > 0 %}style="color: var(--bad)"{% endif %}>{{ stats.unmatched }}</div>
+    <div class="stat-strip-sub">{{ _("action required →") }}</div>
+  </a>
+  {{ stat_item(_("Duplicates"), stats.duplicates, _("to merge"), 'var(--warn)' if stats.duplicates > 0 else '') }}
+</div>
+
+{# ── Filter bar ──────────────────────────────────────────── #}
+<div class="filter-bar">
+  <button class="pill is-active" id="filter-reset" onclick="resetFilters()">{{ _("All ({n})", n=stats.total) }}</button>
+
+  <button class="pill tri-state" id="filter-status" data-state="both"
+          onclick="cycleTriState(this)">{{ _("Status") }}</button>
+  <button class="pill tri-state" id="filter-type" data-state="both"
+          onclick="cycleTriState(this)">{{ _("Type") }}</button>
+
+  <span class="filter-sep"></span>
+
+  <button class="pill tri-state" id="filter-dupes" data-state="both"
+          onclick="cycleTriState(this)">{{ _("Dupes") }}</button>
+
+  <span class="filter-sep"></span>
+
+  <select class="pill" id="date-range-select" style="cursor:pointer">
+    {% for y in years %}
+    <option value="{{ y }}" {% if date_range == y|string %}selected{% endif %}>{{ y }}</option>
+    {% endfor %}
+    <option value="all" {% if date_range == 'all' %}selected{% endif %}>{{ _("All years") }}</option>
+    <option value="custom" {% if date_range == 'custom' %}selected{% endif %}>{{ _("Custom…") }}</option>
+  </select>
+
+  <span id="custom-dates" style="display:{% if date_range == 'custom' %}flex{% else %}none{% endif %};align-items:center;gap:6px">
+    <input type="date" id="from-date" value="{{ custom_from }}" class="pill" style="padding:4px 8px">
+    <span class="text-muted">→</span>
+    <input type="date" id="to-date" value="{{ custom_to }}" class="pill" style="padding:4px 8px">
+    <button id="apply-custom" class="btn-primary" style="font-size:11px;padding:5px 10px">{{ _("Apply") }}</button>
+  </span>
+
+  <span class="filter-sep"></span>
+
+  <input type="text" id="entity-filter" class="filter-search"
+         placeholder="{{ _("Search all fields… (entity=name or entity=ID, partial hash)") }}"
+         value="{{ request.query_params.get('q', '') }}">
+</div>
+
+<div id="search-info" style="padding: 0 32px 8px; font-size: 13px; color: var(--ink-3){% if year != 'all' %};display:none{% endif %}">
+  {% if year == 'all' %}{{ _("Showing {shown} most recent of {total} documents — use the search box to find across all years", shown=documents | length, total=all_years_total) }}{% endif %}
+</div>
+
+{# ── Document table ──────────────────────────────────────── #}
+<div style="padding: 0 32px 40px">
+  <div id="docs-spinner" style="display:flex;align-items:center;justify-content:center;padding:3rem 0;gap:10px;color:var(--ink-3)">
+    <span style="display:inline-block;width:20px;height:20px;border:2.5px solid var(--rule);border-top-color:var(--accent);border-radius:50%;animation:spin .7s linear infinite"></span>
+    <span style="font-size:13px">{{ _("Loading documents…") }}</span>
+  </div>
+  <style>@keyframes spin{to{transform:rotate(360deg)}}</style>
+  <table class="ledger-table" id="documents-table" style="display:none">
+    <thead>
+      <tr>
+        <th style="width:4px"></th>
+        <th>{{ _("Date") }}</th>
+        <th>{{ _("Entity") }}</th>
+        <th>{{ _("Doc no.") }}</th>
+        <th>{{ _("Type") }}</th>
+        <th class="right">{{ _("Amount incl. VAT") }}</th>
+        <th>{{ _("Status") }}</th>
+        <th>{{ _("Journal") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for doc in documents %}
+      {% set doc_status = 'duplicate' if doc.duplicate_of else doc.status %}
+      <tr class="clickable" data-source-file="{{ doc.source_file }}" data-doc-id="{{ doc.id }}" data-structured-comm="{{ doc.structured_comm }}" data-supplier-vat="{{ doc.supplier_vat }}" data-filename="{{ doc.filename }}" data-status="{{ doc.status }}" data-type="{{ doc.document_type }}" data-dup="{{ '1' if doc.duplicate_of else '' }}" data-amount="{{ doc.amount_incl_vat }}" data-ccy="{{ doc.currency }}" data-entity-id="{{ doc.entity_id or '' }}" data-href="/dashboard/document/{{ doc.id }}" data-detail="detail-{{ loop.index }}">
+        {{ status_bar(doc_status) }}
+        <td class="cell-ident">
+          <a href="/dashboard/document/{{ doc.id }}" onclick="event.stopPropagation()">{{ doc.document_date }}</a>
+        </td>
+        <td style="font-weight:500">{{ doc.supplier_or_customer }}</td>
+        <td class="cell-ident">{{ doc.document_number }}</td>
+        <td class="cell-muted">{{ doc_type_labels.get(doc.document_type) or (doc.document_type | replace('_', ' ') | title) }}</td>
+        <td class="amount {% if doc.amount_incl_vat > 0 %}positive{% endif %}">
+          {{ doc.amount_incl_vat | euros }}&nbsp;{{ doc.currency | currency_symbol }}
+        </td>
+        <td>
+          {% if doc.duplicate_of %}{{ status_tag(doc_status, _("Duplicate")) }}
+          {% elif doc.status == 'matched' %}{{ status_tag(doc_status, _("Matched")) }}
+          {% elif doc.status == 'partial' %}{{ status_tag(doc_status, _("Partial")) }}
+          {% elif doc.status == 'booked' %}{{ status_tag(doc_status, _("Booked")) }}
+          {% else %}{{ status_tag(doc_status, _("Unmatched")) }}{% endif %}
+        </td>
+        <td class="cell-ident" style="font-size:11px;color:var(--ink-3)">
+          {% for e in doc.journal_entries %}{{ e.journal_code }}{% if not loop.last %}, {% endif %}{% else %}—{% endfor %}
+        </td>
+      </tr>
+      <tr id="detail-{{ loop.index }}" class="detail-row" style="display:none">
+        <td colspan="8"></td>
+      </tr>
+      {% endfor %}
+      {% if not documents %}
+      <tr id="no-docs-row"><td colspan="8" style="text-align:center;color:var(--ink-3);padding:2rem">{{ _("No documents found.") }}</td></tr>
+      {% endif %}
+    </tbody>
+    {% if documents %}
+    <tfoot>
+      <tr class="total-row">
+        <td colspan="4"></td>
+        <td class="total-label" id="docs-total-label">{% if documents | length == 1 %}{{ _("Total (1 document)") }}{% else %}{{ _("Total ({n} documents)", n=documents | length) }}{% endif %}</td>
+        <td class="total-value" id="docs-total-value">
+          {% set currencies = documents | map(attribute='currency') | unique | list %}
+          {{ documents | map(attribute='amount_incl_vat') | sum | euros }}&nbsp;{{ currencies[0] | currency_symbol if currencies | length == 1 else '' }}
+        </td>
+        <td colspan="2"></td>
+      </tr>
+    </tfoot>
+    {% endif %}
+  </table>
+</div>
+{% endblock %}
+
+{% block extra_scripts %}
+<script>
+document.getElementById('documents-table').style.display = '';
+document.getElementById('docs-spinner').style.display = 'none';
+</script>
+<script>
+var T = {
+    documentDetails: {{ _("Document details") | tojson }},
+    documentId: {{ _("Document ID") | tojson }},
+    type: {{ _("Type") | tojson }},
+    sourceFile: {{ _("Source file") | tojson }},
+    hasFile: {{ _("Has file") | tojson }},
+    yes: {{ _("Yes") | tojson }},
+    no: {{ _("No") | tojson }},
+    duplicateOf: {{ _("Duplicate of") | tojson }},
+    vatBreakdown: {{ _("VAT breakdown") | tojson }},
+    rate: {{ _("Rate") | tojson }},
+    base: {{ _("Base") | tojson }},
+    vat: {{ _("VAT") | tojson }},
+    grid: {{ _("Grid") | tojson }},
+    matchedTx: {{ _("Matched bank transactions ({n})", n="{n}") | tojson }},
+    tx: {{ _("Tx") | tojson }},
+    date: {{ _("Date") | tojson }},
+    counterparty: {{ _("Counterparty") | tojson }},
+    amount: {{ _("Amount") | tojson }},
+    journalEntries: {{ _("Journal entries ({n})", n="{n}") | tojson }},
+    entry: {{ _("Entry") | tojson }},
+    journal: {{ _("Journal") | tojson }},
+    description: {{ _("Description") | tojson }},
+    linked: {{ _("Linked transactions & entries") | tojson }},
+    none: {{ _("None") | tojson }},
+    duplicate: {{ _("Duplicate") | tojson }},
+    matched: {{ _("Matched") | tojson }},
+    partial: {{ _("Partial") | tojson }},
+    booked: {{ _("Booked") | tojson }},
+    unmatched: {{ _("Unmatched") | tojson }},
+    noMatch: {{ _("No documents match.") | tojson }},
+    totalOne: {{ _("Total (1 document)") | tojson }},
+    totalN: {{ _("Total ({n} documents)", n="{n}") | tojson }},
+    noSearchMatch: {{ _("No documents match your search.") | tojson }},
+    foundOne: {{ _("Found 1 document across all years") | tojson }},
+    foundN: {{ _("Found {n} documents across all years", n="{n}") | tojson }},
+    searching: {{ _("Searching across all years…") | tojson }},
+    searchFailed: {{ _("Search failed") | tojson }},
+    noMatchThisYear: {{ _("No match this year — searching all years…") | tojson }}
+};
+var DOC_TYPE_LABELS = {{ doc_type_labels | tojson }};
+/* ── Detail data & expand/collapse ──────────────────────── */
+var DOC_DETAIL = {
+{% for doc in documents %}
+{{ loop.index }}: {
+    id: {{ doc.id | tojson }},
+    date: {{ doc.document_date | tojson }},
+    entity: {{ doc.supplier_or_customer | tojson }},
+    docNum: {{ doc.document_number | tojson }},
+    docType: {{ (doc_type_labels.get(doc.document_type) or (doc.document_type | replace('_', ' ') | title)) | tojson }},
+    amount: {{ doc.amount_incl_vat | string | tojson }},
+    cur: {{ doc.currency | tojson }},
+    curSym: {{ (doc.currency | currency_symbol) | tojson }},
+    hasFile: {{ doc.has_file | tojson }},
+    sourceFile: {{ doc.source_file | tojson }},
+    fileKey: {{ doc.file_key | tojson }},
+    dupOf: {{ (doc.duplicate_of or '') | tojson }},
+    allocs: [{% for a in doc.allocations %}{txId:{{ a.bank_tx_id }},amt:{{ a.amount | string | tojson }},dt:{{ (a.tx_date or '') | tojson }},cp:{{ (a.counterparty or '') | tojson }},txAmt:{{ (a.tx_amount | string) | tojson }}},{% endfor %}],
+    jes: [{% for e in doc.journal_entries %}{id:{{ e.entry_id }},dt:{{ e.entry_date | tojson }},jc:{{ e.journal_code | tojson }},desc:{{ (e.description or '') | tojson }}},{% endfor %}],
+    vat: [{% for v in doc.vat_lines %}{rate:{{ v.rate | string | tojson }},base:{{ v.base | string | tojson }},vat:{{ v.vat | string | tojson }},grid:{{ (v.grid or '') | tojson }}},{% endfor %}]
+},
+{% endfor %}
+};
+
+function renderDetail(detailId) {
+    var el = document.getElementById(detailId);
+    if (!el || el.dataset.rendered) return;
+    var idx = detailId.replace('detail-', '');
+    var d = DOC_DETAIL[idx];
+    if (!d) return;
+    // val is inserted as HTML: callers escape data with escHtml (it may be a link).
+    var dl = function(label, val) {
+        return '<div style="display:flex;justify-content:space-between;padding:3px 0;border-bottom:1px solid var(--rule-soft)">' +
+            '<span style="color:var(--ink-3)">' + escHtml(label) + '</span>' +
+            '<span style="font-weight:500">' + (val || '—') + '</span></div>';
+    };
+    var h = '<div style="display:grid;grid-template-columns:1fr 1fr;gap:24px;padding:16px 8px">';
+    h += '<div>';
+    h += '<div class="eyebrow" style="margin-bottom:8px">' + escHtml(T.documentDetails) + '</div>';
+    h += dl(T.documentId, '<span style="font-family:monospace;font-size:11px">' + escHtml(d.id.substring(0, 16)) + '…</span>');
+    h += dl(T.type, escHtml(d.docType));
+    h += dl(T.sourceFile, d.fileKey ? '<a href="/files/' + encodeURIComponent(d.fileKey) + '" target="_blank" style="color:var(--accent)" onclick="event.stopPropagation()">' + escHtml(d.sourceFile || d.fileKey) + '</a>' : escHtml(d.sourceFile || '—'));
+    h += dl(T.hasFile, escHtml(d.hasFile ? T.yes : T.no));
+    if (d.dupOf) h += dl(T.duplicateOf, '<span style="font-family:monospace;font-size:11px">' + escHtml(d.dupOf.substring(0, 16)) + '…</span>');
+    if (d.vat.length) {
+        h += '<div class="eyebrow" style="margin:12px 0 8px">' + escHtml(T.vatBreakdown) + '</div>';
+        h += '<table class="ledger-table" style="font-size:12px"><thead><tr><th>' + escHtml(T.rate) + '</th><th class="right">' + escHtml(T.base) + '</th><th class="right">' + escHtml(T.vat) + '</th><th>' + escHtml(T.grid) + '</th></tr></thead><tbody>';
+        d.vat.forEach(function(v) {
+            h += '<tr><td>' + parseFloat(v.rate).toFixed(0) + '%</td>';
+            h += '<td class="amount">' + parseFloat(v.base).toFixed(2) + ' ' + escHtml(d.curSym) + '</td>';
+            h += '<td class="amount">' + parseFloat(v.vat).toFixed(2) + ' ' + escHtml(d.curSym) + '</td>';
+            h += '<td class="cell-ident">' + escHtml(v.grid) + '</td></tr>';
+        });
+        h += '</tbody></table>';
+    }
+    h += '</div><div>';
+    if (d.allocs.length) {
+        h += '<div class="eyebrow" style="margin-bottom:8px">' + escHtml(T.matchedTx.replace('{n}', d.allocs.length)) + '</div>';
+        h += '<table class="ledger-table" style="font-size:12px"><thead><tr><th>' + escHtml(T.tx) + '</th><th>' + escHtml(T.date) + '</th><th>' + escHtml(T.counterparty) + '</th><th class="right">' + escHtml(T.amount) + '</th></tr></thead><tbody>';
+        d.allocs.forEach(function(a) {
+            h += '<tr><td class="cell-ident"><a href="/dashboard/bank/' + a.txId + '" style="color:var(--accent)">#' + a.txId + '</a></td>';
+            h += '<td class="cell-ident">' + escHtml(a.dt) + '</td>';
+            h += '<td>' + escHtml(a.cp || '—') + '</td>';
+            h += '<td class="amount">' + parseFloat(a.txAmt).toFixed(2) + ' €</td></tr>';
+        });
+        h += '</tbody></table>';
+    }
+    if (d.jes.length) {
+        h += '<div class="eyebrow" style="margin-bottom:8px;margin-top:' + (d.allocs.length ? '12px' : '0') + '">' + escHtml(T.journalEntries.replace('{n}', d.jes.length)) + '</div>';
+        h += '<table class="ledger-table" style="font-size:12px"><thead><tr><th>' + escHtml(T.entry) + '</th><th>' + escHtml(T.date) + '</th><th>' + escHtml(T.journal) + '</th><th>' + escHtml(T.description) + '</th></tr></thead><tbody>';
+        d.jes.forEach(function(e) {
+            h += '<tr><td class="cell-ident"><a href="/dashboard/journal/' + e.id + '" style="color:var(--accent)">#' + e.id + '</a></td>';
+            h += '<td class="cell-ident">' + escHtml(e.dt) + '</td><td>' + escHtml(e.jc) + '</td><td>' + escHtml(e.desc) + '</td></tr>';
+        });
+        h += '</tbody></table>';
+    }
+    if (!d.allocs.length && !d.jes.length) {
+        h += '<div class="eyebrow" style="margin-bottom:8px">' + escHtml(T.linked) + '</div>';
+        h += '<p style="color:var(--ink-3);font-size:12px">' + escHtml(T.none) + '</p>';
+    }
+    h += '</div></div>';
+    el.querySelector('td').innerHTML = h;
+    el.dataset.rendered = '1';
+}
+
+/* ── Tri-state filter pills (mirrors /dashboard/bank) ────── */
+var _TRI_STATE_LABELS = {
+    'filter-status': { both: {{ _("Status") | tojson }}, unmatched: {{ _("Unmatched ({n})", n=stats.unmatched) | tojson }}, matched: {{ _("Matched ({n})", n=stats.matched) | tojson }}, partial: {{ _("Partial ({n})", n=stats.partial) | tojson }}, booked: {{ _("Booked ({n})", n=stats.booked) | tojson }} },
+    'filter-type':   { both: {{ _("Type") | tojson }}, purchase: {{ _("Purchases") | tojson }}, sale: {{ _("Sales") | tojson }}, credit_note: {{ _("Credit notes") | tojson }} },
+    'filter-dupes':  { both: {{ _("Dupes: all") | tojson }}, hide: {{ _("Dupes: hidden") | tojson }}, only: {{ _("Dupes: only ({n})", n=stats.duplicates) | tojson }} }
+};
+var _TRI_STATE_CYCLE = {
+    'filter-status': ['both', 'unmatched', 'matched', 'partial', 'booked'],
+    'filter-type':   ['both', 'purchase', 'sale', 'credit_note'],
+    'filter-dupes':  ['both', 'hide', 'only']
+};
+/* Key is versioned: the page persists the resolved pill state on every load
+   (_saveFilterState below), so a session that already stored the old
+   "unmatched" default would keep overriding the new "all" default for the
+   lifetime of the tab. Bumping the key retires those saved states once. */
+var FILTER_STATE_KEY = '{{ name_slug() }}_docs_filters_v2';
+
+function _setPillState(id, state) {
+    var btn = document.getElementById(id);
+    btn.dataset.state = state;
+    btn.textContent = _TRI_STATE_LABELS[id][state];
+    btn.classList.toggle('is-active', state !== 'both');
+}
+
+function cycleTriState(btn) {
+    var cycle = _TRI_STATE_CYCLE[btn.id];
+    var idx = cycle.indexOf(btn.dataset.state);
+    _setPillState(btn.id, cycle[(idx + 1) % cycle.length]);
+    _applyDocFilters();
+    _saveFilterState();
+}
+
+function resetFilters() {
+    sessionStorage.removeItem(FILTER_STATE_KEY);
+    sessionStorage.removeItem('{{ name_slug() }}_docs_q');
+    ['filter-status', 'filter-type', 'filter-dupes'].forEach(function(id) { _setPillState(id, 'both'); });
+    var input = document.getElementById('entity-filter');
+    input.value = '';
+    input.dispatchEvent(new Event('input'));
+}
+
+function _saveFilterState() {
+    sessionStorage.setItem(FILTER_STATE_KEY, JSON.stringify({
+        status: document.getElementById('filter-status').dataset.state,
+        type: document.getElementById('filter-type').dataset.state,
+        dupes: document.getElementById('filter-dupes').dataset.state
+    }));
+}
+
+function _updateAllPill() {
+    var anyActive = document.querySelector('.filter-bar .pill.is-active:not(#filter-reset)') ||
+                    document.getElementById('entity-filter').value.trim();
+    document.getElementById('filter-reset').classList.toggle('is-active', !anyActive);
+}
+
+(function() {
+    var YEAR = {{ year | tojson }};
+    var sel = document.getElementById('date-range-select');
+    var customWrap = document.getElementById('custom-dates');
+    var fromInput = document.getElementById('from-date');
+    var toInput = document.getElementById('to-date');
+    var applyBtn = document.getElementById('apply-custom');
+    var entityInput = document.getElementById('entity-filter');
+    var tbody = document.querySelector('#documents-table tbody');
+    var info = document.getElementById('search-info');
+
+    function qParam() { var v = entityInput.value.trim(); return v ? '&q=' + encodeURIComponent(v) : ''; }
+
+    sel.addEventListener('change', function() {
+        if (this.value === 'custom') {
+            customWrap.style.display = 'flex';
+        } else if (this.value === 'all') {
+            location.href = '/dashboard/documents?year=all' + qParam();
+        } else {
+            location.href = '/dashboard/documents?year=' + this.value + '&date_range=' + this.value + qParam();
+        }
+    });
+
+    if (applyBtn) {
+        applyBtn.addEventListener('click', function() {
+            var f = fromInput.value, t = toInput.value;
+            if (f && t) {
+                location.href = '/dashboard/documents?year=' + YEAR + '&date_range=custom&from_date=' + f + '&to_date=' + t + qParam();
+            }
+        });
+    }
+
+    tbody.addEventListener('click', function(e) {
+        if (e.target.closest('a')) return;
+        var row = e.target.closest('tr.clickable');
+        if (!row) return;
+        if (e.ctrlKey || e.metaKey) {
+            window.open(row.dataset.href, '_blank');
+            return;
+        }
+        var detailId = row.dataset.detail;
+        var detailRow = document.getElementById(detailId);
+        if (!detailRow) return;
+        renderDetail(detailId);
+        detailRow.style.display = detailRow.style.display === 'none' ? '' : 'none';
+    });
+    tbody.addEventListener('auxclick', function(e) {
+        if (e.button !== 1) return;
+        var row = e.target.closest('tr.clickable');
+        if (!row) return;
+        e.preventDefault();
+        window.open(row.dataset.href, '_blank');
+    });
+
+    var _rows = Array.from(tbody.querySelectorAll('tr.clickable'));
+    var _searchTimeout;
+    var _showingServerResults = false;
+
+    var CURRENCY_SYMBOLS = {EUR:'€',USD:'$',GBP:'£',CHF:'CHF',JPY:'¥',SEK:'kr',NOK:'kr',DKK:'kr',PLN:'zł',CZK:'Kč'};
+
+    function _escapeHtml(s) {
+        return escHtml(s);  // quote-safe, single quotes included (base_ledger.html)
+    }
+
+    function _formatEuros(amount) {
+        var d = Math.abs(parseFloat(amount));
+        var parts = d.toFixed(2).split('.');
+        parts[0] = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
+        var formatted = parts.join('.');
+        return parseFloat(amount) < 0 ? '(' + formatted + ')' : formatted;
+    }
+
+    function _statusLabel(doc) {
+        if (doc.duplicate_of) return {cls: 'duplicate', label: T.duplicate};
+        if (doc.status === 'matched') return {cls: 'matched', label: T.matched};
+        if (doc.status === 'partial') return {cls: 'partial', label: T.partial};
+        if (doc.status === 'booked') return {cls: 'booked', label: T.booked};
+        return {cls: 'unmatched', label: T.unmatched};
+    }
+
+    /* ── Field-prefix search: 'entity=name' or 'entity=ID' ── */
+    function _parseFieldPrefix(q) {
+        var m = q.match(/^(\w+)\s*=\s*(.*)$/);
+        if (m && m[1].toLowerCase() === 'entity') return {field: 'entity', value: m[2].trim()};
+        return null;
+    }
+
+    function _rowMatchesQuery(row, q) {
+        var parsed = _parseFieldPrefix(q);
+        if (parsed) {
+            var v = parsed.value.toLowerCase();
+            if (!v) return true;
+            if (/^\d+$/.test(v)) return (row.dataset.entityId || '') === v;
+            return row.cells[2].textContent.toLowerCase().indexOf(v) !== -1;
+        }
+        var searchText = [
+            row.cells[1].textContent,
+            row.cells[2].textContent,
+            row.cells[3].textContent,
+            row.cells[5].textContent,
+            row.dataset.sourceFile || '',
+            row.dataset.docId || '',
+            row.dataset.structuredComm || '',
+            row.dataset.supplierVat || '',
+            row.dataset.filename || ''
+        ].join(' ').toLowerCase();
+        return searchText.indexOf(q) !== -1;
+    }
+
+    /* ── Apply pill filters (+ search query) to current rows ── */
+    function _applyDocFilters() {
+        var statusState = document.getElementById('filter-status').dataset.state;
+        var typeState = document.getElementById('filter-type').dataset.state;
+        var dupesState = document.getElementById('filter-dupes').dataset.state;
+        // Server results already match the query; only pill-filter them.
+        var q = _showingServerResults ? '' : entityInput.value.trim().toLowerCase();
+        var visibleCount = 0;
+        var total = 0;
+        var currencies = {};
+
+        _rows.forEach(function(row) {
+            var show = true;
+            if (statusState !== 'both' && row.dataset.status !== statusState) show = false;
+            if (show && typeState !== 'both') {
+                var t = row.dataset.type || '';
+                if (typeState === 'purchase' && t !== 'purchase_invoice') show = false;
+                else if (typeState === 'sale' && t !== 'sale_invoice') show = false;
+                else if (typeState === 'credit_note' && t.indexOf('credit_note') !== 0) show = false;
+            }
+            if (show && dupesState === 'hide' && row.dataset.dup) show = false;
+            if (show && dupesState === 'only' && !row.dataset.dup) show = false;
+            if (show && q) show = _rowMatchesQuery(row, q);
+
+            row.style.display = show ? '' : 'none';
+            var detailRow = document.getElementById(row.dataset.detail);
+            if (detailRow && !show) detailRow.style.display = 'none';
+            if (show) {
+                visibleCount++;
+                total += parseFloat(row.dataset.amount) || 0;
+                currencies[row.dataset.ccy || 'EUR'] = true;
+            }
+        });
+
+        var emptyRow = document.getElementById('no-docs-row');
+        if (visibleCount === 0 && _rows.length > 0) {
+            if (!emptyRow) {
+                emptyRow = document.createElement('tr');
+                emptyRow.id = 'no-docs-row';
+                emptyRow.innerHTML = '<td colspan="8" style="text-align:center;color:var(--ink-3);padding:2rem">' + escHtml(T.noMatch) + '</td>';
+                tbody.appendChild(emptyRow);
+            }
+            emptyRow.style.display = '';
+        } else if (emptyRow) {
+            emptyRow.style.display = 'none';
+        }
+
+        var totalLabel = document.getElementById('docs-total-label');
+        var totalValue = document.getElementById('docs-total-value');
+        if (totalLabel && totalValue) {
+            totalLabel.textContent = visibleCount === 1 ? T.totalOne : T.totalN.replace('{n}', visibleCount);
+            var ccys = Object.keys(currencies);
+            var sym = ccys.length === 1 ? ' ' + (CURRENCY_SYMBOLS[ccys[0]] || ccys[0]) : '';
+            totalValue.textContent = _formatEuros(total) + sym;  // text only: a currency code is data
+        }
+
+        _updateAllPill();
+        return visibleCount;
+    }
+    window._applyDocFilters = _applyDocFilters;
+
+    function _renderDocRow(doc, idx) {
+        var st = _statusLabel(doc);
+        var amt = parseFloat(doc.amount_incl_vat);
+        var amtClass = 'amount' + (amt > 0 ? ' positive' : '');
+        var sym = CURRENCY_SYMBOLS[doc.currency] || doc.currency;
+        var docType = DOC_TYPE_LABELS[doc.document_type] || (doc.document_type || '').replace(/_/g, ' ').replace(/\b\w/g, function(c) { return c.toUpperCase(); });
+        var jes = doc.journal_entries || [];
+        var jeText = jes.length ? jes.map(function(e) { return e.journal_code; }).join(', ') : '—';
+
+        var h = '<tr class="clickable" data-source-file="' + _escapeHtml(doc.source_file) + '"'
+            + ' data-doc-id="' + _escapeHtml(doc.id) + '"'
+            + ' data-structured-comm="' + _escapeHtml(doc.structured_comm) + '"'
+            + ' data-supplier-vat="' + _escapeHtml(doc.supplier_vat || '') + '"'
+            + ' data-filename="' + _escapeHtml(doc.filename || '') + '"'
+            + ' data-status="' + _escapeHtml(doc.status || '') + '"'
+            + ' data-type="' + _escapeHtml(doc.document_type || '') + '"'
+            + ' data-dup="' + (doc.duplicate_of ? '1' : '') + '"'
+            + ' data-amount="' + _escapeHtml(String(doc.amount_incl_vat)) + '"'
+            + ' data-ccy="' + _escapeHtml(doc.currency || 'EUR') + '"'
+            + ' data-entity-id="' + (doc.entity_id != null ? doc.entity_id : '') + '"'
+            + ' data-href="/dashboard/document/' + _escapeHtml(doc.id) + '"'
+            + ' data-detail="detail-s' + idx + '">';
+        h += '<td class="bar"><div class="bar-' + st.cls + '"></div></td>';
+        h += '<td class="cell-ident"><a href="/dashboard/document/' + _escapeHtml(doc.id) + '" onclick="event.stopPropagation()">' + _escapeHtml(doc.document_date) + '</a></td>';
+        h += '<td style="font-weight:500">' + _escapeHtml(doc.supplier_or_customer) + '</td>';
+        h += '<td class="cell-ident">' + _escapeHtml(doc.document_number) + '</td>';
+        h += '<td class="cell-muted">' + _escapeHtml(docType) + '</td>';
+        h += '<td class="' + amtClass + '">' + _formatEuros(doc.amount_incl_vat) + '&nbsp;' + _escapeHtml(sym) + '</td>';
+        h += '<td><span class="status-tag status-tag-' + st.cls + '">' + escHtml(st.label) + '</span></td>';
+        h += '<td class="cell-ident" style="font-size:11px;color:var(--ink-3)">' + _escapeHtml(jeText) + '</td>';
+        h += '</tr>';
+        h += '<tr id="detail-s' + idx + '" class="detail-row" style="display:none"><td colspan="8"></td></tr>';
+        return h;
+    }
+
+    function _buildSearchUrl(q) {
+        return '/dashboard/documents/search?q=' + encodeURIComponent(q);
+    }
+
+    function _renderServerResults(data) {
+        DOC_DETAIL = {};
+        if (data.length === 0) {
+            tbody.innerHTML = '<tr><td colspan="8" style="text-align:center;color:var(--ink-3);padding:2rem">' + escHtml(T.noSearchMatch) + '</td></tr>';
+        } else {
+            var html = '';
+            data.forEach(function(doc, i) {
+                html += _renderDocRow(doc, i);
+                DOC_DETAIL['s' + i] = {
+                    id: doc.id,
+                    date: doc.document_date,
+                    entity: doc.supplier_or_customer,
+                    docNum: doc.document_number,
+                    docType: DOC_TYPE_LABELS[doc.document_type] || (doc.document_type || '').replace(/_/g, ' ').replace(/\b\w/g, function(c) { return c.toUpperCase(); }),
+                    amount: doc.amount_incl_vat,
+                    cur: doc.currency,
+                    curSym: CURRENCY_SYMBOLS[doc.currency] || doc.currency,
+                    hasFile: doc.has_file,
+                    sourceFile: doc.source_file,
+                    fileKey: doc.file_key,
+                    dupOf: doc.duplicate_of || '',
+                    allocs: (doc.allocations || []).map(function(a) {
+                        return {txId: a.bank_tx_id, amt: a.amount, dt: a.tx_date || '', cp: a.counterparty || '', txAmt: a.tx_amount};
+                    }),
+                    jes: (doc.journal_entries || []).map(function(e) {
+                        return {id: e.entry_id, dt: e.entry_date, jc: e.journal_code, desc: e.description || ''};
+                    }),
+                    vat: (doc.vat_lines || []).map(function(v) {
+                        return {rate: v.rate, base: v.base, vat: v.vat, grid: v.grid || ''};
+                    })
+                };
+            });
+            tbody.innerHTML = html;
+        }
+        _rows = Array.from(tbody.querySelectorAll('tr.clickable'));
+        _showingServerResults = true;
+        _applyDocFilters();
+        info.textContent = data.length === 1 ? T.foundOne : T.foundN.replace('{n}', data.length);
+        info.style.display = '';
+    }
+
+    var _originalTbody = tbody.innerHTML;
+    var _originalDetail = JSON.parse(JSON.stringify(DOC_DETAIL));
+
+    function _restoreOriginal() {
+        tbody.innerHTML = _originalTbody;
+        DOC_DETAIL = JSON.parse(JSON.stringify(_originalDetail));
+        _rows = Array.from(tbody.querySelectorAll('tr.clickable'));
+        _showingServerResults = false;
+        info.style.display = 'none';
+        info.textContent = '';
+    }
+
+    function _serverSearch(q) {
+        entityInput.style.opacity = '0.6';
+        info.textContent = T.searching;
+        info.style.display = '';
+        fetch(_buildSearchUrl(q))
+        .then(function(r) { return r.json(); })
+        .then(function(data) {
+            entityInput.style.opacity = '';
+            _renderServerResults(data);
+        })
+        .catch(function(err) {
+            entityInput.style.opacity = '';
+            info.textContent = T.searchFailed;
+            console.error('Search error:', err);
+        });
+    }
+
+    {% if year == 'all' %}
+    /* ── Server-side search (all-years mode) ───────────────── */
+    var _INITIAL_INFO = {{ _("Showing {shown} most recent of {total} documents — use the search box to find across all years", shown=documents | length, total=all_years_total) | tojson }};
+
+    entityInput.addEventListener('input', function() {
+        clearTimeout(_searchTimeout);
+        var q = this.value.trim();
+        if (!q) {
+            _restoreOriginal();
+            info.textContent = _INITIAL_INFO;
+            info.style.display = '';
+            _applyDocFilters();
+            return;
+        }
+        _searchTimeout = setTimeout(function() { _serverSearch(q); }, 300);
+    });
+
+    {% else %}
+    /* ── Client-side search with server fallback (specific year) ── */
+    var _originalDateRange = sel.value;
+
+    entityInput.addEventListener('input', function() {
+        clearTimeout(_searchTimeout);
+        var q = this.value.trim().toLowerCase();
+
+        if (_showingServerResults) {
+            _restoreOriginal();
+            sel.value = _originalDateRange;
+        }
+
+        var visible = _applyDocFilters();
+
+        if (q && visible === 0) {
+            info.textContent = T.noMatchThisYear;
+            info.style.display = '';
+            _searchTimeout = setTimeout(function() {
+                _serverSearch(q);
+                sel.value = 'all';
+            }, 300);
+        } else {
+            info.style.display = 'none';
+        }
+    });
+    {% endif %}
+
+    /* ── Persist search across navigation ─────────────────────── */
+    var SEARCH_KEY = '{{ name_slug() }}_docs_q';
+    entityInput.addEventListener('input', function() {
+        var q = this.value.trim();
+        if (q) sessionStorage.setItem(SEARCH_KEY, q);
+        else sessionStorage.removeItem(SEARCH_KEY);
+    });
+    if (!entityInput.value) {
+        var savedQ = sessionStorage.getItem(SEARCH_KEY);
+        if (savedQ) entityInput.value = savedQ;
+    }
+
+    /* ── Initial pill state: URL params > sessionStorage > default ── */
+    (function() {
+        var params = new URLSearchParams(location.search);
+        var state = {status: 'both', type: 'both', dupes: 'both'};
+        var saved = sessionStorage.getItem(FILTER_STATE_KEY);
+        if (saved) {
+            try { state = JSON.parse(saved); } catch (e) {}
+        }
+        var filterParam = params.get('filter');
+        if (filterParam) {
+            if (filterParam === 'all') { state.status = 'both'; state.type = 'both'; }
+            else if (['unmatched', 'not_matched'].indexOf(filterParam) !== -1) state.status = 'unmatched';
+            else if (['matched', 'partial', 'booked'].indexOf(filterParam) !== -1) state.status = filterParam;
+            else if (['purchase', 'sale', 'credit_note'].indexOf(filterParam) !== -1) state.type = filterParam;
+        }
+        if (params.get('hide_dupes') === '1') state.dupes = 'hide';
+        if (params.get('only_dupes') === '1') state.dupes = 'only';
+        if (_TRI_STATE_CYCLE['filter-status'].indexOf(state.status) !== -1) _setPillState('filter-status', state.status);
+        if (_TRI_STATE_CYCLE['filter-type'].indexOf(state.type) !== -1) _setPillState('filter-type', state.type);
+        if (_TRI_STATE_CYCLE['filter-dupes'].indexOf(state.dupes) !== -1) _setPillState('filter-dupes', state.dupes);
+        _saveFilterState();
+    })();
+
+    if (entityInput.value) {
+        entityInput.dispatchEvent(new Event('input'));
+    } else {
+        _applyDocFilters();
+    }
+})();
+</script>
+{% endblock %}

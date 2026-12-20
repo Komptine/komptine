@@ -1,0 +1,257 @@
+{% extends "base.html" %}
+{% block title %}{{ _("Ledger {account}", account=account_code) }} — {{ year }} — {{ company }}{% endblock %}
+
+{% block content %}
+{# ── Macros ─────────────────────────────────────────────── #}
+{% set native = account_currency is defined and account_currency %}
+{% set ccy_label = account_currency | currency_symbol if native else '€' %}
+{% macro fmt_amount(v) %}{% if native %}{{ v | euros_full }}{% else %}{{ v | euros }}{% endif %}{% endmacro %}
+
+{# ── Page header ─────────────────────────────────────────── #}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ _("Close", ctx="closing") }} · {{ _("Ledger") }} · {{ _("Account detail") }}</div>
+    <h1>{{ account_code }}</h1>
+    <div class="subtitle">{{ account_label }}{% if native %} · {{ account_currency }}{% endif %} · {% if from_date is defined and from_date != year|string ~ '-01-01' %}{{ _("{start} to {end}", start=from_date, end=year ~ '-12-31') }}{% else %}{{ _("FY {year}", year=year) }}{% endif %}</div>
+    {% if has_fx and fx_rates is defined %}
+    <div class="subtitle" style="margin-top:4px;font-size:12px;color:var(--ink-3)">
+      {{ _("FX conversion at {date}:", date=fx_rate_date) }}
+      {% for ccy, rate in fx_rates.items() %}1 {{ ccy }} = {{ rate }} EUR{% if not loop.last %}, {% endif %}{% endfor %}
+    </div>
+    {% endif %}
+  </div>
+  <div class="page-actions">
+    <a href="/dashboard/ledger?year={{ year }}" class="btn-ghost">&larr; {{ _("Back to ledger") }}</a>
+    <a href="/export/ledger/{{ account_code }}.xlsx?from_date={{ from_date if from_date is defined else year ~ '-01-01' }}&to_date={{ year }}-12-31" class="btn-ghost" download>{{ _("Export Excel") }}</a>
+  </div>
+</div>
+
+{# ── Account ledger table ────────────────────────────────── #}
+<div style="padding: 0 32px 40px">
+  <table class="ledger-table">
+    <thead>
+      <tr>
+        <th>{{ _("Date") }}</th>
+        <th>{{ _("Journal") }}</th>
+        <th>{{ _("Entry #") }}</th>
+        <th>{{ _("Description") }}</th>
+        <th>{{ _("Document") }}</th>
+        {% if has_fx %}<th class="right">{{ _("Original") }}</th>{% endif %}
+        <th class="right">{{ _("Debit") }}{% if has_fx %}&nbsp;(€){% elif native %}&nbsp;({{ ccy_label }}){% endif %}</th>
+        <th class="right">{{ _("Credit") }}{% if has_fx %}&nbsp;(€){% elif native %}&nbsp;({{ ccy_label }}){% endif %}</th>
+        <th class="right">{{ _("Balance") }}{% if has_fx %}&nbsp;(€){% elif native %}&nbsp;({{ ccy_label }}){% endif %}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% if opening_balance is defined and opening_balance != zero %}
+      <tr style="font-weight:500;background:var(--bg-2)">
+        <td class="cell-ident" colspan="{% if has_fx %}6{% else %}5{% endif %}">{{ _("Opening balance") }}</td>
+        <td class="amount"></td>
+        <td class="amount"></td>
+        <td class="amount">{{ fmt_amount(opening_balance) }}</td>
+      </tr>
+      {% endif %}
+      {% for row in rows %}
+      <tr>
+        <td class="cell-ident">{{ row.entry_date }}</td>
+        <td>{{ row.journal_code }}{% if row.source %} <span title="{{ _("Read-time derived row ({source})", source=row.source) }}" style="color:var(--ink-4);font-size:10px">◆</span>{% endif %}</td>
+        <td class="cell-ident">
+          {% if row.entry_id %}
+          <a href="/dashboard/journal/{{ row.entry_id }}" style="color:var(--ink-2)">#{{ row.entry_id }}</a>
+          {% else %}
+          <span style="color:var(--ink-4)">&mdash;</span>
+          {% endif %}
+        </td>
+        <td>{{ row.description or '' }}</td>
+        <td class="cell-ident" style="font-size:11px">
+          {% for doc_id in row.document_ids %}
+          <a href="/dashboard/document/{{ doc_id }}" style="color:var(--ink-2)"
+             title="{{ doc_id }}">{{ doc_id[:12] }}...</a>{% if not loop.last %}<br>{% endif %}
+          {% endfor %}
+        </td>
+        {% if has_fx %}
+        <td class="amount" style="font-size:12px;color:var(--ink-3)">
+          {% if row.original_currency %}{{ row.original_amount }} {{ row.original_currency }}{% endif %}
+        </td>
+        {% endif %}
+        <td class="amount">{% if row.debit != zero %}{{ fmt_amount(row.debit) }}{% endif %}</td>
+        <td class="amount">{% if row.credit != zero %}{{ fmt_amount(row.credit) }}{% endif %}</td>
+        <td class="amount">{{ fmt_amount(row.balance + opening_balance) }}</td>
+      </tr>
+      {% endfor %}
+      {% if not rows and (opening_balance is not defined or opening_balance == zero) %}
+      <tr><td colspan="{% if has_fx %}9{% else %}8{% endif %}" style="text-align:center;color:var(--ink-3);padding:2rem">{% if from_date is defined and from_date != year|string ~ '-01-01' %}{{ _("No entries for this account from {start} to {end}.", start=from_date, end=year ~ '-12-31') }}{% else %}{{ _("No entries for this account in {year}.", year=year) }}{% endif %}</td></tr>
+      {% endif %}
+    </tbody>
+  </table>
+</div>
+
+{% if prior_rows is defined and prior_rows %}
+{# ── Prior year entries (opening balance breakdown) ──────── #}
+<div style="padding: 0 32px 40px">
+  <details open>
+    <summary class="report-section-title" style="cursor:pointer;margin-bottom:8px;user-select:none">
+      <span>{{ _("Prior year entries (opening balance: {amount}&nbsp;{currency})", amount=fmt_amount(opening_balance), currency=ccy_label) }}</span>
+    </summary>
+    <table class="ledger-table" style="margin-top:8px">
+      <thead>
+        <tr>
+          <th>{{ _("Date") }}</th>
+          <th>{{ _("Journal") }}</th>
+          <th>{{ _("Entry #") }}</th>
+          <th>{{ _("Description") }}</th>
+          <th>{{ _("Document") }}</th>
+          <th class="right">{{ _("Debit") }}{% if native %}&nbsp;({{ ccy_label }}){% endif %}</th>
+          <th class="right">{{ _("Credit") }}{% if native %}&nbsp;({{ ccy_label }}){% endif %}</th>
+          <th class="right">{{ _("Balance") }}{% if native %}&nbsp;({{ ccy_label }}){% endif %}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in prior_rows %}
+        <tr>
+          <td class="cell-ident">{{ row.entry_date }}</td>
+          <td>{{ row.journal_code }}{% if row.source %} <span title="{{ _("Read-time derived row ({source})", source=row.source) }}" style="color:var(--ink-4);font-size:10px">◆</span>{% endif %}</td>
+          <td class="cell-ident">
+            {% if row.entry_id %}
+            <a href="/dashboard/journal/{{ row.entry_id }}" style="color:var(--ink-2)">#{{ row.entry_id }}</a>
+            {% else %}
+            <span style="color:var(--ink-4)">&mdash;</span>
+            {% endif %}
+          </td>
+          <td>{{ row.description or '' }}</td>
+          <td class="cell-ident" style="font-size:11px">
+            {% for doc_id in row.document_ids %}
+            <a href="/dashboard/document/{{ doc_id }}" style="color:var(--ink-2)"
+               title="{{ doc_id }}">{{ doc_id[:12] }}...</a>{% if not loop.last %}<br>{% endif %}
+            {% endfor %}
+          </td>
+          <td class="amount">{% if row.debit != zero %}{{ fmt_amount(row.debit) }}{% endif %}</td>
+          <td class="amount">{% if row.credit != zero %}{{ fmt_amount(row.credit) }}{% endif %}</td>
+          <td class="amount">{{ fmt_amount(row.balance) }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </details>
+</div>
+{% endif %}
+
+{% if position_reconciliation is defined and position_reconciliation %}
+{# ── EUR carrying reconciliation (position register) ────── #}
+<div style="padding: 0 32px 28px">
+  <div class="report-section-title" style="margin-bottom:4px">
+    <span>{{ _("EUR carrying value at {date} (position register)", date=position_reconciliation.as_of_date) }}</span>
+  </div>
+  <div style="font-size:12px; color:var(--ink-4); margin-bottom:12px">
+    {{ _("The ledger above is in the account's native currency; its euro balance-sheet value is carried by the position register (cost / LCM / mark-to-market per position) and reconciles to the <a href=\"/dashboard/balance-sheet?year={year}\" style=\"color:var(--ink-2)\">balance sheet</a>.", year=year) }}
+  </div>
+  <table class="ledger-table" style="max-width:640px">
+    <thead>
+      <tr>
+        <th>{{ _("Position") }}</th>
+        <th class="right">{{ _("Quantity") }}</th>
+        <th>{{ _("Ccy") }}</th>
+        <th class="right">{{ _("Carrying (EUR)") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for d in position_reconciliation.details %}
+      <tr>
+        <td><a href="/dashboard/positions#position-{{ d.position_id }}" style="color:var(--ink-2)">#{{ d.position_id }}</a> {{ d.description }}</td>
+        <td class="amount">{{ d.quantity }}</td>
+        <td class="cell-muted">{{ d.currency }}</td>
+        <td class="amount">{{ d.carrying_value_eur | euros }}&nbsp;€</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+    <tfoot>
+      <tr class="total-row">
+        <td colspan="3" class="total-label">{{ _("Balance-sheet value (EUR, signed debit +)") }}</td>
+        <td class="total-value">{{ position_reconciliation.signed_eur | euros }}&nbsp;€</td>
+      </tr>
+    </tfoot>
+  </table>
+</div>
+{% endif %}
+
+{% if derived_fx_breakdown is defined and derived_fx_breakdown %}
+{# ── Position-register breakdown for derived FX / impairment / realisation accounts ── #}
+<div style="padding: 0 32px 28px">
+  <div class="report-section-title" style="margin-bottom:4px">
+    <span>{{ _("Position-register breakdown ({year})", year=year) }}</span>
+  </div>
+  <div style="font-size:12px; color:var(--ink-4); margin-bottom:12px">
+    {{ _("Account {account} carries read-time amounts from the position register — shown as ◆-marked rows in the ledger above.", account=account_code) }}
+    {{ _("Its {year} value is <strong>{amount}&nbsp;€</strong>.", year=year, amount=derived_fx_amount | euros) }}
+    {{ _("The full non-EUR P&amp;L breakdown for the year (real class 6-7 accounts at their settlement-anchor value, 655/755 revaluation, 651/760 impairment, 752/652 realisation) is shown below and reconciles to the <a href=\"/dashboard/pnl?year={year}\" style=\"color:var(--ink-2)\">P&amp;L</a>.", year=year) }}
+  </div>
+  <table class="ledger-table" style="max-width:560px">
+    <thead>
+      <tr><th>{{ _("I/S account") }}</th><th class="right">{{ _("Amount (natural)") }}</th></tr>
+    </thead>
+    <tbody>
+      {% for r in derived_fx_breakdown %}
+      <tr>
+        <td class="cell-ident">
+          <a href="/dashboard/ledger/{{ r.account_code }}?year={{ year }}" style="color:var(--ink-2)">{{ r.account_code }}</a>
+          {% if r.account_code == account_code %}<span style="color:var(--ink-4)">&nbsp;{{ _("(this account)") }}</span>{% endif %}
+        </td>
+        <td class="amount {% if r.amount > zero %}text-ok{% elif r.amount < zero %}text-bad{% endif %}">{{ r.amount | euros }}&nbsp;€</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+
+{% if derived_vat_rows is defined and derived_vat_rows %}
+{# ── 411 detail (same rows as the ledger table / Excel export) ─────────── #}
+<div style="padding: 0 32px 40px">
+  <div class="report-section-title" style="margin-bottom:8px">
+    <span>{{ _("VAT ledger detail (same figures as the table above and the Excel export)") }}</span>
+  </div>
+  <div style="font-size:12px;color:var(--ink-4);margin-bottom:8px">
+    {{ _("Expansion atoms (◆) plus real 411/451 postings — built from <code>account_ledger</code>, not a second path.") }}
+  </div>
+  <table class="ledger-table">
+    <thead>
+      <tr>
+        <th>{{ _("Date") }}</th>
+        <th>{{ _("Doc date") }}</th>
+        <th>{{ _("Document") }}</th>
+        <th>{{ _("Counterparty") }}</th>
+        <th>{{ _("Type") }}</th>
+        <th class="right">{{ _("Amount") }}</th>
+        <th class="right">{{ _("Running balance") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for r in derived_vat_rows %}
+      <tr>
+        <td class="cell-ident">{{ r.tx_date }}{% if r.source %} <span title="{{ _("Read-time derived ({source})", source=r.source) }}" style="color:var(--ink-4);font-size:10px">◆</span>{% endif %}</td>
+        <td class="cell-ident">{{ r.document_date or '—' }}</td>
+        <td class="cell-ident" style="font-size:11px">
+          {% if r.document_id %}
+          <a href="/dashboard/document/{{ r.document_id }}" style="color:var(--ink-2)">{{ r.document_id[:12] }}...</a>
+          {% else %}
+          <span style="color:var(--ink-4)">—</span>
+          {% endif %}
+        </td>
+        <td>{{ r.supplier_or_customer }}</td>
+        <td class="cell-muted">{{ r.document_type }}</td>
+        <td class="amount">{{ r.vat_amount | euros }}</td>
+        <td class="amount">{{ r.running_balance | euros }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+    <tfoot>
+      <tr class="total-row">
+        <td colspan="5" class="total-label">{{ _("Closing balance (matches export)") }}</td>
+        <td class="total-value"></td>
+        <td class="total-value">{{ derived_vat_rows[-1].running_balance | euros }}&nbsp;{{ ccy_label }}</td>
+      </tr>
+    </tfoot>
+  </table>
+</div>
+{% endif %}
+{% endblock %}

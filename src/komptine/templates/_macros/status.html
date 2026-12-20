@@ -1,0 +1,23 @@
+{# Status bar — leading 3px colored stripe in first table column #}
+{% macro status_bar(status) %}
+<td class="bar"><div class="bar-{{ status }}"></div></td>
+{% endmacro %}
+
+{# Status dot — inline 6px indicator #}
+{% macro status_dot(status) %}
+<span class="dot dot-{{ status }}"></span>
+{% endmacro %}
+
+{# Status tag — colored background pill with label #}
+{% macro status_tag(status, label) %}
+<span class="status-tag status-tag-{{ status }}">{{ label }}</span>
+{% endmacro %}
+
+{# Stat strip item #}
+{% macro stat_item(label, value, sub='', color='') %}
+<div class="stat-strip-item">
+  <div class="stat-strip-label">{{ label }}</div>
+  <div class="stat-strip-value" {% if color %}style="color: {{ color }}"{% endif %}>{{ value }}</div>
+  {% if sub %}<div class="stat-strip-sub">{{ sub }}</div>{% endif %}
+</div>
+{% endmacro %}

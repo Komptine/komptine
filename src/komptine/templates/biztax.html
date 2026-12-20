@@ -1,0 +1,1121 @@
+{% extends "base.html" %}
+{% block title %}{{ _("Biztax") }} · {{ company }}{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ _("Close", ctx="closing") }} · {{ _("Tax") }}</div>
+    <h1>{{ _("ISoc / VenB — Corporate Tax Return") }}</h1>
+    <div class="subtitle">
+      {{ company }} ·
+      {% if tax_return and tax_return.fiscal_tax and tax_return.fiscal_tax.exercise_years|length > 1 %}
+      {{ _("Exercise {first}–{last}", first=tax_return.fiscal_tax.exercise_years[0], last=tax_return.fiscal_tax.exercise_years[-1]) }}
+      {%- else -%}
+      {{ _("Income year {year}", year=year) }}
+      {%- endif %}
+      {%- if tax_return %} · {{ _("Assessment year {year}", year=tax_return.assessment_year) }}{% endif %}
+    </div>
+  </div>
+  <div class="page-actions">
+    <a href="/dashboard/biztax/fill-sheet?year={{ year }}" class="btn-primary">{{ _("BizTax fill sheet") }}</a>
+    <a href="/dashboard/vehicles?year={{ year }}" class="btn-ghost">{{ _("Vehicles") }}</a>
+    <a href="/dashboard/dna?year={{ year }}" class="btn-ghost">{{ _("DNA detail") }}</a>
+    <a href="/dashboard/year-end?year={{ year }}" class="btn-ghost">{{ _("Year End") }}</a>
+  </div>
+</div>
+
+{% if tax_return and exercise_years is defined and exercise_years | length > 1 %}
+{# A merged long first exercise: every cadre below spans BOTH calendar years,
+   which the figures alone do not reveal. Say it once, loudly. #}
+<div style="padding: 0 32px">
+  <div class="bt-exercise-banner">
+    {{ _("<strong>Fiscal exercise {first}&ndash;{last}</strong> &mdash; every cadre below covers the {n} calendar years ({years}), not year {year} alone.", first=exercise_years[0], last=exercise_years[-1], n=exercise_years | length, years=exercise_years | join(', '), year=year) }}
+    {{ _("The return is filed on {last}; {first} files nothing.", last=exercise_years[-1], first=exercise_years[0]) }}
+    {{ _("The <code>fy_start</code> parameter is not accepted here: the period comes from <code>pnl_year_groups</code>.") }}
+  </div>
+</div>
+{% endif %}
+
+{% if not tax_return %}
+<div style="padding:32px;text-align:center;color:var(--ink-3)">
+  {% if nothing_to_compute %}
+  <p>{{ _("The books hold no journal entry up to {year}: nothing to compute yet.", year=year) }}</p>
+  {% else %}
+  <p>{{ _("Select a specific year to view the corporate tax return.") }}</p>
+  {% endif %}
+</div>
+{% else %}
+
+<div style="padding: 0 32px 40px; max-width: 900px">
+
+  {# Art. 218 majoration — Cadre X's computed consequence, read
+     both in that cadre and in the summary, so bind it once at page scope. #}
+  {% set vam = tax_return.fiscal_tax.va_majoration if tax_return.fiscal_tax else None %}
+
+  {# ── Warnings ──────────────────────────────────────────── #}
+  {% if tax_return.warnings %}
+  <div style="margin-bottom: 20px">
+    {% for w in tax_return.warnings %}
+    <div class="bt-warning">{{ w }}</div>
+    {% endfor %}
+  </div>
+  {% endif %}
+
+  {# ── Export ─────────────────────────────────────────────── #}
+  <div style="display: flex; gap: 10px; margin-bottom: 20px">
+    <a href="/dashboard/biztax/fill-sheet?year={{ year }}" class="export-card">
+      <div class="export-card-title">{{ _("BizTax fill sheet") }}</div>
+      <div class="export-card-desc">{{ _("The return on the official 275.1.A / 275U codes, amounts in the website's format (1234,56)") }}</div>
+    </a>
+    {% if is_superuser %}
+    <a href="/dashboard/biztax.pdf?year={{ year }}" class="export-card" download>
+      <div class="export-card-title">{{ _("PDF — Computation detail") }}</div>
+      <div class="export-card-desc">{{ _("French document for the administration: cadres and figures only, no internal annotations") }}</div>
+    </a>
+    {% endif %}
+  </div>
+
+  {# ── Cross-check ───────────────────────────────────────── #}
+  <div style="margin-bottom: 20px; padding: 10px 14px; border-radius: var(--radius); font-size: 12px;
+    {% if tax_return.cross_check_ok %}background: var(--green-bg, #e6f4ea); color: var(--green, #1a7431){% else %}background: var(--red-bg, #fce8e6); color: var(--red, #c5221f){% endif %}">
+    {{ tax_return.cross_check_detail }}
+  </div>
+
+  {# ── Cadre I — Situation de début ──────────────────────── #}
+  <details class="bt-section" open>
+    <summary>
+      <span class="bt-cadre-num">I</span>
+      {{ _("Opening position — Reserves and carried-forward result") }}
+      <span class="bt-badge-auto">{{ _("auto") }}</span>
+    </summary>
+    <div class="bt-section-body">
+      <table class="bt-table">
+        <thead>
+          <tr>
+            <th>{{ _("Description") }}</th>
+            <th class="right" style="width:140px">{{ _("Amount") }}</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for line in tax_return.cadre_i.lines %}
+          <tr{% if line.code == 1060 %} class="bt-total-row"{% endif %}>
+            <td>{{ line.description }}</td>
+            <td class="amount">{{ line.amount | euros }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </details>
+
+  {# ── Cadre III — D&eacute;penses non admises ──────────── #}
+  <details class="bt-section">
+    <summary>
+      <span class="bt-cadre-num">III</span>
+      {{ _("Disallowed expenses (DNA)") }}
+      <span class="bt-badge-auto">{{ _("auto") }}</span>
+    </summary>
+    <div class="bt-section-body">
+      <table class="bt-table">
+        <thead>
+          <tr>
+            <th>{{ _("Description") }}</th>
+            <th class="right" style="width:140px">{{ _("Amount") }}</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>{{ _("DNA from expense accounts") }}
+              <a href="/dashboard/dna?year={{ year }}" style="font-size:11px;color:var(--accent);margin-left:6px">{{ _("detail →") }}</a>
+            </td>
+            <td class="amount">{{ (tax_return.cadre_iii.total_dna - tax_return.cadre_iii.tax_provision_dna - tax_return.cadre_iii.car_benefit_dna - tax_return.cadre_iii.share_losses_dna) | euros }}</td>
+          </tr>
+          {% if tax_return.cadre_iii.share_losses_dna %}
+          <tr>
+            <td>{{ _("Write-downs and losses on shares (code 1217, art. 198 §1 7°)") }}
+              <div class="bt-provision-note">
+                {{ _("Write-downs and capital losses on shares, whatever the currency: never deductible.") }}
+                {{ _("Detail and points to decide on the fill sheet.") }}
+              </div>
+            </td>
+            <td class="amount">{{ tax_return.cadre_iii.share_losses_dna | euros }}</td>
+          </tr>
+          {% endif %}
+          {% if tax_return.cadre_iii.car_benefit_dna %}
+          <tr>
+            <td>{{ _("Car-benefit share (code 1206, art. 198 §1 9°) — 17 % / 40 % of the car benefits in kind") }}
+              <div class="bt-provision-note">
+                {{ _("No deduction reaches it (art. 206/3 §1): carved out of the result before the investment deduction and the losses, taxed even in a loss year.") }}
+              </div>
+            </td>
+            <td class="amount">{{ tax_return.cadre_iii.car_benefit_dna | euros }}</td>
+          </tr>
+          {% endif %}
+          <tr>
+            <td>{{ _("Tax provision (account 670) — 100% non-deductible") }}
+              {# The add-back must cover the WHOLE 670 charge, majoration
+                 included: Cadre I's result is after that charge, so anything
+                 not added back here would be deducted from the base — not
+                 paying advance payments would then reduce the taxable income
+                 it is charged on. #}
+              {% if vam and vam.amount %}
+              <div class="bt-provision-note">
+                {{ _("of which tax {tax} + art. 218 surcharge {surcharge} — an accessory of the ISoc, non-deductible on the same footing (art. 198 §1 1°), so added back here like the tax: the taxable base is unchanged.", tax=(tax_return.cadre_iii.tax_provision_dna - vam.amount) | euros, surcharge=vam.amount | euros) }}
+              </div>
+              {% endif %}
+            </td>
+            <td class="amount">{{ tax_return.cadre_iii.tax_provision_dna | euros }}</td>
+          </tr>
+          <tr class="bt-total-row">
+            <td>{{ _("Total DNA add-back") }}</td>
+            <td class="amount">{{ tax_return.cadre_iii.total_dna | euros }}</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </details>
+
+  {# ── Cadre IV — Dividendes (manual) ────────────────────── #}
+  <details class="bt-section">
+    <summary>
+      <span class="bt-cadre-num">IV</span>
+      {{ _("Distributed profits (dividends)") }}
+      <span class="bt-badge-manual">{{ _("manual") }}</span>
+    </summary>
+    <div class="bt-section-body">
+      <form method="post" action="/dashboard/biztax/filing/IV" class="bt-form">
+        <input type="hidden" name="year" value="{{ year }}">
+        {% set d4 = fd.get('IV', {}) %}
+        <div class="filing-grid">
+          <label>{{ _("Dividends declared") }}
+            <input type="number" step="0.01" name="dividends" value="{{ d4.get('dividends', '') }}">
+          </label>
+          <label>{{ _("Liquidation advances") }}
+            <input type="number" step="0.01" name="liquidation_advances" value="{{ d4.get('liquidation_advances', '') }}">
+          </label>
+          <label>{{ _("Other distributed profits") }}
+            <input type="number" step="0.01" name="other_distributed" value="{{ d4.get('other_distributed', '') }}">
+          </label>
+        </div>
+        <button type="submit" class="filing-save">{{ _("Save") }}</button>
+      </form>
+    </div>
+  </details>
+
+  {# ── Cadre V — DRD / D&eacute;duction RDT (manual) ────── #}
+  <details class="bt-section">
+    <summary>
+      <span class="bt-cadre-num">V</span>
+      {{ _("Dividends received deduction (DRD/RDT)") }}
+      <span class="bt-badge-manual">{{ _("manual") }}</span>
+    </summary>
+    <div class="bt-section-body">
+      <form method="post" action="/dashboard/biztax/filing/V" class="bt-form">
+        <input type="hidden" name="year" value="{{ year }}">
+        {% set d5 = fd.get('V', {}) %}
+        <div class="filing-grid">
+          <label>{{ _("Dividends received (gross)") }}
+            <input type="number" step="0.01" name="dividends_received" value="{{ d5.get('dividends_received', '') }}">
+          </label>
+          <label>{{ _("DRD deduction (95% or 100%)") }}
+            <input type="number" step="0.01" name="drd_deduction" value="{{ d5.get('drd_deduction', '') }}">
+          </label>
+        </div>
+        <button type="submit" class="filing-save">{{ _("Save") }}</button>
+      </form>
+    </div>
+  </details>
+
+  {# ── Cadre VI — D&eacute;duction pour investissement ────── #}
+  <details class="bt-section"{% if tax_return.cadre_vi.current_year_deduction != 0 or tax_return.cadre_vi.carryforward_in != 0 %} open{% endif %}>
+    <summary>
+      <span class="bt-cadre-num">VI</span>
+      {{ _("Investment deduction") }}
+      <span class="bt-badge-auto">{{ _("auto") }}</span>
+    </summary>
+    <div class="bt-section-body">
+      <p style="font-size:12px;margin:0 0 12px">
+        {{ _("<a href=\"/dashboard/form-275u?year={year}\">Form 275 U</a> &mdash; the official codes 8310&rarr;8370, the annex per asset and the carry-forward lot by lot, viewable even when the form cannot be filed.", year=year) }}
+      </p>
+      {% if form275u_blockers %}
+      {# The same reasons the 275U writer refuses on — shown here so the page and
+         the form never tell the user different things. #}
+      <div style="border-left:3px solid var(--warn,#b45309);padding:6px 10px;margin:0 0 12px;
+                  background:rgba(180,83,9,.06);font-size:12px">
+        <b>{{ _("This 275U form cannot be filed as it stands.") }}</b> {{ _("The amounts below are computed and exact; what is missing are decisions:") }}
+        <ul style="margin:4px 0 0;padding-left:18px">
+          {% for blocker in form275u_blockers %}<li>{{ blocker }}</li>{% endfor %}
+        </ul>
+      </div>
+      {% endif %}
+
+      {% if tax_return.cadre_vi.assets %}
+      <table class="bt-table" style="margin-bottom: 12px">
+        <thead>
+          <tr>
+            <th>{{ _("Asset") }}</th>
+            <th style="width:90px">{{ _("Date") }}</th>
+            <th class="right" style="width:100px">{{ _("Net cost") }}</th>
+            <th style="width:80px">{{ _("Category") }}</th>
+            <th style="width:80px">{{ _("275U column") }}</th>
+            <th class="right" style="width:60px">{{ _("Rate") }}</th>
+            <th class="right" style="width:70px">Art. 75</th>
+            <th class="right" style="width:110px">{{ _("Deduction") }}</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for a in tax_return.cadre_vi.assets %}
+          <tr>
+            <td>{{ a.label }}
+              {%- if a.art75_verdict == "a_verifier" %}
+              <span class="bt-category" style="background:rgba(180,83,9,.12)"
+                    title="{{ _("Art. 75, 3° verdict not decided: deducted as claimed, but the 275U cannot be filed") }}">{{ _("to check") }}</span>
+              {%- endif %}</td>
+            <td>{{ a.acquisition_date }}</td>
+            <td class="amount">{{ a.net_acquisition_cost | euros }}</td>
+            <td><span class="bt-category">{{ a.deduction_category or '—' }}</span></td>
+            {# The column can differ from the category — an energy asset with no
+               regional attestation is declared, correctly, in the ordinary one. #}
+            <td><span class="bt-category">{{ a.column }}</span></td>
+            <td class="amount">{{ a.deduction_rate }}%</td>
+            {# Without this the row's arithmetic does not work: a partly-ceded
+               asset shows a deduction that is not cost × rate. #}
+            <td class="amount">{% if a.kept_fraction == 1 %}<span
+                style="color:var(--ink-3)">100%</span>{% else %}{{
+                (a.kept_fraction * 100) | round(1) }}%{% endif %}</td>
+            <td class="amount">{% if a.kept_fraction != 1 %}<span
+                style="color:var(--ink-3);font-size:11px">{{ a.gross_deduction_amount | euros }}
+                &rarr;</span> {% endif %}{{ a.deduction_amount | euros }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      {% if tax_return.cadre_vi.art75_excluded_amount %}
+      <p style="font-size:12px;color:var(--ink-3);margin:-6px 0 12px">
+        {{ _("of which <b>{amount}</b> excluded by art. 75, 3° (right of use ceded) — the deduction follows the use, share by share.", amount=tax_return.cadre_vi.art75_excluded_amount | euros) }}
+      </p>
+      {% endif %}
+      {% else %}
+      <p style="font-size:12px;color:var(--ink-3);margin:0 0 10px">{{ _("No qualifying acquisitions in {year}.", year=year) }}</p>
+      {% endif %}
+
+      {% if tax_return.cadre_vi.excluded_assets %}
+      <details style="margin-bottom:12px">
+        <summary style="font-size:12px;color:var(--ink-3);cursor:pointer">
+          {% set n_excluded = tax_return.cadre_vi.excluded_assets | length %}
+          {% if n_excluded == 1 %}{{ _("1 acquisition giving rise to no deduction — reason per asset") }}{% else %}{{ _("{n} acquisitions giving rise to no deduction — reason per asset", n=n_excluded) }}{% endif %}
+        </summary>
+        <table class="bt-table" style="margin-top:6px">
+          <tbody>
+            {# Three different mechanisms land here (category 'none', a cession
+               verdict, a company outside art. 1:24) and each has its own
+               caption. An exclusion the reader cannot attribute is one they
+               cannot check. #}
+            {% for a in tax_return.cadre_vi.excluded_assets %}
+            <tr>
+              <td>{{ a.label }}</td>
+              <td style="width:90px">{{ a.acquisition_date }}</td>
+              <td class="amount" style="width:100px">{{ a.net_acquisition_cost | euros }}</td>
+              <td style="font-size:11px;color:var(--ink-3)">{{
+                tax_return.cadre_vi.exclusion_reason(a) }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </details>
+      {% endif %}
+
+      <table class="bt-table">
+        <tbody>
+          <tr>
+            <td>{{ _("Current year deduction") }}</td>
+            <td class="amount" style="width:140px">{{ tax_return.cadre_vi.current_year_deduction | euros }}</td>
+          </tr>
+          {% set stock = tax_return.cadre_vi.stock %}
+          {% if stock and stock.expired %}
+          {# THE line this page was missing: without it, one year closes at X and
+             the next opens at Y with nothing saying where the difference went.
+             An expiry is a fact that belongs on the exercise it lands in. #}
+          <tr>
+            <td style="color:var(--bad,#b91c1c)">{{ _("Expired at opening — carry-forward period over (art. 201 §1 al. 5)") }}
+              <div style="font-size:11px;color:var(--ink-3);font-weight:normal">
+                {% for lot in stock.expired %}{{ _("origin {origin} ({regime}, deductible through {until}) {amount}", origin=lot.origin_year, regime=lot.regime, until=lot.expires_after, amount=lot.amount | euros) }}{% if not loop.last %} · {% endif %}{% endfor %}
+              </div>
+            </td>
+            <td class="amount" style="color:var(--bad,#b91c1c)">&minus;{{
+              stock.expired_total | euros }}</td>
+          </tr>
+          {% endif %}
+          <tr>
+            <td>{{ _("Carry-forward from prior years") }}</td>
+            <td class="amount">{{ tax_return.cadre_vi.carryforward_in | euros }}</td>
+          </tr>
+          <tr>
+            <td>{{ _("Total available") }}</td>
+            <td class="amount">{{ tax_return.cadre_vi.total_available | euros }}</td>
+          </tr>
+          <tr class="bt-total-row">
+            <td>{{ _("Deduction used this year") }}</td>
+            <td class="amount">{{ tax_return.cadre_vi.deduction_used | euros }}</td>
+          </tr>
+          {% if tax_return.cadre_vi.carryforward_out != 0 %}
+          <tr>
+            <td>{{ _("Carry-forward to next year") }}
+              {% if stock and stock.lots_out %}
+              <div style="font-size:11px;color:var(--ink-3);font-weight:normal">
+                {% for lot in stock.lots_out %}{% if lot.expires_after %}{{ _("origin {origin} ({regime}, expires after {until}) {amount}", origin=lot.origin_year, regime=lot.regime, until=lot.expires_after, amount=lot.amount | euros) }}{% else %}{{ _("origin {origin} ({regime}, no time limit) {amount}", origin=lot.origin_year, regime=lot.regime, amount=lot.amount | euros) }}{% endif %}{% if not loop.last %} · {% endif %}{% endfor %}
+              </div>
+              {% endif %}
+            </td>
+            <td class="amount" style="color:var(--ink-3)">{{ tax_return.cadre_vi.carryforward_out | euros }}</td>
+          </tr>
+          {% endif %}
+        </tbody>
+      </table>
+
+      {# Carry-forward entry form #}
+      <details style="margin-top: 12px">
+        <summary style="font-size: 11px; color: var(--ink-3); cursor: pointer">{{ _("Carry-forward from prior years") }}</summary>
+        <form method="post" action="/dashboard/biztax/filing/VI_carryforward" class="bt-form" style="margin-top: 8px">
+          <input type="hidden" name="year" value="{{ year }}">
+          {% set d6cf = fd.get('VI_carryforward', {}) %}
+          <div class="filing-grid" style="grid-template-columns: 1fr">
+            <label>{{ _("Unused deduction carried forward from prior years") }}
+              <input type="number" step="0.01" name="carryforward_amount" value="{{ d6cf.get('carryforward_amount', '') }}">
+            </label>
+          </div>
+          <button type="submit" class="filing-save">{{ _("Save") }}</button>
+        </form>
+      </details>
+    </div>
+  </details>
+
+  {# ── Cadre VII — Pertes ant&eacute;rieures ────────────── #}
+  <details class="bt-section">
+    <summary>
+      <span class="bt-cadre-num">VII</span>
+      {{ _("Prior losses") }}
+      <span class="bt-badge-auto">{{ _("auto") }}</span>
+      {% if tax_return.fiscal_tax and tax_return.fiscal_tax.loss_deduction_blocked %}
+      <span class="bt-badge-blocked">{{ _("deduction blocked") }}</span>
+      {% endif %}
+    </summary>
+    <div class="bt-section-body">
+      {% set ftv = tax_return.fiscal_tax %}
+      {% if ftv and ftv.loss_deduction_blocked %}
+      <div class="bt-block-note">
+        {{ _("<strong>Prior-loss deduction blocked</strong> &mdash; art. 206/3 &sect;1 CIR92 (formerly art. 207, al. 7): none of the deductions of art. 199 to 206 applies to the part of the result covered by an adjustment or an ex officio assessment with a tax increase actually applied of at least 10&nbsp;%.") }}
+        {{ _("The taxable base is therefore the whole fiscal result and the <strong>loss stock stays intact</strong> (carried forward as it is to the next exercise).") }}
+        <div class="bt-block-basis">
+          {{ _("Grounds: {basis}", basis=ftv.loss_block_basis) }}{% if ftv.loss_block_reference %} &mdash;
+          {{ ftv.loss_block_reference }}{% endif %}
+        </div>
+      </div>
+      {% endif %}
+      <table class="bt-table">
+        <thead>
+          <tr>
+            <th>{{ _("Description") }}</th>
+            <th class="right" style="width:140px">{{ _("Amount") }}</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>{{ _("Opening losses (carried forward)") }}</td>
+            <td class="amount">{{ tax_return.cadre_vii.opening_losses | euros }}</td>
+          </tr>
+          <tr>
+            <td>
+              {{ _("Losses consumed this period") }}
+              {% if ftv and ftv.loss_deduction_blocked %}
+              <span class="bt-badge-blocked">{{ _("blocked", ctx="deduction") }}</span>
+              {% endif %}
+            </td>
+            <td class="amount">{{ tax_return.cadre_vii.losses_consumed | euros }}</td>
+          </tr>
+          <tr class="bt-total-row">
+            <td>{{ _("Remaining losses") }}</td>
+            <td class="amount">{{ tax_return.cadre_vii.remaining_losses | euros }}</td>
+          </tr>
+        </tbody>
+      </table>
+
+      {# Per-year deduction-block flag (art. 206/3 §1 CIR92).
+         Explicit and hand-set: read off the assessment, never derived from
+         the AER register. #}
+      <form method="post" action="/dashboard/biztax/filing/loss-deduction" class="bt-form" style="margin-top: 8px">
+        <input type="hidden" name="year" value="{{ year }}">
+        {% set dld = fd.get('loss_deduction', {}) %}
+        <div class="filing-grid">
+          <label style="flex-direction:row;align-items:center;gap:6px">
+            <input type="checkbox" name="blocked" value="on" {% if dld.get('blocked') %}checked{% endif %}>
+            {{ _("Block the loss deduction (art. 206/3 §1)") }}
+          </label>
+          <label>{{ _("Grounds") }}
+            <input type="text" name="basis" value="{{ dld.get('basis', '') }}" placeholder="{{ _("e.g. art. 206/3 §1") }}">
+          </label>
+          <label>{{ _("Reference") }}
+            <input type="text" name="reference" value="{{ dld.get('reference', '') }}" placeholder="AER AJ20xx art. xxx.xxx.xxx">
+          </label>
+          <label>{{ _("Note") }}
+            <input type="text" name="note" value="{{ dld.get('note', '') }}">
+          </label>
+        </div>
+        <label>{{ _("Reason for withdrawal (if clearing)") }}
+          <input type="text" name="reason">
+        </label>
+        <button type="submit" class="filing-save">{{ _("Save") }}</button>
+      </form>
+    </div>
+  </details>
+
+  {# ── Cadre VIII — Base imposable ───────────────────────── #}
+  <details class="bt-section" open>
+    <summary>
+      <span class="bt-cadre-num">VIII</span>
+      {{ _("Taxable base") }}
+      <span class="bt-badge-auto">{{ _("auto") }}</span>
+    </summary>
+    <div class="bt-section-body">
+      <table class="bt-table">
+        <thead>
+          <tr>
+            <th>{{ _("Description") }}</th>
+            <th class="right" style="width:140px">{{ _("Amount") }}</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>{{ _("Result of the period (Cadre I)") }}</td>
+            <td class="amount">{{ tax_return.cadre_viii.profit_of_period | euros }}</td>
+          </tr>
+          <tr>
+            <td>{% if tax_return.cadre_viii.car_benefit_dna %}{{ _("+ DNA add-back (Cadre III), except the 1206 share") }}{% else %}{{ _("+ DNA add-back (Cadre III)") }}{% endif %}</td>
+            <td class="amount">{{ (tax_return.cadre_viii.dna_addback - tax_return.cadre_viii.car_benefit_dna) | euros }}</td>
+          </tr>
+          {% if tax_return.cadre_viii.taxed_write_downs_change %}
+          <tr>
+            <td>{{ _("+ Taxed write-downs on bonds (code 1020) — change of the period") }}
+              <div class="bt-provision-note">
+                {{ _("Write-downs on bonds (529): never exempt, a taxed reserve whose change enters the base.") }}
+              </div>
+            </td>
+            <td class="amount">{{ tax_return.cadre_viii.taxed_write_downs_change | euros }}</td>
+          </tr>
+          {% endif %}
+          <tr>
+            <td>{{ _("− Investment deduction (Cadre VI)") }}</td>
+            <td class="amount">{{ tax_return.cadre_viii.investment_deduction | euros }}</td>
+          </tr>
+          <tr>
+            <td>{{ _("− Prior losses deducted (Cadre VII)") }}</td>
+            <td class="amount">{{ tax_return.cadre_viii.prior_losses_deducted | euros }}</td>
+          </tr>
+          {% if tax_return.cadre_viii.car_benefit_dna %}
+          <tr>
+            <td>{{ _("+ Car-benefit share (1206) — no deduction reaches it") }}</td>
+            <td class="amount">{{ tax_return.cadre_viii.car_benefit_dna | euros }}</td>
+          </tr>
+          {% endif %}
+          <tr class="bt-total-row">
+            <td>{{ _("Taxable base") }}</td>
+            <td class="amount">{{ tax_return.cadre_viii.taxable_base | euros }}</td>
+          </tr>
+          <tr>
+            <td>
+              {{ _("SME rate applicable?") }}
+              {% if tax_return.cadre_viii.is_sme %}
+                <span style="color:var(--green,#1a7431);font-weight:600">{{ _("Yes") }}</span>
+              {% else %}
+                <span style="color:var(--ink-3)">{{ _("No") }}</span>
+              {% endif %}
+              {% if fd.get('sme_rate') %}
+              <span class="bt-badge-auto">{{ _("decision {year}", year=year) }}</span>
+              {% endif %}
+              {# The art. 215 al. 3, 4° remuneration test is what usually decides
+                 this — show the test, not just its verdict. #}
+              {% if tax_return.sme_remuneration %}
+              {% set r = tax_return.sme_remuneration %}
+              <div class="bt-provision-note">
+                {{ _("Director remuneration (6185) {paid} / threshold {threshold}", paid=r.director_remuneration | euros, threshold=r.threshold | euros) }} &mdash;
+                {% if r.condition_met %}
+                <span style="color:var(--green,#1a7431);font-weight:600">{{ _("condition art. 215 al. 3, 4° met") }}</span>
+                {% else %}
+                <span style="color:var(--bad);font-weight:600">{{ _("not met, short by {amount}", amount=r.shortfall | euros) }}</span>
+                {% endif %}
+                {% if r.threshold < 45000 %}
+                {{ _("(threshold reduced to the taxable income, below 45.000)") }}
+                {% endif %}
+              </div>
+              {% endif %}
+            </td>
+            <td></td>
+          </tr>
+          <tr style="font-weight:700;border-top:2px solid var(--ink)">
+            <td>{{ _("Corporate tax (ISoc)") }}</td>
+            <td class="amount" style="color:var(--bad)">{{ tax_return.cadre_viii.tax_amount | euros }}</td>
+          </tr>
+        </tbody>
+      </table>
+
+      {# Per-year SME reduced-rate decision (art. 215 al. 3 CIR92). Most of its conditions (participations, shareholding,
+         dividends) are not in the books, so this is a recorded decision, not
+         a computation; with no record the company-wide company_info.is_sme
+         flag applies. Clearing the basis drops the record. #}
+      <form method="post" action="/dashboard/biztax/filing/sme-rate" class="bt-form" style="margin-top: 8px">
+        <input type="hidden" name="year" value="{{ year }}">
+        {% set dsme = fd.get('sme_rate', {}) %}
+        <div class="filing-grid">
+          <label style="flex-direction:row;align-items:center;gap:6px">
+            <input type="checkbox" name="applies" value="on" {% if dsme.get('applies') in (1, '1', True, 'true', 'on', 'yes') %}checked{% endif %}>
+            {{ _("SME reduced rate applicable (art. 215 al. 3)") }}
+          </label>
+          <label>{{ _("Grounds") }}
+            <input type="text" name="basis" value="{{ dsme.get('basis', '') }}" placeholder="{{ _("small company art. 1:24 CSA, no shareholding > 50%") }}">
+          </label>
+          <label>{{ _("Note") }}
+            <input type="text" name="note" value="{{ dsme.get('note', '') }}">
+          </label>
+        </div>
+        <label>{{ _("Reason for withdrawal (if clearing)") }}
+          <input type="text" name="reason">
+        </label>
+        <button type="submit" class="filing-save">{{ _("Save") }}</button>
+      </form>
+
+      {# Read-only provision line: the 670/450 carried in
+         the accounts is ALWAYS computed from the books.  An avertissement-extrait
+         de rôle never feeds it — where a réclamation window has lapsed the
+         excess is recognised as a booked write-off overlay instead.  The AER
+         register lives on /dashboard/enrolled-tax. #}
+      {% set ft = tax_return.fiscal_tax %}
+      {% if ft %}
+      <div class="bt-provision">
+        <table class="bt-table">
+          <tbody>
+            {% if vam and vam.amount %}
+            <tr>
+              <td>{{ _("Corporate tax (Cadre VIII)") }}</td>
+              <td class="amount">{{ ft.computed_total | euros }}</td>
+            </tr>
+            <tr>
+              <td>{{ _("+ Advance-payment surcharge (Cadre X, art. 218)") }}</td>
+              <td class="amount">{{ vam.amount | euros }}</td>
+            </tr>
+            {% endif %}
+            <tr style="font-weight:700">
+              <td>{{ _("670/450 provision carried in the accounts (computed)") }}</td>
+              <td class="amount" style="color:var(--bad)">{{ ft.total_with_majoration | euros }}</td>
+            </tr>
+          </tbody>
+        </table>
+        <div class="bt-provision-note">
+          {{ _("Annual accounts — does not affect the taxable base.") }}
+          {{ _("The art. 218 surcharge is included: it is certain and determinable at the closing date and it is assessed with the tax.") }}
+          {{ _("An assessed tax, on the other hand, never enters this figure: <a href=\"/dashboard/enrolled-tax?year={year}\">AER register (SPF)</a>.", year=year) }}
+        </div>
+      </div>
+      {% endif %}
+
+      {# No accroissement line: art. 444 CIR92 is a sanction the administration
+         applies when it enrols an assessment, never a figure the declaration
+         carries, and its rate is set by the AR/CIR92 rank-of-infraction scale
+         rather than chosen by the filer.  Its one effect on the return is
+         the art. 206/3 §1 deduction block above (Cadre VII); the enrolled
+         amounts live in the AER register. #}
+    </div>
+  </details>
+
+  {# ── Cadre IX — Cotisation distincte (manual) ──────────── #}
+  <details class="bt-section">
+    <summary>
+      <span class="bt-cadre-num">IX</span>
+      {{ _("Separate assessment") }}
+      <span class="bt-badge-manual">{{ _("manual") }}</span>
+    </summary>
+    <div class="bt-section-body">
+      <form method="post" action="/dashboard/biztax/filing/IX" class="bt-form">
+        <input type="hidden" name="year" value="{{ year }}">
+        {% set d9 = fd.get('IX', {}) %}
+        <div class="filing-grid">
+          <label>{{ _("Secret commissions (art. 219)") }}
+            <input type="number" step="0.01" name="secret_commissions" value="{{ d9.get('secret_commissions', '') }}">
+          </label>
+          <label>{{ _("Insufficient director remuneration (art. 219bis)") }}
+            <input type="number" step="0.01" name="insufficient_remuneration" value="{{ d9.get('insufficient_remuneration', '') }}">
+          </label>
+          <label>{{ _("Excess car costs (art. 219ter)") }}
+            <input type="number" step="0.01" name="excess_car" value="{{ d9.get('excess_car', '') }}">
+          </label>
+          <label>{{ _("Other separate assessments") }}
+            <input type="number" step="0.01" name="other" value="{{ d9.get('other', '') }}">
+          </label>
+        </div>
+        <button type="submit" class="filing-save">{{ _("Save") }}</button>
+      </form>
+    </div>
+  </details>
+
+  {# ── Cadre X — Versements anticip&eacute;s + majoration art. 218 ───── #}
+  <details class="bt-section" {% if vam and vam.amount %}open{% endif %}>
+    <summary>
+      <span class="bt-cadre-num">X</span>
+      {{ _("Advance payments — art. 218 surcharge") }}
+      {% if vam and vam.exempt %}
+      <span class="bt-badge-exempt">{{ _("exempt", ctx="surcharge") }}</span>
+      {% elif vam and vam.amount %}
+      <span class="bt-badge-blocked">{{ vam.amount | euros }}</span>
+      {% endif %}
+      <span class="bt-badge-manual">{{ _("manual") }}</span>
+    </summary>
+    <div class="bt-section-body">
+      {# The majoration is the COMPUTED consequence of this cadre: art. 218 CIR92 is a supplement to the tax — rate fixed and
+         published in advance, computed by the filer — not the art. 444
+         sanction the administration enrols.  It stays out of the taxable base
+         (Cadre VIII declares the art. 215-217 tax alone) but IS carried by the
+         670/450 provision, because it is owed and enrolled with the tax. #}
+      {% if vam %}
+      <table class="bt-table">
+        <tbody>
+          <tr>
+            <td>{{ _("Base tax (Cadre VIII, art. 215–217)") }}</td>
+            <td class="amount" style="width:140px">{{ vam.base | euros }}</td>
+          </tr>
+          {% if vam.exempt %}
+          <tr class="bt-total-row">
+            <td>
+              {{ _("Surcharge &mdash; <strong>exempt (art. 218 &sect;2)</strong>") }}
+              <div class="bt-provision-note">{{ vam.exempt_basis }}</div>
+            </td>
+            <td class="amount">{{ 0 | euros }}</td>
+          </tr>
+          {% elif vam.rate is none %}
+          <tr class="bt-total-row">
+            <td>
+              {{ _("Surcharge &mdash; <span style=\"color:var(--ink-3)\">not computed</span>") }}
+              <div class="bt-provision-note">
+                {{ _("No rate recorded for this exercise: the rate is a national parameter of the accounting year, never guessed.") }}
+              </div>
+            </td>
+            <td class="amount">&mdash;</td>
+          </tr>
+          {% else %}
+          <tr>
+            <td>{{ _("× surcharge rate {rate} %", rate=vam.rate_pct) }}</td>
+            <td class="amount">{{ vam.gross | euros }}</td>
+          </tr>
+          <tr>
+            <td>
+              {{ _("− advance-payment credit") }}
+              <div class="bt-provision-note">
+                {% for q, deadline, paid, pct in vam.quarter_breakdown %}{{ _("VA{q} ({deadline}) {paid} at {pct} %", q=q, deadline=deadline, paid=paid | euros, pct=pct) }}{% if not loop.last %} &middot; {% endif %}{% endfor %}
+              </div>
+            </td>
+            <td class="amount">{{ vam.va_credit | euros }}</td>
+          </tr>
+          <tr class="bt-total-row">
+            <td>{{ _("Surcharge due") }}</td>
+            <td class="amount" style="color:var(--bad)">{{ vam.amount | euros }}</td>
+          </tr>
+          {% endif %}
+        </tbody>
+      </table>
+      {% if vam.amount %}
+      <div class="bt-provision-note" style="margin-top:6px">
+        {{ _("Payment that would cancel it:") }}
+        {% for q, deadline, paid, pct in vam.quarter_breakdown %}{{ _("{amount} before {deadline}", amount=vam.payment_to_neutralise(q) | euros, deadline=deadline) }}{% if not loop.last %} &middot; {% endif %}{% endfor %}.
+      </div>
+      {% endif %}
+      {% for w in vam.warnings %}
+      <div class="bt-provision-note" style="color:var(--bad)">{{ w }}</div>
+      {% endfor %}
+      {% endif %}
+
+      <form method="post" action="/dashboard/biztax/filing/X" class="bt-form" style="margin-top:10px">
+        <input type="hidden" name="year" value="{{ year }}">
+        {% set d10 = fd.get('X', {}) %}
+        <div class="filing-grid">
+          <label>{{ _("VA1 — 10 April") }}
+            <input type="number" step="0.01" name="va1" value="{{ d10.get('va1', '') }}">
+          </label>
+          <label>{{ _("VA2 — 10 July") }}
+            <input type="number" step="0.01" name="va2" value="{{ d10.get('va2', '') }}">
+          </label>
+          <label>{{ _("VA3 — 10 October") }}
+            <input type="number" step="0.01" name="va3" value="{{ d10.get('va3', '') }}">
+          </label>
+          <label>{{ _("VA4 — 20 December") }}
+            <input type="number" step="0.01" name="va4" value="{{ d10.get('va4', '') }}">
+          </label>
+        </div>
+        <button type="submit" class="filing-save">{{ _("Save") }}</button>
+      </form>
+
+      {# Rate + art. 218 §2 exemption — a dedicated, validating writer: the
+         exemption is refused outside the three-period window derived from
+         company_info.constitution_date, so it cannot be copied forward. #}
+      <form method="post" action="/dashboard/biztax/filing/va-majoration" class="bt-form" style="margin-top:8px">
+        <input type="hidden" name="year" value="{{ year }}">
+        {% set dvm = fd.get('va_majoration', {}) %}
+        <div class="filing-grid">
+          <label>{{ _("Surcharge rate (%)") }}
+            <input type="number" step="0.01" name="rate_pct" value="{{ dvm.get('rate_pct', '') }}" placeholder="6.75">
+          </label>
+          <label>{{ _("Basis of the rate") }}
+            <input type="text" name="basis" value="{{ dvm.get('basis', '') }}" placeholder="{{ _("legal rate for accounting year {year}", year=year) }}">
+          </label>
+          <label style="flex-direction:row;align-items:center;gap:6px">
+            <input type="checkbox" name="exempt" value="on" {% if dvm.get('exempt') in ('1', 1, true, 'on', 'true') %}checked{% endif %}>
+            {{ _("Exempt (art. 218 §2)") }}
+          </label>
+          <label>{{ _("Basis of the exemption") }}
+            <input type="text" name="exempt_basis" value="{{ dvm.get('exempt_basis', '') }}" placeholder="{{ _("small company art. 1:24 CSA, incorporated on ...") }}">
+          </label>
+          <label>{{ _("Note") }}
+            <input type="text" name="note" value="{{ dvm.get('note', '') }}">
+          </label>
+        </div>
+        <label>{{ _("Reason for withdrawal (if clearing)") }}
+          <input type="text" name="reason">
+        </label>
+        <button type="submit" class="filing-save">{{ _("Save") }}</button>
+      </form>
+    </div>
+  </details>
+
+  {# ── Cadre XI — Pr&eacute;comptes imputables (manual) ─── #}
+  <details class="bt-section">
+    <summary>
+      <span class="bt-cadre-num">XI</span>
+      {{ _("Withholding tax credits") }}
+      <span class="bt-badge-manual">{{ _("manual") }}</span>
+    </summary>
+    <div class="bt-section-body">
+      <form method="post" action="/dashboard/biztax/filing/XI" class="bt-form">
+        <input type="hidden" name="year" value="{{ year }}">
+        {% set d11 = fd.get('XI', {}) %}
+        <div class="filing-grid">
+          <label>{{ _("Withholding tax on income from movable property (Pr. Mob.)") }}
+            <input type="number" step="0.01" name="precompte_mobilier" value="{{ d11.get('precompte_mobilier', '') }}">
+          </label>
+          <label>{{ _("Withholding tax on real property (Pr. Imm.)") }}
+            <input type="number" step="0.01" name="precompte_immobilier" value="{{ d11.get('precompte_immobilier', '') }}">
+          </label>
+          <label>{{ _("Foreign tax credits") }}
+            <input type="number" step="0.01" name="foreign_tax_credits" value="{{ d11.get('foreign_tax_credits', '') }}">
+          </label>
+        </div>
+        <button type="submit" class="filing-save">{{ _("Save") }}</button>
+      </form>
+    </div>
+  </details>
+
+  {# ── Summary ───────────────────────────────────────────── #}
+  <div class="bt-summary">
+    <div class="bt-summary-title">{{ _("Summary") }}</div>
+    <table class="bt-table">
+      <tbody>
+        <tr>
+          <td>{{ _("P&L net result") }}</td>
+          <td class="amount" style="width:140px">{{ tax_return.pnl_net_result | euros }}</td>
+        </tr>
+        <tr>
+          <td>{{ _("Cadre I — Accounting result (reserves + carried forward)") }}</td>
+          <td class="amount">{{ tax_return.cadre_i.result_of_period | euros }}</td>
+        </tr>
+        <tr>
+          <td>{{ _("Cadre III — DNA add-back") }}</td>
+          <td class="amount">{{ tax_return.cadre_iii.total_dna | euros }}</td>
+        </tr>
+        <tr>
+          <td>{{ _("Cadre VI — Investment deduction") }}</td>
+          <td class="amount">{{ tax_return.cadre_vi.deduction_used | euros }}</td>
+        </tr>
+        <tr>
+          <td>
+            {{ _("Cadre VII — Prior losses deducted") }}
+            {% if tax_return.fiscal_tax and tax_return.fiscal_tax.loss_deduction_blocked %}
+            <span class="bt-badge-blocked">{{ _("deduction blocked") }}</span>
+            <span style="color:var(--ink-3)">
+              {{ _("— art. 206/3 §1 ({basis}); stock kept: {amount}", basis=tax_return.fiscal_tax.loss_block_basis, amount=tax_return.cadre_vii.remaining_losses | euros) }}
+            </span>
+            {% endif %}
+          </td>
+          <td class="amount">{{ tax_return.cadre_vii.losses_consumed | euros }}</td>
+        </tr>
+        <tr style="font-weight:700;border-top:2px solid var(--ink)">
+          <td>{{ _("Cadre VIII — Taxable base") }}</td>
+          <td class="amount">{{ tax_return.cadre_viii.taxable_base | euros }}</td>
+        </tr>
+        <tr style="font-weight:700">
+          <td>{{ _("Corporate tax (ISoc)") }}</td>
+          <td class="amount" style="color:var(--bad)">{{ tax_return.cadre_viii.tax_amount | euros }}</td>
+        </tr>
+        {# The majoration is a supplement TO the tax (art. 218), so it belongs
+           on the summary — but under its own line, because the 670/450
+           provision carries the ISoc alone. #}
+        {% if vam and (vam.amount or vam.exempt) %}
+        <tr>
+          <td>
+            {{ _("Cadre X — Advance-payment surcharge (art. 218)") }}
+            {% if vam.exempt %}
+            <span class="bt-badge-exempt">{{ _("exempt", ctx="surcharge") }}</span>
+            <span style="color:var(--ink-3)">&mdash; art. 218 &sect;2 ({{ vam.exempt_basis }})</span>
+            {% else %}
+            <span style="color:var(--ink-3)">{{ _("— {rate} %; no advance payment credited", rate=vam.rate_pct) }}</span>
+            {% endif %}
+          </td>
+          <td class="amount" style="color:var(--bad)">{{ vam.amount | euros }}</td>
+        </tr>
+        <tr style="font-weight:700;border-top:2px solid var(--ink)">
+          <td>{{ _("Total due (ISoc + surcharge)") }}</td>
+          <td class="amount" style="color:var(--bad)">{{ tax_return.fiscal_tax.total_with_majoration | euros }}</td>
+        </tr>
+        {% endif %}
+      </tbody>
+    </table>
+  </div>
+
+</div>
+{% endif %}
+
+<style>
+.bt-section {
+  margin-bottom: 8px;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+}
+.bt-section summary {
+  padding: 10px 14px;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  user-select: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.bt-section summary:hover {
+  background: var(--paper-alt);
+}
+.bt-section[open] summary {
+  border-bottom: 1px solid var(--rule);
+}
+.bt-section-body {
+  padding: 14px;
+}
+.bt-cadre-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 22px;
+  padding: 0 6px;
+  background: var(--ink);
+  color: var(--paper);
+  border-radius: 3px;
+  font-size: 11px;
+  font-weight: 700;
+  font-family: var(--font-mono, monospace);
+}
+.bt-badge-auto {
+  margin-left: auto;
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  background: var(--green-bg, #e6f4ea);
+  color: var(--green, #1a7431);
+}
+.bt-badge-manual {
+  margin-left: auto;
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  background: var(--bg-2, #f0f0f0);
+  color: var(--ink-3);
+}
+.bt-badge-exempt {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  background: var(--green-bg, #e6f4ea);
+  color: var(--green, #1a7431);
+}
+.bt-badge-blocked {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  background: var(--bad-bg, #fdeaea);
+  color: var(--bad, #b3261e);
+}
+.bt-block-note {
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  border-radius: var(--radius);
+  border-left: 3px solid var(--bad, #b3261e);
+  background: var(--bad-bg, #fdeaea);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.bt-block-basis {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--ink-3);
+}
+.bt-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.bt-table th {
+  text-align: left;
+  padding: 6px 8px;
+  border-bottom: 2px solid var(--rule);
+  font-size: 11px;
+  color: var(--ink-3);
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+.bt-table th.right { text-align: right; }
+.bt-table td {
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--rule);
+}
+.bt-table td.bt-code {
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+  color: var(--ink-3);
+}
+.bt-total-row {
+  font-weight: 700;
+  border-top: 2px solid var(--ink);
+}
+.bt-category {
+  display: inline-block;
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-size: 10px;
+  background: var(--bg-2, #f0f0f0);
+  color: var(--ink-3);
+  text-transform: uppercase;
+}
+.bt-form {
+  padding: 0;
+}
+/* Accounts-side provision block: visually detached from the cadres, because
+   the enrolled assessment is not a declaration input. */
+.bt-exercise-banner {
+  padding: 10px 14px;
+  margin-bottom: 16px;
+  border-radius: var(--radius);
+  font-size: 12px;
+  line-height: 1.5;
+  background: var(--yellow-bg, #fef7e0);
+  color: var(--yellow, #8a6d00);
+}
+.bt-provision {
+  margin-top: 14px;
+  padding: 10px 12px;
+  border: 1px dashed var(--rule);
+  border-radius: var(--radius);
+  background: var(--paper-alt);
+}
+.bt-provision-note {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--ink-3);
+}
+.bt-warning {
+  padding: 8px 12px;
+  margin-bottom: 6px;
+  border-radius: var(--radius);
+  font-size: 12px;
+  background: var(--yellow-bg, #fef7e0);
+  color: var(--yellow, #8a6d00);
+}
+.bt-summary {
+  margin-top: 24px;
+  border: 2px solid var(--ink);
+  border-radius: var(--radius);
+  padding: 14px;
+}
+.bt-summary-title {
+  font-weight: 700;
+  font-size: 14px;
+  margin-bottom: 10px;
+}
+
+/* Reuse filing-grid and filing-save from export page */
+.bt-form .filing-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.bt-form .filing-grid label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--ink-3);
+}
+.bt-form .filing-grid input,
+.bt-form .filing-grid textarea,
+.bt-form .filing-grid select {
+  padding: 6px 8px;
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+  font-size: 13px;
+  font-family: inherit;
+}
+.bt-form .filing-save {
+  padding: 6px 16px;
+  background: var(--accent);
+  color: white;
+  border: none;
+  border-radius: 4px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.bt-form .filing-save:hover {
+  opacity: 0.9;
+}
+.export-card {
+  display: block;
+  padding: 16px;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  text-decoration: none;
+  color: var(--ink);
+  transition: border-color .15s, background .15s;
+}
+.export-card:hover {
+  border-color: var(--accent);
+  background: var(--paper-alt);
+}
+.export-card-title {
+  font-weight: 600;
+  font-size: 13px;
+  margin-bottom: 4px;
+}
+.export-card-desc {
+  font-size: 12px;
+  color: var(--ink-3);
+  line-height: 1.4;
+}
+</style>
+{% endblock %}

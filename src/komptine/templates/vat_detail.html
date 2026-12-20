@@ -1,0 +1,110 @@
+{% extends "base.html" %}
+{% from "_macros/status.html" import stat_item %}
+{% block title %}{{ _("VAT detail {year}-Q{quarter}", year=year, quarter=period) }} — {{ company }}{% endblock %}
+
+{% block content %}
+{# ── Page header ─────────────────────────────────────────── #}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ _("Close", ctx="closing") }} · {{ _("VAT") }} · {{ _("Quarter detail") }}</div>
+    <h1>{{ year }}-Q{{ period }}</h1>
+    <div class="subtitle">
+      <a href="/dashboard/vat?year={{ year }}" style="color:var(--ink-2);text-decoration:none">&larr; {{ _("Back to VAT overview") }}</a>
+    </div>
+  </div>
+</div>
+
+{# ── Stat strip ──────────────────────────────────────────── #}
+<div class="stat-strip" style="grid-template-columns: repeat(3, 1fr)">
+  {{ stat_item(_("Output VAT (received)"), output_total | euros ~ ' €') }}
+  {{ stat_item(_("Input VAT (paid)"), input_total | euros ~ ' €') }}
+  {{ stat_item(_("Net (output − input)"), net | euros ~ ' €', '',
+     'var(--ok)' if net <= zero else 'var(--bad)') }}
+</div>
+
+{# ── Output VAT ──────────────────────────────────────────── #}
+<div style="padding: 20px 32px 0">
+  <div class="report-section-title" style="margin-bottom:8px">
+    <span>{% if output_lines | length == 1 %}{{ _("Output VAT (sales) — 1 document") }}{% else %}{{ _("Output VAT (sales) — {n} documents", n=output_lines | length) }}{% endif %}</span>
+  </div>
+  {% if output_lines %}
+  <table class="ledger-table">
+    <thead>
+      <tr>
+        <th>{{ _("Bank date") }}</th>
+        <th>{{ _("Doc date") }}</th>
+        <th>{{ _("Counterparty") }}</th>
+        <th>{{ _("Document #") }}</th>
+        <th class="right">{{ _("Base (excl.)") }}</th>
+        <th class="right">{{ _("VAT") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for l in output_lines %}
+      <tr>
+        <td class="cell-ident">{{ l.tx_date }}</td>
+        <td class="cell-ident">{{ l.document_date }}</td>
+        <td>{{ l.supplier_or_customer }}</td>
+        <td class="cell-ident">
+          <a href="/dashboard/document/{{ l.document_id }}" style="color:var(--ink-2)">{{ l.document_number }}</a>
+        </td>
+        <td class="amount">{{ l.base_amount | euros }}</td>
+        <td class="amount">{{ l.vat_amount | euros }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+    <tfoot>
+      <tr class="total-row">
+        <td colspan="5" class="total-label">{{ _("Total") }}</td>
+        <td class="total-value">{{ output_total | euros }}&nbsp;€</td>
+      </tr>
+    </tfoot>
+  </table>
+  {% else %}
+  <p style="color:var(--ink-3);padding:1rem 0">{{ _("No output VAT entries for this period.") }}</p>
+  {% endif %}
+</div>
+
+{# ── Input VAT ───────────────────────────────────────────── #}
+<div style="padding: 20px 32px 40px">
+  <div class="report-section-title" style="margin-bottom:8px">
+    <span>{% if input_lines | length == 1 %}{{ _("Input VAT (purchases) — 1 document") }}{% else %}{{ _("Input VAT (purchases) — {n} documents", n=input_lines | length) }}{% endif %}</span>
+  </div>
+  {% if input_lines %}
+  <table class="ledger-table">
+    <thead>
+      <tr>
+        <th>{{ _("Bank date") }}</th>
+        <th>{{ _("Doc date") }}</th>
+        <th>{{ _("Counterparty") }}</th>
+        <th>{{ _("Document #") }}</th>
+        <th class="right">{{ _("Base (excl.)") }}</th>
+        <th class="right">{{ _("VAT") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for l in input_lines %}
+      <tr>
+        <td class="cell-ident">{{ l.tx_date }}</td>
+        <td class="cell-ident">{{ l.document_date }}</td>
+        <td>{{ l.supplier_or_customer }}</td>
+        <td class="cell-ident">
+          <a href="/dashboard/document/{{ l.document_id }}" style="color:var(--ink-2)">{{ l.document_number }}</a>
+        </td>
+        <td class="amount">{{ l.base_amount | euros }}</td>
+        <td class="amount">{{ l.vat_amount | euros }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+    <tfoot>
+      <tr class="total-row">
+        <td colspan="5" class="total-label">{{ _("Total") }}</td>
+        <td class="total-value">{{ input_total | euros }}&nbsp;€</td>
+      </tr>
+    </tfoot>
+  </table>
+  {% else %}
+  <p style="color:var(--ink-3);padding:1rem 0">{{ _("No input VAT entries for this period.") }}</p>
+  {% endif %}
+</div>
+{% endblock %}

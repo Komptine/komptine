@@ -1,0 +1,149 @@
+{% extends "base.html" %}
+{% from "_macros/status.html" import stat_item %}
+{% block title %}{{ _("Form 275F") }} {{ year }} — {{ company }}{% endblock %}
+
+{% block content %}
+{# ── Page header ─────────────────────────────────────────── #}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ _("Extras") }} · 275F</div>
+    <h1>{{ _("Form 275F — payments to low-tax jurisdictions") }}</h1>
+    <div class="subtitle">{{ company }} · {{ _("FY {year}", year=year) }} · {{ _("due if the total of payments to listed jurisdictions reaches {amount} €", amount=result.threshold | euros) }}</div>
+  </div>
+  <div class="page-actions">
+    <a href="/dashboard/form-275f.pdf?year={{ year }}" class="btn-ghost" download>{{ _("Form 275F (PDF)") }}</a>
+    <a href="/dashboard/form-275f.xlsx?year={{ year }}" class="btn-ghost" download>{{ _("Export to Excel") }}</a>
+  </div>
+</div>
+
+{# ── Stat strip ──────────────────────────────────────────── #}
+<div class="stat-strip" style="grid-template-columns: repeat(3, 1fr)">
+  {{ stat_item(_("Declarable"), result.declarable | length, _("total ≥ threshold, to declare"), 'var(--bad)' if result.declarable else 'var(--ok)') }}
+  {{ stat_item(_("Total EUR"), result.total_declarable_eur | euros, _("sum of the declarable payments")) }}
+  {{ stat_item(_("Below the threshold"), result.below_threshold | length, _("listed total < threshold")) }}
+</div>
+
+{# ── Warnings ────────────────────────────────────────────── #}
+{% if result.warnings %}
+<div style="padding: 12px 32px 0">
+  <div class="text-muted" style="font-size:12px">
+    {% for w in result.warnings %}<div class="text-bad">⚠ {{ w }}</div>{% endfor %}
+  </div>
+</div>
+{% endif %}
+
+{# ── a) Declarable beneficiaries ─────────────────────────── #}
+<div style="padding: 20px 32px 0">
+  <div class="report-section-title" style="margin-bottom:8px">
+    <span>{{ _("Declarable beneficiaries") }} (<span id="declarable-count">{{ result.declarable | length }}</span>)</span>
+  </div>
+  <div class="text-muted" style="margin-bottom:8px;font-size:12px">
+    {{ _("The total of outgoing {year} payments to beneficiaries resident in a listed jurisdiction (converted to EUR at the payment-date rate) reaches the {amount} € threshold: each of them is declared, payment by payment.", year=year, amount=result.threshold | euros) }}
+  </div>
+  <table class="ledger-table">
+    <thead>
+      <tr>
+        <th>{{ _("Beneficiary") }}</th>
+        <th>{{ _("Jurisdiction") }}</th>
+        <th>{{ _("Nature") }}</th>
+        <th class="right">{{ _("Total EUR") }}</th>
+        <th class="right">{{ _("Payments") }}</th>
+        <th>FX</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for ln in result.declarable %}
+      <tr>
+        <td>{{ ln.name }}</td>
+        <td style="font-size:12px"><span class="cell-ident">{{ ln.jurisdiction_code }}</span> {{ ln.jurisdiction_label }}</td>
+        <td style="font-size:12px">{{ ln.nature or '—' }}</td>
+        <td class="amount" style="font-weight:600">{{ ln.amount_eur | euros }}</td>
+        <td class="amount" style="font-size:13px">{{ ln.payment_count }}</td>
+        <td style="font-size:11px"><span class="cell-muted">{{ ln.fx_method }}</span></td>
+      </tr>
+      {% for p in ln.payments %}
+      <tr>
+        <td colspan="2" style="padding-left:28px;font-size:11px" class="cell-muted">{{ p.tx_date }} · tx {{ p.tx_id }}</td>
+        <td style="font-size:11px" class="cell-muted">{{ p.currency }}</td>
+        <td class="amount" style="font-size:11px" class="cell-muted">{{ p.amount_native | euros }} {{ p.currency }} → {{ p.amount_eur | euros }} €</td>
+        <td></td>
+        <td style="font-size:11px" class="cell-muted">{{ p.fx_method }}</td>
+      </tr>
+      {% endfor %}
+      {% endfor %}
+      <tr>
+        <td style="font-weight:700">{{ _("TOTAL DECLARABLE") }}</td>
+        <td colspan="2"></td>
+        <td class="amount" style="font-weight:700">{{ result.total_declarable_eur | euros }}</td>
+        <td colspan="2"></td>
+      </tr>
+      {% if not result.declarable %}
+      <tr><td colspan="6" style="text-align:center;color:var(--ok);padding:2rem">{{ _("No declarable payment for the exercise.") }}</td></tr>
+      {% endif %}
+    </tbody>
+  </table>
+</div>
+
+{# ── b) Below-threshold ──────────────────────────────────── #}
+<div style="padding: 20px 32px 0">
+  <div class="report-section-title" style="margin-bottom:8px">
+    <span>{{ _("Below the threshold") }} (<span id="below-count">{{ result.below_threshold | length }}</span>)</span>
+  </div>
+  <div class="text-muted" style="margin-bottom:8px;font-size:12px">
+    {{ _("The {year} total of payments to listed jurisdictions does not reach the threshold — nothing to declare; the beneficiaries are listed for checking.", year=year) }}
+  </div>
+  <table class="ledger-table">
+    <thead>
+      <tr>
+        <th>{{ _("Beneficiary") }}</th>
+        <th>{{ _("Jurisdiction") }}</th>
+        <th>{{ _("Nature") }}</th>
+        <th class="right">{{ _("Total EUR") }}</th>
+        <th class="right">{{ _("Payments") }}</th>
+        <th>FX</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for ln in result.below_threshold %}
+      <tr>
+        <td>{{ ln.name }}</td>
+        <td style="font-size:12px"><span class="cell-ident">{{ ln.jurisdiction_code }}</span> {{ ln.jurisdiction_label }}</td>
+        <td style="font-size:12px">{{ ln.nature or '—' }}</td>
+        <td class="amount">{{ ln.amount_eur | euros }}</td>
+        <td class="amount" style="font-size:13px">{{ ln.payment_count }}</td>
+        <td style="font-size:11px"><span class="cell-muted">{{ ln.fx_method }}</span></td>
+      </tr>
+      {% endfor %}
+      {% if not result.below_threshold %}
+      <tr><td colspan="6" style="text-align:center;color:var(--ink-3);padding:2rem">{{ _("No listed beneficiary below the threshold.") }}</td></tr>
+      {% endif %}
+    </tbody>
+  </table>
+</div>
+
+{# ── c) Jurisdiction basis ───────────────────────────────── #}
+<div style="padding: 20px 32px 40px">
+  <div class="report-section-title" style="margin-bottom:8px">
+    <span>{{ _("Basis of the listed jurisdictions") }} (<span id="jur-count">{{ result.jurisdictions | length }}</span>)</span>
+  </div>
+  <div class="text-muted" style="margin-bottom:8px;font-size:12px">
+    {{ _("EU list of non-cooperative jurisdictions (Annex I) + states with no or low taxation (nominal CIT < 10 %) under AR/CIR92 art. 179.") }} {{ _("<strong>ANNUAL lists</strong> — to be revalidated by the tax adviser for each assessment year.") }}
+  </div>
+  <table class="ledger-table">
+    <thead>
+      <tr><th style="width:80px">{{ _("Code") }}</th><th>{{ _("Legal basis") }}</th></tr>
+    </thead>
+    <tbody>
+      {% for j in result.jurisdictions %}
+      <tr><td class="cell-ident">{{ j.code }}</td><td style="font-size:12px">{{ j.description }}</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <div class="text-muted" style="margin-top:16px;font-size:11px">
+    {{ _("Legal basis: art. 307 §1/2 + 198 §1 10° CIR92 — the obligation to declare, on form 275F attached to the ISoc/VenB return, every payment (direct or indirect) to a person, a permanent establishment or a bank account located in a listed jurisdiction, once the total of those payments in the taxable period reaches {amount} € (all beneficiaries and states together).", amount=result.threshold | euros) }}
+    {{ _("Payments not declared become non-deductible.") }}
+    {{ _("Not covered: since AY 2024, deferred payments booked as debts are added to the total (law of 28.12.2023).") }}
+  </div>
+</div>
+
+{% endblock %}

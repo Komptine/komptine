@@ -1,0 +1,2630 @@
+"""The periodic VAT return of a company whose returns komptine prepares.
+
+A company opts in once, with the first quarter komptine prepares
+(:func:`enable_vat_filing`; ``komptine setup`` does it for a new company). From that
+quarter on, its return is computed here, on the **invoice basis**: every invoice and
+credit note dated in the quarter counts, paid or not, linked or not — exactly once,
+at its own date. Earlier quarters, and every company that has not opted in (whose
+accountant files), keep the payment-linked engine of :mod:`komptine.vat` unchanged.
+
+The grids follow the SPF Finances explanatory notice for the periodic return:
+
+* Sales: an invoice puts its base in its own grid (00, 01–03, 44–47) and its VAT in
+  54. A credit note issued never reduces those grids: its base goes to 48 (on 44/46)
+  or 49, its VAT to 64.
+* Purchases: every purchase is declared in 81 / 82 / 83 by its nature, reverse
+  charge included, with the VAT that is not deductible added to it; the deductible
+  VAT goes to 59. A reverse charge also puts its base in 86 / 87 / 88 and the VAT
+  due in 55 / 56 (21 %: the lines are stored at 0 %).
+* A credit note received is deducted from the grids of the purchase (never below
+  zero) and its whole base is also declared in 84 (on 86/88) or 85; the VAT it
+  reverses goes to 63, or — on a reverse charge, which shows no VAT — to 61 (the
+  deduction given back) and 62 (the VAT paid recovered).
+* Regularisations recorded with a reason go to 61 / 62; the balance to 71 or 72.
+
+Every figure is a :class:`Contribution` of one source (a document line, a payroll
+VAT record, a regularisation), so the grid detail and the declared lines of a filing
+are the same list the grids are summed from.
+
+A file handed out is stored with what it declares (:func:`export_return`), and the
+filing is recorded from the export of the file the human uploaded
+(:func:`record_filing`), never from a re-render: what moves in the books after the
+export is declared by the next return (:func:`prepare_return`).
+"""
+
+from __future__ import annotations
+
+import datetime
+import hashlib
+import json
+import re
+from dataclasses import dataclass, field
+from decimal import Decimal
+
+from komptine.audit import log_audit
+from komptine.branding import display_name
+from komptine.db import Connection
+from komptine.exceptions import ValidationError
+from komptine.i18n import M_
+from komptine.vat import _quarter_dates, check_vat_period, check_vat_year
+
+#: Every grid of the Intervat periodic return (91 is obsolete since 2021).
+INTERVAT_GRIDS = (
+    "00", "01", "02", "03", "44", "45", "46", "47", "48", "49",
+    "54", "55", "56", "57", "59", "61", "62", "63", "64", "71", "72",
+    "81", "82", "83", "84", "85", "86", "87", "88",
+)  # fmt: skip
+
+SALE_TYPES = ("sale_invoice", "credit_note_sale_reversal")
+PURCHASE_TYPES = ("purchase_invoice", "credit_note_purchase_reversal")
+CREDIT_NOTE_TYPES = ("credit_note_sale_reversal", "credit_note_purchase_reversal")
+
+#: 0 % sale grids a company filing with komptine names explicitly.
+ZERO_RATE_SALE_GRIDS = ("00", "44", "45", "46", "47")
+_RATED_SALE_GRID = {Decimal("0.06"): "01", Decimal("0.12"): "02", Decimal("0.21"): "03"}
+_NATURE_GRIDS = ("81", "82", "83")
+_REVERSE_CHARGE_GRIDS = ("86", "87", "88")
+_REVERSE_CHARGE_RATE = Decimal("0.21")
+#: An exchange rate older than this, at the document's date, is not used.
+_MAX_RATE_AGE_DAYS = 7
+
+_CENT = Decimal("0.01")
+_ZERO = Decimal("0")
+
+
+def _cents(value: Decimal) -> Decimal:
+    return value.quantize(_CENT)
+
+
+# ---------------------------------------------------------------------------
+# The mode
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class FilingMode:
+    """The company's returns are prepared by komptine from ``start`` (year, quarter).
+
+    ``end`` is the first quarter whose return is filed outside komptine again
+    (:func:`end_vat_filing`), or None. The quarters from ``start`` up to ``end`` are
+    komptine's for ever, as filed; before and from ``end`` on, the payment-linked engine of
+    ``komptine.vat`` computes them, as for a company without the mode.
+    """
+
+    start: tuple[int, int]
+    end: tuple[int, int] | None = None
+
+    @property
+    def start_label(self) -> str:
+        return f"{self.start[0]}-Q{self.start[1]}"
+
+    @property
+    def end_label(self) -> str | None:
+        return None if self.end is None else _quarter_label(self.end)
+
+    @property
+    def last_label(self) -> str | None:
+        """The last quarter komptine prepares, when its filing has an end."""
+        return None if self.end is None else _quarter_label(_previous_quarter(self.end))
+
+    def covers(self, year: int, period: int, period_type: str) -> bool:
+        return (
+            period_type == "quarter"
+            and (year, period) >= self.start
+            and (self.end is None or (year, period) < self.end)
+        )
+
+
+def parse_quarter(text: str) -> tuple[int, int]:
+    match = re.fullmatch(r"(\d{4})-Q([1-4])", text.strip())
+    if not match:
+        raise ValidationError(f"{text!r} is not a quarter like 2026-Q3")
+    return int(match.group(1)), int(match.group(2))
+
+
+def filing_mode(conn: Connection) -> FilingMode | None:
+    """The company's VAT filing mode, or None when its accountant files its returns.
+
+    A database without ``company_info`` (a hand-built test schema) has no mode, as the
+    payment-linked engine it then runs never needed the table.
+    """
+    from komptine.db import OperationalError
+
+    try:
+        rows = conn.execute(
+            "SELECT key, value FROM company_info"
+            " WHERE key IN ('vat_filing', 'vat_filing_start', 'vat_filing_end')"
+        ).fetchall()
+    except OperationalError as exc:
+        if "no such table" not in str(exc):
+            raise
+        return None
+    settings = {r["key"]: r["value"] for r in rows}
+    if settings.get("vat_filing") != "quarter":
+        return None
+    end = settings.get("vat_filing_end")  # absent until end_vat_filing records one
+    return FilingMode(
+        start=parse_quarter(settings["vat_filing_start"]),
+        end=None if end is None else parse_quarter(end),
+    )
+
+
+def _quarter_label(quarter: tuple[int, int]) -> str:
+    return f"{quarter[0]}-Q{quarter[1]}"
+
+
+def _next_quarter(quarter: tuple[int, int]) -> tuple[int, int]:
+    year, q = quarter
+    return (year + 1, 1) if q == 4 else (year, q + 1)
+
+
+def _previous_quarter(quarter: tuple[int, int]) -> tuple[int, int]:
+    year, q = quarter
+    return (year - 1, 4) if q == 1 else (year, q - 1)
+
+
+def _returns_filed_elsewhere(conn: Connection) -> list[tuple[int, int, str]]:
+    """``(year, period, period_type)`` of every return filed outside komptine.
+
+    A filed ``vat_submissions`` row (``vat.submission_is_filed``) that is not one of
+    komptine's own filings (``vat_filings``).
+    """
+    from komptine.vat import submission_is_filed
+
+    rows = conn.execute(
+        "SELECT s.year, s.period, s.period_type, s.grid_data, s.submission_date"
+        " FROM vat_submissions s"
+        " WHERE NOT EXISTS (SELECT 1 FROM vat_filings f WHERE f.submission_id = s.id)"
+    ).fetchall()
+    return [
+        (r["year"], r["period"], r["period_type"])
+        for r in rows
+        if submission_is_filed(r["grid_data"], submission_date=r["submission_date"])
+    ]
+
+
+def _refuse_start_over_filed_returns(conn: Connection, new: tuple[int, int]) -> None:
+    """The returns filed outside komptine stay theirs: monthly, or before the start, refused."""
+    filed = _returns_filed_elsewhere(conn)
+    if not filed:
+        return
+    year, period, kind = max(filed, key=lambda p: (p[0], p[1] * 3 if p[2] == "quarter" else p[1]))
+    if kind != "quarter":
+        raise ValidationError(
+            f"the last return recorded, {year}-{period:02d}, is monthly: {display_name()} prepares"
+            " quarterly returns only"
+        )
+    last = max((y, p if t == "quarter" else (p - 1) // 3 + 1) for y, p, t in filed)
+    if new <= last:
+        raise ValidationError(
+            f"the return of {_quarter_label(last)} was filed outside {display_name()}:"
+            f" {display_name()} can prepare"
+            f" the returns from {_quarter_label(_next_quarter(last))} at the earliest"
+        )
+
+
+def _filed_elsewhere_from(
+    conn: Connection, first: tuple[int, int], last: tuple[int, int] | None
+) -> str | None:
+    """The first return filed outside komptine from quarter ``first`` to ``last`` (None: on)."""
+    for year, period, kind in sorted(_returns_filed_elsewhere(conn)):
+        quarter = (year, period if kind == "quarter" else (period - 1) // 3 + 1)
+        if quarter >= first and (last is None or quarter <= last):
+            return _quarter_label((year, period)) if kind == "quarter" else f"{year}-{period:02d}"
+    return None
+
+
+def _closed_year_among(
+    conn: Connection, first: tuple[int, int], last: tuple[int, int] | None
+) -> int | None:
+    """The first closed year among the quarters ``first`` to ``last`` (None: on), if any."""
+    sql = "SELECT MIN(year) AS y FROM year_snapshots WHERE superseded_at IS NULL AND year >= ?"
+    params: list[int] = [first[0]]
+    if last is not None:
+        sql += " AND year <= ?"
+        params.append(last[0])
+    return conn.execute(sql, params).fetchone()["y"]
+
+
+def _last_quarter_handed_out(conn: Connection) -> tuple[int, int] | None:
+    """The last quarter whose return komptine exported or recorded, if any."""
+    row = conn.execute(
+        "SELECT MAX(year * 10 + period) AS q FROM ("
+        " SELECT year, period FROM vat_exports WHERE period_type = 'quarter'"
+        " UNION ALL SELECT year, period FROM vat_filings WHERE period_type = 'quarter')"
+    ).fetchone()
+    return None if row["q"] is None else divmod(row["q"], 10)
+
+
+def _refuse_other_regime(conn: Connection) -> None:
+    regime = conn.execute("SELECT value FROM company_info WHERE key = 'vat_regime'").fetchone()
+    if regime is not None and regime["value"] != "quarterly":
+        raise ValidationError(
+            f"the company's VAT regime is {regime['value']}: {display_name()} prepares quarterly"
+            " returns"
+            " only (`komptine company set --vat-regime`)"
+        )
+
+
+def _withdraw_end(
+    conn: Connection, current: FilingMode, *, basis: str, username: str
+) -> FilingMode:
+    """Give komptine the returns from the end on again: no end any more; audited.
+
+    Refused once a return of a quarter from the end on is recorded outside komptine (the
+    accountant's period has begun: its returns stay theirs), and over a closed year.
+    """
+    elsewhere = _filed_elsewhere_from(conn, current.end, None)
+    if elsewhere is not None:
+        raise ValidationError(
+            f"the return of {elsewhere} was filed outside {display_name()}: {display_name()}'s"
+            " filing stays ended"
+            f" from {current.end_label} ({display_name()} prepares one period of a company's"
+            " returns)"
+        )
+    closed = _closed_year_among(conn, current.end, None)
+    if closed is not None:
+        raise ValidationError(
+            f"{closed} is closed: its quarters keep the engine they were closed with, so the"
+            f" end of {display_name()}'s filing ({current.end_label}) stays"
+        )
+    conn.execute("DELETE FROM company_info WHERE key = 'vat_filing_end'")
+    log_audit(
+        conn,
+        username,
+        "end",
+        "company_info",
+        "vat_filing",
+        {
+            "vat_filing_end": {"old": current.end_label, "new": None},
+            "basis": {"old": None, "new": basis.strip()},
+        },
+    )
+    return FilingMode(start=current.start)
+
+
+def enable_vat_filing(conn: Connection, *, start: str, basis: str, username: str) -> FilingMode:
+    """Have komptine prepare the company's quarterly returns from ``start`` on; audited.
+
+    Refused when:
+
+    * the company's recorded VAT regime (``company_info.vat_regime``) is not quarterly,
+      or the last return recorded is monthly: komptine prepares quarterly returns only;
+    * a return from ``start`` on was filed outside komptine: the start is the quarter after
+      the last return filed, at the earliest;
+    * a year whose quarters would change engine is closed — from the earlier of the
+      current and the new start: its frozen quarters were computed by one engine;
+    * the start moves later over a quarter komptine filed or regularised: the next return
+      would reverse what was declared, and the filed quarter would be computed again;
+    * the start moves earlier once a return from the current start is recorded.
+
+    The same start again changes nothing. Once komptine's filing has an end
+    (:func:`end_vat_filing`), the same start withdraws it — refused once a return from
+    the end on is recorded outside komptine — and any other start is refused: komptine
+    prepares one period of a company's returns. The caller commits.
+    """
+    if not username.strip():
+        raise ValidationError("enabling VAT filing needs a username (audited)")
+    if not basis.strip():
+        raise ValidationError("enabling VAT filing needs a basis (who files today, from when)")
+    year, quarter = parse_quarter(start)
+    new = (year, quarter)
+    current = filing_mode(conn)
+    if current is not None and current.end is None and current.start == new:
+        return current
+    _refuse_other_regime(conn)
+    if current is not None and current.end is not None:
+        if new != current.start:
+            raise ValidationError(
+                f"{display_name()} prepared this company's returns from {current.start_label} to"
+                f" {current.last_label}, and its filing ends from {current.end_label}:"
+                f" {display_name()}"
+                " prepares one period of a company's returns, so another start is refused."
+                f" To give {display_name()} the returns from {current.end_label} again, withdraw"
+                " the end:"
+                f" `komptine vat enable-filing --start {current.start_label}`, while no return"
+                f" from {current.end_label} on is recorded outside {display_name()}"
+            )
+        return _withdraw_end(conn, current, basis=basis, username=username)
+    _refuse_start_over_filed_returns(conn, new)
+    first = new if current is None else min(new, current.start)
+    closed = conn.execute(
+        "SELECT MIN(year) AS y FROM year_snapshots WHERE superseded_at IS NULL AND year >= ?",
+        (first[0],),
+    ).fetchone()
+    if closed is not None and closed["y"] is not None:
+        raise ValidationError(
+            f"{closed['y']} is closed: {display_name()} can prepare the returns only from the first"
+            " "
+            "quarter of a year that is not closed, and a closed year's quarters keep the engine"
+            " they were closed with"
+        )
+    if current is not None and new > current.start:
+        for table, what in (("vat_filings", "filed"), ("vat_regularisations", "regularised")):
+            row = conn.execute(
+                f"SELECT year, period FROM {table} WHERE period_type = 'quarter'"
+                " AND (year * 10 + period) < ? ORDER BY year, period LIMIT 1",
+                (year * 10 + quarter,),
+            ).fetchone()
+            if row is not None:
+                raise ValidationError(
+                    f"{display_name()} {what} {row['year']}-Q{row['period']}: the start cannot move"
+                    " past"
+                    f" a quarter {display_name()} prepared"
+                )
+    if current is not None and new < current.start:
+        from komptine.vat import submission_is_filed
+
+        # The shared predicate: the explicit not-filed marker is no filed return.
+        rows = conn.execute(
+            "SELECT grid_data, submission_date FROM vat_submissions WHERE period_type = 'quarter'"
+            " AND (year * 10 + period) >= ?",
+            (current.start[0] * 10 + current.start[1],),
+        ).fetchall()
+        if any(
+            submission_is_filed(r["grid_data"], submission_date=r["submission_date"]) for r in rows
+        ):
+            raise ValidationError(
+                f"returns from {current.start_label} are recorded: the start cannot move earlier"
+            )
+    label = f"{year}-Q{quarter}"
+    for key, value in (("vat_filing", "quarter"), ("vat_filing_start", label)):
+        conn.execute("INSERT OR REPLACE INTO company_info (key, value) VALUES (?, ?)", (key, value))
+    # The last VAT line written before the switch: every 0 % sale line up to it was
+    # stored on grid 46 whatever its invoice said (see _forced_to_46).
+    last_line = conn.execute("SELECT COALESCE(MAX(id), 0) AS n FROM document_vat_lines").fetchone()
+    log_audit(
+        conn,
+        username,
+        "enable",
+        "company_info",
+        "vat_filing",
+        {
+            "vat_filing_start": {
+                "old": current.start_label if current else None,
+                "new": label,
+            },
+            "basis": {"old": None, "new": basis.strip()},
+            "last_vat_line_before": {"old": None, "new": last_line["n"]},
+        },
+    )
+    return FilingMode(start=(year, quarter))
+
+
+def end_vat_filing(conn: Connection, *, from_quarter: str, basis: str, username: str) -> FilingMode:
+    """End komptine's VAT filing: from ``from_quarter`` on, the returns are filed outside komptine.
+
+    Dated and audited (``vat_filing_end`` in ``company_info``). From that quarter on,
+    komptine computes the returns as for a company without the mode (the payment-linked
+    engine) and their submissions are imported again; the quarters komptine prepared stay
+    komptine's, exactly as filed. Refused:
+
+    * without the mode, and on or before its start (komptine would prepare no quarter:
+      :func:`disable_vat_filing` stops a mode under which nothing was recorded);
+    * on or before the last quarter komptine exported or recorded: a file handed out is
+      komptine's return to record;
+    * while a regularisation sits on a quarter from the end on: no return would read it;
+    * when a year whose quarters change engine is closed;
+    * moving an end later over a return recorded outside komptine.
+
+    The same end again changes nothing; :func:`enable_vat_filing` with the start withdraws
+    it. The caller commits.
+    """
+    if not username.strip():
+        raise ValidationError("ending VAT filing needs a username (audited)")
+    if not basis.strip():
+        raise ValidationError("ending VAT filing needs a basis (who files from then on)")
+    new = parse_quarter(from_quarter)
+    current = filing_mode(conn)
+    if current is None:
+        raise ValidationError(
+            f"{display_name()} does not prepare this company's VAT returns: nothing ends"
+        )
+    if current.end == new:
+        return current
+    if new <= current.start:
+        raise ValidationError(
+            f"{display_name()} prepares the returns from {current.start_label}: an end on or before"
+            " it"
+            f" leaves {display_name()} no quarter; a mode under which nothing was recorded stops"
+            " with"
+            " `komptine vat disable-filing`"
+        )
+    handed_out = _last_quarter_handed_out(conn)
+    if handed_out is not None and new <= handed_out:
+        raise ValidationError(
+            f"{display_name()} exported or recorded the return of {_quarter_label(handed_out)}:"
+            " that"
+            f" return is {display_name()}'s to record, so {display_name()}'s filing ends from"
+            f" {_quarter_label(_next_quarter(handed_out))} at the earliest"
+        )
+    reg = conn.execute(
+        "SELECT id, year, period FROM vat_regularisations WHERE period_type = 'quarter'"
+        " AND (year * 10 + period) >= ? ORDER BY year, period, id LIMIT 1",
+        (new[0] * 10 + new[1],),
+    ).fetchone()
+    if reg is not None:
+        raise ValidationError(
+            f"regularisation {reg['id']} is on {reg['year']}-Q{reg['period']}: no return"
+            f" filed outside {display_name()} reads it; remove it first (`komptine vat"
+            " drop-regularisation"
+            f" {reg['id']}`), or end from a later quarter"
+        )
+    old = current.end
+    changing = (new, None) if old is None else (min(new, old), _previous_quarter(max(new, old)))
+    closed = _closed_year_among(conn, *changing)
+    if closed is not None:
+        raise ValidationError(
+            f"{closed} is closed: its quarters keep the engine they were closed with, so"
+            f" {display_name()}'s filing cannot end within it"
+        )
+    if old is not None and new > old:
+        elsewhere = _filed_elsewhere_from(conn, old, _previous_quarter(new))
+        if elsewhere is not None:
+            raise ValidationError(
+                f"the return of {elsewhere} was filed outside {display_name()}: the end cannot move"
+                " past it"
+            )
+    label = _quarter_label(new)
+    conn.execute(
+        "INSERT OR REPLACE INTO company_info (key, value) VALUES ('vat_filing_end', ?)", (label,)
+    )
+    log_audit(
+        conn,
+        username,
+        "end",
+        "company_info",
+        "vat_filing",
+        {
+            "vat_filing_end": {"old": current.end_label, "new": label},
+            "basis": {"old": None, "new": basis.strip()},
+        },
+    )
+    return FilingMode(start=current.start, end=new)
+
+
+def disable_vat_filing(conn: Connection, *, basis: str, username: str) -> FilingMode | None:
+    """Stop komptine preparing the company's VAT returns; audited. Returns the mode it ended.
+
+    For a mode under which nothing was recorded (a company that turns out to have no VAT
+    number, ``company.set_company``). Once komptine has recorded a filing or a
+    regularisation, those returns stay komptine's: refused, pointing to
+    :func:`end_vat_filing` — and, once its end is recorded, nothing more to stop. Nothing
+    to stop returns None. The caller commits.
+    """
+    if not username.strip():
+        raise ValidationError("stopping VAT filing needs a username (audited)")
+    if not basis.strip():
+        raise ValidationError("stopping VAT filing needs a basis")
+    current = filing_mode(conn)
+    if current is None:
+        return None
+    filed = conn.execute("SELECT COUNT(*) AS n FROM vat_filings").fetchone()["n"]
+    regularised = conn.execute("SELECT COUNT(*) AS n FROM vat_regularisations").fetchone()["n"]
+    if filed or regularised:
+        if current.end is not None:
+            return None  # its end stops it already; what komptine filed stays komptine's
+        raise ValidationError(
+            f"{display_name()} prepares this company's VAT returns since {current.start_label} and"
+            " has "
+            f"recorded {filed} return(s) and {regularised} regularisation(s): it keeps doing so"
+            " until the end of its filing is recorded — `komptine vat end-filing --from"
+            " <year>-Q<n> --basis … --username …`, from the first quarter filed outside"
+            f" {display_name()}"
+        )
+    conn.execute(
+        "DELETE FROM company_info WHERE key IN ('vat_filing', 'vat_filing_start', 'vat_filing_end')"
+    )
+    changes = {
+        "vat_filing_start": {"old": current.start_label, "new": None},
+        "basis": {"old": None, "new": basis.strip()},
+    }
+    if current.end is not None:
+        changes["vat_filing_end"] = {"old": current.end_label, "new": None}
+    log_audit(conn, username, "disable", "company_info", "vat_filing", changes)
+    return current
+
+
+# ---------------------------------------------------------------------------
+# Regularisations (grids 61 / 62)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Regularisation:
+    id: int
+    year: int
+    quarter: int
+    grid: str
+    amount: Decimal
+    basis: str
+    document_id: str | None
+    created_by: str
+
+
+def _quarter_is_filed(conn: Connection, year: int, quarter: int) -> bool:
+    from komptine.vat import submission_is_filed
+
+    row = conn.execute(
+        "SELECT grid_data, submission_date FROM vat_submissions"
+        " WHERE year = ? AND period = ? AND period_type = 'quarter'",
+        (year, quarter),
+    ).fetchone()
+    return row is not None and submission_is_filed(
+        row["grid_data"], submission_date=row["submission_date"]
+    )
+
+
+def _last_export(conn: Connection, year: int, quarter: int):
+    """The quarter's last ``vat_exports`` row (any file), or None."""
+    return conn.execute(
+        "SELECT id, exported_at FROM vat_exports WHERE period_type = 'quarter' AND year = ?"
+        " AND period = ? ORDER BY id DESC LIMIT 1",
+        (year, quarter),
+    ).fetchone()
+
+
+def _refuse_after_export(
+    conn: Connection,
+    year: int,
+    quarter: int,
+    *,
+    consequence: str,
+    remedy: str,
+    not_uploaded: bool,
+) -> int | None:
+    """A quarter's regularisations are those of the file handed out, once it is exported.
+
+    The filing is recorded from the export of the file uploaded (:func:`record_filing`),
+    and no later return reads a quarter's regularisations: one added after the export
+    would be declared by no return, one removed would stay declared and be gone from the
+    books. Refused, unless the human says the file is not uploaded (``not_uploaded``): the
+    quarter is then exported again, and :func:`record_filing` refuses the earlier file.
+    Returns the id of the quarter's last export when ``not_uploaded`` let the change
+    through.
+    """
+    exported = _last_export(conn, year, quarter)
+    if exported is None:
+        return None
+    if not_uploaded:
+        return exported["id"]
+    label = _quarter_label((year, quarter))
+    raise ValidationError(
+        f"{label} was exported on {str(exported['exported_at'])[:10]}: the file handed out"
+        f" declares its regularisations as they were and its filing is recorded from that"
+        f" file, so {consequence}. {remedy} the next quarter"
+        f" ({_quarter_label(_next_quarter((year, quarter)))}); or, if that file is not"
+        f" uploaded to Intervat, say so (--not-uploaded) and export {label} again"
+    )
+
+
+def add_regularisation(
+    conn: Connection,
+    year: int,
+    quarter: int,
+    *,
+    grid: str,
+    amount: Decimal,
+    basis: str,
+    username: str,
+    document_id: str | None = None,
+    not_uploaded: bool = False,
+) -> Regularisation:
+    """Record a regularisation in grid 61 (for the State) or 62 (for the company); audited.
+
+    The basis says what is regularised and why (the notice asks for the supporting
+    documents to be kept). Refused on a quarter komptine does not prepare (no return would
+    ever read it), on a quarter already filed, and on a quarter exported already
+    (:func:`_refuse_after_export`) unless ``not_uploaded``: the human says the file handed
+    out is not uploaded, and the quarter is exported again. The caller commits.
+    """
+    if grid not in ("61", "62"):
+        raise ValidationError("a regularisation goes to grid 61 (for the State) or 62")
+    if amount <= _ZERO or amount != _cents(amount):
+        raise ValidationError("a regularisation is a positive amount with two decimals")
+    if not basis.strip():
+        raise ValidationError("a regularisation needs its basis")
+    if not username.strip():
+        raise ValidationError("a regularisation needs a username (audited)")
+    mode = filing_mode(conn)
+    if mode is None or not mode.covers(year, quarter, "quarter"):
+        raise ValidationError(
+            f"{display_name()} does not prepare the return of {year}-Q{quarter}: no return would"
+            " read a"
+            f" regularisation there (regularise in the return {display_name()} prepares next)"
+        )
+    if _quarter_is_filed(conn, year, quarter):
+        raise ValidationError(f"{year}-Q{quarter} is filed: regularise in an open quarter")
+    exported = _refuse_after_export(
+        conn,
+        year,
+        quarter,
+        consequence="a regularisation added now would be declared by no return",
+        remedy="Put it on",
+        not_uploaded=not_uploaded,
+    )
+    cursor = conn.execute(
+        "INSERT INTO vat_regularisations"
+        " (period_type, year, period, grid, amount, basis, document_id, created_by)"
+        " VALUES ('quarter', ?, ?, ?, ?, ?, ?, ?)",
+        (year, quarter, grid, str(amount), basis.strip(), document_id, username),
+    )
+    reg_id = cursor.lastrowid
+    changes = {
+        "period": {"old": None, "new": f"{year}-Q{quarter}"},
+        "grid": {"old": None, "new": grid},
+        "amount": {"old": None, "new": str(amount)},
+        "basis": {"old": None, "new": basis.strip()},
+    }
+    if exported is not None:
+        changes["after_export_not_uploaded"] = {"old": None, "new": exported}
+    log_audit(conn, username, "create", "vat_regularisation", reg_id, changes)
+    return Regularisation(reg_id, year, quarter, grid, amount, basis.strip(), document_id, username)
+
+
+def delete_regularisation(
+    conn: Connection, reg_id: int, *, reason: str, username: str, not_uploaded: bool = False
+) -> None:
+    """Remove a regularisation of a quarter not yet filed; audited with what it held.
+
+    Refused once the quarter is exported, unless ``not_uploaded`` (see
+    :func:`add_regularisation`).
+    """
+    if not reason.strip():
+        raise ValidationError("removing a regularisation needs a reason")
+    row = conn.execute("SELECT * FROM vat_regularisations WHERE id = ?", (reg_id,)).fetchone()
+    if row is None:
+        raise ValidationError(f"no regularisation {reg_id}")
+    if _quarter_is_filed(conn, row["year"], row["period"]):
+        raise ValidationError(f"{row['year']}-Q{row['period']} is filed: it cannot change")
+    exported = _refuse_after_export(
+        conn,
+        row["year"],
+        row["period"],
+        consequence="this one would stay declared once gone from the books",
+        remedy="Regularise the opposite in",
+        not_uploaded=not_uploaded,
+    )
+    conn.execute("DELETE FROM vat_regularisations WHERE id = ?", (reg_id,))
+    changes = {
+        "grid": {"old": row["grid"], "new": None},
+        "amount": {"old": row["amount"], "new": None},
+        "basis": {"old": row["basis"], "new": None},
+        "reason": {"old": None, "new": reason.strip()},
+    }
+    if exported is not None:
+        changes["after_export_not_uploaded"] = {"old": None, "new": exported}
+    log_audit(conn, username, "delete", "vat_regularisation", reg_id, changes)
+
+
+def regularisations(conn: Connection, year: int, quarter: int) -> list[Regularisation]:
+    rows = conn.execute(
+        "SELECT * FROM vat_regularisations WHERE period_type = 'quarter'"
+        " AND year = ? AND period = ? ORDER BY id",
+        (year, quarter),
+    ).fetchall()
+    return [
+        Regularisation(
+            r["id"],
+            r["year"],
+            r["period"],
+            r["grid"],
+            Decimal(r["amount"]),
+            r["basis"],
+            r["document_id"],
+            r["created_by"],
+        )
+        for r in rows
+    ]
+
+
+# ---------------------------------------------------------------------------
+# The return
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Contribution:
+    """What one source puts into one grid (a deduction from a base grid is negative)."""
+
+    grid: str
+    amount: Decimal
+    #: "document", "wage_vat", "regularisation", "carried_out" (credit notes received the
+    #: grid could not absorb, carried on to the next return); in a prepared return also
+    #: "correction" (a declared document that changed), "late_sale" and "carried" (the
+    #: credit notes carried in from the previous return).
+    source: str
+    source_id: str
+    line_id: int | None = None
+    note: str = ""
+    #: The figures of the document line behind it (its own currency), kept with what it
+    #: declared: a filed quarter shows them as declared even once the line is replaced,
+    #: and a line id can be reused (``document_vat_lines`` has no AUTOINCREMENT).
+    line_rate: Decimal | None = None
+    line_base: Decimal | None = None
+    line_vat: Decimal | None = None
+    line_grid: str | None = None
+
+
+def _decimal_or_none(value) -> Decimal | None:
+    return None if value is None else Decimal(str(value))
+
+
+def _contribution_json(c: Contribution) -> dict:
+    """A contribution as the export manifest stores it (amounts as text)."""
+    return {
+        "grid": c.grid,
+        "amount": str(c.amount),
+        "source": c.source,
+        "source_id": c.source_id,
+        "line_id": c.line_id,
+        "note": c.note,
+        "line_rate": None if c.line_rate is None else str(c.line_rate),
+        "line_base": None if c.line_base is None else str(c.line_base),
+        "line_vat": None if c.line_vat is None else str(c.line_vat),
+        "line_grid": c.line_grid,
+    }
+
+
+def _contribution_from_row(r) -> Contribution:
+    """A contribution of a filing's manifest (``vat_filing_lines`` or an export's JSON)."""
+    return Contribution(
+        grid=r["grid"],
+        amount=Decimal(r["amount"]),
+        source=r["source"],
+        source_id=r["source_id"],
+        line_id=r["line_id"],
+        note=r["note"] or "",
+        line_rate=_decimal_or_none(r["line_rate"]),
+        line_base=_decimal_or_none(r["line_base"]),
+        line_vat=_decimal_or_none(r["line_vat"]),
+        line_grid=r["line_grid"],
+    )
+
+
+@dataclass(frozen=True)
+class Issue:
+    """Something to resolve (a blocker) or to know (a warning) about the return."""
+
+    code: str
+    message: str
+    document_id: str | None = None
+
+
+def _quarter_of(day: str) -> tuple[int, int]:
+    return int(day[:4]), (int(day[5:7]) - 1) // 3 + 1
+
+
+def _eur_rate(conn: Connection, currency: str, day: str) -> tuple[Decimal | None, str | None]:
+    """The rate of ``currency`` to EUR at ``day`` — or None and the reason it is unusable."""
+    if currency == "EUR":
+        return Decimal("1"), None
+    row = conn.execute(
+        "SELECT rate, rate_date FROM exchange_rates WHERE from_currency = ?"
+        " AND to_currency = 'EUR' AND rate_date <= ? ORDER BY rate_date DESC LIMIT 1",
+        (currency, day),
+    ).fetchone()
+    if row is None:
+        return None, M_("no {currency}→EUR rate on or before {day}", currency=currency, day=day)
+    age = (datetime.date.fromisoformat(day) - datetime.date.fromisoformat(row["rate_date"])).days
+    if age > _MAX_RATE_AGE_DAYS:
+        return None, M_(
+            "the last {currency}→EUR rate before {day} dates from {rate_date}",
+            currency=currency,
+            day=day,
+            rate_date=row["rate_date"],
+        )
+    return Decimal(row["rate"]), None
+
+
+@dataclass(frozen=True)
+class _Booking:
+    """What the books say about a purchase document: deduction rate and nature."""
+
+    rate: Decimal | None
+    account: str | None
+
+
+#: The account classes that say what a purchase is: capital goods (2) and charges (6), the
+#: classes its nature grid 81 / 82 / 83 is read from. A line on any other account — a
+#: deposit on 406, a supplier on 440, a suspense account 499, a bank — says how the
+#: invoice was paid, not what was bought nor at which rate its VAT is deductible.
+_PURCHASE_ACCOUNT_CLASSES = ("2", "6")
+
+
+def _states_the_purchase(account: str) -> bool:
+    return account[:1] in _PURCHASE_ACCOUNT_CLASSES
+
+
+def _bookings(conn: Connection, document_ids: list[str]) -> dict[str, _Booking]:
+    """Deduction rate and main account of each purchase whose booking says what was bought.
+
+    Each link of the document to an entry (an allocation to a booked payment, an
+    entry–document link) is read through the apportionment every report uses
+    (``journal.expansion_document_shares``), and each line it reaches is
+    deductible at its own account's rate (``vat.resolve_vat_deductibility``) — the
+    per-line rule of ``vat.document_deductibility_rates``. Only the lines on a
+    class 2 or 6 account count (:data:`_PURCHASE_ACCOUNT_CLASSES`): a deposit on 406 or a
+    settlement on 440 / 499 carries no deductibility of its own, and an OD's class-2 line
+    is not an expandable line at all. A document none of whose links reaches such a line
+    is left out: its counterparty's rule decides, else it blocks — never a full deduction
+    by default.
+    """
+    from komptine.journal import expansion_document_shares
+    from komptine.vat import load_vat_deductibility_overrides, resolve_vat_deductibility
+
+    if not document_ids:
+        return {}
+    marks = ",".join("?" * len(document_ids))
+    links = conn.execute(
+        "SELECT je.id AS je_id, a.document_id, a.allocated_amount AS amount"
+        " FROM allocations a"
+        " JOIN journal_entries je ON je.bank_transaction_id = a.bank_transaction_id"
+        f" WHERE a.document_id IN ({marks})"
+        " UNION ALL"
+        " SELECT edl.entry_id AS je_id, edl.document_id, edl.allocated_amount AS amount"
+        f" FROM entry_document_links edl WHERE edl.document_id IN ({marks})",
+        (*document_ids, *document_ids),
+    ).fetchall()
+    if not links:
+        return {}
+    overrides = load_vat_deductibility_overrides(conn)
+    shares = expansion_document_shares(conn, {r["je_id"] for r in links})
+    weights: dict[str, list[tuple[Decimal, Decimal]]] = {}
+    accounts: dict[str, dict[str, Decimal]] = {}
+    for r in links:
+        weight = abs(Decimal(str(r["amount"]))) or Decimal("1")
+        for share, account in shares.get((r["je_id"], r["document_id"]), ()):
+            if not _states_the_purchase(account):
+                continue
+            part = share * weight
+            rate = resolve_vat_deductibility(account, overrides)
+            weights.setdefault(r["document_id"], []).append((part, rate))
+            per_doc = accounts.setdefault(r["document_id"], {})
+            per_doc[account] = per_doc.get(account, _ZERO) + part
+    result = {}
+    for doc_id, parts in weights.items():
+        total = sum((w for w, _ in parts), _ZERO)
+        if total <= _ZERO:
+            continue
+        rate = sum((w * rate for w, rate in parts), _ZERO) / total
+        by_account = accounts[doc_id]
+        main = max(by_account, key=lambda a: by_account[a])
+        result[doc_id] = _Booking(rate=rate, account=main)
+    return result
+
+
+def _rule_booking(conn: Connection, entity_id: int | None) -> _Booking | None:
+    """The deduction rate of the account the counterparty's rule books it to.
+
+    None without a rule, or when the rule's account does not say what was bought (a
+    settlement account, see :data:`_PURCHASE_ACCOUNT_CLASSES`).
+    """
+    from komptine.matching import get_rule_for_entity
+    from komptine.vat import load_vat_deductibility_overrides, resolve_vat_deductibility
+
+    if entity_id is None:
+        return None
+    rule = get_rule_for_entity(conn, entity_id)
+    if rule is None:
+        return None
+    account = rule.resolve(Decimal("-1"))  # a purchase is money going out
+    if not _states_the_purchase(account):
+        return None
+    rate = resolve_vat_deductibility(account, load_vat_deductibility_overrides(conn))
+    return _Booking(rate=rate, account=account)
+
+
+def _nature_grid(line_grid: str, account: str | None) -> str:
+    """81 goods, 82 services and sundries, 83 capital goods — by the line or the account."""
+    if line_grid in _NATURE_GRIDS:
+        return line_grid
+    if account is None:
+        return "82"
+    if account.startswith("2"):
+        return "83"
+    if account.startswith("60"):
+        return "81"
+    return "82"
+
+
+@dataclass(frozen=True)
+class _SwitchedOn:
+    """When the mode was last switched on, and the last VAT line written before."""
+
+    at: str
+    #: ``document_vat_lines.id`` of the last line before the switch (None: not recorded).
+    last_line: int | None
+
+
+def _switched_on_at(conn: Connection) -> _SwitchedOn | None:
+    """The audit row of the mode's last switch on, or None if no row records it.
+
+    Before that moment every write path stored a 0 % sale line on grid 46, whatever
+    grid the invoice showed (``documents.validate_vat_lines``).
+    """
+    switched_on = None
+    for r in conn.execute(
+        "SELECT CAST(created_at AS TEXT) AS at, changes FROM audit_log"
+        " WHERE entity_type = 'company_info' AND entity_id = 'vat_filing' AND action = 'enable'"
+        " ORDER BY id"
+    ):
+        changes = json.loads(r["changes"])
+        if changes["vat_filing_start"]["old"] is None:
+            # Absent from a switch recorded before the mode kept it: then dated only.
+            recorded = changes.get("last_vat_line_before")
+            last = None if recorded is None else recorded["new"]
+            switched_on = _SwitchedOn(at=r["at"], last_line=last)
+    return switched_on
+
+
+def _forced_to_46(line, switched_on: _SwitchedOn | None) -> bool:
+    """A 0 % sale line on 46 written before the mode: its grid was forced, not read.
+
+    Before is: among the lines that existed at the switch (the enable row records the
+    last one) and written no later than it — a line id can be reused, its timestamp
+    cannot go back. A line written again since (its document's VAT lines saved anew)
+    names the grid the human gave. Without a record of the switch, every such line is
+    unconfirmed.
+    """
+    if line["vat_grid_code"] != "46" or Decimal(str(line["vat_rate"])) != _ZERO:
+        return False
+    if switched_on is None or line["written_at"] is None:
+        return True
+    existed = switched_on.last_line is None or line["id"] <= switched_on.last_line
+    return existed and line["written_at"] <= switched_on.at
+
+
+def _unconfirmed_46(line, switched_on: _SwitchedOn | None, doc_id: str) -> Issue:
+    since = f" ({switched_on.at})" if switched_on else ""
+    return Issue(
+        "zero_rate_grid_unconfirmed",
+        M_(
+            "VAT line {line}: a 0 % sale stored on grid 46 before {product} prepared the"
+            " returns{since}, when every 0 % sale was stored on 46. Check the grid the invoice"
+            " shows (44 EU services, 45 co-contractor, 46 EU goods, 47 export or other exempt,"
+            " 00 special regime) and save the document's VAT lines again with it (its page on the"
+            " dashboard, or PUT /documents/{doc_id}/vat-lines)",
+            line=line["id"],
+            product=display_name(),
+            since=since,
+            doc_id=doc_id,
+        ),
+        doc_id,
+    )
+
+
+@dataclass
+class _Documents:
+    """The countable documents of a date range and what each puts in each grid."""
+
+    contributions: dict[str, list[Contribution]]
+    dates: dict[str, str]
+    types: dict[str, str]
+    blockers: list[Issue]
+    warnings: list[Issue]
+    counted: list
+    #: Every document of the range and its type, counted or not (its blockers say why not).
+    selected: dict[str, str]
+
+
+def _documents(conn: Connection, start: str, end: str) -> _Documents:
+    """Every countable document dated from ``start`` to ``end``, placed in its own right."""
+    from komptine.journal import _payroll_entity_id
+    from komptine.vat import NON_VAT_GRIDS
+
+    by_doc: dict[str, list[Contribution]] = {}
+    blockers: list[Issue] = []
+    warnings: list[Issue] = []
+
+    own = conn.execute("SELECT value FROM company_info WHERE key = 'own_entity_id'").fetchone()
+    own_id = int(own["value"]) if own else None
+    if own_id is None:
+        blockers.append(Issue("no_own_entity", M_("the company's own entity is not set")))
+    payroll_id = _payroll_entity_id(conn)
+
+    docs = conn.execute(
+        "SELECT d.id, d.document_type, d.document_date, d.currency, d.entity_id,"
+        " d.addressee_entity_id, d.duplicate_of"
+        " FROM documents d"
+        " WHERE d.document_date >= ? AND d.document_date <= ?"
+        " AND d.is_void = 0 AND d.not_invoice_or_assimilated = 0"
+        " AND d.document_type IN (?, ?, ?, ?) ORDER BY d.document_date, d.id",
+        (start, end, *SALE_TYPES, *PURCHASE_TYPES),
+    ).fetchall()
+
+    payroll_docs: set[str] = set()
+    if payroll_id is not None:
+        payroll_docs = {
+            r["document_id"]
+            for r in conn.execute(
+                "SELECT a.document_id FROM allocations a"
+                " JOIN bank_transactions bt ON bt.id = a.bank_transaction_id"
+                " WHERE bt.entity_id = ?",
+                (payroll_id,),
+            )
+        }
+
+    counted = []
+    for d in docs:
+        if payroll_id is not None and (d["entity_id"] == payroll_id or d["id"] in payroll_docs):
+            continue  # payroll VAT comes from the wage redistribution records
+        if d["duplicate_of"]:
+            warnings.append(
+                Issue(
+                    "duplicate",
+                    M_("duplicate of {original}: not counted", original=d["duplicate_of"]),
+                    d["id"],
+                )
+            )
+            continue
+        if d["addressee_entity_id"] is None:
+            blockers.append(
+                Issue("pending_addressee", M_("addressee unknown: is it the company's?"), d["id"])
+            )
+            continue
+        if own_id is not None and d["addressee_entity_id"] != own_id:
+            warnings.append(Issue("other_addressee", M_("addressed to another entity"), d["id"]))
+            continue
+        counted.append(d)
+
+    purchase_ids = [d["id"] for d in counted if d["document_type"] in PURCHASE_TYPES]
+    booked = _bookings(conn, purchase_ids)
+    switched_on = _switched_on_at(conn)
+    lines_by_doc: dict[str, list] = {}
+    if counted:
+        marks = ",".join("?" * len(counted))
+        for line in conn.execute(
+            "SELECT id, document_id, vat_rate, base_amount, vat_amount, vat_grid_code,"
+            " CAST(created_at AS TEXT) AS written_at"
+            f" FROM document_vat_lines WHERE document_id IN ({marks}) ORDER BY id",
+            [d["id"] for d in counted],
+        ):
+            lines_by_doc.setdefault(line["document_id"], []).append(line)
+
+    for d in counted:
+        doc_id = d["id"]
+        doc_type = d["document_type"]
+        is_credit = doc_type in CREDIT_NOTE_TYPES
+        placed: list[Contribution] = []
+
+        def add(grid, amount, source, source_id, _placed=placed, **extra) -> None:
+            amount = _cents(amount)
+            if amount:
+                _placed.append(Contribution(grid, amount, source, source_id, **extra))
+
+        fx, fx_problem = _eur_rate(conn, d["currency"] or "EUR", d["document_date"])
+        if fx is None:
+            blockers.append(Issue("fx", fx_problem or M_("no exchange rate"), doc_id))
+            continue
+        lines = lines_by_doc.get(doc_id, [])
+        if not lines:
+            blockers.append(Issue("no_vat_lines", M_("no VAT lines"), doc_id))
+            continue
+        booking = None
+        if doc_type in PURCHASE_TYPES:
+            booking = booked.get(doc_id) or _rule_booking(conn, d["entity_id"])
+        blocked = False
+        reverse_charged = False
+        for line in lines:
+            grid = line["vat_grid_code"]
+            line_id = line["id"]
+            if grid is None:
+                blockers.append(
+                    Issue("null_grid", M_("VAT line {line} has no grid", line=line_id), doc_id)
+                )
+                blocked = True
+                continue
+            if grid in NON_VAT_GRIDS:
+                continue
+            base = _cents(Decimal(str(line["base_amount"])) * fx)
+            vat = _cents(Decimal(str(line["vat_amount"])) * fx)
+            if base < _ZERO or vat < _ZERO:
+                blockers.append(
+                    Issue(
+                        "negative_line",
+                        M_("VAT line {line} is negative: record it as a credit note", line=line_id),
+                        doc_id,
+                    )
+                )
+                blocked = True
+                continue
+            src = {
+                "line_id": line_id,
+                "line_rate": Decimal(str(line["vat_rate"])),
+                "line_base": Decimal(str(line["base_amount"])),
+                "line_vat": Decimal(str(line["vat_amount"])),
+                "line_grid": grid,
+            }
+            if doc_type in SALE_TYPES:
+                if _forced_to_46(line, switched_on):
+                    blockers.append(_unconfirmed_46(line, switched_on, doc_id))
+                    blocked = True
+                    continue
+                if not _place_sale(add, blockers, d, line, grid, base, vat, is_credit, src):
+                    blocked = True
+                continue
+            line_booking = booking
+            if line_booking is None or line_booking.rate is None:
+                if vat or grid in _REVERSE_CHARGE_GRIDS:
+                    blockers.append(
+                        Issue(
+                            "no_rate",
+                            M_(
+                                "its booking does not say what was bought (a class 2 or 6"
+                                " account) and its counterparty has no rule that does: the"
+                                " deductible share of its VAT is unknown"
+                            ),
+                            doc_id,
+                        )
+                    )
+                    blocked = True
+                    continue
+                line_booking = _Booking(rate=Decimal("1"), account=None)  # no VAT to share
+            reverse_charged = reverse_charged or grid in _REVERSE_CHARGE_GRIDS
+            _place_purchase(add, d, grid, base, vat, is_credit, line_booking, src)
+        if reverse_charged:
+            warnings.append(
+                Issue(
+                    "reverse_charge_rate",
+                    M_(
+                        "reverse charge: {product} declares the VAT due at 21 % (its line is"
+                        " stored"
+                        " at 0 %). If the operation is taxed at 6 % or 12 %, stop: {product}"
+                        " cannot"
+                        " prepare this return, tell the human",
+                        product=display_name(),
+                    ),
+                    doc_id,
+                )
+            )
+        if not blocked:
+            by_doc[doc_id] = placed
+
+    return _Documents(
+        contributions=by_doc,
+        dates={d["id"]: d["document_date"] for d in counted},
+        types={d["id"]: d["document_type"] for d in counted},
+        blockers=blockers,
+        warnings=warnings,
+        counted=counted,
+        selected={d["id"]: d["document_type"] for d in docs},
+    )
+
+
+def _period_sources(conn: Connection, year: int, quarter: int) -> list[Contribution]:
+    """Payroll VAT (on the date of its entry) and the regularisations of a quarter."""
+    start, end = _quarter_dates(year, quarter)
+    result = []
+    for w in conn.execute(
+        "SELECT wrv.id, wrv.vat_grid_code, wrv.base_amount, wrv.vat_amount"
+        " FROM wage_redistribution_vat wrv"
+        " JOIN wage_redistributions wr ON wr.id = wrv.redistribution_id"
+        " JOIN journal_entries je ON je.id = wr.entry_id"
+        " WHERE je.entry_date >= ? AND je.entry_date <= ?",
+        (start, end),
+    ):
+        for grid, amount in ((w["vat_grid_code"], w["base_amount"]), ("59", w["vat_amount"])):
+            value = _cents(Decimal(amount))
+            if value:
+                result.append(Contribution(grid, value, "wage_vat", str(w["id"])))
+    for reg in regularisations(conn, year, quarter):
+        result.append(
+            Contribution(reg.grid, reg.amount, "regularisation", str(reg.id), note=reg.basis)
+        )
+    return result
+
+
+def _origin(c: Contribution) -> str:
+    """The credit note behind a negative base: its document, or another source by name."""
+    if c.source in ("document", "carried"):
+        return c.source_id
+    return f"{c.source}:{c.source_id}"
+
+
+def _carry_out(
+    contributions: list[Contribution], warnings: list[Issue], dates: dict[str, str]
+) -> list[Contribution]:
+    """What the base grids cannot absorb, as a ``carried_out`` contribution per credit note.
+
+    A base grid is never negative (notice n° 163): when the credit notes received — the
+    quarter's and those carried in — exceed the grid's purchases, the grid is 0 and the
+    rest is deducted from the next returns. The rest is attributed to the credit notes it
+    comes from, the oldest absorbed first (those carried in, then by date), so that the
+    grid's detail adds up to the grid, and the next return can follow each credit note: a
+    void or a reduction cancels or reduces its carry.
+    """
+    result = []
+    for grid in (*_NATURE_GRIDS, *_REVERSE_CHARGE_GRIDS):
+        mine = [c for c in contributions if c.grid == grid]
+        total = sum((c.amount for c in mine), _ZERO)
+        if total >= _ZERO:
+            continue
+        room = sum((c.amount for c in mine if c.amount > _ZERO), _ZERO)
+        left: dict[str, Decimal] = {}
+        notes = sorted(
+            (c for c in mine if c.amount < _ZERO),
+            key=lambda c: (
+                c.source != "carried",
+                dates.get(c.source_id, ""),
+                c.source_id,
+                c.line_id or 0,
+            ),
+        )
+        for c in notes:
+            absorbed = min(room, -c.amount)
+            room -= absorbed
+            if -c.amount - absorbed:
+                origin = _origin(c)
+                left[origin] = left.get(origin, _ZERO) - c.amount - absorbed
+        result += [
+            Contribution(grid, amount, "carried_out", origin, note="carried to the next return")
+            for origin, amount in left.items()
+        ]
+        warnings.append(
+            Issue(
+                "credit_notes_exceed_purchases",
+                M_(
+                    "credit notes received exceed the quarter's grid {grid} by {excess}: the"
+                    " grid is 0 and the rest is deducted from the next returns (notice n° 163)",
+                    grid=grid,
+                    excess=-total,
+                ),
+            )
+        )
+    return result
+
+
+def _totals(
+    contributions: list[Contribution], warnings: list[Issue], dates: dict[str, str]
+) -> tuple[dict[str, Decimal], dict[str, Decimal], list[Contribution]]:
+    """The grids, what they carry on (:func:`_carry_out`), and 71 or 72.
+
+    Returns ``(grids, unabsorbed per grid, the carried_out contributions)``: the caller
+    adds those to its contributions, which then add up to every grid by construction.
+    """
+    carried_out = _carry_out(contributions, warnings, dates)
+    grids = {g: _ZERO for g in INTERVAT_GRIDS}
+    for c in (*contributions, *carried_out):
+        grids[c.grid] += c.amount
+    unabsorbed: dict[str, Decimal] = {}
+    for c in carried_out:
+        unabsorbed[c.grid] = unabsorbed.get(c.grid, _ZERO) + c.amount
+    due, deductible = _sides(grids)
+    if due >= deductible:
+        grids["71"] = due - deductible
+    else:
+        grids["72"] = deductible - due
+    return grids, unabsorbed, carried_out
+
+
+def _sides(grids: dict[str, Decimal]) -> tuple[Decimal, Decimal]:
+    """(tax due, tax deductible) of a set of grids — the two sides of 71 / 72."""
+    due = sum((grids.get(g, _ZERO) for g in ("54", "55", "56", "57", "61", "63")), _ZERO)
+    deductible = sum((grids.get(g, _ZERO) for g in ("59", "62", "64")), _ZERO)
+    return due, deductible
+
+
+#: Intervat's plausibility checks: a VAT grid is at most 21 % of the bases it comes from.
+_PLAUSIBILITY = (
+    ("55", ("86", "88")),
+    ("56", ("87",)),
+    ("59", ("81", "82", "83")),
+    ("63", ("85",)),
+    ("64", ("49",)),
+)
+
+
+def _plausibility_warnings(grids: dict[str, Decimal]) -> list[Issue]:
+    """What Intervat questions in a return, said before the upload rather than after."""
+    warnings = []
+    for vat_grid, base_grids in _PLAUSIBILITY:
+        cap = _cents(sum((grids[g] for g in base_grids), _ZERO) * Decimal("0.21"))
+        if grids[vat_grid] > cap:
+            warnings.append(
+                Issue(
+                    "intervat_check",
+                    M_(
+                        "grid {grid} ({amount}) is more than 21 % of grid"
+                        " {base_grids} (at most {cap}): Intervat will ask why,"
+                        " check the documents behind it",
+                        grid=vat_grid,
+                        amount=grids[vat_grid],
+                        base_grids=" + ".join(base_grids),
+                        cap=cap,
+                    ),
+                )
+            )
+    if grids["44"] or grids["46"] or grids["48"]:
+        warnings.append(
+            Issue(
+                "intra_listing_due",
+                M_(
+                    "grid 44, 46 or 48 is filled: the quarter's intra-Community listing is due"
+                    " by the same date (`komptine vat intra-listing`)"
+                ),
+            )
+        )
+    return warnings
+
+
+# ---------------------------------------------------------------------------
+# The return to file: what earlier filings left over, and the filing record
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Filing:
+    """A quarter filed from komptine: what was declared, when, under which reference."""
+
+    id: int
+    year: int
+    quarter: int
+    filed_on: str
+    reference: str | None
+    restitution: bool
+    client_listing_nihil: bool
+    xml_sha256: str
+    recorded_by: str
+    grids: dict[str, Decimal]
+    unabsorbed: dict[str, Decimal]
+
+
+@dataclass
+class PreparedReturn:
+    """The return to file for a quarter, or the one filed.
+
+    ``placed`` makes up the grids. ``natural`` is what each document contributes in its
+    own right; it is recorded at filing so that a later change of the document becomes a
+    regularisation, never a change of the filed return.
+    """
+
+    year: int
+    quarter: int
+    grids: dict[str, Decimal]
+    placed: list[Contribution] = field(default_factory=list)
+    natural: list[Contribution] = field(default_factory=list)
+    blockers: list[Issue] = field(default_factory=list)
+    warnings: list[Issue] = field(default_factory=list)
+    late_documents: list[str] = field(default_factory=list)
+    corrections: dict[str, Decimal] = field(default_factory=dict)
+    carried_in: dict[str, Decimal] = field(default_factory=dict)
+    unabsorbed: dict[str, Decimal] = field(default_factory=dict)
+    due_date: str = ""
+    filing: Filing | None = None
+
+
+def due_date(year: int, quarter: int) -> str:
+    """The 25th of the month after the quarter: filing and payment (quarterly filers)."""
+    if quarter == 4:
+        return f"{year + 1}-01-25"
+    return f"{year}-{quarter * 3 + 1:02d}-25"
+
+
+def overdue_since(year: int, quarter: int, today: datetime.date) -> str | None:
+    """The quarter's due date once ``today`` is past it (:func:`due_date`), else None."""
+    deadline = due_date(year, quarter)
+    return deadline if deadline < today.isoformat() else None
+
+
+def _filing_row_to_filing(conn: Connection, row) -> Filing:
+    from komptine.vat import parse_submission_grids
+
+    sub = conn.execute(
+        "SELECT grid_data FROM vat_submissions WHERE id = ?", (row["submission_id"],)
+    ).fetchone()
+    filed = {k: Decimal(v) for k, v in parse_submission_grids(sub["grid_data"]).items()}
+    return Filing(
+        id=row["id"],
+        year=row["year"],
+        quarter=row["period"],
+        filed_on=row["filed_on"],
+        reference=row["intervat_reference"],
+        restitution=bool(row["restitution"]),
+        client_listing_nihil=bool(row["client_listing_nihil"]),
+        xml_sha256=row["xml_sha256"],
+        recorded_by=row["recorded_by"],
+        grids={g: filed.get(g, _ZERO) for g in INTERVAT_GRIDS},
+        unabsorbed={k: Decimal(v) for k, v in json.loads(row["unabsorbed"] or "{}").items()},
+    )
+
+
+def filing_of(conn: Connection, year: int, quarter: int) -> Filing | None:
+    """The filing komptine recorded for the quarter, if any."""
+    row = conn.execute(
+        "SELECT * FROM vat_filings WHERE period_type = 'quarter' AND year = ? AND period = ?",
+        (year, quarter),
+    ).fetchone()
+    return None if row is None else _filing_row_to_filing(conn, row)
+
+
+def _covered_quarters(mode: FilingMode, year: int, quarter: int) -> list[tuple[int, int]]:
+    """The quarters komptine prepares, from the start up to (excluded) ``year``-``quarter``.
+
+    The end year is checked first: the loop runs once per quarter from the start.
+    """
+    check_vat_year(year)
+    quarters = []
+    y, q = mode.start
+    while (y, q) < (year, quarter):
+        quarters.append((y, q))
+        y, q = (y + 1, 1) if q == 4 else (y, q + 1)
+    return quarters
+
+
+def _declared(conn: Connection, before: tuple[int, int]) -> dict[str, dict[str, Decimal]]:
+    """What each document was declared to contribute, in its own right, by earlier filings."""
+    declared: dict[str, dict[str, Decimal]] = {}
+    for r in conn.execute(
+        "SELECT l.source_id, l.grid, l.amount FROM vat_filing_lines l"
+        " JOIN vat_filings f ON f.id = l.filing_id"
+        " WHERE l.kind = 'natural' AND l.source = 'document'"
+        " AND (f.year * 10 + f.period) < ?",
+        (before[0] * 10 + before[1],),
+    ):
+        per_doc = declared.setdefault(r["source_id"], {})
+        per_doc[r["grid"]] = per_doc.get(r["grid"], _ZERO) + Decimal(r["amount"])
+    return declared
+
+
+def prepare_return(conn: Connection, year: int, quarter: int) -> PreparedReturn:
+    """The return to file for ``year``-Q``quarter`` — or, once filed, the filed one.
+
+    On top of the quarter's own documents it declares what the filings before it left
+    over (SPF: since 2025 an error is corrected in the next return):
+
+    * a document dated in a filed quarter but never declared: a purchase or a credit
+      note is declared normally (a deduction is exercised once the invoice is held); a
+      sale's VAT goes to 61 (an under-declaration found by the declarant);
+    * a document declared before whose figures changed, or that was voided: the
+      difference of tax goes to 61 (for the State) or 62 (for the company);
+    * credit notes received that the previous filing's grids could not absorb, each
+      followed to its document: voided or reduced since, its carry is cancelled or
+      reduced.
+
+    A document that places nothing (only lines outside VAT, or zero amounts) has
+    nothing to declare: it is late only once it places something. Documents of an
+    earlier quarter that is not filed yet belong to that quarter, which must be filed
+    first (a blocker).
+    """
+    check_vat_period(year, quarter, "quarter")
+    mode = filing_mode(conn)
+    if mode is None or not mode.covers(year, quarter, "quarter"):
+        raise ValidationError(f"{display_name()} does not prepare the return of {year}-Q{quarter}")
+    deadline = due_date(year, quarter)
+    filed = filing_of(conn, year, quarter)
+    if filed is not None:
+        lines = [
+            _contribution_from_row(r)
+            for r in conn.execute(
+                "SELECT * FROM vat_filing_lines WHERE filing_id = ? AND kind = 'placed'"
+                " ORDER BY rowid",
+                (filed.id,),
+            )
+        ]
+        return PreparedReturn(
+            year=year,
+            quarter=quarter,
+            grids=dict(filed.grids),
+            placed=lines,
+            unabsorbed=dict(filed.unabsorbed),
+            due_date=deadline,
+            filing=filed,
+        )
+
+    earlier = _covered_quarters(mode, year, quarter)
+    filed_quarters = {q for q in earlier if filing_of(conn, *q) is not None}
+    blockers: list[Issue] = [
+        Issue(
+            "earlier_quarter_open",
+            M_("{quarter} is not filed yet: file it first", quarter=f"{y}-Q{q}"),
+        )
+        for (y, q) in earlier
+        if (y, q) not in filed_quarters
+    ]
+
+    first_start = _quarter_dates(*mode.start)[0]
+    start, end = _quarter_dates(year, quarter)
+    docs = _documents(conn, first_start, end)
+    declared = _declared(conn, (year, quarter))
+
+    def relevant(day: str) -> bool:
+        return _quarter_of(day) == (year, quarter) or _quarter_of(day) in filed_quarters
+
+    def concerns_this_return(issue: Issue) -> bool:
+        if issue.document_id is None:
+            return True
+        return issue.document_id in declared or relevant(_date_of(conn, issue.document_id))
+
+    blockers += [b for b in docs.blockers if concerns_this_return(b)]
+    warnings = [w for w in docs.warnings if concerns_this_return(w)]
+
+    placed: list[Contribution] = []
+    natural: list[Contribution] = []
+    late: list[str] = []
+    corrections: dict[str, Decimal] = {}
+    #: What changed, per grid, in each document declared before (now − declared).
+    changes: dict[str, dict[str, Decimal]] = {}
+
+    for doc_id in sorted(set(docs.contributions) | set(declared)):
+        now = docs.contributions.get(doc_id, [])
+        day = docs.dates.get(doc_id)
+        if doc_id in declared:
+            if day is not None and doc_id not in docs.contributions:
+                continue  # blocked now: its blocker says why, nothing is corrected blindly
+            delta = _grid_sums(now)
+            for grid, amount in declared[doc_id].items():
+                delta[grid] = delta.get(grid, _ZERO) - amount
+            delta = {g: a for g, a in delta.items() if a}
+            if not delta:
+                continue
+            changes[doc_id] = delta
+            natural += [Contribution(g, a, "document", doc_id) for g, a in delta.items()]
+            due, deductible = _sides(delta)
+            effect = due - deductible
+            if effect:
+                corrections[doc_id] = effect
+                grid = "61" if effect > 0 else "62"
+                placed.append(
+                    Contribution(grid, abs(effect), "correction", doc_id, note="declared before")
+                )
+                warnings.append(
+                    Issue(
+                        "correction",
+                        M_(
+                            "declared in an earlier return with other figures: {amount} in {grid}",
+                            amount=abs(effect),
+                            grid=grid,
+                        ),
+                        doc_id,
+                    )
+                )
+            continue
+        if not now:
+            continue  # places nothing: nothing to declare, so nothing late either
+        if day is None or not relevant(day):
+            continue  # a document of an earlier quarter not filed yet
+        if _quarter_of(day) == (year, quarter):
+            natural += now
+            placed += now
+            continue
+        if docs.types[doc_id] == "sale_invoice":
+            late.append(doc_id)
+            natural += now
+            due, deductible = _sides(_grid_sums(now))
+            if due - deductible:
+                placed.append(
+                    Contribution("61", due - deductible, "late_sale", doc_id, note="late sale")
+                )
+            warnings.append(
+                Issue(
+                    "late_sale",
+                    M_(
+                        "a sale of {day} missing from the filed return: its VAT is declared in 61;"
+                        " late-payment interest may be due (art. 91 CTVA)",
+                        day=day,
+                    ),
+                    doc_id,
+                )
+            )
+            continue
+        if docs.types[doc_id] == "purchase_invoice" and _deduction_lapsed(day, end):
+            # Not a blocker: nothing could ever resolve it. The VAT is lost, not declared.
+            # A credit note received is never left out: its VAT (63) is given back, which
+            # no deduction time limit cancels.
+            warnings.append(
+                Issue(
+                    "deduction_lapsed",
+                    M_(
+                        "dated {day}: the time limit to deduct its VAT has passed (art. 4 AR n° 3),"
+                        " it is left out of the return",
+                        day=day,
+                    ),
+                    doc_id,
+                )
+            )
+            continue
+        late.append(doc_id)
+        natural += now
+        placed += now
+        warnings.append(
+            Issue(
+                "late_document",
+                M_("dated {day}, in a filed quarter: declared now", day=day),
+                doc_id,
+            )
+        )
+
+    for doc_id in late:
+        if any(c.grid in ("44", "46", "48") for c in docs.contributions[doc_id]):
+            y, q = _quarter_of(docs.dates[doc_id])
+            warnings.append(
+                Issue(
+                    "intra_listing_correction",
+                    M_(
+                        "an intra-Community supply of {quarter}: correct that quarter's listing in"
+                        " Intervat too (a correcting period), {product} does not prepare"
+                        " corrections",
+                        quarter=f"{y}-Q{q}",
+                        product=display_name(),
+                    ),
+                    doc_id,
+                )
+            )
+    warnings += _intra_listing_changes(conn, docs, declared, (year, quarter))
+
+    previous = [q for q in earlier if q in filed_quarters]
+    previous_filing = filing_of(conn, *previous[-1]) if previous else None
+    carried_in: dict[str, Decimal] = {}
+    for grid, origin, amount in _carried_from(conn, previous_filing):
+        # A credit note voided or reduced since it was declared takes its carry with it;
+        # one that grew does not add to it (a base declared is never declared again).
+        reduced = max(_ZERO, changes.get(origin, {}).get(grid, _ZERO))
+        keep = max(_ZERO, amount - reduced)
+        if keep < amount:
+            warnings.append(
+                Issue(
+                    "carried_credit_note_changed",
+                    M_(
+                        "a credit note carried into grid {grid} was voided or reduced since it"
+                        " was declared: {amount} of the carry is no longer deducted",
+                        grid=grid,
+                        amount=amount - keep,
+                    ),
+                    origin if origin in declared else None,
+                )
+            )
+        if keep:
+            placed.append(
+                Contribution(grid, -keep, "carried", origin or grid, note="credit notes carried")
+            )
+            carried_in[grid] = carried_in.get(grid, _ZERO) + keep
+
+    sources = _period_sources(conn, year, quarter)
+    placed += sources
+    quarter_docs = [d for d in docs.counted if _quarter_of(d["document_date"]) == (year, quarter)]
+    _warn_links_out_of_quarter(conn, quarter_docs, year, quarter, warnings)
+    _flag_implied_vat(conn, start, end, blockers, warnings)
+    if quarter == 4:
+        _client_listing_issues(conn, mode, year, blockers, warnings)
+    grids, unabsorbed, carried_out = _totals(placed, warnings, docs.dates)
+    placed += carried_out
+    warnings += _plausibility_warnings(grids)
+    return PreparedReturn(
+        year=year,
+        quarter=quarter,
+        grids=grids,
+        placed=placed,
+        natural=natural,
+        blockers=blockers,
+        warnings=warnings,
+        late_documents=late,
+        corrections=corrections,
+        carried_in=carried_in,
+        unabsorbed=unabsorbed,
+        due_date=deadline,
+    )
+
+
+_INTRA_GRIDS = ("44", "46", "48")
+
+
+def _intra_homes(conn: Connection) -> dict[str, tuple[int, int]]:
+    """The quarter whose filed return placed each document's 44/46/48 base.
+
+    That return's listing holds the document's intra-Community supply, whatever the
+    document's date becomes. A late sale places no base (its VAT goes to 61), and a
+    correction never places a base again: neither gives a document a quarter here.
+    """
+    homes: dict[str, tuple[int, int]] = {}
+    for r in conn.execute(
+        "SELECT l.source_id, f.year, f.period FROM vat_filing_lines l"
+        " JOIN vat_filings f ON f.id = l.filing_id"
+        " WHERE l.kind = 'placed' AND l.source = 'document' AND l.grid IN ('44', '46', '48')"
+        " ORDER BY f.year, f.period"
+    ):
+        homes.setdefault(r["source_id"], (r["year"], r["period"]))
+    return homes
+
+
+def _intra_listing_changes(
+    conn: Connection,
+    docs: _Documents,
+    declared: dict[str, dict[str, Decimal]],
+    quarter: tuple[int, int],
+) -> list[Issue]:
+    """Declared intra-Community supplies (44, 46, 48) changed, voided or re-dated since.
+
+    They carry no VAT, so no 61/62 shows the change: the listing filed with the return
+    that declared them needs a correction in Intervat, which komptine does not prepare. Each
+    is followed by its id, whatever its date: one re-dated into ``quarter``, the quarter to
+    file, is declared already, so its listing does not list it again
+    (``vat_listings.intra_listing``).
+    """
+    blocked = {b.document_id for b in docs.blockers if b.document_id}
+    homes = _intra_homes(conn)
+    changed, moved = [], []
+    for doc_id in sorted(declared):
+        if doc_id in blocked:
+            continue  # its blocker says why: nothing is compared blindly
+        before = {g: a for g, a in declared[doc_id].items() if g in _INTRA_GRIDS and a}
+        now = _grid_sums(docs.contributions.get(doc_id, []))
+        after = {g: a for g, a in now.items() if g in _INTRA_GRIDS and a}
+        if before != after:
+            changed.append(doc_id)
+        elif (
+            after
+            and doc_id in homes
+            and homes[doc_id] != quarter
+            and _quarter_of(docs.dates[doc_id]) == quarter
+        ):
+            moved.append(doc_id)
+    if not changed and not moved:
+        return []
+    marks = ",".join("?" * len(changed + moved))
+    dates = {
+        r["id"]: r["document_date"]
+        for r in conn.execute(
+            f"SELECT id, document_date FROM documents WHERE id IN ({marks})", changed + moved
+        )
+    }
+    issues = []
+    for doc_id in changed:
+        home = _quarter_label(homes.get(doc_id) or _quarter_of(dates[doc_id]))
+        issues.append(
+            Issue(
+                "intra_listing_correction",
+                M_(
+                    "an intra-Community supply of {home} declared with figures it no longer has"
+                    " (changed or voided since): correct that quarter's listing in Intervat (a"
+                    " correcting period), {product} does not prepare corrections",
+                    home=home,
+                    product=display_name(),
+                ),
+                doc_id,
+            )
+        )
+    for doc_id in moved:
+        home = _quarter_label(homes[doc_id])
+        issues.append(
+            Issue(
+                "intra_listing_correction",
+                M_(
+                    "an intra-Community supply declared by the {home} return and listing, now"
+                    " dated {date}: it is not declared nor listed again in"
+                    " {quarter}; correct the {home} listing in Intervat (a"
+                    " correcting period), {product} does not prepare corrections",
+                    home=home,
+                    date=dates[doc_id],
+                    quarter=_quarter_label(quarter),
+                    product=display_name(),
+                ),
+                doc_id,
+            )
+        )
+    return issues
+
+
+def _carried_from(conn: Connection, filing: Filing | None) -> list[tuple[str, str, Decimal]]:
+    """``(grid, credit note, amount)`` a filing carried on to the next return.
+
+    The credit note is its document id (or ``source:id`` for another source); a filing
+    recorded before the carry was kept per credit note carries per grid only (``""``).
+    """
+    if filing is None:
+        return []
+    rows = conn.execute(
+        "SELECT grid, source_id, amount FROM vat_filing_lines WHERE filing_id = ?"
+        " AND kind = 'placed' AND source = 'carried_out' ORDER BY rowid",
+        (filing.id,),
+    ).fetchall()
+    if rows:
+        return [(r["grid"], r["source_id"], Decimal(r["amount"])) for r in rows]
+    return [(grid, "", amount) for grid, amount in filing.unabsorbed.items()]
+
+
+def _client_listing_issues(
+    conn: Connection, mode: FilingMode, year: int, blockers: list[Issue], warnings: list[Issue]
+) -> None:
+    """The last return of the year says whether the client listing is nil: never a guess.
+
+    A blocker in the sales komptine holds blocks the return (« nil » could be false). When
+    komptine's returns cover the year from a later quarter only (the listing's
+    ``before_komptine``), komptine holds only part of the year's sales: the human says, at
+    export, whether the listing is nil — the listing's own file waits for those sales
+    (``vat_listings.LISTING_INCOMPLETE``), the return does not.
+    """
+    from komptine.vat_listings import client_listing
+
+    listing = client_listing(conn, year)
+    found = listing.content_blockers
+    if found:
+        blockers.append(
+            Issue(
+                "client_listing",
+                M_(
+                    "the {year} client listing has {count} blocker(s): the last"
+                    " return of the year says whether the listing is nil, resolve them first"
+                    " (`komptine vat client-listing --year {year}`)",
+                    year=year,
+                    count=len(found),
+                ),
+            )
+        )
+    elif not listing.clients and listing.before_komptine is not None:
+        warnings.append(
+            Issue(
+                "client_listing_nihil",
+                M_(
+                    "{product} holds the {year} sales from {start} only: say at"
+                    " export"
+                    " whether the year's client listing is nil, counting the sales before"
+                    " (`vat export-xml --client-listing-nihil yes|no`)",
+                    product=display_name(),
+                    year=year,
+                    start=mode.start_label,
+                ),
+            )
+        )
+
+
+def _grid_sums(contributions: list[Contribution]) -> dict[str, Decimal]:
+    sums: dict[str, Decimal] = {}
+    for c in contributions:
+        sums[c.grid] = sums.get(c.grid, _ZERO) + c.amount
+    return sums
+
+
+def _date_of(conn: Connection, document_id: str) -> str:
+    row = conn.execute(
+        "SELECT document_date FROM documents WHERE id = ?", (document_id,)
+    ).fetchone()
+    return row["document_date"]
+
+
+def _deduction_lapsed(document_date: str, period_end: str) -> bool:
+    from komptine.vat import deduction_deadline
+
+    return period_end > deduction_deadline(int(document_date[:4]))
+
+
+def prepared_grids(conn: Connection, year: int, quarter: int) -> dict[str, Decimal]:
+    """The grids of a covered quarter: the filed ones, else the return to file."""
+    return prepare_return(conn, year, quarter).grids
+
+
+#: The grids as the periodic return names them (SPF form 625), for the dashboard.
+GRID_NAMES = {
+    "00": M_(
+        "Transactions subject to a special scheme",
+        fr="Opérations soumises à un régime particulier",
+    ),
+    "01": M_("Transactions at 6 %", fr="Opérations à 6 %"),
+    "02": M_("Transactions at 12 %", fr="Opérations à 12 %"),
+    "03": M_("Transactions at 21 %", fr="Opérations à 21 %"),
+    "44": M_(
+        "Services to taxable persons of other member states",
+        fr="Services à des assujettis d'autres États membres",
+    ),
+    "45": M_(
+        "Transactions with VAT due by the co-contractor",
+        fr="Opérations avec TVA due par le cocontractant",
+    ),
+    "46": M_("Exempt intra-Community supplies", fr="Livraisons intracommunautaires exemptées"),
+    "47": M_(
+        "Other exempt transactions and transactions abroad",
+        fr="Autres opérations exemptées et opérations à l'étranger",
+    ),
+    "48": M_(
+        "Credit notes on the transactions of grids 44 and 46",
+        fr="Notes de crédit sur les opérations des grilles 44 et 46",
+    ),
+    "49": M_(
+        "Credit notes on the other transactions", fr="Notes de crédit sur les autres opérations"
+    ),
+    "54": M_(
+        "VAT on the transactions of grids 01, 02 and 03",
+        fr="TVA sur les opérations des grilles 01, 02 et 03",
+    ),
+    "55": M_(
+        "VAT on the transactions of grids 86 and 88",
+        fr="TVA sur les opérations des grilles 86 et 88",
+    ),
+    "56": M_("VAT on the transactions of grid 87", fr="TVA sur les opérations de la grille 87"),
+    "57": M_(
+        "VAT on imports with deferred collection",
+        fr="TVA sur les importations avec report de perception",
+    ),
+    "59": M_("Deductible VAT", fr="TVA déductible"),
+    "61": M_("Regularisations in favour of the State", fr="Régularisations en faveur de l'État"),
+    "62": M_(
+        "Regularisations in favour of the declarant", fr="Régularisations en faveur du déclarant"
+    ),
+    "63": M_(
+        "VAT to repay on credit notes received",
+        fr="TVA à reverser sur les notes de crédit reçues",
+    ),
+    "64": M_(
+        "VAT to recover on credit notes issued",
+        fr="TVA à récupérer sur les notes de crédit délivrées",
+    ),
+    "71": M_("Tax due to the State", fr="Taxe due à l'État"),
+    "72": M_("Amount due by the State", fr="Somme due par l'État"),
+    "81": M_(
+        "Goods, raw materials and consumables",
+        fr="Marchandises, matières premières et auxiliaires",
+    ),
+    "82": M_("Services and sundry goods", fr="Services et biens divers"),
+    "83": M_("Capital goods", fr="Biens d'investissement"),
+    "84": M_(
+        "Credit notes received on the transactions of grids 86 and 88",
+        fr="Notes de crédit reçues sur les opérations des grilles 86 et 88",
+    ),
+    "85": M_(
+        "Credit notes received on the other transactions",
+        fr="Notes de crédit reçues sur les autres opérations",
+    ),
+    "86": M_(
+        "Intra-Community acquisitions and similar transactions",
+        fr="Acquisitions intracommunautaires et opérations assimilées",
+    ),
+    "87": M_(
+        "Other incoming transactions with VAT due by the declarant",
+        fr="Autres opérations à l'entrée avec TVA due par le déclarant",
+    ),
+    "88": M_(
+        "Services received from providers in other member states",
+        fr="Services reçus de prestataires d'autres États membres",
+    ),
+}
+
+
+@dataclass(frozen=True)
+class QuarterStatus:
+    """Where one quarter komptine prepares stands."""
+
+    year: int
+    quarter: int
+    due_date: str
+    #: filed · current (not over yet) · to_file · blocked · waiting (an earlier one first)
+    state: str
+    overdue: bool
+    balance_grid: str | None
+    balance: Decimal | None
+    blockers: int
+    filing: Filing | None
+
+
+def quarters_overview(conn: Connection, today: datetime.date) -> list[QuarterStatus]:
+    """Every quarter komptine prepares, from the start to ``today``'s — or to its end.
+
+    A filed quarter shows its filing. The first quarter not filed is prepared; the
+    ones after it wait for it, as their returns would block.
+    """
+    mode = filing_mode(conn)
+    if mode is None:
+        return []
+    day = today.isoformat()
+    year, quarter = mode.start
+    last = max(mode.start, _quarter_of(day))
+    if mode.end is not None:
+        last = min(last, _previous_quarter(mode.end))  # filed outside komptine from its end
+    result = []
+    prepared_one = False
+    while (year, quarter) <= last:
+        deadline = due_date(year, quarter)
+        filed = filing_of(conn, year, quarter)
+        if filed is not None:
+            grid = "72" if filed.grids["72"] else "71"
+            status = QuarterStatus(
+                year, quarter, deadline, "filed", False, grid, filed.grids[grid], 0, filed
+            )
+        elif prepared_one:
+            status = QuarterStatus(
+                year, quarter, deadline, "waiting", deadline < day, None, None, 0, None
+            )
+        else:
+            prepared_one = True
+            prepared = prepare_return(conn, year, quarter)
+            grid = "72" if prepared.grids["72"] else "71"
+            if _quarter_dates(year, quarter)[1] >= day:
+                state = "current"
+            else:
+                state = "blocked" if prepared.blockers else "to_file"
+            status = QuarterStatus(
+                year,
+                quarter,
+                deadline,
+                state,
+                deadline < day,
+                grid,
+                prepared.grids[grid],
+                len(prepared.blockers),
+                None,
+            )
+        result.append(status)
+        year, quarter = (year, quarter + 1) if quarter < 4 else (year + 1, 1)
+    return result
+
+
+@dataclass(frozen=True)
+class VatExport:
+    """A return file komptine handed out (``vat_exports``), and what it declares."""
+
+    id: int
+    year: int
+    quarter: int
+    xml_sha256: str
+    #: The grids as the file declares them: the non-zero grids and the balance grid.
+    grids: dict[str, Decimal]
+    restitution: bool
+    client_listing_nihil: bool
+    exported_by: str
+    exported_at: str
+
+
+def _export_row(conn: Connection, year: int, quarter: int, digest: str):
+    """The latest export of the file ``digest`` for the quarter, or None.
+
+    The same bytes can be exported again for other documents (the XML carries totals):
+    the latest export says which documents the file stands for now.
+    """
+    return conn.execute(
+        "SELECT * FROM vat_exports WHERE period_type = 'quarter' AND year = ? AND period = ?"
+        " AND xml_sha256 = ? ORDER BY id DESC LIMIT 1",
+        (year, quarter, digest),
+    ).fetchone()
+
+
+def _export_from_row(row) -> VatExport:
+    return VatExport(
+        id=row["id"],
+        year=row["year"],
+        quarter=row["period"],
+        xml_sha256=row["xml_sha256"],
+        grids={g: Decimal(a) for g, a in json.loads(row["grid_data"]).items()},
+        restitution=bool(row["restitution"]),
+        client_listing_nihil=bool(row["client_listing_nihil"]),
+        exported_by=row["exported_by"],
+        exported_at=str(row["exported_at"]),
+    )
+
+
+def export_return(
+    conn: Connection,
+    year: int,
+    quarter: int,
+    *,
+    refund: bool | None,
+    client_listing_nihil: bool | None,
+    username: str,
+    today: datetime.date,
+) -> tuple[bytes, VatExport]:
+    """The quarter's return as the Intervat XML, stored with what it declares, once over.
+
+    Every file handed out — by ``vat export-xml``, the API or the dashboard — is stored
+    with the SHA-256 of its exact bytes, its grids, the manifest of every contribution
+    (each with the figures of the document line behind it), the refund and « client
+    listing nil » answers, who and when (``vat_exports``). The XML carries totals, not
+    documents: the same bytes exported again once the documents behind them changed (an
+    invoice voided and entered again with the same figures) are a new export with its
+    own manifest; the same bytes and manifest as the file's last export add nothing. The
+    filing is later recorded from the latest export of the file the human uploaded
+    (:func:`record_filing`), never from a re-render. ``refund`` and
+    ``client_listing_nihil`` are the human's answers, asked by
+    :func:`komptine.intervat.render_vat_return` when needed. The caller commits.
+    """
+    from komptine.intervat import render_vat_return
+    from komptine.vat_listings import first_day_after, period_over
+
+    if not username.strip():
+        raise ValidationError("exporting a return needs a username (stored with the export)")
+    if not period_over(year, quarter, today):
+        # a file written earlier would miss the quarter's last documents
+        raise ValidationError(
+            f"{year}-Q{quarter} is not over: its return can be exported from"
+            f" {first_day_after(year, quarter)}"
+        )
+    prepared = prepare_return(conn, year, quarter)
+    if prepared.filing is not None:
+        raise ValidationError(f"{year}-Q{quarter} is already filed")
+    xml, info = render_vat_return(
+        conn, prepared, refund=refund, client_listing_nihil=client_listing_nihil
+    )
+    digest = hashlib.sha256(xml).hexdigest()
+    grid_data = {g: str(a) for g, a in prepared.grids.items() if a or g == info.balance_grid}
+    manifest = {
+        "placed": [_contribution_json(c) for c in prepared.placed],
+        "natural": [_contribution_json(c) for c in prepared.natural],
+        # Q4: who said whether the client listing is nil (see nihil_answered_by).
+        "client_listing_nihil_by": info.client_listing_nihil_by,
+    }
+    unabsorbed = {g: str(a) for g, a in prepared.unabsorbed.items()}
+    last = _export_row(conn, year, quarter, digest)
+    if (
+        last is not None
+        and json.loads(last["manifest"]) == manifest
+        and json.loads(last["unabsorbed"]) == unabsorbed
+    ):
+        return xml, _export_from_row(last)  # the same file for the same documents
+    export_id = conn.execute(
+        "INSERT INTO vat_exports (period_type, year, period, xml_sha256, grid_data,"
+        " manifest, unabsorbed, restitution, client_listing_nihil, exported_by)"
+        " VALUES ('quarter', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            year,
+            quarter,
+            digest,
+            json.dumps(grid_data),
+            json.dumps(manifest),
+            json.dumps(unabsorbed),
+            int(info.restitution),
+            int(info.client_listing_nihil),
+            username.strip(),
+        ),
+    ).lastrowid
+    changes = {
+        "period": {"old": None, "new": f"{year}-Q{quarter}"},
+        "grids": {"old": None, "new": grid_data},
+        "xml_sha256": {"old": None, "new": digest},
+    }
+    if last is not None:
+        # The same bytes for other documents: this export's manifest is the file's now.
+        changes["same_file_as_export"] = {"old": None, "new": last["id"]}
+    log_audit(conn, username.strip(), "export", "vat_export", export_id, changes)
+    return xml, _export_from_row(_export_row(conn, year, quarter, digest))
+
+
+def nihil_answered_by(conn: Connection, year: int) -> str | None:
+    """Who said, in the filed Q4 return of ``year``, whether its client listing is nil.
+
+    ``"komptine"`` when its own listing decided (a customer to list, or the whole year held
+    and nobody), ``"human"`` when komptine held part of the year's sales and asked. None when
+    Q4 is not filed from komptine, or was exported before komptine kept who answered.
+    """
+    filing = filing_of(conn, year, 4)
+    if filing is None:
+        return None
+    export = _export_row(conn, year, 4, filing.xml_sha256)
+    if export is None:
+        return None
+    return json.loads(export["manifest"]).get("client_listing_nihil_by")
+
+
+def record_filing(
+    conn: Connection,
+    year: int,
+    quarter: int,
+    *,
+    xml_sha256: str,
+    filed_on: str,
+    reference: str | None,
+    username: str,
+    today: datetime.date,
+) -> Filing:
+    """Record that the quarter's return was filed, from the export of the file uploaded.
+
+    ``xml_sha256`` is the SHA-256 of the file uploaded to Intervat: it must be a file komptine
+    exported for the quarter (:func:`export_return`), and the filing is recorded as the
+    latest export of that file declared it — grids, refund and « nil » answers, manifest
+    (the documents the file stands for) — never re-rendered.
+    Whatever moved in the documents since the export is the next return's: a late
+    document, or a correction in 61 / 62. Refused when the quarter is filed already, or an
+    earlier one is not, and when the quarter's regularisations or payroll VAT changed
+    since the export (:func:`_refuse_sources_changed`): no later return follows those, so
+    the quarter is exported again. ``filed_on`` falls between the day the file was first
+    exported and ``today`` (the CLI and the API route give the computer's date). Audited; the
+    writes are one transaction, which the caller commits. Afterwards the quarter never
+    changes.
+    """
+    check_vat_period(year, quarter, "quarter")
+    from komptine.vat import submission_is_filed
+
+    if not username.strip():
+        raise ValidationError("recording a filing needs a username (audited)")
+    try:
+        filed = datetime.date.fromisoformat(filed_on)
+    except ValueError as exc:
+        raise ValidationError(f"filed_on {filed_on!r} is not a date YYYY-MM-DD") from exc
+    if filed > today:
+        raise ValidationError(
+            f"filed on {filed_on}: that is after today ({today}) — give the date Intervat shows"
+        )
+    digest = (xml_sha256 or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValidationError("xml_sha256: the SHA-256 of the file uploaded (64 hex digits)")
+    label = f"{year}-Q{quarter}"
+    mode = filing_mode(conn)
+    if mode is None or not mode.covers(year, quarter, "quarter"):
+        raise ValidationError(f"{display_name()} does not prepare the return of {label}")
+    if filing_of(conn, year, quarter) is not None:
+        raise ValidationError(f"{label} is already recorded as filed")
+    for earlier in _covered_quarters(mode, year, quarter):
+        if filing_of(conn, *earlier) is None:
+            raise ValidationError(f"{_quarter_label(earlier)} is not filed yet: record it first")
+    export = _export_row(conn, year, quarter, digest)
+    if export is None:
+        raise ValidationError(
+            f"not a file {display_name()} exported for {label} — a file edited by hand cannot be"
+            " recorded"
+        )
+    # The same bytes may be exported again after the upload: the file exists from its first.
+    first = conn.execute(
+        "SELECT MIN(exported_at) AS day FROM vat_exports WHERE period_type = 'quarter'"
+        " AND year = ? AND period = ? AND xml_sha256 = ?",
+        (year, quarter, digest),
+    ).fetchone()["day"]
+    exported = datetime.date.fromisoformat(str(first)[:10])
+    if filed < exported:
+        raise ValidationError(
+            f"filed on {filed_on}: that is before the file was exported ({exported}) — give the"
+            " date Intervat shows"
+        )
+    manifest = json.loads(export["manifest"])
+    _refuse_sources_changed(conn, year, quarter, manifest["placed"])
+    grid_data = export["grid_data"]
+    existing = conn.execute(
+        "SELECT id, grid_data, submission_date FROM vat_submissions"
+        " WHERE year = ? AND period = ? AND period_type = 'quarter'",
+        (year, quarter),
+    ).fetchone()
+    if existing is not None and submission_is_filed(
+        existing["grid_data"], submission_date=existing["submission_date"]
+    ):
+        raise ValidationError(f"a filed return is already recorded for {year}-Q{quarter}")
+    if existing is None:
+        submission_id = conn.execute(
+            "INSERT INTO vat_submissions (period_type, year, period, submission_date,"
+            " grid_data, reference, notes) VALUES ('quarter', ?, ?, ?, ?, ?, ?)",
+            (year, quarter, filed_on, grid_data, reference, f"filed from {display_name()}"),
+        ).lastrowid
+    else:
+        submission_id = existing["id"]
+        conn.execute(
+            "UPDATE vat_submissions SET submission_date = ?, grid_data = ?, reference = ?,"
+            " notes = ? WHERE id = ?",
+            (filed_on, grid_data, reference, f"filed from {display_name()}", submission_id),
+        )
+    filing_id = conn.execute(
+        "INSERT INTO vat_filings (submission_id, period_type, year, period, xml_sha256,"
+        " restitution, client_listing_nihil, filed_on, intervat_reference, recorded_by,"
+        " unabsorbed) VALUES (?, 'quarter', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            submission_id,
+            year,
+            quarter,
+            digest,
+            export["restitution"],
+            export["client_listing_nihil"],
+            filed_on,
+            reference,
+            username,
+            export["unabsorbed"],
+        ),
+    ).lastrowid
+    rows = [
+        (
+            filing_id,
+            kind,
+            c["source"],
+            c["source_id"],
+            c["line_id"],
+            c["grid"],
+            c["amount"],
+            c["note"],
+            c["line_rate"],
+            c["line_base"],
+            c["line_vat"],
+            c["line_grid"],
+        )
+        for kind in ("placed", "natural")
+        for c in manifest[kind]
+    ]
+    if rows:
+        conn.executemany(
+            "INSERT INTO vat_filing_lines (filing_id, kind, source, source_id, line_id, grid,"
+            " amount, note, line_rate, line_base, line_vat, line_grid)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+    log_audit(
+        conn,
+        username,
+        "file",
+        "vat_filing",
+        filing_id,
+        {
+            "period": {"old": None, "new": label},
+            "grids": {"old": None, "new": json.loads(grid_data)},
+            "filed_on": {"old": None, "new": filed_on},
+            "reference": {"old": None, "new": reference},
+            "xml_sha256": {"old": None, "new": digest},
+            "export": {"old": None, "new": export["id"]},
+        },
+    )
+    filing = filing_of(conn, year, quarter)
+    assert filing is not None
+    return filing
+
+
+#: The sources of a return that only their own quarter reads: no later return compares
+#: them with what was declared (documents are followed by the next return, these are not).
+_QUARTER_ONLY_SOURCES = {"regularisation": "regularisation", "wage_vat": "payroll VAT"}
+
+
+def _refuse_sources_changed(conn: Connection, year: int, quarter: int, exported: list) -> None:
+    """The export's regularisations and payroll VAT are still the quarter's; else refused.
+
+    A regularisation or a payroll VAT record of the quarter added after the export would
+    be declared by no return, and one removed would stay declared, gone from the books:
+    unlike a document, no later return follows them (:func:`_period_sources`).
+    """
+
+    def keyed(source, source_id, grid, amount) -> tuple[str, str, str, Decimal]:
+        return source, source_id, grid, Decimal(amount)
+
+    then = sorted(
+        keyed(c["source"], c["source_id"], c["grid"], c["amount"])
+        for c in exported
+        if c["source"] in _QUARTER_ONLY_SOURCES
+    )
+    now = sorted(
+        keyed(c.source, c.source_id, c.grid, c.amount) for c in _period_sources(conn, year, quarter)
+    )
+    if then == now:
+        return
+    gone = [k for k in then if k not in now]
+    added = [k for k in now if k not in then]
+    what = "; ".join(
+        f"{verb} {_QUARTER_ONLY_SOURCES[s]} {sid} ({grid} {amount})"
+        for verb, keys in (("added", added), ("gone", gone))
+        for s, sid, grid, amount in keys
+    )
+    label = _quarter_label((year, quarter))
+    raise ValidationError(
+        f"the regularisations or the payroll VAT of {label} changed since this file was"
+        f" exported ({what}): export {label} again and upload that file, this one declares"
+        " them as they were. If this one is uploaded already, put them back as they were,"
+        " record it, and make the change in the next quarter"
+    )
+
+
+def refuse_submission_write(conn: Connection, year: int, period: int, period_type: str) -> None:
+    """``vat_submissions`` of a period komptine prepares is written by :func:`record_filing` only.
+
+    Refused for the writers of the payment-linked engine (``vat.import_submission``,
+    ``import_submissions_csv``, ``update_submission``): a quarter filed from komptine keeps
+    its record (correct it in the next return), and a quarter komptine prepares but has not
+    filed yet would be « filed » outside komptine — komptine could then never record its own
+    filing, nor prepare the returns after it. From the end of komptine's filing on
+    (:func:`end_vat_filing`) the quarters are no longer covered: imported again.
+    """
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM vat_filings WHERE year = ? AND period = ? AND period_type = ?",
+            (year, period, period_type),
+        ).fetchone()
+    except Exception as exc:  # a hand-built schema without the table has no such filing
+        if "no such table" in str(exc):
+            return
+        raise
+    label = f"{year}-{period_type[0].upper()}{period}"
+    if row is not None:
+        raise ValidationError(
+            f"{label} was filed from {display_name()}: its record cannot change; correct in the"
+            " next return"
+        )
+    mode = filing_mode(conn)
+    quarter = period if period_type == "quarter" else (period - 1) // 3 + 1
+    if mode is not None and mode.covers(year, quarter, "quarter"):
+        raise ValidationError(
+            f"{display_name()} prepares the VAT returns from {mode.start_label}: the return of"
+            f" {label} is"
+            f" recorded by `komptine vat record-filing` from the file {display_name()} exported,"
+            " never imported"
+            f" or edited. If it is filed outside {display_name()}, record the end of"
+            f" {display_name()}'s filing first"
+            f" (`komptine vat end-filing --from {year}-Q{quarter}`)"
+        )
+
+
+def filing_grid_detail(conn: Connection, year: int, quarter: int, grid: str) -> list:
+    """What makes up one grid of the quarter: the return's own contributions to it.
+
+    Each line shows the document line's figures as the contribution carries them — for
+    a filed quarter, as they were declared (the manifest keeps them), whatever the
+    document's lines became since. Only the document's identity is read live.
+    """
+    from komptine.vat import VatGridDetailItem
+
+    result = prepare_return(conn, year, quarter)
+    picked = [c for c in result.placed if c.grid == grid]
+    # The sources named by a document id (a carry names its credit note when it has one).
+    by_document = ("document", "correction", "late_sale", "carried", "carried_out")
+    doc_ids = sorted({c.source_id for c in picked if c.source in by_document})
+    docs = {}
+    if doc_ids:
+        marks = ",".join("?" * len(doc_ids))
+        docs = {
+            r["id"]: r
+            for r in conn.execute(
+                "SELECT id, supplier_or_customer, document_number, document_type, document_date"
+                f" FROM documents WHERE id IN ({marks})",
+                doc_ids,
+            )
+        }
+    items = []
+    for c in picked:
+        if c.source == "document":
+            d = docs[c.source_id]
+            items.append(
+                VatGridDetailItem(
+                    document_id=d["id"],
+                    supplier_or_customer=d["supplier_or_customer"],
+                    document_number=d["document_number"] or "",
+                    document_type=d["document_type"],
+                    document_date=d["document_date"],
+                    entry_date=d["document_date"],
+                    journal_entry_id=None,
+                    vat_rate=_ZERO if c.line_rate is None else c.line_rate,
+                    base_amount=_ZERO if c.line_base is None else c.line_base,
+                    vat_amount=_ZERO if c.line_vat is None else c.line_vat,
+                    grid_contribution=c.amount,
+                    source="document",
+                )
+            )
+        else:
+            label = {
+                "wage_vat": M_("Payroll VAT"),
+                "regularisation": M_("Regularisation: {basis}", basis=c.note),
+                "correction": M_("Correction of a document declared before"),
+                "late_sale": M_("Sale missing from a filed return"),
+                "carried": M_("Credit notes carried from the previous return"),
+                "carried_out": M_("Credit notes carried to the next return"),
+            }[c.source]
+            doc = docs.get(c.source_id) if c.source in by_document else None
+            items.append(
+                VatGridDetailItem(
+                    document_id=c.source_id if doc is not None else None,
+                    supplier_or_customer=label,
+                    document_number=(doc["document_number"] or "") if doc else c.source_id,
+                    document_type=c.source,
+                    document_date="",
+                    entry_date="",
+                    journal_entry_id=None,
+                    vat_rate=_ZERO,
+                    base_amount=_ZERO,
+                    vat_amount=_ZERO,
+                    grid_contribution=c.amount,
+                    source=c.source,
+                )
+            )
+    return items
+
+
+def _place_sale(add, blockers, d, line, grid, base, vat, is_credit, src) -> bool:
+    doc_id = d["id"]
+    rate = Decimal(str(line["vat_rate"]))
+    rate = rate / 100 if rate > 1 else rate
+    if rate == _ZERO:
+        if grid not in ZERO_RATE_SALE_GRIDS:
+            blockers.append(
+                Issue(
+                    "zero_rate_sale_grid",
+                    M_(
+                        "a 0 % sale needs its grid (44 EU services, 46 EU goods, 47 export or"
+                        " other exempt, 45 co-contractor, 00 special regime), not {grid}",
+                        grid=grid,
+                    ),
+                    doc_id,
+                )
+            )
+            return False
+        if vat:
+            blockers.append(Issue("vat_on_zero_rate", M_("VAT on a 0 % sale line"), doc_id))
+            return False
+    elif _RATED_SALE_GRID.get(rate) != grid:
+        blockers.append(
+            Issue(
+                "sale_grid_rate",
+                M_(
+                    "a sale at {rate} % cannot sit in {grid}",
+                    rate=f"{rate * 100:.0f}",
+                    grid=grid,
+                ),
+                doc_id,
+            )
+        )
+        return False
+    if is_credit:
+        add("48" if grid in ("44", "46") else "49", base, "document", doc_id, **src)
+        add("64", vat, "document", doc_id, **src)
+    else:
+        add(grid, base, "document", doc_id, **src)
+        add("54", vat, "document", doc_id, **src)
+    return True
+
+
+def _place_purchase(add, d, grid, base, vat, is_credit, booking, src) -> None:
+    doc_id = d["id"]
+    nature = _nature_grid(grid, booking.account)
+    rate = booking.rate
+    if grid in _REVERSE_CHARGE_GRIDS:
+        due = _cents(base * _REVERSE_CHARGE_RATE)
+        deductible = _cents(due * rate)
+        if is_credit:
+            add(grid, -base, "document", doc_id, **src)
+            add(nature, -(base + due - deductible), "document", doc_id, **src)
+            add("84" if grid in ("86", "88") else "85", base, "document", doc_id, **src)
+            add("61", deductible, "document", doc_id, note="deduction given back", **src)
+            add("62", due, "document", doc_id, note="VAT paid recovered", **src)
+        else:
+            add(grid, base, "document", doc_id, **src)
+            add(nature, base + due - deductible, "document", doc_id, **src)
+            add("56" if grid == "87" else "55", due, "document", doc_id, **src)
+            add("59", deductible, "document", doc_id, **src)
+        return
+    deductible = _cents(vat * rate)
+    if is_credit:
+        add(nature, -(base + vat - deductible), "document", doc_id, **src)
+        add("85", base, "document", doc_id, **src)
+        add("63", deductible, "document", doc_id, **src)
+    else:
+        add(nature, base + vat - deductible, "document", doc_id, **src)
+        add("59", deductible, "document", doc_id, **src)
+
+
+def _warn_links_out_of_quarter(conn, counted, year, quarter, warnings) -> None:
+    """An entry–document link dated in another quarter: the invoice's own date wins."""
+    if not counted:
+        return
+    marks = ",".join("?" * len(counted))
+    for r in conn.execute(
+        f"SELECT document_id, vat_date FROM entry_document_links WHERE document_id IN ({marks})",
+        [d["id"] for d in counted],
+    ):
+        if _quarter_of(r["vat_date"]) != (year, quarter):
+            warnings.append(
+                Issue(
+                    "link_vat_date",
+                    M_(
+                        "linked with VAT date {vat_date}: counted at its own date instead",
+                        vat_date=r["vat_date"],
+                    ),
+                    r["document_id"],
+                )
+            )
+
+
+def _flag_implied_vat(conn, start, end, blockers, warnings) -> None:
+    """Implied VAT is not an invoice: it never counts here."""
+    for r in conn.execute(
+        "SELECT iv.bank_transaction_id, d.id AS document_id, d.document_type"
+        " FROM bank_transaction_implied_vat iv"
+        " JOIN journal_entries je ON je.bank_transaction_id = iv.bank_transaction_id"
+        " JOIN allocations a ON a.bank_transaction_id = iv.source_bank_transaction_id"
+        " JOIN documents d ON d.id = a.document_id"
+        " WHERE je.entry_date >= ? AND je.entry_date <= ?",
+        (start, end),
+    ):
+        tx = r["bank_transaction_id"]
+        if r["document_type"] in SALE_TYPES:
+            blockers.append(
+                Issue(
+                    "implied_vat_sale",
+                    M_("transaction {tx} borrows the VAT of a sale: issue its invoice", tx=tx),
+                    r["document_id"],
+                )
+            )
+        else:
+            warnings.append(
+                Issue(
+                    "implied_vat_purchase",
+                    M_(
+                        "transaction {tx} borrows the VAT of another purchase: no deduction"
+                        " without its own invoice",
+                        tx=tx,
+                    ),
+                    r["document_id"],
+                )
+            )

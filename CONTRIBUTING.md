@@ -1,0 +1,191 @@
+# Contributing to komptine
+
+komptine improves through its maintainers' pull requests, most of them written by AI agents.
+**It takes no pull request from anyone else:** report a bug or a gap in an issue
+([Issues](#issues)), and the maintainers take it from there. This file is the protocol;
+[`AGENTS.md`](AGENTS.md) is the short version every agent reads first, and
+[`REVIEW.md`](REVIEW.md) is the review rubric.
+
+## The loop
+
+1. **A gap is found** — a bug, a missing capability, a doubtful accounting rule — often by an agent
+   keeping a company's books ([`docs/playbook/`](docs/playbook/README.md)). In that case it is
+   first written in the workspace's `decisions.md`.
+2. **An issue** describes it, from a template, with a synthetic reproduction.
+3. **A pull request** fixes it: one subject, its tests, its docs.
+4. **Checks run before every push, on the contributor's machine.** The workflows in
+   `.github/workflows` (lint and tests, the privacy guard, the Claude review) run the same checks
+   where GitHub Actions is enabled; every contributor also runs them locally: the commands of
+   « Before you push » — ruff, the format of the changed files, the test suite and the privacy
+   guard. Then say in the pull request what ran and with what result. The Claude review
+   ([`REVIEW.md`](REVIEW.md)) is run by hand when a maintainer wants one.
+5. **Another maintainer approves and merges.** Nobody merges their own pull request, and an
+   agent merges only when its maintainer tells it to, never a pull request opened by the account
+   it acts as.
+
+## Branches and pull requests
+
+- Branch from `master`, or from the branch of the pull request yours builds on (say so in the
+  description). An agent names it `agent/<issue>-<slug>` and works in a separate worktree when
+  another session uses the main checkout.
+- Never push to `master`. Open a pull request, one subject each, and fill in the template.
+- An agent pushes, opens pull requests, comments, approves and merges as the GitHub account it is
+  given, and commits under that account's name and noreply address. GitHub shows the account
+  behind every action, and a commit keeps its author's address. Once the allowlist names the
+  accounts' addresses (`identity:` lines), the privacy guard refuses a commit by anyone else.
+- Commit messages: a short subject, then a body that says why. AI-written commits end with the
+  agent's `Co-Authored-By:` trailer.
+- A page's text is written in English and translated in the same pull request, an engine's
+  message a page shows included (`M_(…)`, which keeps what the CLI and the API print): every
+  language of `src/komptine/locales/` gets the new or changed messages (`python -m
+  komptine.i18n update fr`, then `nl`, writes the ones to translate; `tests/test_i18n.py` names
+  any left). Adding a language is adding one catalogue: [`design/i18n.md`](design/i18n.md).
+- A comment on GitHub carries the trailer of the agent that writes it (`— Claude`, `— Codex`,
+  `— Grok`) as its first and last line ([`CLAUDE.md`](CLAUDE.md)).
+- A shortcut that merges (a skill, a script) is a maintainer's own: an agent runs it only when
+  its maintainer types it.
+
+## Before you push
+
+Install once, in your virtual environment (a worktree uses the main checkout's: see below),
+komptine and the two tools at the versions `.github/workflows/ci.yml` pins:
+
+```bash
+python -m pip install -e . "pytest==9.1.1" "ruff==0.15.22"
+```
+
+Then before every push:
+
+```bash
+ruff check src tests .github/scripts
+ruff format <the Python files you changed>
+python -m pytest -q
+python .github/scripts/privacy_guard.py --base origin/master
+```
+
+With uv, `uv sync` and `uv pip install "pytest==9.1.1" "ruff==0.15.22"` install them, and each
+command then starts with `uv run`.
+
+These are the checks the pull request relies on. If gitleaks is installed, `gitleaks git --log-opts=origin/master..HEAD` (gitleaks 8.19 or
+later) also scans your commits for the credentials the privacy guard does not know.
+
+On Windows, deselect two tests that hang there (`-k "not time_limit_aborts_runaway and not
+times_out_one_bad_file"`). The rest of the suite passes there as on Linux: a test reads what komptine
+writes as UTF-8, and writes its files under `tmp_path`, never at a fixed path that two runs would
+share.
+
+The suite runs the same in any shell, a sourced company `.env` included. `tests/conftest.py`
+drops every `TURSO_`, `R2_`, `INTERCOMPANY_`, `KOMPTINE_`, `ANTHROPIC_` and `GITHUB_` variable
+before komptine is imported (`tests/company_env.py`) and again before each test, and
+blocks Python socket connections, datagrams and DNS as well as non-file `urlopen` calls.
+This includes HTTP clients such as `httpx`; in-process ASGI transports and local files still
+work. Only the standard library's internal `socketpair` connection is allowed, so Windows
+event loops can initialize; ordinary loopback connections stay blocked. A test that needs
+one of these variables sets its own; a test of an outgoing call
+stubs its transport (`tests/github_stub.py` does it for GitHub's issues API) and asserts what
+would be sent. This fixture is not an OS sandbox for subprocesses or native clients.
+
+In a worktree that shares the main checkout's virtual environment, run the tests with
+`PYTHONPATH=src python -m pytest` from the worktree: `PYTHONPATH` comes before the editable
+install, so the worktree's own code runs and nothing shared changes (the whole suite runs
+in-process, CliRunner included, so the run is the same). Never run `pip install -e .` there: the
+editable install is one pointer, used by the main checkout and every concurrent session, and
+repointing it breaks their runs (the main checkout's pytest fails on a module the worktree added).
+It must always point at the main checkout:
+`python -c "import komptine; print(komptine.__file__)"` shows where it points, and
+`pip install -e <the main checkout>` restores it.
+
+The docs move in the same pull request: see "Maintaining this file" in [`CLAUDE.md`](CLAUDE.md).
+
+## Client data never enters the repository
+
+Nothing in the repository — code, tests, docs, commit messages,
+branch names, issues, pull request text — may hold data of a real company or person: names,
+addresses, IBANs, VAT or enterprise numbers, invoice numbers, amounts from real books, documents,
+statements, filings, databases, `.env` files, `users.json`.
+
+**Build synthetic data instead:**
+
+| Need | Use |
+|---|---|
+| a company | "Exemple SRL", "Voorbeeld BV", "Test NV" |
+| an enterprise / VAT number | `0123456749` / `BE0123456749` (passes the modulo-97 check) |
+| a second one | `0987654394` |
+| an IBAN | `BE68539007547034` (the public ISO example), or one computed in the test |
+| a person | "Marie Exemple", "Jan Voorbeeld" |
+| a document | generated by the test: the BNB tests write their XBRL with `bnb.write_xbrl`, a PDF can be built with `reportlab` |
+
+A fixture is built for the purpose, by the test itself where it can be — never a real document
+with the names changed. One that must be committed goes where
+[`.github/privacy-allowlist.txt`](.github/privacy-allowlist.txt) admits it.
+
+**The privacy guard** ([`.github/scripts/privacy_guard.py`](.github/scripts/privacy_guard.py), run
+by you before every push and by `.github/workflows/privacy.yml` where Actions is enabled) reads
+every commit of the pull request: its message, and the whole of each file it adds or changes,
+even one that a later commit deletes or moves. It fails on:
+
+- a PDF, image, spreadsheet, CSV, database, XBRL/XML, e-mail, archive, `.env` or `users.json`, or
+  any other binary file, outside the paths
+  [`.github/privacy-allowlist.txt`](.github/privacy-allowlist.txt) admits;
+- an IBAN, a Belgian enterprise/VAT number or a Belgian national register number (NISS), whose
+  check digits are right, however it is spaced or cased — a synthetic one must be named in the
+  allowlist;
+- a credential: an Anthropic, GitHub, AWS/R2 or Turso token, a private key, a filled-in secret
+  variable. gitleaks scans the commits for many more kinds.
+
+When it flags something truly synthetic or public, add that exact value or path to the allowlist
+with a comment. The guard reads the allowlist from the base branch, never from your pull request:
+a pull request that changes it fails until a code owner ([`.github/CODEOWNERS`](.github/CODEOWNERS))
+has approved its latest commit and re-run the check. Never allowlist real data — replace it.
+
+If client data reached a commit anyway, deleting it in a new commit is not enough, since the guard
+reads every commit: tell a maintainer, because the branch has to be rewritten before it is merged.
+
+## Issues
+
+Anyone may open one. Pick a template: **Bug** (komptine computes or does something wrong), **Gap**
+(a capability the playbook needed and komptine lacks), **Accounting question** (a Belgian accounting
+or tax rule to settle). Search the open issues first. An agent keeping someone's books drafts its
+issue and posts it only on its user's yes (`AGENTS.md`). Describe the situation with synthetic data,
+say what komptine does today and what it should do, and cite the legal basis when it is about
+accounting or tax.
+
+## Review and merge
+
+- Where GitHub Actions is enabled, the Claude review comments on every pull request from a branch
+  of this repository that is not a draft, following [`REVIEW.md`](REVIEW.md) as it stands on the
+  base branch: inline comments, and its summary in a comment of its own. It advises: fix what is
+  blocking, or answer why it is not.
+- **A pull request from a fork is closed**, with a pointer to the issues: komptine takes no outside
+  code. Such a pull request is not reviewed automatically: GitHub gives its workflows no secrets,
+  so the review job is skipped and the check `review (not run on a fork)` says so. A maintainer reviews it against `REVIEW.md` by hand, or has Claude review it: after
+  reading the diff, and only if it changes nothing under `.github/` (the workflows of a branch of
+  this repository run with its secrets), the maintainer pushes it to a branch here and opens a pull
+  request from that branch, which the review runs on:
+
+  ```bash
+  git fetch origin pull/<N>/head
+  git push origin FETCH_HEAD:refs/heads/review/pr-<N>
+  gh pr create --base <base of #N> --head review/pr-<N> --title "Review of #<N>" --body "Review of #<N>."
+  ```
+
+  The review lands on that pull request; close it and delete the branch once it is read.
+- Another maintainer's account approves and merges, **by rebase**, on its owner's go: never by
+  squash or a merge commit. Every commit of the pull request enters `master` with its message, which
+  is why the privacy guard reads every commit a branch adds, messages included.
+
+## Repository settings (admin)
+
+- **Merges**: allow rebase merging only (Settings → General → Pull Requests).
+- **Code owners**: [`.github/CODEOWNERS`](.github/CODEOWNERS) makes the two owners the code owners of
+  `.github/` — the checks, the workflows and the allowlist. The privacy guard already requires an
+  owner's approval for a change to the allowlist; branch protection's "Require review from Code
+  Owners" would require it for the rest of `.github/` too.
+- **Commit identities**: the allowlist's `identity:` lines name the noreply addresses of the
+  accounts that may commit. Once it names one, the privacy guard refuses a commit whose author or
+  committer is anyone else; with none, it does not check who commits.
+- **Secret `ANTHROPIC_API_KEY`** (Settings → Secrets and variables → Actions): until it exists,
+  the Claude review only says it is waiting for it. The optional **variable
+  `CLAUDE_REVIEW_MODEL`** picks the model (`opus` by default; `sonnet` costs less).
+- **Branch protection of `master`** — required checks, approvals, no direct pushes — is the
+  admin's decision; the workflows run with or without it.

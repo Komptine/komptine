@@ -1,0 +1,101 @@
+# No client data and no credential may enter the repository (CONTRIBUTING.md).
+name: Privacy
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: privacy-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tree:
+    name: client data (every file)
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - name: Privacy guard over the whole tree
+        run: python .github/scripts/privacy_guard.py --all
+
+  guard:
+    name: client data
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      # A pull request that changes the allowlist passes once a code owner of the allowlist has
+      # approved its latest commit: approve, then re-run this job.
+      - name: Who approved the latest commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: >-
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews"
+          --jq '.[] | select(.state == "APPROVED" and .commit_id == env.HEAD_SHA) | .user.login'
+          > "$RUNNER_TEMP/approved-by"
+      # The guard is the merge base's script, never the pull request's, as the gitleaks job
+      # takes its configuration: a pull request that changes the script cannot weaken the
+      # check that runs on it, nor drop the code owner's approval it requires for a change to
+      # the allowlist. A change to this workflow needs a code owner's review (branch
+      # protection, CONTRIBUTING.md).
+      - name: Privacy guard, as the base branch has it
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          base=$(git merge-base "origin/$BASE_REF" HEAD)
+          git show "$base:.github/scripts/privacy_guard.py" > "$RUNNER_TEMP/privacy_guard.py"
+          python "$RUNNER_TEMP/privacy_guard.py" --base "origin/$BASE_REF" \
+            --approved-by $(cat "$RUNNER_TEMP/approved-by")
+
+  credentials:
+    name: credentials (gitleaks)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Install gitleaks 8.30.1 (checksum of the release verified)
+        run: |
+          curl -sSfL -o gitleaks.tar.gz \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks.tar.gz" \
+            | sha256sum --check
+          tar -xzf gitleaks.tar.gz gitleaks
+      - name: Scan the commits of this pull request
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          # The configuration and the ignore list are the base branch's, and a gitleaks:allow
+          # comment counts for nothing: a pull request cannot silence gitleaks.
+          base=$(git merge-base "origin/$BASE_REF" HEAD)
+          for file in .gitleaks.toml .gitleaksignore; do
+            if git cat-file -e "$base:$file" 2>/dev/null; then
+              git show "$base:$file" > "$file"
+            else
+              rm -f "$file"
+            fi
+          done
+          ./gitleaks git --no-banner --redact --verbose --ignore-gitleaks-allow \
+            --log-opts="origin/$BASE_REF..HEAD" .

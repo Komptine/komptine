@@ -1,0 +1,603 @@
+{% extends "base.html" %}
+{% from "_macros/status.html" import stat_item %}
+{% block title %}{{ _("VAT refund claim") }} — {{ company }}{% endblock %}
+
+{% macro window_badge(status, days_left) %}
+  {% if days_left is none %}
+    <span class="status-tag">{{ _("date to be established") }}</span>
+  {% elif status == 'expired' %}
+    <span class="status-tag" style="background:#e5e7eb;color:#6b7280">{{ _("time-barred") }}</span>
+  {% elif status == 'closing_soon' %}
+    <span class="status-tag" style="background:#fef3c7;color:#92400e">{{ _("{days} d — soon", days=days_left) }}</span>
+  {% else %}
+    <span class="status-tag" style="background:#dcfce7;color:#166534">{{ _("{days} d", days=days_left) }}</span>
+  {% endif %}
+{% endmacro %}
+
+{% block content %}
+<div class="page-header claim-header">
+  <div>
+    <div class="eyebrow">{{ company }} · <a href="/dashboard/vat">{{ _("VAT reconciliation") }}</a></div>
+    <h1>{{ _("VAT refund claim") }}</h1>
+    <p class="subtitle">{{ _("Prepare with the accountant the amount to claim, the supporting documents and the filing procedure for the VAT chargeable in <strong>{year}</strong>.", year=claim_year) }}</p>
+    <p class="claim-deadline">{{ _("Deduction deadline") }} · <strong><time datetime="{{ claim_deadline }}">{{ _("31 December {year}", year=claim_deadline[:4]) }}</time></strong>
+      {% if claim_window == 'expired' %} · {{ _("time limit expired") }}{% elif claim_days_left == 0 %}
+      · {{ _("today") }}{% elif claim_days_left == 1 %} · {{ _("1 day left") }}{% else %} · {{ _("{n} days left", n=claim_days_left) }}{% endif %}</p>
+    <p class="claim-deadline">{{ _("The deduction must be exercised in a return <strong>filed</strong> by this date at the latest (art. 4 AR n° 3): a December or 4th-quarter return filed in January comes too late.") }}</p>
+  </div>
+  <form method="get" class="claim-year">
+    <label for="claim-year">{{ _("Chargeability year") }}</label>
+    <div>
+      <input type="number" id="claim-year" name="claim_year" value="{{ claim_year }}" min="1000" max="9996"
+             list="claim-years" required>
+      <datalist id="claim-years">{% for y in claim_years %}<option value="{{ y }}">{% endfor %}</datalist>
+      <button type="submit" class="btn-ghost">{{ _("Show") }}</button>
+    </div>
+  </form>
+</div>
+
+{% include "_vat_claim_dossier.html" %}
+
+{# ── 1) Reclaimable input VAT booked but never filed ─────── #}
+<section id="claim-journal" class="claim-section">
+  <h2>{{ _("Purchase journal check") }} · {{ claim_year }}</h2>
+  <p>{{ _("These entries carry VAT booked as deductible for a quarter with no return recorded in {product}.", product=display_name()) }}
+    {{ _("Check the invoice dates, the right to deduct and the later returns before retaining an amount.") }}
+    {{ _("The same documents may already appear in the claim file's figures.") }}</p>
+
+  {% if claim_group %}
+  <div class="stat-strip claim-stats">
+    {{ stat_item(_("VAT found in the journal"), (claim_group.reclaimable | euros) ~ ' €',
+        _("Entries of {year}", year=claim_year) ~ ' · ' ~ claim_group.n_invoices) }}
+    {{ stat_item(_("Of which documents found"), ((claim_group.reclaimable - claim_missing_vat) | euros) ~ ' €',
+        _("Entries with a copy of the document") ~ ' · ' ~ claim_group.n_with_copy) }}
+    {{ stat_item(_("Of which documents to find"), (claim_missing_vat | euros) ~ ' €',
+        _("Entries without a copy of the document") ~ ' · ' ~ claim_group.n_missing) }}
+  </div>
+  {% if claim_group.n_to_reconcile %}
+  <p>{% if claim_group.n_to_reconcile == 1 %}{{ _("<strong>To reconcile · {amount} €</strong> (1 entry, outside the amounts above).", amount=claim_group.to_reconcile | euros) }}{% else %}{{ _("<strong>To reconcile · {amount} €</strong> ({n} entries, outside the amounts above).", amount=claim_group.to_reconcile | euros, n=claim_group.n_to_reconcile) }}{% endif %}
+    {{ _("Check the acknowledgements of receipt and grid 59 of the periods concerned.") }}
+    {{ _("The quarter is incomplete or its recorded grid 59 is missing or zero.") }}</p>
+  {% endif %}
+  {% if claim_group.n_missing %}
+  <p>{{ _("<strong>Missing documents.</strong> Retrieve the originals marked “to import” or “copy to find” and check their date.") }}
+    {{ _("Without an invoice date, the calculation uses the journal's date or year.") }}</p>
+  {% endif %}
+  <details id="claim-invoices">
+    <summary>{{ _("View the entries and their documents ({n})", n=claim_bookings | length) }}</summary>
+    <div class="claim-table-scroll">
+      <table class="ledger-table">
+        <thead><tr><th>{{ _("Journal quarter") }}</th><th>{{ _("Document no.") }}</th><th>{{ _("Supplier") }}</th>
+          <th>{{ _("Invoice date") }}</th><th>{{ _("Journal date") }}</th><th class="amount">{{ _("VAT in the journal") }}</th><th>{{ _("Supporting document") }}</th></tr></thead>
+        <tbody>
+          {% for b in claim_bookings %}
+          <tr><td>{{ b.period }}{% if b.to_reconcile %} · {{ _("to reconcile") }}{% endif %}</td><td>{{ b.document_number or '—' }}</td>
+            <td>{{ b.supplier or '—' }}</td><td>{{ b.document_date or '—' }}</td><td>{{ b.booking_date or '—' }}</td>
+            <td class="amount">{{ b.deducted_vat | euros }} €</td>
+            <td>{% if b.document_id %}<a href="/dashboard/document/{{ b.document_id }}">{{ _("Open the document") if b.has_copy else _("Record without a copy") }}</a>{% if not b.has_copy %} · {{ _("copy to find") }}{% endif %}
+            {% else %}{{ _("to import") }}{% endif %}</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </details>
+  {% else %}
+  <p><strong>{{ _("No candidate entry for {year} in the available journal.", year=claim_year) }}</strong>
+    {% if not reclaim.has_data %}{{ _("Check the coverage of the purchase journals imported into {product}.", product=display_name()) }}{% endif %}
+    {{ _("Use the invoices and the returns to check the amount considered.") }}</p>
+  {% endif %}
+
+  <details id="claim-returns">
+    <summary>{{ _("Periodic returns recorded for {year} ({n})", year=claim_year, n=claim_returns | length) }}</summary>
+    {% if claim_returns %}
+    <p>{{ _("Compare grid 59 with the documents and the journal.") }}
+      {{ _("Some imports use the period's end date.") }}
+      {{ _("Check the actual filing date on the acknowledgement of receipt.") }}</p>
+    <div class="claim-table-scroll">
+      <table class="ledger-table">
+        <thead><tr><th>{{ _("Period") }}</th><th>{{ _("Recorded date") }}</th><th>{{ _("Recorded reference") }}</th><th class="amount">{{ _("Grid {grid}", grid="59") }}</th></tr></thead>
+        <tbody>{% for r in claim_returns %}
+          <tr><td>{{ _("Quarter {period}", period=r.period) if r.type == 'quarter' else _("Month {period}", period=r.period) }}</td>
+            <td>{{ r.date or '—' }}</td><td>{{ r.reference or '—' }}</td>
+            <td class="amount">{% if r.grid_59 is not none and r.grid_59 != '' %}{{ r.grid_59 | euros }} €{% else %}{{ _("Not recorded · to check on the acknowledgement") }}{% endif %}</td></tr>
+        {% endfor %}</tbody>
+      </table>
+    </div>
+    {% else %}<p>{{ _("No periodic return recorded for this year in {product}.", product=display_name()) }}</p>{% endif %}
+  </details>
+
+  {% if claim_to_review %}
+  <details id="claim-questions">
+    <summary>{{ _("Documents of {year} whose deduction remains to be checked ({n})", year=claim_year, n=claim_to_review | length) }}</summary>
+    <p>{{ _("These amounts stay outside the journal figures.") }}</p>
+    <div class="claim-table-scroll">
+      <table class="ledger-table">
+        <thead><tr><th>{{ _("Document") }}</th><th>{{ _("Date") }}</th><th class="amount">{{ _("Document VAT") }}</th><th>{{ _("Question to resolve") }}</th></tr></thead>
+        <tbody>{% for d in claim_to_review %}
+          <tr><td><a href="/dashboard/document/{{ d.document_id }}">{{ d.supplier_or_customer or _("Document") }} · {{ d.document_number or d.document_id }}</a></td>
+            <td>{{ d.document_date or '—' }}</td><td class="amount">{{ d.vat_amount | euros }} €</td>
+            <td>{% if d.state == 'E' %}{{ _("Which rule justifies the recorded non-deduction?") }}
+            {% elif d.state == 'GRID_59_UNCONFIRMED' %}{{ _("Which acknowledgement includes this document's VAT in grid 59?") }}
+            {% elif d.state == 'TIMING_UNKNOWN' %}{{ _("Which monthly acknowledgement of quarter {period} establishes the date of the deduction?", period=d.claimed_period) }}
+            {% elif d.own_period_filed %}{{ _("Does grid 59 of quarter {period}, or of a later return, include this document?", period=d.own_period) }}
+            {% else %}{{ _("Did a later return include this invoice, which is missing from the imported journal?") }}{% endif %}</td></tr>
+        {% endfor %}</tbody>
+      </table>
+    </div>
+  </details>
+  {% endif %}
+</section>
+
+<details class="claim-controls" id="claim-controls">
+<summary>{{ _("Accounting checks · all years") }}</summary>
+<div class="claim-section">
+  <h2>{{ _("VAT entries by chargeability year") }}</h2>
+  {% if reclaim.by_year %}
+  <table class="ledger-table">
+    <thead><tr><th>{{ _("Year") }}</th><th>{{ _("Deadline") }}</th><th>{{ _("Time limit") }}</th><th class="amount">{{ _("VAT in the journal") }}</th>
+      <th class="amount">{{ _("Entries") }}</th><th class="amount">{{ _("Documents to find") }}</th></tr></thead>
+    <tbody>
+    {% for g in reclaim.by_year %}
+      <tr><td><a href="?claim_year={{ g.year }}#claim-journal">{{ g.year }}</a></td>
+        <td>{{ g.deadline }}</td><td>{{ window_badge(g.status, g.days_left) }}</td>
+        <td class="amount">{{ g.reclaimable | euros }} €</td><td class="amount">{{ g.n_invoices }}</td>
+        <td class="amount">{{ g.n_missing }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  <p>{{ _("VAT in the journal within the time limit · {amount} €.", amount=reclaim.total_open | euros) }}
+     {{ _("VAT in the journal whose time limit has expired · {amount} €.", amount=reclaim.total_expired | euros) }}</p>
+  {% else %}
+  <p>{{ _("No deductible VAT entry identified on a quarter without a recorded filing.") }}
+    {{ _("To complete the purchase journal, use <code>komptine vat import-journal-deductions --dir DIR --apply</code>.") }}</p>
+  {% endif %}
+</div>
+
+{# ── 2) Computed vs filed, per open period ──────────────── #}
+<div style="padding: 12px 32px 24px">
+  <div class="report-section-title" style="margin-bottom:8px">
+    <span>{{ _("Indicative comparison of the VAT balances by quarter") }}</span>
+  </div>
+  <div class="text-muted" style="margin-bottom:12px;font-size:12px;max-width:70ch">
+    {{ _("The computed balance (grid 71 minus grid 72) depends in particular on the right to deduct.") }}
+    {{ _("This table compares the quarterly returns.") }}
+    {{ _("Monthly returns appear in the list of filings of the selected year.") }}
+    {{ _("<a href=\"/dashboard/vat\">Open the VAT reconciliation</a>.") }}
+    {% if recon_decreases or recon_increases %}
+    <p>{{ _("Filed quarters whose deduction time limit is open · balance decreases {decreases} € · balance increases {increases} €.", decreases=recon_decreases | euros, increases=recon_increases | euros) }}
+      {{ _("<strong>Net difference · {amount} €</strong> (computed minus declared).", amount=(recon_increases - recon_decreases) | euros) }}</p>
+    {% endif %}
+  </div>
+  <table class="ledger-table">
+    <thead>
+      <tr>
+        <th>{{ _("Period") }}</th>
+        <th>{{ _("Quarterly return recorded?") }}</th>
+        <th class="amount">{{ _("Net declared") }}</th>
+        <th class="amount">{{ _("Net computed") }}</th>
+        <th class="amount">{{ _("Difference") }}</th>
+        <th>{{ _("Direction") }}</th>
+        <th>{{ _("Deadline") }}</th>
+        <th>{{ _("Time limit") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for r in recon_rows %}
+      <tr>
+        <td style="font-weight:600">{{ r.period }}</td>
+        <td>{% if r.filed %}{{ _("yes") }}{% else %}<span style="color:var(--bad)">{{ _("no") }}</span>{% endif %}</td>
+        <td class="amount">{% if r.submitted_net is not none %}{{ r.submitted_net | euros }}{% else %}—{% endif %}</td>
+        <td class="amount">{{ r.computed_net | euros }}</td>
+        <td class="amount">{% if r.filed %}{{ r.delta | euros }}{% else %}—{% endif %}</td>
+        <td>
+          {% if r.filed and r.direction == 'reclaim' %}<span class="status-tag" style="background:#dcfce7;color:#166534">{{ _("computed balance lower") }}</span>
+          {% elif r.filed and r.direction == 'pay' %}<span class="status-tag" style="background:#fee2e2;color:#991b1b">{{ _("computed balance higher") }}</span>
+          {% else %}—{% endif %}
+        </td>
+        <td>{{ r.deadline }}</td>
+        <td>{{ window_badge(r.status, r.days_left) }}</td>
+      </tr>
+      {% endfor %}
+      {% if not recon_rows %}
+      <tr><td colspan="8" class="text-muted" style="text-align:center">{{ _("No period recorded.") }}</td></tr>
+      {% endif %}
+    </tbody>
+  </table>
+</div>
+
+{# ── 3) Per-document time-bar state over the whole ledger ── #}
+<div style="padding: 28px 32px 0">
+  <div class="report-section-title" style="margin-bottom:8px">
+    <span>{{ _("Time-bar status by document — the whole general ledger") }}</span>
+  </div>
+  <div class="text-muted" style="margin-bottom:12px;font-size:12px;max-width:78ch">
+    {{ _("The invoice date serves to estimate the chargeability year.") }}
+    {{ _("Check the actual date and the filing that exercised the deduction.") }}
+    {{ _("It must be exercised in a return filed before the end of the third calendar year following chargeability (art. 4 AR n° 3).") }}
+    {{ _("The states below reflect the journals and filings recorded in {product}.", product=display_name()) }}
+    {{ _("Purchase credit notes reduce the totals of grids 81/82/83.") }}
+    {{ _("Reverse charge is checked separately.") }}
+    <br>
+    {{ _("States A to E correspond to documents linked to the purchase journal.") }}
+    {{ _("State C cross-checks the journal figures, which also include the entries with no document found.") }}
+    {{ _("In state UNKNOWN, only documents linked to a payment or an entry are counted.") }}
+    {{ _("Undated documents stay in the left-hand column until checked.") }}
+  </div>
+  <table class="report-table">
+    <thead>
+      <tr>
+        <th style="width:44px" rowspan="2">{{ _("State") }}</th>
+        <th rowspan="2">{{ _("Meaning") }}</th>
+        <th class="amount" colspan="2" style="border-left:1px solid var(--rule)">{{ _("Time limit still open") }}</th>
+        <th class="amount" colspan="2" style="border-left:1px solid var(--rule)">{{ _("Time limit expired") }}</th>
+      </tr>
+      <tr>
+        <th class="amount" style="border-left:1px solid var(--rule)">{{ _("Docs") }}</th><th class="amount">{{ _("VAT") }}</th>
+        <th class="amount" style="border-left:1px solid var(--rule)">{{ _("Docs") }}</th><th class="amount">{{ _("VAT") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for code, label in timebar_states.items() %}
+      {% set no, vo = timebar_by_window[code]['open'] %}
+      {% set ne, ve = timebar_by_window[code]['expired'] %}
+      <tr {% if not no and not ne %}class="text-muted"{% endif %}>
+        <td style="font-weight:700">
+          {% if code == 'B' %}<span class="status-tag" style="background:#fee2e2;color:#991b1b">B</span>
+          {% elif code == 'C' %}<span class="status-tag" style="background:#dcfce7;color:#166534">C</span>
+          {% elif code == 'D' %}<span class="status-tag" style="background:#fef3c7;color:#92400e">D</span>
+          {% else %}{{ code }}{% endif %}
+        </td>
+        <td>
+          {{ label }}
+          {% if code == 'UNKNOWN' %}
+            <span class="text-muted" style="font-size:11px">
+              — {{ _("unknown treatment, <strong>not a recoverable amount</strong>: most often a gap in the journal, not an omitted deduction") }}
+            </span>
+          {% endif %}
+        </td>
+        <td class="amount" style="border-left:1px solid var(--rule)">{{ no }}</td>
+        <td class="amount" {% if vo and code in ('C','E') %}style="font-weight:600;color:var(--ok)"{% endif %}>
+          {{ vo | euros }}</td>
+        <td class="amount" style="border-left:1px solid var(--rule)">{{ ne }}</td>
+        <td class="amount text-muted">{{ ve | euros }}</td>
+      </tr>
+      {% endfor %}
+      {% set po, pv = timebar_presence_only['open'] %}
+      {% set pe, pve = timebar_presence_only['expired'] %}
+      {% if po or pe %}
+      <tr class="text-muted" style="border-top:2px solid var(--rule)">
+        <td>—</td>
+        <td>
+          {{ _("UNKNOWN, not reconciled with the bank — <strong>documentary presence only, not counted</strong>: no payment in the general ledger carries these documents") }}
+        </td>
+        <td class="amount" style="border-left:1px solid var(--rule)">{{ po }}</td>
+        <td class="amount">{{ pv | euros }}</td>
+        <td class="amount" style="border-left:1px solid var(--rule)">{{ pe }}</td>
+        <td class="amount">{{ pve | euros }}</td>
+      </tr>
+      {% endif %}
+    </tbody>
+  </table>
+  <div class="text-muted" style="margin-top:8px;font-size:12px;max-width:78ch">
+    {{ _("For a document without a journal entry, reconcile its invoice with the returns of its quarter and of the following quarters.") }}
+    {{ _("The coverage table shows the share of each grid 59 that the imported journal explains.") }}
+    {{ _("State C flags the deductions to examine.") }}
+  </div>
+</div>
+
+{% if timebar_at_risk %}
+<div style="padding: 20px 32px 0">
+  <div class="report-section-title" style="margin-bottom:8px">
+    <span style="color:var(--bad)">{{ _("State B — deduction exercised out of time") }}</span>
+  </div>
+  <div class="text-muted" style="margin-bottom:12px;font-size:12px;max-width:74ch">
+    {{ _("Deducted on a return <strong>filed after the deadline</strong>: the deduction is out of time (art. 4 AR n° 3) and must be regularised.") }}
+    {{ _("Check the filing date on the acknowledgement of receipt.") }}
+  </div>
+  <table class="report-table">
+    <thead>
+      <tr><th>{{ _("Date") }}</th><th>{{ _("Supplier") }}</th><th>{{ _("No.") }}</th><th class="amount">{{ _("VAT") }}</th>
+          <th>{{ _("Deadline") }}</th><th>{{ _("Period") }}</th><th>{{ _("Filed on") }}</th></tr>
+    </thead>
+    <tbody>
+      {% for d in timebar_at_risk %}
+      <tr>
+        <td>{{ d.document_date or '—' }}</td>
+        <td><a href="/dashboard/document/{{ d.document_id }}">{{ d.supplier_or_customer or '—' }}</a></td>
+        <td>{{ d.document_number or '—' }}</td>
+        <td class="amount">{{ d.vat_amount | euros }}</td>
+        <td>{{ d.deadline or '—' }}</td>
+        <td>{{ d.claimed_period or '—' }}</td>
+        <td style="color:var(--bad)">{{ d.filed_on or _("Month to check") }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+
+{% if timebar_lost or vat_write_off_rows %}
+<div style="padding: 20px 32px 0">
+  <div class="report-section-title" style="margin-bottom:8px">
+    <span>{{ _("Lost VAT — time limit expired, to be recorded by financial year") }}</span>
+  </div>
+  <div class="text-muted" style="margin-bottom:12px;font-size:12px;max-width:78ch">
+    {{ _("Check the paper filings, the later returns and the tax office's decisions before recording a loss.") }}
+    {{ _("An established loss is booked in the financial year in which the time limit expired.") }}
+    {{ _("The VAT follows the treatment of the corresponding expense · deductible part to 6403, DNA part to 6404, credit to 411.") }}
+    <br>
+    {{ _("The calculation includes state D and the reconciled documents with no entry in the purchase journal.") }}
+    {{ _("It includes the latter automatically if their quarter has no filing recorded in {product}.", product=display_name()) }}
+    {{ _("A recorded filing requires a reasoned confirmation in the list below.") }}
+  </div>
+
+  {% for r in vat_write_off_rows %}
+  {% if r.booked %}
+  <div class="et-writeoff" style="margin-bottom:10px">
+    {{ _("<strong>Time bar {year} — booked</strong>: {amount} € ({n} documents · deductible {deductible} € · DNA {dna} €) — <a href=\"/dashboard/journal/{entry_id}\">entry #{entry_id}</a>", year=r.expiry_year, amount=r.booked.amount | euros, n=r.booked.document_count, deductible=r.booked.deductible_amount | euros, dna=r.booked.dna_amount | euros, entry_id=r.booked.entry_id) }}
+    <div class="et-writeoff-detail">
+      {{ _("basis: {basis} · by {user} · {date}", basis=r.booked.basis, user=r.booked.created_by, date=r.booked.created_at) }}
+      {% if r.pool and r.pool.total != r.booked.amount %}
+      <br><strong style="color:var(--warn,#92400e)">⚠️ {{ _("the pool recomputed today ({amount} €) differs from the booked amount — journals imported since have moved documents; cancel and rebook to resize.", amount=r.pool.total | euros) }}</strong>
+      {% endif %}
+    </div>
+    <form method="post" action="/dashboard/vat/write-off/delete"
+          style="margin-top:8px;display:flex;gap:8px;align-items:center">
+      <input type="hidden" name="expiry_year" value="{{ r.expiry_year }}">
+      <input type="text" name="reason" placeholder="{{ _("Reason for the cancellation") }}" required
+             style="flex:1;padding:5px 8px;border:1px solid var(--rule);border-radius:4px;font-size:12px">
+      <button type="submit" class="btn-ghost" style="font-size:12px"
+              onclick="return confirm({{ _("Cancel the {year} write-off and delete entry #{entry_id}?", year=r.expiry_year, entry_id=r.booked.entry_id) | tojson | forceescape }})">
+        {{ _("Cancel the entry") }}</button>
+    </form>
+  </div>
+  {% elif r.pool %}
+  <div class="et-writeoff et-writeoff-due" style="margin-bottom:10px">
+    {% if r.pool.unresolved_total -%}
+    {{ _("<strong>Time bar {year} — to book: {total} €</strong> ({n} documents · chargeability {chargeable_year}) — deductible <strong>{deductible} €</strong> (6403) · DNA <strong>{dna} €</strong> (6404), of which {unresolved} € with no booked nature → DNA as a precaution", year=r.expiry_year, total=r.pool.total | euros, n=r.pool.documents | length, chargeable_year=r.expiry_year - 3, deductible=r.pool.deductible_total | euros, dna=r.pool.dna_total | euros, unresolved=r.pool.unresolved_total | euros) }}
+    {%- else -%}
+    {{ _("<strong>Time bar {year} — to book: {total} €</strong> ({n} documents · chargeability {chargeable_year}) — deductible <strong>{deductible} €</strong> (6403) · DNA <strong>{dna} €</strong> (6404)", year=r.expiry_year, total=r.pool.total | euros, n=r.pool.documents | length, chargeable_year=r.expiry_year - 3, deductible=r.pool.deductible_total | euros, dna=r.pool.dna_total | euros) }}
+    {%- endif %}
+    <form method="post" action="/dashboard/vat/write-off"
+          style="margin-top:8px;display:flex;gap:8px;align-items:center">
+      <input type="hidden" name="expiry_year" value="{{ r.expiry_year }}">
+      <input type="text" name="basis" required
+             placeholder="{{ _("Basis (required) — why recovery is definitively closed") }}"
+             style="flex:1;padding:5px 8px;border:1px solid var(--rule);border-radius:4px;font-size:12px">
+      <button type="submit" class="btn-ghost" style="font-size:12px">{{ _("Book") }}</button>
+    </form>
+  </div>
+  {% endif %}
+  {% endfor %}
+</div>
+{% endif %}
+
+{% if lost_candidates or lost_confirmed %}
+<div style="padding: 20px 32px 0">
+  <div class="report-section-title" style="margin-bottom:8px">
+    <span>{% if lost_candidates | length == 1 %}{{ _("Document missing from the imported journal, quarter filed, time limit expired — to confirm (1 document)") }}{% else %}{{ _("Document missing from the imported journal, quarter filed, time limit expired — to confirm ({n} documents)", n=lost_candidates | length) }}{% endif %}</span>
+  </div>
+  <div class="text-muted" style="margin-bottom:12px;font-size:12px;max-width:78ch">
+    {{ _("Documents reconciled with the bank without any entry in the purchase journal, whose deduction time limit has expired but whose <strong>own quarter has been filed</strong>: the VAT could in theory be included in the filed grid 59 ({product} may not have the journal for that period).", product=display_name()) }}
+    {{ _("Asserting that it is not there is a <strong>judgement</strong> — each confirmation requires a reasoned basis and is audited; the document then joins the pool of its expiry year above.") }}
+  </div>
+  {% if lost_candidates %}
+  <table class="report-table">
+    <thead>
+      <tr><th>{{ _("Date") }}</th><th>{{ _("Supplier") }}</th><th>{{ _("No.") }}</th><th class="amount">{{ _("VAT") }}</th>
+          <th>{{ _("Expiry") }}</th><th>{{ _("Quarter") }}</th><th style="min-width:340px">{{ _("Confirm “never deducted”") }}</th></tr>
+    </thead>
+    <tbody>
+      {% for d in lost_candidates[:25] %}
+      <tr>
+        <td>{{ d.document_date or '—' }}</td>
+        <td><a href="/dashboard/document/{{ d.document_id }}">{{ d.supplier_or_customer or '—' }}</a></td>
+        <td>{{ d.document_number or '—' }}</td>
+        <td class="amount">{{ d.vat_amount | euros }}</td>
+        <td>{{ d.deadline[:4] if d.deadline else '—' }}</td>
+        <td>{{ d.own_period }}</td>
+        <td>
+          <form method="post" action="/dashboard/vat/confirm-lost"
+                style="display:flex;gap:6px;align-items:center">
+            <input type="hidden" name="document_id" value="{{ d.document_id }}">
+            <input type="text" name="basis" required
+                   placeholder="{{ _("Basis (required) — why missing from the filed return") }}"
+                   style="flex:1;padding:4px 7px;border:1px solid var(--rule);border-radius:4px;font-size:12px">
+            <button type="submit" class="btn-ghost" style="font-size:12px">{{ _("Confirm") }}</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+      {% if lost_candidates | length > 25 %}
+      <tr><td colspan="7" class="text-muted">{% if lost_candidates | length == 26 %}{{ _("… and 1 more document.") }}{% else %}{{ _("… and {n} more documents.", n=lost_candidates | length - 25) }}{% endif %}</td></tr>
+      {% endif %}
+    </tbody>
+  </table>
+  {% endif %}
+  {% if lost_confirmed %}
+  <div class="report-section-title" style="margin:16px 0 8px">
+    <span>{{ _("Confirmed ({n})", n=lost_confirmed | length) }}</span>
+  </div>
+  <table class="report-table">
+    <thead>
+      <tr><th>{{ _("Date") }}</th><th>{{ _("Supplier") }}</th><th class="amount">{{ _("VAT") }}</th><th>{{ _("Expiry") }}</th>
+          <th>{{ _("Basis") }}</th><th>{{ _("By") }}</th><th style="min-width:280px">{{ _("Cancel") }}</th></tr>
+    </thead>
+    <tbody>
+      {% for r in lost_confirmed %}
+      <tr>
+        <td>{{ r.doc.document_date }}</td>
+        <td><a href="/dashboard/document/{{ r.doc.document_id }}">{{ r.doc.supplier_or_customer or '—' }}</a></td>
+        <td class="amount">{{ r.doc.vat_amount | euros }}</td>
+        <td>{{ r.confirmation.expiry_year }}</td>
+        <td style="max-width:32ch">{{ r.confirmation.basis }}</td>
+        <td>{{ r.confirmation.confirmed_by }}</td>
+        <td>
+          <form method="post" action="/dashboard/vat/confirm-lost/clear"
+                style="display:flex;gap:6px;align-items:center">
+            <input type="hidden" name="document_id" value="{{ r.doc.document_id }}">
+            <input type="text" name="reason" required placeholder="{{ _("Reason") }}"
+                   style="flex:1;padding:4px 7px;border:1px solid var(--rule);border-radius:4px;font-size:12px">
+            <button type="submit" class="btn-ghost" style="font-size:12px">{{ _("Cancel") }}</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</div>
+{% endif %}
+
+{% if timebar_lost %}
+<div style="padding: 20px 32px 0">
+  <div class="report-section-title" style="margin-bottom:8px">
+    <span>{{ _("State D — detail (25 largest)") }}</span>
+  </div>
+  <table class="report-table">
+    <thead>
+      <tr><th>{{ _("Date") }}</th><th>{{ _("Supplier") }}</th><th>{{ _("No.") }}</th><th class="amount">{{ _("VAT") }}</th>
+          <th>{{ _("Deadline") }}</th><th>{{ _("Booked period") }}</th></tr>
+    </thead>
+    <tbody>
+      {% for d in timebar_lost %}
+      <tr>
+        <td>{{ d.document_date or '—' }}</td>
+        <td><a href="/dashboard/document/{{ d.document_id }}">{{ d.supplier_or_customer or '—' }}</a></td>
+        <td>{{ d.document_number or '—' }}</td>
+        <td class="amount">{{ d.vat_amount | euros }}</td>
+        <td>{{ d.deadline or '—' }}</td>
+        <td>{{ d.claimed_period or '—' }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+
+{% if timebar_unresolved %}
+<div style="padding: 20px 32px 0">
+  <div class="report-section-title" style="margin-bottom:8px">
+    <span>{% if timebar_unresolved | length == 1 %}{{ _("Unknown state, time limit still open — to establish (1 document)") }}{% else %}{{ _("Unknown state, time limit still open — to establish ({n} documents)", n=timebar_unresolved | length) }}{% endif %}</span>
+  </div>
+  <div class="text-muted" style="margin-bottom:12px;font-size:12px;max-width:78ch">
+    {{ _("Look for the invoice in grid 59 of its quarter and of the later returns.") }}
+    {{ _("Check its date when the time limit is unknown.") }}
+    {{ _("The amounts below concern the documents linked to a payment or an entry and remain to be investigated.") }}
+    <br>
+    <strong>{{ _("Quarter filed · {amount} €", amount=timebar_unresolved_filed_vat | euros) }}</strong> ·
+    <strong>{{ _("Quarter without a recorded filing · {amount} €", amount=timebar_unresolved_unfiled_vat | euros) }}</strong>
+    {%- if timebar_unresolved_undated_vat %} ·
+    <strong>{{ _("Undated document → quarter cannot be determined: {amount} €", amount=timebar_unresolved_undated_vat | euros) }}</strong>
+    {%- endif %}
+    {%- if timebar_unresolved_presence_vat %} ·
+    <span>{{ _("Not reconciled (presence only, not counted): {amount} €", amount=timebar_unresolved_presence_vat | euros) }}</span>
+    {%- endif %}
+  </div>
+  <table class="report-table">
+    <thead>
+      <tr><th>{{ _("Date") }}</th><th>{{ _("Supplier") }}</th><th>{{ _("No.") }}</th><th class="amount">{{ _("VAT") }}</th>
+          <th>{{ _("Deadline") }}</th><th>{{ _("Time limit") }}</th><th>{{ _("Reconciled") }}</th><th>{{ _("Document quarter") }}</th></tr>
+    </thead>
+    <tbody>
+      {% for d in timebar_unresolved[:25] %}
+      <tr {% if not d.counted %}class="text-muted"{% endif %}>
+        <td>{{ d.document_date or '—' }}</td>
+        <td><a href="/dashboard/document/{{ d.document_id }}">{{ d.supplier_or_customer or '—' }}</a></td>
+        <td>{{ d.document_number or '—' }}</td>
+        <td class="amount">{{ d.vat_amount | euros }}</td>
+        <td>{{ d.deadline or '—' }}</td>
+        <td>{{ window_badge(d.window, d.days_left) }}</td>
+        <td>
+          {% if d.allocated %}{{ _("yes") }}
+          {% else %}<span class="status-tag" style="background:#e5e7eb;color:#6b7280">{{ _("presence only") }}</span>
+          {% endif %}
+        </td>
+        <td>
+          {{ d.own_period or '—' }}
+          {% if d.own_period_filed %}
+            <span class="status-tag" style="background:#fef3c7;color:#92400e">{{ _("return filed") }}</span>
+          {% elif d.own_period_filed is false %}
+            <span class="status-tag" style="background:#dcfce7;color:#166534">{{ _("no filing recorded") }}</span>
+          {% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% if timebar_unresolved | length > 25 %}
+  <div class="text-muted" style="margin-top:6px;font-size:12px">
+    {{ _("25 largest of {n}.", n=timebar_unresolved | length) }}
+  </div>
+  {% endif %}
+</div>
+{% endif %}
+
+{% if timebar_e_open %}
+<div style="padding: 20px 32px 0">
+  <div class="report-section-title" style="margin-bottom:8px">
+    <span>{% if timebar_e_open | length == 1 %}{{ _("State E, time limit still open — decision can be revised (1 document, {amount} €)", amount=timebar_e_open_vat | euros) }}{% else %}{{ _("State E, time limit still open — decision can be revised ({n} documents, {amount} €)", n=timebar_e_open | length, amount=timebar_e_open_vat | euros) }}{% endif %}</span>
+  </div>
+  <div class="text-muted" style="font-size:12px;max-width:78ch">
+    {{ _("Booked as non-deductible, but the time limit has not run out: the decision can still be revised.") }}
+    {{ _("For a mixed taxable person, the amount depends on its right to deduct.") }}
+    {{ _("Once the deadline has passed, the decision becomes final.") }}
+  </div>
+</div>
+{% endif %}
+
+{# ── 4) How much of each filed return the archive explains ─ #}
+<div style="padding: 20px 32px 32px">
+  <div class="report-section-title" style="margin-bottom:8px">
+    <span>{{ _("Coverage: grid 59 declared vs accounting journal") }}</span>
+  </div>
+  <div class="text-muted" style="margin-bottom:12px;font-size:12px;max-width:74ch">
+    {{ _("States A–E rest on the accountant's purchase journals.") }}
+    {{ _("For each <strong>filed</strong> period, this table shows what share of the declared deductible VAT (grid 59) the archived journal actually explains — the remainder is not classified and stays <em>unknown</em>.") }}
+    {{ _("Total unexplained: <strong>{amount} €</strong>.", amount=timebar_unaccounted | euros) }}
+  </div>
+  <table class="report-table">
+    <thead>
+      <tr><th>{{ _("Period") }}</th><th>{{ _("Filed on") }}</th><th class="amount">{{ _("Grid 59 declared") }}</th>
+          <th class="amount">{{ _("Journal (VAT deducted)") }}</th><th class="amount">{{ _("Entries") }}</th>
+          <th class="amount">{{ _("Unexplained") }}</th></tr>
+    </thead>
+    <tbody>
+      {% for c in timebar.coverage %}
+      <tr>
+        <td style="font-weight:600">{{ c.period }}</td>
+        <td>{{ c.filed_on or '—' }}</td>
+        <td class="amount">{{ c.submitted_grid_59 | euros }}</td>
+        <td class="amount">{{ c.archive_deducted | euros }}</td>
+        <td class="amount">{{ c.archive_bookings or '—' }}</td>
+        <td class="amount" {% if c.unaccounted %}style="color:var(--warn);font-weight:600"{% endif %}>
+          {{ c.unaccounted | euros }}</td>
+      </tr>
+      {% endfor %}
+      {% if not timebar.coverage %}
+      <tr><td colspan="6" class="text-muted" style="text-align:center">{{ _("No filing recorded.") }}</td></tr>
+      {% endif %}
+    </tbody>
+  </table>
+</div>
+
+</details>
+
+<style>
+.et-writeoff {
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  font-size: 12px;
+  line-height: 1.5;
+  background: var(--green-bg, #e6f4ea);
+  color: var(--ink);
+  max-width: 78ch;
+}
+.et-writeoff-due { background: var(--red-bg, #fce8e6); }
+.et-writeoff-detail {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--ink-3);
+}
+</style>
+{% endblock %}

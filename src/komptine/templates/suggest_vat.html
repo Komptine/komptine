@@ -1,0 +1,261 @@
+{% extends "base.html" %}
+{% block title %}{{ _("Suggest VAT numbers") }} — {{ company }}{% endblock %}
+
+{% block content %}
+{# ── Page header ─────────────────────────────────────────── #}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ _("Reconcile") }} · {{ _("Entities") }}</div>
+    <h1>{{ _("VAT number suggestions") }}</h1>
+    <div class="subtitle">
+      {% if suggestions | length == 1 %}{{ _("1 new suggestion from document supplier_vat fields") }}{% else %}{{ _("{n} new suggestions from document supplier_vat fields", n=suggestions | length) }}{% endif %}
+    </div>
+  </div>
+  <div style="display:flex;gap:8px;align-items:center">
+    <a href="/dashboard/entities" class="btn-ghost">{{ _("Back to Entities") }}</a>
+    {% if suggestions %}
+    <button class="btn-primary" onclick="applySelected()" id="apply-btn" disabled>
+      {{ _("Apply selected ({n})", n=0) }}
+    </button>
+    {% endif %}
+  </div>
+</div>
+
+{% if not suggestions and not already_assigned and not conflicts %}
+<div style="padding:32px;text-align:center;color:var(--ink-3)">
+  <p>{{ _("No VAT number suggestions found.") }} {{ _("Either all documents already have their supplier VAT numbers assigned, or no documents have supplier_vat populated with entity links.") }}</p>
+</div>
+{% endif %}
+
+{% if conflicts %}
+{# ── Conflicts ────────────────────────────────────────────── #}
+<div style="padding: 0 32px 40px">
+  <div class="report-section-title" style="margin-bottom:4px">
+    <span style="color:var(--bad)">{{ _("Conflicts ({n})", n=conflicts | length) }}</span>
+  </div>
+  <p style="font-size:12px;color:var(--ink-3);margin:0 0 12px">
+    {{ _("These VAT numbers appear on documents linked to different entities.") }}
+    {{ _("The same supplier VAT should not belong to multiple entities — investigate and fix the entity assignment on the affected documents.") }}
+  </p>
+  <table class="ledger-table">
+    <thead>
+      <tr>
+        <th>{{ _("VAT number") }}</th>
+        <th>{{ _("Claimed by") }}</th>
+        <th style="width:100px"></th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for c in conflicts %}
+      {% set sorted_entities = c.entities | sort(attribute='entity_id') %}
+      <tr data-conflict data-target-id="{{ sorted_entities[0].entity_id }}" data-source-ids="{{ sorted_entities[1:] | map(attribute='entity_id') | list | join(',') }}">
+        <td style="font-family:var(--font-mono);font-size:12px;font-weight:500;color:var(--bad)">{{ c.vat_number_canonical | format_vat }}</td>
+        <td>
+          {% for e in sorted_entities %}
+            <a href="/dashboard/entity/{{ e.entity_id }}" style="color:inherit">{{ e.entity_name }}</a>
+            <span style="font-size:11px;color:var(--ink-3)">(#{{ e.entity_id }}, {% if e.doc_count == 1 %}{{ _("1 doc") }}{% else %}{{ _("{n} docs", n=e.doc_count) }}{% endif %})</span>{% if not loop.last %}, {% endif %}
+          {% endfor %}
+        </td>
+        <td class="merge-cell">
+          <button class="btn-ghost" style="font-size:11px;padding:2px 8px" onclick="mergeConflict(this)">
+            {{ _("Merge → #{id}", id=sorted_entities[0].entity_id) }}
+          </button>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+
+{% if suggestions %}
+{# ── Suggestions table ────────────────────────────────────── #}
+<div style="padding: 0 32px 40px">
+  <div class="report-section-title" style="margin-bottom:4px">
+    <span>{{ _("Suggested assignments ({n})", n=suggestions | length) }}</span>
+  </div>
+  <p style="font-size:12px;color:var(--ink-3);margin:0 0 12px">
+    {{ _("These VAT numbers appear consistently on documents linked to a single entity.") }}
+    {{ _("Check the ones you want to assign and click \"Apply selected\".") }}
+  </p>
+  <table class="ledger-table">
+    <thead>
+      <tr>
+        <th style="width:32px">
+          <input type="checkbox" id="select-all" onchange="toggleAll(this.checked)">
+        </th>
+        <th>{{ _("Entity") }}</th>
+        <th>{{ _("VAT number") }}</th>
+        <th>{{ _("Country") }}</th>
+        <th class="right">{{ _("Documents") }}</th>
+        <th style="width:80px">{{ _("Status") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for s in suggestions %}
+      <tr data-suggestion data-entity-id="{{ s.entity_id }}" data-vat="{{ s.vat_number_canonical }}" data-country="{{ s.country_code or '' }}">
+        <td>
+          <input type="checkbox" class="vat-check" onchange="updateCount()">
+        </td>
+        <td>
+          <a href="/dashboard/entity/{{ s.entity_id }}" style="color:inherit;font-weight:500">{{ s.entity_name }}</a>
+        </td>
+        <td style="font-family:var(--font-mono);font-size:12px">{{ s.vat_number_canonical | format_vat }}</td>
+        <td>{{ s.country_code or '—' }}</td>
+        <td class="amount">{{ s.doc_count }}</td>
+        <td class="status-cell"></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+
+{% if already_assigned %}
+{# ── Already assigned ─────────────────────────────────────── #}
+<div style="padding: 0 32px 40px">
+  <div class="report-section-title" style="margin-bottom:4px">
+    <span style="color:var(--ink-3)">{{ _("Already assigned ({n})", n=already_assigned | length) }}</span>
+  </div>
+  <p style="font-size:12px;color:var(--ink-3);margin:0 0 12px">
+    {{ _("These VAT numbers from documents are already registered to their respective entities.") }}
+  </p>
+  <table class="ledger-table" style="opacity:0.7">
+    <thead>
+      <tr>
+        <th>{{ _("Entity") }}</th>
+        <th>{{ _("VAT number") }}</th>
+        <th>{{ _("Country") }}</th>
+        <th class="right">{{ _("Documents") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for s in already_assigned %}
+      <tr>
+        <td>
+          <a href="/dashboard/entity/{{ s.entity_id }}" style="color:inherit">{{ s.entity_name }}</a>
+        </td>
+        <td style="font-family:var(--font-mono);font-size:12px">{{ s.vat_number_canonical | format_vat }}</td>
+        <td>{{ s.country_code or '—' }}</td>
+        <td class="amount">{{ s.doc_count }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+
+<script>
+const T = {
+    applySelected: {{ _("Apply selected ({n})", n="{n}") | tojson }},
+    merging: {{ _("Merging…") | tojson }},
+    merged: {{ _("Merged") | tojson }},
+    failed: {{ _("Failed") | tojson }},
+    applying: {{ _("Applying…") | tojson }},
+    done: {{ _("Done") | tojson }},
+    doneCount: {{ _("Done ({applied} applied, {errors} errors)", applied="{applied}", errors="{errors}") | tojson }}
+};
+function toggleAll(checked) {
+    document.querySelectorAll('.vat-check').forEach(function(cb) {
+        cb.checked = checked;
+    });
+    updateCount();
+}
+
+function updateCount() {
+    var checked = document.querySelectorAll('.vat-check:checked').length;
+    var btn = document.getElementById('apply-btn');
+    if (btn) {
+        btn.disabled = checked === 0;
+        btn.textContent = T.applySelected.replace('{n}', checked);
+    }
+}
+
+function mergeConflict(btn) {
+    var row = btn.closest('tr[data-conflict]');
+    var targetId = row.getAttribute('data-target-id');
+    var sourceIds = row.getAttribute('data-source-ids').split(',');
+    var cell = row.querySelector('.merge-cell');
+
+    btn.disabled = true;
+    btn.textContent = T.merging;
+
+    var i = 0;
+    function mergeNext() {
+        if (i >= sourceIds.length) {
+            cell.innerHTML = '<span style="color:var(--ok);font-size:11px;font-weight:500">' + escHtml(T.merged) + '</span>';
+            row.style.opacity = '0.5';
+            return;
+        }
+        fetch('/entities/' + targetId + '/merge', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({source_id: parseInt(sourceIds[i])})
+        }).then(function(resp) {
+            if (!resp.ok) return resp.json().then(function(e) { throw new Error(e.detail || T.failed); });
+            i++;
+            mergeNext();
+        }).catch(function(err) {
+            cell.innerHTML = '<span style="color:var(--bad);font-size:11px">' + escHtml(err.message) + '</span>';
+        });
+    }
+    mergeNext();
+}
+
+function applySelected() {
+    var rows = document.querySelectorAll('tr[data-suggestion]');
+    var tasks = [];
+    rows.forEach(function(row) {
+        var cb = row.querySelector('.vat-check');
+        if (cb && cb.checked) {
+            tasks.push({
+                row: row,
+                entityId: row.getAttribute('data-entity-id'),
+                vat: row.getAttribute('data-vat'),
+                country: row.getAttribute('data-country') || null
+            });
+        }
+    });
+
+    if (tasks.length === 0) return;
+
+    var btn = document.getElementById('apply-btn');
+    btn.disabled = true;
+    btn.textContent = T.applying;
+
+    var done = 0;
+    var errors = 0;
+
+    tasks.forEach(function(task) {
+        var statusCell = task.row.querySelector('.status-cell');
+        statusCell.textContent = '…';
+        statusCell.style.color = 'var(--ink-3)';
+
+        fetch('/entities/' + task.entityId + '/vat-numbers', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({vat_number: task.vat, country_code: task.country})
+        }).then(function(resp) {
+            if (!resp.ok) return resp.json().then(function(e) { throw new Error(e.detail || T.failed); });
+            statusCell.textContent = T.done;
+            statusCell.style.color = 'var(--ok)';
+            statusCell.style.fontWeight = '500';
+            task.row.querySelector('.vat-check').checked = false;
+            task.row.querySelector('.vat-check').disabled = true;
+            task.row.style.opacity = '0.5';
+        }).catch(function(err) {
+            statusCell.textContent = err.message;
+            statusCell.style.color = 'var(--bad)';
+            errors++;
+        }).finally(function() {
+            done++;
+            if (done === tasks.length) {
+                btn.disabled = false;
+                btn.textContent = T.doneCount.replace('{applied}', done - errors).replace('{errors}', errors);
+                updateCount();
+            }
+        });
+    });
+}
+</script>
+{% endblock %}

@@ -1,0 +1,45 @@
+# Paths and values the privacy guard (.github/scripts/privacy_guard.py) lets through.
+#
+# The guard reads this file from the base branch, never from the pull request: a pull request
+# that changes it fails until a code owner (.github/CODEOWNERS) has approved its latest commit
+# and re-run the check. Only synthetic data, or public material that belongs to no client. Never
+# add a real company's identifier to make a check pass — replace the data with synthetic data
+# instead (CONTRIBUTING.md).
+#
+#   path:<pattern>   files that may have a blocked kind (PDF, image, CSV, XML, database…) or be
+#                    binary; '*' and '?' stay within one directory
+#   value:<text>     an exact identifier, key or e-mail address known to be synthetic or public
+#                    (spaces and dots ignored)
+#   identity:<address>  the noreply address of an account that may commit here
+
+# The accounts that commit here (CONTRIBUTING.md): no other author or committer gets in.
+identity:369139900+cob-rash@users.noreply.github.com
+
+# The chart of accounts shipped with komptine.
+path:data/pcmn_accounts.csv
+# The dashboard's fonts, vendored under the SIL Open Font License.
+path:src/komptine/static/fonts/*.woff2
+# The schema and its migrations, the dashboard's languages.
+path:src/komptine/schema.sql
+path:migrations/*.sql
+path:src/komptine/locales/*.json
+
+# Synthetic Belgian enterprise numbers used in tests and docs (they pass the modulo-97 check).
+value:0123456749
+value:0987654394
+# The IBAN of the public ISO 13616 / EU documentation examples.
+value:BE68539007547034
+# A synthetic document id in tests/test_dashboard.py, which the key check would take for one.
+value:deadbeefdeadbeefdeadbeefdeadbeef
+# The example addresses in the documentation of two official Intervat schemas, vendored
+# unchanged.
+value:something@someserver.com
+value:firstname.lastname@mailserver.domain.com
+value:username-something@some-server.tld
+# Structured communications invented for the tests (repeated digits), and the one Belgian
+# payment slips are documented with.
+value:123/4567/89002
+value:111/2223/33491
+value:000/0000/00101
+value:012/3456/78939
+value:090/9337/55493

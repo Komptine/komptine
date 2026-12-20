@@ -1,0 +1,230 @@
+{% extends "base.html" %}
+{% from "_macros/status.html" import stat_item %}
+{% block title %}{{ _("Form 275 U") }} — {{ _("AY {year}", year=result.assessment_year) }} — {{ company }}{% endblock %}
+
+{% block content %}
+{# ── Page header ─────────────────────────────────────────── #}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ _("Extras") }} · 275U</div>
+    <h1>{{ _("Form 275 U — investment deduction") }}</h1>
+    <div class="subtitle">{{ company }} · {{ _("assessment year {year}", year=result.assessment_year) }} ·
+      {{ _("accounting year from {start} to {end}", start=result.period_from, end=result.period_to) }}</div>
+  </div>
+  <div class="page-actions">
+    {# The PDF link changes meaning with the blockers: a deposit when there are
+       none, a draft carrying them printed on its face when there are. Offering
+       a "Relevé (PDF)" that answers 409 would be the page lying about itself. #}
+    {% if result.blockers %}
+    <a href="/dashboard/form-275u.pdf?year={{ year }}&force=1" class="btn-ghost" download>{{ _("DRAFT (PDF)") }}</a>
+    {% else %}
+    <a href="/dashboard/form-275u.pdf?year={{ year }}" class="btn-ghost" download>{{ _("Form 275 U (PDF)") }}</a>
+    {% endif %}
+    <a href="/dashboard/form-275u.xlsx?year={{ year }}" class="btn-ghost" download>{{ _("Export to Excel") }}</a>
+    <a href="/dashboard/biztax?year={{ year }}" class="btn-ghost">Cadre VI</a>
+  </div>
+</div>
+
+{# ── Stat strip ──────────────────────────────────────────── #}
+<div class="stat-strip" style="grid-template-columns: repeat(4, 1fr)">
+  {{ stat_item(_("Investment value"), result.total_investment_value | euros, _("share retained, art. 75, 3° applied")) }}
+  {{ stat_item(_("Deduction for the period"), result.codes['8310'] | euros, _("code 8310 — in one go")) }}
+  {{ stat_item(_("Deducted (1437.1)"), result.codes['1437.1'] | euros, _("what the return deducts")) }}
+  {{ stat_item(_("To carry forward (8370)"), result.codes['8370'] | euros, _("to later periods")) }}
+</div>
+
+{# ── Emittability ────────────────────────────────────────── #}
+<div style="padding: 16px 32px 0">
+  {% if result.blockers %}
+  {# THE reason this page exists: the PDF writer refuses while
+     anything is undecided, so before this page the figures were hardest to
+     consult exactly when someone most needed to see them. Rendered verbatim
+     from check_emittable, the same list the writer refuses on, so the page and
+     the form can never tell the user different things. #}
+  <div style="border-left:3px solid var(--bad,#b91c1c);padding:10px 14px;
+              background:rgba(185,28,28,.06)">
+    <div style="font-weight:600;color:var(--bad,#b91c1c)">{{ _("This form cannot be filed as it stands.") }}</div>
+    <div class="text-muted" style="font-size:12px;margin-top:4px">
+      {{ _("The amounts below are computed and exact.") }}
+      {{ _("What is missing are decisions — the computation is never blocked, only issuing the form is.") }}
+    </div>
+    <ul style="margin:6px 0 0;padding-left:18px;font-size:12px">
+      {% for blocker in result.blockers %}<li>{{ blocker }}</li>{% endfor %}
+    </ul>
+  </div>
+  {% else %}
+  <div style="border-left:3px solid var(--ok);padding:10px 14px;background:rgba(16,122,87,.06);
+              font-size:12px">
+    <b>{{ _("Ready to file.") }}</b> {{ _("No art. 75, 3° verdict pending, small-company status recorded, every acquisition classified.") }}
+  </div>
+  {% endif %}
+</div>
+
+{# ── a) The grid: one column per rate actually used ──────── #}
+<div style="padding: 20px 32px 0">
+  <div class="report-section-title" style="margin-bottom:8px">
+    <span>{{ _("One-off investment deduction") }}</span>
+  </div>
+  <div class="text-muted" style="margin-bottom:8px;font-size:12px">
+    {{ _("The declared value is the share that actually gives rise to the deduction: an asset whose use is partly ceded declares its own share, so that value × percentage reproduces the deduction.") }}
+  </div>
+  <table class="ledger-table">
+    <thead>
+      <tr>
+        <th>{{ _("Column") }}</th>
+        <th>{{ _("Label") }}</th>
+        <th class="right">{{ _("Percentage") }}</th>
+        <th class="right">{{ _("Investment value") }}</th>
+        <th class="right">{{ _("Deduction") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for c in result.columns %}
+      <tr>
+        <td><span class="cell-ident">{{ c.column }}</span></td>
+        <td style="font-size:12px">{{ c.label }}</td>
+        <td class="amount">{{ c.rate }} %</td>
+        <td class="amount">{{ c.investment_value | euros }}</td>
+        <td class="amount" style="font-weight:600">{{ c.deduction | euros }}</td>
+      </tr>
+      {% endfor %}
+      {% if not result.columns %}
+      <tr><td colspan="5" style="text-align:center;color:var(--ink-3);padding:2rem">
+        {{ _("No investment giving rise to the deduction for this exercise — there is nothing to declare.") }}</td></tr>
+      {% endif %}
+    </tbody>
+  </table>
+</div>
+
+{# ── b) The official recap codes ─────────────────────────── #}
+<div style="padding: 20px 32px 0">
+  <div class="report-section-title" style="margin-bottom:8px">
+    <span>{{ _("Recap — official codes") }}</span>
+  </div>
+  <table class="ledger-table">
+    <thead>
+      <tr><th></th><th style="width:90px">{{ _("Codes") }}</th><th class="right" style="width:180px">{{ _("Taxable period") }}</th></tr>
+    </thead>
+    <tbody>
+      {% for line, value in recap %}
+      <tr>
+        <td style="{% if line.indent %}padding-left:32px;font-size:12px;color:var(--ink-3){% endif %}{% if line.total %}font-weight:600{% endif %}">{{ line.label }}</td>
+        <td><span class="cell-ident">{{ line.code }}</span></td>
+        <td class="amount" {% if line.total %}style="font-weight:600"{% endif %}>{{ value | euros }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <div class="text-muted" style="margin-top:8px;font-size:11px">
+    {{ spread_note }}. {{ _("Structure and codes taken from the official 275 U form — <strong>to be checked against the 275U tab of Biztax before filing</strong>, which prints the codes and the rate that are authoritative.") }}
+    {{ _("From AY 2026, acquisitions from 01.01.2025 have their own codes (8315, 8350–8352, 8381–8382), checked against the official AY 2026 form.") }}
+    {% if result.lapsing %}<br>{{ _("<strong>{amount}</strong> of deduction reach the end of their carry-forward period this period: they are not declared in 8370.", amount=result.lapsing | euros) }}{% endif %}
+  </div>
+</div>
+
+{# ── c) The carried-forward stock, lot by lot ────────────── #}
+{% if result.stock %}
+<div style="padding: 20px 32px 0">
+  <div class="report-section-title" style="margin-bottom:8px">
+    <span>{{ _("Carry-forward — lot by lot") }}</span>
+  </div>
+  <div class="text-muted" style="margin-bottom:8px;font-size:12px">
+    {{ _("What feeds codes 8330 and 8370.") }}
+    {{ _("Expiry is a property of the pair (regime, acquisition date), never of the column: art. 201 §1 al. 5 only covers the increased rates and is repealed for acquisitions from 01.01.2025.") }}
+    {{ _("Consumption is lot by lot, the one closest to expiry first.") }}
+  </div>
+  <table class="ledger-table">
+    <thead>
+      <tr>
+        <th>{{ _("Movement") }}</th>
+        <th class="right">{{ _("Origin") }}</th>
+        <th>{{ _("Column") }}</th>
+        <th>{{ _("Regime") }}</th>
+        <th>{{ _("Deductible through") }}</th>
+        <th class="right">{{ _("Amount") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for movement, lots, tone in [
+           (_("Expired at opening (art. 201 §1 al. 5)"), result.stock.expired, 'var(--bad,#b91c1c)'),
+           (_("Stock at opening (after expiry)"), result.stock.lots_in, ''),
+           (_("Absorbed by this exercise"), result.stock.consumed, ''),
+           (_("Carried forward to later periods"), result.stock.lots_out, 'var(--ink-3)')] %}
+        {% for lot in lots %}
+        <tr>
+          <td style="font-size:12px{% if tone %};color:{{ tone }}{% endif %}">{{ movement }}</td>
+          <td class="amount">{{ lot.origin_year }}</td>
+          <td style="font-size:12px"><span class="cell-ident">{{ lot.column }}</span></td>
+          <td style="font-size:12px">{{ lot.regime }}</td>
+          <td style="font-size:12px">{% if lot.expires_after %}{{ lot.expires_after }}{% else %}<span class="cell-muted">{{ _("no time limit") }}</span>{% endif %}</td>
+          <td class="amount"{% if tone %} style="color:{{ tone }}"{% endif %}>{{ lot.amount | euros }}</td>
+        </tr>
+        {% endfor %}
+      {% endfor %}
+      {% if not (result.stock.expired or result.stock.lots_in or result.stock.consumed or result.stock.lots_out) %}
+      <tr><td colspan="6" style="text-align:center;color:var(--ink-3);padding:1.5rem">
+        {{ _("No carry-forward — neither opening stock nor balance to carry forward.") }}</td></tr>
+      {% endif %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+
+{# ── d) The annex, per asset ─────────────────────────────── #}
+<div style="padding: 20px 32px 40px">
+  <div class="report-section-title" style="margin-bottom:8px">
+    <span>{{ _("Annex — fixed asset detail ({n})", n=annex | length) }}</span>
+  </div>
+  <div class="text-muted" style="margin-bottom:8px;font-size:12px">
+    {{ _("To be kept available to the administration; the form filed is the aggregate above.") }}
+    {{ _("Excluded acquisitions appear in it with a nil amount and their reason — they are never removed from the form.") }}
+  </div>
+  <table class="ledger-table">
+    <thead>
+      <tr>
+        <th style="width:50px">#</th>
+        <th style="width:95px">{{ _("Date") }}</th>
+        <th>{{ _("Nature of the asset") }}</th>
+        <th class="right">{{ _("Value excl. VAT") }}</th>
+        <th>{{ _("Category") }}</th>
+        <th>{{ _("Column") }}</th>
+        <th class="right">{{ _("Share") }}</th>
+        <th class="right">{{ _("Rate") }}</th>
+        <th class="right">{{ _("Deduction") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for a in annex %}
+      <tr>
+        <td class="cell-ident">{{ a.asset_id }}</td>
+        <td style="font-size:12px">{{ a.acquisition_date }}</td>
+        <td>{% if result.asset_documents.get(a.asset_id) %}<a href="/dashboard/document/{{ result.asset_documents[a.asset_id] }}"
+               title="{{ _("Open the supporting document") }}">{{ a.label }}</a>{% else %}{{ a.label }}{% endif %}
+          {%- if a.art75_verdict == "a_verifier" %}
+          <span class="cell-ident" style="background:rgba(180,83,9,.12)"
+                title="{{ _("Art. 75, 3° verdict not decided: deducted as claimed, but the form cannot be filed") }}">{{ _("to check") }}</span>
+          {%- endif %}
+          {%- if result.exclusion_reasons.get(a.asset_id) %}
+          <div style="font-size:11px;color:var(--ink-3)">{{ result.exclusion_reasons[a.asset_id] }}</div>
+          {%- endif %}</td>
+        <td class="amount">{{ a.net_acquisition_cost | euros }}</td>
+        <td style="font-size:12px"><span class="cell-ident">{{ a.deduction_category or '—' }}</span></td>
+        <td style="font-size:12px"><span class="cell-ident">{{ a.column or '—' }}</span></td>
+        <td class="amount">{% if a.kept_fraction == 1 %}<span class="cell-muted">100 %</span>{% else %}{{ (a.kept_fraction * 100) | round(1) }} %{% endif %}</td>
+        <td class="amount">{{ a.deduction_rate }} %</td>
+        <td class="amount">{% if a.kept_fraction != 1 %}<span class="cell-muted" style="font-size:11px">{{ a.gross_deduction_amount | euros }} →</span> {% endif %}{{ a.deduction_amount | euros }}</td>
+      </tr>
+      {% endfor %}
+      {% if not annex %}
+      <tr><td colspan="9" style="text-align:center;color:var(--ink-3);padding:2rem">
+        {{ _("No acquisition in the exercise.") }}</td></tr>
+      {% endif %}
+    </tbody>
+  </table>
+  <div class="text-muted" style="margin-top:16px;font-size:11px">
+    {{ _("Legal basis: art. 68 to 77 CIR92.") }} {{ _("Form 275 U must accompany the ISoc/VenB return — it is what <em>establishes</em> the stock that can be carried forward: what is not declared on it cannot be carried forward later.") }}
+    {{ _("The share reflects art. 75, 3°: an asset whose right of use is ceded to a third party gives no deduction, a mixed-use asset gives it on its own share.") }}
+  </div>
+</div>
+
+{% endblock %}

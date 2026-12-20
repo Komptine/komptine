@@ -1,0 +1,443 @@
+{% extends "base.html" %}
+{% block title %}{{ _("Explanations") }} — {{ company }}{% endblock %}
+{% block content %}
+{# ── Page header ─────────────────────────────────────────── #}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ _("Verify and more") }} · {{ _("Explanations") }}</div>
+    <h1>{{ _("User guide") }}</h1>
+    <div class="subtitle">{{ display_name() }} — {{ _("Belgian accounting") }}</div>
+  </div>
+</div>
+
+<div style="padding: 20px 32px 40px; max-width: 820px; line-height: 1.7; font-size: 13.5px">
+
+<p>{{ _("This guide explains how to use the {product} accounting dashboard. It covers the full cycle: from importing the supporting documents to filing the annual accounts, through bank reconciliation, booking, VAT, fixed assets, foreign-currency positions and the year-end close.", product=display_name()) }}</p>
+
+{% if not is_fiscaliste %}
+<div style="margin:16px 0;padding:12px 16px;border:1px solid var(--rule);border-radius:6px;background:var(--bg-1, #f8f8f7);font-size:12.5px">
+  {{ _("<strong>Tax advice</strong> — what to regularize, optimize and decide for the financial year, written from the figures in the books: the <a href=\"/dashboard/tax-advice?year={year}\">Tax advice</a> page.", year=year) }}
+</div>
+{% endif %}
+
+<nav style="margin:16px 0 24px; padding:12px 16px; background:var(--bg-1, #f8f8f7); border-radius:6px; font-size:12.5px">
+  <strong>{{ _("Contents") }}</strong>
+  <div style="column-count:2; column-gap:24px; margin-top:6px">
+    <div><a href="#navigation">{{ _("Navigation") }}</a></div>
+    <div><a href="#principes">{{ _("Architectural principles") }}</a></div>
+    <div><a href="#documents">{{ _("1. Documents & files") }}</a></div>
+    <div><a href="#bank">{{ _("2. Bank transactions") }}</a></div>
+    <div><a href="#entities">{{ _("3. Entities, aliases & rules") }}</a></div>
+    <div><a href="#matching">{{ _("4. Reconciliation") }}</a></div>
+    <div><a href="#booking">{{ _("5. Booking") }}</a></div>
+    <div><a href="#vat">{{ _("6. VAT") }}</a></div>
+    <div><a href="#journal">{{ _("7. Journal & general ledger") }}</a></div>
+    <div><a href="#fixed-assets">{{ _("8. Fixed assets") }}</a></div>
+    <div><a href="#positions">{{ _("9. Positions & FX") }}</a></div>
+    <div><a href="#annual-accounts">{{ _("10. Annual accounts") }}</a></div>
+    <div><a href="#year-end">{{ _("11. Year-end close") }}</a></div>
+    <div><a href="#biztax">{{ _("12. Biztax (ISoc)") }}</a></div>
+    <div><a href="#vehicles">{{ _("13. Vehicles & DNA") }}</a></div>
+    <div><a href="#export">{{ _("14. NBB export (XBRL)") }}</a></div>
+    <div><a href="#intercompany">{{ _("15. Intercompany") }}</a></div>
+    <div><a href="#sanity">{{ _("16. Checks (Sanity)") }}</a></div>
+    <div><a href="#entry-links">{{ _("17. Entry links") }}</a></div>
+    <div><a href="#api">{{ _("18. API & agents") }}</a></div>
+  </div>
+</nav>
+
+<div style="border-top:1px solid var(--rule);margin:20px 0"></div>
+
+{# ── Navigation ──────────────────────────────────────────── #}
+<h2 id="navigation" style="font-family:var(--font-serif);font-size:20px;font-weight:500;margin-bottom:8px">{{ _("Navigating the application") }}</h2>
+
+<p>{{ _("The sidebar organizes the pages by phase of the accounting cycle:") }}</p>
+<ul>
+<li>{{ _("<strong>Capture</strong> — data entry: <em>Documents</em>, <em>Bank</em>, <em>Import</em> (PDF upload + AI parsing), <em>Files</em> (files not yet parsed).") }}</li>
+<li>{{ _("<strong>Reconcile</strong> — linking the data: <em>Matching</em> (document ↔ bank matching), <em>Entities</em> (counterparties), <em>Rules</em> (booking rules), <em>Entry links</em> (manual document ↔ OD entry links), <em>Entity accounts</em> (intercompany accounts, superuser).") }}</li>
+<li>{{ _("<strong>Close</strong> (superuser) — reports and closing: <em>VAT</em>, <em>Journal &amp; Ledger</em>, <em>Fixed assets</em>, <em>Annual accounts</em> (balance sheet &amp; profit and loss), <em>Positions &amp; FX</em>, <em>Biztax</em>, <em>Year End</em>, <em>Export</em>.") }}</li>
+<li>{{ _("<strong>Verify and more</strong> — checks: <em>Sanity</em> (superuser), <em>Intercompany</em> (superuser), <em>Explanations</em>, <em>Feedback</em>.") }}</li>
+</ul>
+
+<p>{{ _("The year selector at the bottom of the sidebar filters the data by financial year. On the <em>Bank</em> and <em>Documents</em> pages, the “All years” option is also available.") }}</p>
+
+{% if merged_exercise_years %}
+<p>{{ _("<strong>Specific to {company}.</strong> The years <strong>{first}</strong> and <strong>{last}</strong> form a single financial year: {company} having been incorporated at the end of {first}, its first (extended) financial year covers both calendar years. The <code>pnl_year_groups</code> key (<code>company_info</code>) merges them into a single column on the <em>Income statement · all years</em> page. (Without this setting, the note is not shown.)", company=company, first=merged_exercise_years|first, last=merged_exercise_years|last) }}</p>
+{% endif %}
+
+<div style="border-top:1px solid var(--rule);margin:20px 0"></div>
+
+{# ── Principes ───────────────────────────────────────────── #}
+<h2 id="principes" style="font-family:var(--font-serif);font-size:20px;font-weight:500;margin-bottom:8px">{{ _("Architectural principles") }}</h2>
+
+<p>{{ _("A few fundamental choices run through the whole system:") }}</p>
+<ul>
+<li>{{ _("<strong>Fail loud, never degrade</strong> — if a required value is missing, the system raises an error rather than inserting a default value. No silent degradation.") }}</li>
+<li>{{ _("<strong>Amounts in Decimal, stored as TEXT</strong> — no floats, never a rounding error.") }}</li>
+<li>{{ _("<strong>No cascading deletes</strong> — deleting a counterparty or a document does not propagate to the entries. The audit trail stays intact.") }}</li>
+<li>{{ _("<strong>Journal entries: hard delete + snapshot</strong> — no notion of “void”. When an entry is deleted, a snapshot (entry_deletions) is kept for the audit.") }}</li>
+<li>{{ _("<strong>On-the-fly derivations</strong> — VAT, depreciation, position adjustments and FX conversions are never stored. They are recomputed on every request from the source data (document_vat_lines, fixed_assets, positions).") }}</li>
+<li>{{ _("<strong>Files identified by MD5 hash</strong> — the same PDF uploaded under two different names is recognized as a single file.") }}</li>
+<li>{{ _("<strong>One instance per company</strong> — each company has its own database and its own server.") }}</li>
+</ul>
+
+<div style="border-top:1px solid var(--rule);margin:20px 0"></div>
+
+{# ── 1. Documents ────────────────────────────────────────── #}
+<h2 id="documents" style="font-family:var(--font-serif);font-size:20px;font-weight:500;margin-bottom:8px">{{ _("1. Documents &amp; files — <em>Documents</em>, <em>Import</em>, <em>Files</em>") }}</h2>
+
+<h3 style="font-family:var(--font-serif);font-size:16px;font-weight:500">{{ _("Import pipeline") }}</h3>
+<p>{{ _("A document is imported in two steps:") }}</p>
+<ol>
+<li>{{ _("<strong>File upload</strong> — the PDF/image is sent to R2 storage. Its identifier is its MD5 hash (not the file name). Visible in <em>Files</em>.") }}</li>
+<li>{{ _("<strong>AI parsing</strong> — Claude extracts the type, supplier/customer, amounts, VAT, structured communication, etc. The pre-filled form lets you correct it before confirming.") }}</li>
+</ol>
+<p>{{ _("Alternative: the bulk CSV import loads the metadata directly. The files must already be in R2 (<em>Import → Bulk upload files</em>), referenced by their <code>file_hash</code>.") }}</p>
+
+<h3 style="font-family:var(--font-serif);font-size:16px;font-weight:500">{{ _("<em>Files</em> page") }}</h3>
+<p>{{ _("The queue of files not yet parsed. It lets you mark a file as “skip” (not an invoice), add notes, and run the AI parsing file by file.") }}</p>
+
+<h3 style="font-family:var(--font-serif);font-size:16px;font-weight:500">{{ _("Duplicate detection") }}</h3>
+<p>{{ _("A <code>composite_hash</code> (MD5 of supplier + number + date) detects duplicates. The <code>duplicate_of</code> flag links the duplicate to the original. Strict duplicates (same supplier + date + amount) are also detected.") }}</p>
+
+<h3 style="font-family:var(--font-serif);font-size:16px;font-weight:500">{{ _("<em>Documents</em> page") }}</h3>
+<p>{{ _("The list of all documents. Summary bar: total, matched, booked, to process, duplicates. Available filters:") }}</p>
+<ul>
+<li>{{ _("By type: all, unmatched, purchases, sales, credit notes.") }}</li>
+<li>{{ _("By duplicates: show all, hide, or duplicates only.") }}</li>
+<li>{{ _("By period: year, all dates, or a free range.") }}</li>
+<li>{{ _("Text search on supplier, number, amount.") }}</li>
+</ul>
+
+<h3 style="font-family:var(--font-serif);font-size:16px;font-weight:500">{{ _("Special flags") }}</h3>
+<ul>
+<li>{{ _("<strong>is_void</strong> — voided document (soft delete). Excluded from matching and VAT.") }}</li>
+<li>{{ _("<strong>not_invoice_or_assimilated</strong> — a document that is not an invoice (delivery note, statement). Excluded from matching and VAT.") }}</li>
+</ul>
+
+<div style="border-top:1px solid var(--rule);margin:20px 0"></div>
+
+{# ── 2. Bank ─────────────────────────────────────────────── #}
+<h2 id="bank" style="font-family:var(--font-serif);font-size:20px;font-weight:500;margin-bottom:8px">{{ _("2. Bank transactions — <em>Bank</em>") }}</h2>
+
+<h3 style="font-family:var(--font-serif);font-size:16px;font-weight:500">{{ _("Bank import") }}</h3>
+<p>{{ _("The import is <strong>atomic</strong>: the whole file is parsed before anything is written to the database. On an error, not a single line is inserted. Supported formats: Aion, BNP, KBC, Pleo.") }}</p>
+<p>{{ _("Every IBAN must be registered in <code>bank_accounts</code> before the import. Registering it automatically creates the corresponding 55xx account.") }}</p>
+
+<h3 style="font-family:var(--font-serif);font-size:16px;font-weight:500">{{ _("Three independent statuses") }}</h3>
+<p>{{ _("A fundamental distinction — these states are <strong>independent</strong>:") }}</p>
+<ul>
+<li>{{ _("<strong>Booked</strong> — a journal entry exists for this transaction. Derived from <code>journal_entries.bank_transaction_id</code>.") }}</li>
+<li>{{ _("<strong>Documented</strong> — a supporting document is attached through the <code>allocations</code> table.") }}</li>
+<li>{{ _("<strong>Offset</strong> — the amount is explained by a bank-to-bank link (deposit + refund).") }}</li>
+</ul>
+<p>{{ _("A transaction can be booked without being documented, and vice versa. The N/A status appears when the account booked to requires no document other than the bank statement (<code>doc_required = 0</code>).") }}</p>
+
+<h3 style="font-family:var(--font-serif);font-size:16px;font-weight:500">{{ _("<em>Bank</em> page") }}</h3>
+<p>{{ _("Summary bar: total transactions, % documented, partial, undocumented, unattributed, net movement. Filters: direction (incoming/outgoing), documentation, attribution, lock, bank account, date, search. A transaction can be locked (<code>account_locked</code>) to prevent automatic rebooking.") }}</p>
+
+<h3 style="font-family:var(--font-serif);font-size:16px;font-weight:500">{{ _("Notes and audit") }}</h3>
+<p>{{ _("Every bank transaction and every document can receive comments (notes). The change history (audit log) is shown on the detail pages.") }}</p>
+
+<div style="border-top:1px solid var(--rule);margin:20px 0"></div>
+
+{# ── 3. Entities ─────────────────────────────────────────── #}
+<h2 id="entities" style="font-family:var(--font-serif);font-size:20px;font-weight:500;margin-bottom:8px">{{ _("3. Entities, aliases &amp; rules — <em>Entities</em>, <em>Rules</em>") }}</h2>
+
+<h3 style="font-family:var(--font-serif);font-size:16px;font-weight:500">{{ _("Entity resolution") }}</h3>
+<p>{{ _("The system keeps a master list of counterparties (<code>entities</code>) with case-insensitive aliases (<code>entity_aliases</code>). An alias comes from the bank statement, the document, or a manual entry.") }}</p>
+<p>{{ _("When a bank transaction comes in, its <code>counterparty_name</code> is searched for as a substring in the aliases. The first match wins. An unresolved counterparty <strong>blocks</strong> automatic matching — hence the importance of keeping the aliases up to date.") }}</p>
+
+<h3 style="font-family:var(--font-serif);font-size:16px;font-weight:500">{{ _("Categories and intermediaries") }}</h3>
+<ul>
+<li>{{ _("<strong>category</strong> — groups counterparties under one booking rule. A “categorized” counterparty inherits its category's rule, without needing an individual rule.") }}</li>
+<li>{{ _("<strong>is_intermediary</strong> — allows cross-entity matching (e.g. expense claims reimbursed to an employee while the document is from the supplier).") }}</li>
+</ul>
+
+<h3 style="font-family:var(--font-serif);font-size:16px;font-weight:500">{{ _("Booking rules (<em>Rules</em>)") }}</h3>
+<p>{{ _("The <code>counterparty_rules</code> set the default account for a counterparty or a category. They support directional booking:") }}</p>
+<ul>
+<li>{{ _("<code>default_account_code</code> — default account.") }}</li>
+<li>{{ _("<code>account_code_incoming</code> — for positive amounts (receipts).") }}</li>
+<li>{{ _("<code>account_code_outgoing</code> — for negative amounts (payments).") }}</li>
+</ul>
+<p>{{ _("Priority: counterparty-specific rule &gt; category rule &gt; no rule.") }}</p>
+<p>{{ _("Rules are <strong>created manually</strong>, not self-learned. They are the system's learning layer.") }}</p>
+
+<div style="border-top:1px solid var(--rule);margin:20px 0"></div>
+
+{# ── 4. Matching ─────────────────────────────────────────── #}
+<h2 id="matching" style="font-family:var(--font-serif);font-size:20px;font-weight:500;margin-bottom:8px">{{ _("4. Reconciliation — <em>Matching</em>") }}</h2>
+
+<h3 style="font-family:var(--font-serif);font-size:16px;font-weight:500">{{ _("The matching engine") }}</h3>
+<p>{{ _("Five strategies, run in order of priority:") }}</p>
+<ol>
+<li>{{ _("<strong>Structured communication</strong> — exact match of the structured code (+++xxx/xxxx/xxxxx+++).") }}</li>
+<li>{{ _("<strong>Payment reference</strong> — the document's <code>payment_reference</code> found in the transaction's free-text comment, same counterparty.") }}</li>
+<li>{{ _("<strong>Document number</strong> — the invoice number found in the free-text comment, same counterparty.") }}</li>
+<li>{{ _("<strong>Counterparty + amount</strong> — same counterparty, identical amount (to within €0.01). Only if a single unmatched document fits.") }}</li>
+<li>{{ _("<strong>Amount + date</strong> — identical amount and a gap of ≤ 62 days, regardless of the counterparty. Can merge counterparties if needed.") }}</li>
+</ol>
+
+<h3 style="font-family:var(--font-serif);font-size:16px;font-weight:500">{{ _("Many-to-many allocations") }}</h3>
+<p>{{ _("Matching is <strong>many-to-many</strong>: a transaction can be linked to several documents (a grouped payment) and a document to several transactions (a payment in instalments). The <code>allocated_amount</code> field tracks the portion used. A ceiling check prevents over-allocation.") }}</p>
+
+<h3 style="font-family:var(--font-serif);font-size:16px;font-weight:500">{{ _("Automatic vs manual matching") }}</h3>
+<ul>
+<li>{{ _("<strong>Auto</strong> (<em>Matching → Match all years</em>) — a dry run first with a preview, then selective application. Only handles items without an existing allocation. Only creates exact matches.") }}</li>
+<li>{{ _("<strong>Manual</strong> — from a bank transaction's detail page. Supports partial and multiple allocations.") }}</li>
+</ul>
+
+<h3 style="font-family:var(--font-serif);font-size:16px;font-weight:500">{{ _("Write-offs") }}</h3>
+<p>{{ _("When a document and a transaction do not match to the cent, a write-off (difference) can absorb the gap. The amount is booked to a dedicated account (e.g. 659). An internal mechanism, not exposed in the API.") }}</p>
+
+<h3 style="font-family:var(--font-serif);font-size:16px;font-weight:500">{{ _("Bank-to-bank offsets") }}</h3>
+<p>{{ _("Two bank transactions that cancel each other out (deposit + refund) can be linked through an offset. Same counterparty required, opposite signs. The offset amount reduces the unexplained balance on each side. No VAT impact.") }}</p>
+
+<div style="border-top:1px solid var(--rule);margin:20px 0"></div>
+
+{# ── 5. Booking ──────────────────────────────────────────── #}
+<h2 id="booking" style="font-family:var(--font-serif);font-size:20px;font-weight:500;margin-bottom:8px">{{ _("5. Booking") }}</h2>
+
+<p>{{ _("<strong>A crucial distinction:</strong> matching (document ↔ bank) and booking (journal entry) are <strong>independent</strong> operations. A document can be matched without the transaction being booked, and vice versa.") }}</p>
+
+<h3 style="font-family:var(--font-serif);font-size:16px;font-weight:500">{{ _("Gross 2-line entries") }}</h3>
+<p>{{ _("Every journal entry is stored at its gross amount including VAT: a bank line (55xx) and an expense/income line (6xx/7xx). No 411/451 lines in the database — VAT is <strong>derived on the fly</strong> through the allocation chain (entry → bank transaction → allocations → documents → document_vat_lines).") }}</p>
+
+<h3 style="font-family:var(--font-serif);font-size:16px;font-weight:500">{{ _("Auto-book") }}</h3>
+<p>{{ _("Automatic booking (the “Auto-book” button on <em>Bank</em>) uses the <code>counterparty_rules</code>. For each unbooked transaction, the system:") }}</p>
+<ol>
+<li>{{ _("Resolves the counterparty through the aliases.") }}</li>
+<li>{{ _("Finds the matching rule.") }}</li>
+<li>{{ _("Creates the 2-line entry (bank ↔ target account).") }}</li>
+</ol>
+<p>{{ _("A dry run is available to preview before applying.") }}</p>
+
+<h3 style="font-family:var(--font-serif);font-size:16px;font-weight:500">{{ _("Rebook") }}</h3>
+<p>{{ _("Changing the account of a transaction already booked. Hard delete of the old entry + creation of a new one. Blocked if <code>account_locked</code>.") }}</p>
+
+<h3 style="font-family:var(--font-serif);font-size:16px;font-weight:500">{{ _("Journal codes") }}</h3>
+<ul>
+<li>{{ _("<strong>ACH</strong> — purchases (outgoing payments)") }}</li>
+<li>{{ _("<strong>VEN</strong> — sales (receipts)") }}</li>
+<li>{{ _("<strong>FIN</strong> — financial transactions") }}</li>
+<li>{{ _("<strong>OD</strong> — miscellaneous operations (manual entries, VAT paid, accruals, wage redistribution)") }}</li>
+<li>{{ _("<strong>OUV</strong> — opening") }}</li>
+</ul>
+
+<div style="border-top:1px solid var(--rule);margin:20px 0"></div>
+
+{# ── 6. TVA ──────────────────────────────────────────────── #}
+<h2 id="vat" style="font-family:var(--font-serif);font-size:20px;font-weight:500;margin-bottom:8px">{{ _("6. VAT — <em>VAT</em>") }}</h2>
+
+<h3 style="font-family:var(--font-serif);font-size:16px;font-weight:500">{{ _("VAT derived, never stored") }}</h3>
+<p>{{ _("VAT amounts are <strong>computed on the fly</strong> from the <code>document_vat_lines</code> through the allocation chain. No 411/451 lines in the database — they are synthetic.") }}</p>
+
+<h3 style="font-family:var(--font-serif);font-size:16px;font-weight:500">{{ _("Belgian grid codes") }}</h3>
+<table style="font-size:12.5px; border-collapse:collapse; width:100%; margin:8px 0">
+<thead><tr style="border-bottom:2px solid var(--rule);text-align:left">
+  <th style="padding:4px 8px">{{ _("Grid") }}</th><th style="padding:4px 8px">{{ _("Meaning") }}</th>
+</tr></thead>
+<tbody>
+<tr><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">81 / 82 / 83</td><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">{{ _("Purchase base: goods / services / capital goods") }}</td></tr>
+<tr><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">01 / 02 / 03</td><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">{{ _("Sales base at 6% / 12% / 21%") }}</td></tr>
+<tr><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">46 / 47</td><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">{{ _("Exempt sales: intra-EU / outside the EU") }}</td></tr>
+<tr><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">54 / 59</td><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">{{ _("Output VAT / input VAT") }}</td></tr>
+<tr><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">71</td><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">{{ _("Net balance = 54 + 55 + 56 − 59") }}</td></tr>
+<tr><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">86 / 87 / 88</td><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">{{ _("Reverse charge: intra-EU goods / other reverse charge / intra-EU services") }}</td></tr>
+<tr><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">45</td><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">{{ _("Co-contractor") }}</td></tr>
+<tr><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">55 / 56</td><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">{{ _("Derived VAT: co-contractor (21% of 45) / reverse charge (21% of 86+87+88)") }}</td></tr>
+<tr><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">TAX</td><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">{{ _("Government taxes (ISoc, property withholding tax, road tax…)") }}</td></tr>
+<tr><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">OTHER</td><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">{{ _("Fines, legal costs") }}</td></tr>
+<tr><td style="padding:3px 8px">WRITEOFF</td><td style="padding:3px 8px">{{ _("Rounding differences") }}</td></tr>
+</tbody>
+</table>
+<p>{{ _("The TAX, OTHER and WRITEOFF grids are excluded from the VAT return. A <code>NULL</code> grid code means “not classified yet”.") }}</p>
+
+<h3 style="font-family:var(--font-serif);font-size:16px;font-weight:500">{{ _("Reverse charge") }}</h3>
+<p>{{ _("For intra-EU and reverse-charge transactions (grids 86/87/88/45), only the <code>vat_grid_code</code> is filled in on the document's VAT line, with <code>vat_rate=0</code> and <code>vat_amount=0</code>. Grids 55/56 and the corresponding amounts are <strong>derived automatically</strong> by <code>compute_vat_return()</code> at computation time.") }}</p>
+
+<h3 style="font-family:var(--font-serif);font-size:16px;font-weight:500">{{ _("Foreign VAT") }}</h3>
+<p>{{ _("Only Belgian rates (6%, 12%, 21%) are recoverable. Foreign VAT must be set to zero and folded into the base amount.") }}</p>
+
+<h3 style="font-family:var(--font-serif);font-size:16px;font-weight:500">{{ _("Implied VAT") }}</h3>
+<p>{{ _("For a recurring subscription whose invoice is not in {product}: a payment can take over the VAT breakdown of a documented payment (same counterparty, same absolute amount), in the payment's period. It never counts in a return that {product} prepares: the deduction requires the invoice (art. 3 § 1, 1° AR n° 3).", product=display_name()) }}</p>
+
+<h3 style="font-family:var(--font-serif);font-size:16px;font-weight:500">{{ _("<em>VAT</em> page") }}</h3>
+<p>{{ _("Three-level reconciliation: <strong>computed</strong> amounts (from document_vat_lines) vs <strong>submitted</strong> (returns filed) vs <strong>paid</strong> (actual entries on 451). Table per period with a cumulative delta. Tabs: VAT amounts, bases, 411/451 trend.") }}</p>
+
+<div style="border-top:1px solid var(--rule);margin:20px 0"></div>
+
+{# ── 7. Journal ──────────────────────────────────────────── #}
+<h2 id="journal" style="font-family:var(--font-serif);font-size:20px;font-weight:500;margin-bottom:8px">{{ _("7. Journal &amp; general ledger — <em>Journal &amp; Ledger</em>") }}</h2>
+
+<p>{{ _("The <em>Journal</em> page shows the entries by journal code (ACH/VEN/FIN/OD/OUV). By default, the lines shown are <strong>expanded</strong> with the derived VAT breakdown (411/451 lines). The <code>?raw=true</code> parameter shows the gross 2-line entries as stored.") }}</p>
+<p>{{ _("The <em>Ledger</em> shows the detail per account. For single-currency (FX) accounts, the ledger shows the amounts in the original currency.") }}</p>
+
+<div style="border-top:1px solid var(--rule);margin:20px 0"></div>
+
+{# ── 8. Fixed assets ─────────────────────────────────────── #}
+<h2 id="fixed-assets" style="font-family:var(--font-serif);font-size:20px;font-weight:500;margin-bottom:8px">{{ _("8. Fixed assets — <em>Fixed assets</em>") }}</h2>
+
+<p>{{ _("Transactions booked to a class 2 account appear as “Pending” in the register. The user enters the useful life (3, 5, 10 years…) to record them as a fixed asset.") }}</p>
+<p>{{ _("<strong>Straight-line depreciation</strong> computed on the fly, pro rata temporis (in proportion to the number of days held in the financial year). Never stored in the database.") }}</p>
+
+<h3 style="font-family:var(--font-serif);font-size:16px;font-weight:500">{{ _("Deduction category") }}</h3>
+<p>{{ _("The <code>deduction_category</code> field (standard / digital / energy / patent / none) sets the investment deduction rate (Biztax Cadre VI), computed automatically per year and per category. The value <code>none</code> excludes the asset from the deduction (e.g. passenger cars — art.&nbsp;75, 5° CIR92 — or buildings let to third parties); it stays visible in the Cadre VI detail as excluded.") }}</p>
+
+<div style="border-top:1px solid var(--rule);margin:20px 0"></div>
+
+{# ── 9. Positions ────────────────────────────────────────── #}
+<h2 id="positions" style="font-family:var(--font-serif);font-size:20px;font-weight:500;margin-bottom:8px">{{ _("9. Positions &amp; FX — <em>Positions &amp; FX</em>") }}</h2>
+
+<h3 style="font-family:var(--font-serif);font-size:16px;font-weight:500">{{ _("Position register") }}</h3>
+<p>{{ _("Positions track individual lots (currencies, crypto, shareholdings) with three revaluation rules:") }}</p>
+<ul>
+<li>{{ _("<strong>frozen</strong> — value at historical cost, no revaluation.") }}</li>
+<li>{{ _("<strong>impairment_only</strong> — LCM (Lower of Cost or Market). Written down to market if below cost, reversed if the market recovers (without exceeding cost). Consistent with Belgian GAAP.") }}</li>
+<li>{{ _("<strong>mark_to_market</strong> — valued at market, gains and losses recognized.") }}</li>
+</ul>
+<p>{{ _("The adjustments (carrying value − market) are injected into the balance sheet and the P&amp;L <strong>on the fly</strong>, never stored as journal entries.") }}</p>
+
+<h3 style="font-family:var(--font-serif);font-size:16px;font-weight:500">{{ _("Partial closures") }}</h3>
+<p>{{ _("A position can be partly closed through <code>position_closures</code>. Each closure uses up a quantity. Remaining quantity = original − sum of the closures. Paired positions (<code>paired_position_id</code>) close together.") }}</p>
+
+<h3 style="font-family:var(--font-serif);font-size:16px;font-weight:500">{{ _("FX conversion") }}</h3>
+<p>{{ _("A two-layer architecture:") }}</p>
+<ol>
+<li>{{ _("<strong>FX conversion</strong> — non-EUR balances are converted at the year-end rate. Translation differences = the residual.") }}</li>
+<li>{{ _("<strong>Position adjustments</strong> — correct to the carrying value according to the revaluation rule (frozen/impairment/MtM).") }}</li>
+</ol>
+<p>{{ _("Accounts with active positions are excluded from the generic FX revaluation page.") }}</p>
+
+<div style="border-top:1px solid var(--rule);margin:20px 0"></div>
+
+{# ── 10. Annual accounts ────────────────────────────────── #}
+<h2 id="annual-accounts" style="font-family:var(--font-serif);font-size:20px;font-weight:500;margin-bottom:8px">{{ _("10. Annual accounts — <em>Annual accounts</em>") }}</h2>
+
+<p>{{ _("The balance sheet and the profit and loss account are computed in real time from the journal entries, with the position adjustments and depreciation injected. The <em>Annual accounts</em> link in the sidebar leads to the profit and loss account (P&amp;L); the balance sheet is reached through a tab or a separate link.") }}</p>
+
+<div style="border-top:1px solid var(--rule);margin:20px 0"></div>
+
+{# ── 11. Year-end ────────────────────────────────────────── #}
+<h2 id="year-end" style="font-family:var(--font-serif);font-size:20px;font-weight:500;margin-bottom:8px">{{ _("11. Year-end close — <em>Year End</em>") }}</h2>
+
+<h3 style="font-family:var(--font-serif);font-size:16px;font-weight:500">{{ _("Accruals & deferrals") }}</h3>
+<p>{{ _("Year-end pro rata temporis: an annual payment (insurance, subscription) can be split between financial years. The accrual creates two OD entries:") }}</p>
+<ul>
+<li>{{ _("On 31/12 — reversal of the part that belongs to the next financial year (or recognition of the part that belongs to the current one).") }}</li>
+<li>{{ _("On 01/01 — automatic reversal.") }}</li>
+</ul>
+<p>{{ _("Both entries are created/deleted together.") }}</p>
+
+<h3 style="font-family:var(--font-serif);font-size:16px;font-weight:500">{{ _("Wage redistribution") }}</h3>
+<p>{{ _("An annual OD entry that credits account 62 (overall) and debits the sub-accounts (gross wages, employer ONSS, directors' fees, etc.). Based on the social secretariat's Jaarsynthese.") }}</p>
+
+<h3 style="font-family:var(--font-serif);font-size:16px;font-weight:500">{{ _("Integrity check") }}</h3>
+<p>{{ _("Checks the consistency between the <code>year_snapshots</code> (frozen reference) and the recomputed values. Discrepancies can be accepted through waivers (with the reason and the user recorded).") }}</p>
+
+<h3 style="font-family:var(--font-serif);font-size:16px;font-weight:500">{{ _("Closing a period") }}</h3>
+<p>{{ _("Fiscal periods can be closed (<code>is_closed</code>). Closing prevents changes. Reopening is possible.") }}</p>
+
+<div style="border-top:1px solid var(--rule);margin:20px 0"></div>
+
+{# ── 12. Biztax ──────────────────────────────────────────── #}
+<h2 id="biztax" style="font-family:var(--font-serif);font-size:20px;font-weight:500;margin-bottom:8px">{{ _("12. Biztax (ISoc) — <em>Biztax</em>") }}</h2>
+
+<p>{{ _("Computation and export of the ISoc return (corporate income tax). The cadres are either computed automatically or entered manually:") }}</p>
+
+<table style="font-size:12.5px; border-collapse:collapse; width:100%; margin:8px 0">
+<thead><tr style="border-bottom:2px solid var(--rule);text-align:left">
+  <th style="padding:4px 8px">{{ _("Cadre") }}</th><th style="padding:4px 8px">{{ _("Content") }}</th><th style="padding:4px 8px">{{ _("Mode") }}</th>
+</tr></thead>
+<tbody>
+<tr><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">I</td><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">{{ _("Reserves and carry-forward") }}</td><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">{{ _("Auto") }}</td></tr>
+<tr><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">III</td><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">{{ _("DNA (disallowed expenses)") }}</td><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">{{ _("Auto") }}</td></tr>
+<tr><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">IV</td><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">{{ _("Dividends") }}</td><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">{{ _("Manual") }}</td></tr>
+<tr><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">V</td><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">{{ _("DRD (dividends received deduction)") }}</td><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">{{ _("Manual") }}</td></tr>
+<tr><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">VI</td><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">{{ _("Investment deduction") }}</td><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">{{ _("Auto (fixed assets)") }}</td></tr>
+<tr><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">VII</td><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">{{ _("Prior losses") }}</td><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">{{ _("Auto") }}</td></tr>
+<tr><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">VIII</td><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">{{ _("Taxable base") }}</td><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">{{ _("Auto") }}</td></tr>
+<tr><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">IX</td><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">{{ _("Separate assessment") }}</td><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">{{ _("Manual") }}</td></tr>
+<tr><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">X</td><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">{{ _("Advance payments") }}</td><td style="padding:3px 8px;border-bottom:1px solid var(--rule)">{{ _("Manual") }}</td></tr>
+<tr><td style="padding:3px 8px">XI</td><td style="padding:3px 8px">{{ _("Withholding tax on movable income") }}</td><td style="padding:3px 8px">{{ _("Manual") }}</td></tr>
+</tbody>
+</table>
+
+<p>{{ _("Export in BE-TAX XBRL format for upload to biztax.minfin.fgov.be.") }}</p>
+
+<div style="border-top:1px solid var(--rule);margin:20px 0"></div>
+
+{# ── 13. Vehicles ────────────────────────────────────────── #}
+<h2 id="vehicles" style="font-family:var(--font-serif);font-size:20px;font-weight:500;margin-bottom:8px">{{ _("13. Vehicles &amp; DNA — <em>Vehicles</em>, <em>DNA</em>") }}</h2>
+
+<h3 style="font-family:var(--font-serif);font-size:16px;font-weight:500">{{ _("Vehicle register") }}</h3>
+<p>{{ _("Each vehicle is recorded with its fuel type (diesel, petrol, electric, hybrid) and its CO2 emissions. The expense accounts (6120, 6140, 6141…) are mapped to the vehicles.") }}</p>
+
+<h3 style="font-family:var(--font-serif);font-size:16px;font-weight:500">{{ _("CO2 deductibility") }}</h3>
+<p>{{ _("Tax deductibility is computed by formula from the CO2 and the fuel type, with three regimes:") }}</p>
+<ul>
+<li>{{ _("<strong>Pre-2023</strong> — the classic fossil-fuel formula.") }}</li>
+<li>{{ _("<strong>Fossil phase-out</strong> — gradual reduction.") }}</li>
+<li>{{ _("<strong>Electric ramp-down</strong> — decreasing deductibility for electric vehicles acquired after certain dates.") }}</li>
+</ul>
+<p>{{ _("Accounts mapped to vehicles replace the flat DNA rates with the CO2 rates in the DNA report.") }}</p>
+
+<h3 style="font-family:var(--font-serif);font-size:16px;font-weight:500">{{ _("<em>DNA</em> page") }}</h3>
+<p>{{ _("Disallowed expenses (not tax-deductible) per account: P&L amount, VAT deductibility rate, tax deductibility rate, deductible amount, DNA amount. The total goes to Biztax Cadre III.") }}</p>
+
+<div style="border-top:1px solid var(--rule);margin:20px 0"></div>
+
+{# ── 14. Export ──────────────────────────────────────────── #}
+<h2 id="export" style="font-family:var(--font-serif);font-size:20px;font-weight:500;margin-bottom:8px">{{ _("14. NBB export (XBRL) — <em>Export</em>") }}</h2>
+
+<p>{{ _("Filing of the annual accounts with the National Bank of Belgium. Supported models:") }}</p>
+<ul>
+<li>{{ _("<strong>MIC</strong> — micro model (m07 for SA/NV, m87 for SRL/BV)") }}</li>
+<li>{{ _("<strong>VKT</strong> — abridged model (m01 for SA/NV, m81 for SRL/BV)") }}</li>
+</ul>
+<p>{{ _("Export in dimensional XBRL and iXBRL (readable HTML). Some sections (identification, directors, off-balance-sheet) need manual entry through <code>bnb_filing_data</code>. A prior-year XBRL can be imported for comparison.") }}</p>
+
+<div style="border-top:1px solid var(--rule);margin:20px 0"></div>
+
+{# ── 15. Intercompany ────────────────────────────────────── #}
+<h2 id="intercompany" style="font-family:var(--font-serif);font-size:20px;font-weight:500;margin-bottom:8px">{{ _("15. Intercompany — <em>Intercompany</em>") }}</h2>
+
+<p>{{ _("Reconciliation between companies. The system connects to both companies' databases, discovers the counterparties automatically through their VAT numbers, and checks the symmetry of bank transactions, documents, allocations, accruals, VAT and net balance.") }}</p>
+<p>{{ _("Requires the environment variables <code>INTERCOMPANY_DB_URL</code> and <code>INTERCOMPANY_AUTH_TOKEN</code>.") }}</p>
+
+<div style="border-top:1px solid var(--rule);margin:20px 0"></div>
+
+{# ── 16. Sanity ──────────────────────────────────────────── #}
+<h2 id="sanity" style="font-family:var(--font-serif);font-size:20px;font-weight:500;margin-bottom:8px">{{ _("16. Checks — <em>Sanity</em>") }}</h2>
+
+<p>{{ _("The verification page gathers the integrity checks:") }}</p>
+<ul>
+<li>{{ _("<strong>Bank balances</strong> — opening + net movement = closing, computed from the transactions.") }}</li>
+<li>{{ _("<strong>Documentation</strong> — count by status (documented, partial, undocumented, N/A).") }}</li>
+<li>{{ _("<strong>Balanced entries</strong> — check that debit = credit for every entry.") }}</li>
+<li>{{ _("<strong>Orphans</strong> — allocations without an entry, entries without a transaction, etc.") }}</li>
+<li>{{ _("<strong>VAT</strong> — consistent VAT expansion, documents without a grid classification.") }}</li>
+<li>{{ _("<strong>Unresolved counterparties</strong> — counterparty names with no alias in the master list.") }}</li>
+<li>{{ _("<strong>Missing rules</strong> — counterparties without a booking rule.") }}</li>
+<li>{{ _("<strong>Fixed assets</strong> — transactions awaiting registration.") }}</li>
+</ul>
+
+<div style="border-top:1px solid var(--rule);margin:20px 0"></div>
+
+{# ── 17. Entry links ─────────────────────────────────────── #}
+<h2 id="entry-links" style="font-family:var(--font-serif);font-size:20px;font-weight:500;margin-bottom:8px">{{ _("17. Entry links — <em>Entry links</em>") }}</h2>
+
+<p>{{ _("The <code>entry_document_links</code> attach a document directly to an OD entry (without going through a bank transaction). Useful for manual entries with a supporting document. The <code>vat_date</code> field controls the VAT period independently of the entry's date.") }}</p>
+<p>{{ _("The page flags orphan documents (linked to a counterparty but with neither an allocation nor an entry link).") }}</p>
+
+<div style="border-top:1px solid var(--rule);margin:20px 0"></div>
+
+{# ── 18. API ─────────────────────────────────────────────── #}
+<h2 id="api" style="font-family:var(--font-serif);font-size:20px;font-weight:500;margin-bottom:8px">{{ _("18. API & agents") }}</h2>
+
+<p>{{ _("Every operation is available through the REST API. The <code>GET /guide</code> endpoint publishes a machine-readable guide describing the workflows and endpoints, read by AI agents.") }}</p>
+<p>{{ _("Authentication is by session (dashboard) or by API token (programmatic calls).") }}</p>
+
+</div>
+{% endblock %}

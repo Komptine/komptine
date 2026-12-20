@@ -1,0 +1,91 @@
+{% extends "base.html" %}
+{% from "_macros/status.html" import stat_item %}
+{% block title %}{{ _("Grid {grid}", grid=grid) }} · {{ year }}-Q{{ period }} — {{ company }}{% endblock %}
+
+{% block content %}
+{# ── Page header ─────────────────────────────────────────── #}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ _("Close", ctx="closing") }} · {{ _("VAT") }} · {{ _("Grid detail") }}</div>
+    <h1>{{ _("Grid {grid}", grid=grid) }} · {{ grid_label }}</h1>
+    <div class="subtitle">
+      <a href="/dashboard/vat" style="color:var(--ink-2);text-decoration:none">&larr; {{ _("Back to VAT overview") }}</a>
+      &nbsp;·&nbsp; {{ year }}-Q{{ period }}
+    </div>
+  </div>
+  <div class="page-actions">
+    <a href="/dashboard/vat/grid-detail.xlsx?year={{ year }}&period={{ period }}&period_type={{ period_type }}&grid={{ grid }}"
+       class="btn-ghost" download>{{ _("Export to Excel") }}</a>
+  </div>
+</div>
+
+{# ── Stat strip ──────────────────────────────────────────── #}
+<div class="stat-strip" style="grid-template-columns: repeat(2, 1fr)">
+  {{ stat_item(_("Grid {grid} total", grid=grid), (total | euros) ~ ' €') }}
+  {{ stat_item(_("Documents / entries"), items | length) }}
+</div>
+
+{# ── Detail table ────────────────────────────────────────── #}
+<div style="padding: 0 32px 40px">
+  {% if items %}
+  <table class="ledger-table" style="margin-top:16px">
+    <thead>
+      <tr>
+        <th>{{ _("Entry date") }}</th>
+        <th>{{ _("Doc date") }}</th>
+        <th>{{ _("Counterparty") }}</th>
+        <th>{{ _("Document #") }}</th>
+        <th>{{ _("Type") }}</th>
+        <th class="right">{{ _("VAT rate") }}</th>
+        <th class="right">{{ _("Base (excl.)") }}</th>
+        <th class="right">{{ _("VAT") }}</th>
+        <th class="right">{{ _("Grid {grid}", grid=grid) }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for item in items %}
+      <tr>
+        <td class="cell-ident">
+          {% if item.journal_entry_id %}
+          <a href="/dashboard/journal/{{ item.journal_entry_id }}"
+             style="color:var(--accent);text-decoration:none">{{ item.entry_date }}</a>
+          {% else %}
+          {{ item.entry_date }}
+          {% endif %}
+        </td>
+        <td class="cell-ident">{{ item.document_date }}</td>
+        <td style="font-weight:500">{{ item.supplier_or_customer }}</td>
+        <td class="cell-ident">
+          {% if item.document_id %}
+          <a href="/dashboard/document/{{ item.document_id }}"
+             style="color:var(--accent);text-decoration:none">{{ item.document_number }}</a>
+          {% endif %}
+        </td>
+        <td class="cell-muted">
+          {% if item.document_type == 'purchase_invoice' %}{{ _("Purchase") }}
+          {% elif item.document_type == 'sale_invoice' %}{{ _("Sale") }}
+          {% elif item.document_type == 'credit_note_purchase_reversal' %}{{ _("CN (purchase)") }}
+          {% elif item.document_type == 'credit_note_sale_reversal' %}{{ _("CN (sale)") }}
+          {% elif item.document_type == 'tax_govt' %}{{ _("Tax/Govt") }}
+          {% else %}{{ item.document_type }}
+          {% endif %}
+        </td>
+        <td class="amount">{% if item.vat_rate != zero %}{{ (item.vat_rate * 100) | euros }}%{% else %}<span class="text-muted">—</span>{% endif %}</td>
+        <td class="amount">{{ item.base_amount | euros }}</td>
+        <td class="amount">{{ item.vat_amount | euros }}</td>
+        <td class="amount" style="font-weight:600">{{ item.grid_contribution | euros }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+    <tfoot>
+      <tr class="total-row">
+        <td colspan="8" class="total-label">{{ _("Total grid {grid}", grid=grid) }}</td>
+        <td class="total-value">{{ total | euros }}&nbsp;€</td>
+      </tr>
+    </tfoot>
+  </table>
+  {% else %}
+  <p style="color:var(--ink-3);padding:2rem;text-align:center">{{ _("No entries for grid {grid} in this period.", grid=grid) }}</p>
+  {% endif %}
+</div>
+{% endblock %}

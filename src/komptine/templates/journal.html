@@ -1,0 +1,568 @@
+{% extends "base.html" %}
+{% from "_macros/status.html" import stat_item %}
+{% block title %}{{ _("Journal") }} — {{ year }} — {{ company }}{% endblock %}
+
+{% block extra_params %}
+<input type="hidden" name="code" value="{{ code_filter }}">
+{% endblock %}
+
+{% block content %}
+{# ── Page header ─────────────────────────────────────────── #}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ _("Close", ctx="closing") }} · {{ _("Journal & Ledger") }}</div>
+    <h1>{{ _("Journal") }}</h1>
+    <div class="subtitle">{{ company }} · {{ _("FY {year}", year=year) }} · {% if entries | length == 1 %}{{ _("1 entry") }}{% else %}{{ _("{n} entries", n=entries | length) }}{% endif %}</div>
+  </div>
+  <div class="page-actions" style="display:flex;gap:12px;align-items:center">
+    <button class="btn-primary" onclick="document.getElementById('add-entry-overlay').style.display=''">+ {{ _("Add entry") }}</button>
+    <div class="tab-switcher">
+      <span class="pill is-active">{{ _("Journal") }}</span>
+      <a href="/dashboard/ledger?year={{ year }}" class="pill">{{ _("Ledger") }}</a>
+    </div>
+    <a href="/export/journal.xlsx?year={{ year }}{% if code_filter and code_filter|upper != 'ALL' %}&code={{ code_filter }}{% endif %}" class="btn-ghost" download>{{ _("Export Excel") }}</a>
+  </div>
+</div>
+
+{# ── Stat strip ──────────────────────────────────────────── #}
+<div class="stat-strip" style="grid-template-columns: repeat({{ counts | length + 1 }}, 1fr)">
+  {{ stat_item(_("All entries"), total_count, _("Year to date")) }}
+  {% for code in ['ACH', 'VEN', 'FIN', 'OD', 'OUV'] %}
+  {{ stat_item(code, counts.get(code, 0)) }}
+  {% endfor %}
+</div>
+
+{# ── Filter bar ──────────────────────────────────────────── #}
+<div class="filter-bar">
+  <a href="/dashboard/journal?year={{ year }}&code=all"
+     class="pill {% if code_filter == 'ALL' %}is-active{% endif %}">{{ _("All ({n})", n=total_count) }}</a>
+  {% for code in ['ACH', 'VEN', 'FIN', 'OD', 'OUV'] %}
+  <a href="/dashboard/journal?year={{ year }}&code={{ code }}"
+     class="pill {% if code_filter == code %}is-active{% endif %}">
+    {{ code }} ({{ counts.get(code, 0) }})
+  </a>
+  {% endfor %}
+</div>
+
+{# ── Entries table ───────────────────────────────────────── #}
+<div style="padding: 0 32px 40px">
+  <table class="ledger-table">
+    <thead>
+      <tr>
+        <th>{{ _("Date") }}</th>
+        <th>{{ _("Entry #") }}</th>
+        <th>{{ _("Journal") }}</th>
+        <th>{{ _("Description") }}</th>
+        <th>{{ _("Bank tx") }}</th>
+        <th class="right">{{ _("Total") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for e in entries %}
+      <tr class="clickable">
+        <td class="cell-ident">{{ e.entry_date }}</td>
+        <td class="cell-ident">
+          <a href="/dashboard/journal/{{ e.id }}" style="color:var(--ink-2)">#{{ e.id }}</a>
+        </td>
+        <td>{{ e.journal_code }}</td>
+        <td title="{{ e.description }}">{{ e.description | truncate(80, True, '…') }}</td>
+        <td class="cell-ident">
+          {% if e.bank_transaction_id %}
+          <a href="/dashboard/bank/{{ e.bank_transaction_id }}" style="color:inherit;text-decoration:none">#{{ e.bank_transaction_id }}</a>
+          {% endif %}
+        </td>
+        <td class="amount">{{ e.total | euros }}&nbsp;€</td>
+      </tr>
+      {% endfor %}
+      {% if not entries %}
+      <tr><td colspan="6" style="text-align:center;color:var(--ink-3);padding:2rem">{{ _("No entries for this filter.") }}</td></tr>
+      {% endif %}
+    </tbody>
+  </table>
+</div>
+
+{% if derived_dep %}
+{# ── Derived depreciation (AMO atoms — same rows as journal.xlsx export) ── #}
+<div style="padding: 0 32px 40px">
+  <div class="report-section-title" style="margin-bottom:8px">
+    <span>{{ _("Derived depreciation (fixed asset register — AMO journal)") }}</span>
+  </div>
+  <div style="font-size:12px;color:var(--ink-4);margin-bottom:8px">
+    {{ _("Shortfall top-up not yet booked as an OD.") }} {{ _("Identical lines are included in the journal Excel export.") }}
+  </div>
+  <table class="ledger-table">
+    <thead>
+      <tr>
+        <th>{{ _("Date") }}</th>
+        <th>{{ _("Journal") }}</th>
+        <th>{{ _("Account") }}</th>
+        <th>{{ _("Description") }}</th>
+        <th class="right">{{ _("Debit") }}</th>
+        <th class="right">{{ _("Credit") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for d in derived_dep %}
+      <tr style="color:var(--ink-2)">
+        <td class="cell-ident">{{ d.entry_date }}</td>
+        <td>{{ d.journal_code }} <span title="{{ _("Read-time derived") }}" style="color:var(--ink-4);font-size:10px">◆</span></td>
+        <td class="cell-ident">{{ d.account_code }}</td>
+        <td>{{ d.description }}</td>
+        <td class="amount">{% if d.debit %}{{ d.debit | euros }}{% endif %}</td>
+        <td class="amount">{% if d.credit %}{{ d.credit | euros }}{% endif %}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+
+{% if deletions %}
+{# ── Audit log ───────────────────────────────────────────── #}
+<div style="padding: 0 32px 40px">
+  <div class="report-section-title" style="margin-bottom:8px">
+    <span>{{ _("Recently deleted (audit log)") }}</span>
+  </div>
+  <div class="text-muted" style="margin-bottom:8px;font-size:12px">
+    {{ _("The last 50 entries removed this year, snapshotted into <code style=\"font-family:var(--font-mono)\">entry_deletions</code>.") }}
+  </div>
+  <table class="ledger-table">
+    <thead>
+      <tr>
+        <th>{{ _("Deleted at") }}</th>
+        <th>{{ _("Original #") }}</th>
+        <th>{{ _("Date") }}</th>
+        <th>{{ _("Journal") }}</th>
+        <th>{{ _("Description") }}</th>
+        <th>{{ _("Reason") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for d in deletions %}
+      <tr>
+        <td class="cell-muted">{{ d.deleted_at }}</td>
+        <td class="cell-ident">#{{ d.original_entry_id }}</td>
+        <td class="cell-ident">{{ d.entry_date }}</td>
+        <td>{{ d.journal_code }}</td>
+        <td>{{ d.description }}</td>
+        <td class="cell-muted">{{ d.reason }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+
+{# ── Add entry modal ─────────────────────────────────────── #}
+<div id="add-entry-overlay" style="display:none;position:fixed;inset:0;z-index:1000;background:rgba(0,0,0,0.5);overflow-y:auto">
+  <div style="max-width:780px;margin:60px auto;background:var(--bg);border-radius:var(--radius);box-shadow:0 8px 32px rgba(0,0,0,0.25);border:1px solid var(--rule)">
+    <div style="padding:20px 24px;border-bottom:1px solid var(--rule);display:flex;justify-content:space-between;align-items:center">
+      <h2 style="margin:0;font-size:18px">{{ _("New journal entry") }}</h2>
+      <button onclick="closeAddEntry()" style="background:none;border:none;font-size:20px;cursor:pointer;color:var(--ink-2);padding:4px 8px">&times;</button>
+    </div>
+    <form id="add-entry-form" onsubmit="return submitEntry(event)" style="padding:20px 24px">
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:16px">
+        <div>
+          <label style="font-size:12px;color:var(--ink-3);display:block;margin-bottom:4px">{{ _("Date") }}</label>
+          <input type="date" id="ae-date" value="{{ year }}-01-01" required
+                 style="width:100%;padding:6px 8px;border:1px solid var(--rule);border-radius:var(--radius);font-size:13px;background:var(--bg);color:var(--ink)">
+        </div>
+        <div>
+          <label style="font-size:12px;color:var(--ink-3);display:block;margin-bottom:4px">{{ _("Journal code") }}</label>
+          <select id="ae-journal" style="width:100%;padding:6px 8px;border:1px solid var(--rule);border-radius:var(--radius);font-size:13px;background:var(--bg);color:var(--ink)">
+            <option value="OD" selected>OD</option>
+            <option value="ACH">ACH</option>
+            <option value="VEN">VEN</option>
+            <option value="FIN">FIN</option>
+            <option value="OUV">OUV</option>
+          </select>
+        </div>
+      </div>
+      <div style="margin-bottom:16px">
+        <label style="font-size:12px;color:var(--ink-3);display:block;margin-bottom:4px">{{ _("Description") }}</label>
+        <input type="text" id="ae-desc" required placeholder="{{ _("e.g. Entry correction") }}"
+               style="width:100%;padding:6px 8px;border:1px solid var(--rule);border-radius:var(--radius);font-size:13px;background:var(--bg);color:var(--ink);box-sizing:border-box">
+      </div>
+
+      {# ── Lines table ── #}
+      <div style="margin-bottom:12px">
+        <label style="font-size:12px;color:var(--ink-3);display:block;margin-bottom:6px">{{ _("Lines") }}</label>
+        <table id="ae-lines-table" style="width:100%;border-collapse:collapse;font-size:13px">
+          <thead>
+            <tr style="border-bottom:1px solid var(--rule)">
+              <th style="text-align:left;padding:4px 6px;font-size:11px;color:var(--ink-3);font-weight:500">{{ _("Account") }}</th>
+              <th style="text-align:right;padding:4px 6px;font-size:11px;color:var(--ink-3);font-weight:500;width:120px">{{ _("Debit") }}</th>
+              <th style="text-align:right;padding:4px 6px;font-size:11px;color:var(--ink-3);font-weight:500;width:120px">{{ _("Credit") }}</th>
+              <th style="text-align:left;padding:4px 6px;font-size:11px;color:var(--ink-3);font-weight:500;width:90px">{{ _("Currency") }}</th>
+              <th style="width:32px"></th>
+            </tr>
+          </thead>
+          <tbody id="ae-lines-body"></tbody>
+          <tfoot>
+            <tr style="border-top:2px solid var(--rule)">
+              <td style="padding:6px;font-size:12px;font-weight:600;color:var(--ink-2)">{{ _("Totals") }}</td>
+              <td style="text-align:right;padding:6px;font-size:12px;font-weight:600" id="ae-total-debit">0.00</td>
+              <td style="text-align:right;padding:6px;font-size:12px;font-weight:600" id="ae-total-credit">0.00</td>
+              <td colspan="2" style="padding:6px">
+                <span id="ae-balance-badge" style="font-size:11px;padding:2px 8px;border-radius:10px"></span>
+              </td>
+            </tr>
+          </tfoot>
+        </table>
+      </div>
+
+      <div style="margin-bottom:20px">
+        <button type="button" class="btn-ghost" onclick="addLine()" style="font-size:12px">+ {{ _("Add line") }}</button>
+      </div>
+
+      <div style="display:flex;gap:8px;align-items:center">
+        <button type="submit" class="btn-primary" id="ae-submit-btn">{{ _("Create entry") }}</button>
+        <button type="button" class="btn-ghost" onclick="closeAddEntry()">{{ _("Cancel") }}</button>
+        <span id="ae-msg" style="font-size:12px;margin-left:8px"></span>
+      </div>
+    </form>
+  </div>
+</div>
+
+<script>
+const T = {
+  unknownError: {{ _("Unknown error") | tojson }},
+  select: {{ _("Select…") | tojson }},
+  removeLine: {{ _("Remove line") | tojson }},
+  noRate: {{ _("No {year} rate for {currencies}", year="{year}", currencies="{currencies}") | tojson }},
+  balanced: {{ _("Balanced") | tojson }},
+  offBy: {{ _("Off by {amount}", amount="{amount}") | tojson }},
+  twoLines: {{ _("At least 2 lines required.") | tojson }},
+  selectAccount: {{ _("Line {n}: select an account.", n="{n}") | tojson }},
+  enterAmount: {{ _("Line {n}: enter a debit or credit amount.", n="{n}") | tojson }},
+  bothSides: {{ _("Line {n}: a line cannot have both debit and credit.", n="{n}") | tojson }},
+  notBalanced: {{ _("Entry is not balanced (off by {amount}).", amount="{amount}") | tojson }},
+  creating: {{ _("Creating…") | tojson }},
+  failed: {{ _("Failed") | tojson }}
+};
+
+function apiError(body, fallback) {
+  if (body && body.detail) {
+    if (typeof body.detail === 'string') return body.detail;
+    if (Array.isArray(body.detail)) return body.detail.map(function(e) { return e.msg || JSON.stringify(e); }).join('; ');
+  }
+  return fallback || T.unknownError;
+}
+
+function fmtAmt(v) {
+  var s = parseFloat(v.toPrecision(12)).toString();
+  if (s.indexOf('.') === -1) return s + '.00';
+  var dec = s.split('.')[1].length;
+  if (dec < 2) return s + '0';
+  return s;
+}
+
+var aeLineId = 0;
+var aeAccounts = [
+  {% for a in accounts %}
+  {code: {{ a.code | tojson }}, label: {{ a.label | tojson }}},
+  {% endfor %}
+];
+var aeFxCurrencies = ["EUR"{% for c in fx_currencies %}, {{ c | tojson }}{% endfor %}];
+
+function makeAccountSelect(id) {
+  var s = '<select id="' + id + '" style="width:100%;padding:4px 6px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;background:var(--bg);color:var(--ink)">';
+  s += '<option value="">' + escHtml(T.select) + '</option>';
+  for (var i = 0; i < aeAccounts.length; i++) {
+    s += '<option value="' + escHtml(aeAccounts[i].code) + '">' + escHtml(aeAccounts[i].code) + ' — ' + escHtml(aeAccounts[i].label) + '</option>';
+  }
+  s += '</select>';
+  return s;
+}
+
+function makeCurrencySelect(id) {
+  var s = '<select id="' + id + '" style="width:100%;padding:4px 6px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;background:var(--bg);color:var(--ink)" onchange="updateTotals()">';
+  for (var i = 0; i < aeFxCurrencies.length; i++) {
+    s += '<option value="' + escHtml(aeFxCurrencies[i]) + '">' + escHtml(aeFxCurrencies[i]) + '</option>';
+  }
+  s += '</select>';
+  return s;
+}
+
+function addLine(defaults) {
+  var n = aeLineId++;
+  var debitVal = (defaults && defaults.debit) || '';
+  var creditVal = (defaults && defaults.credit) || '';
+  var tr = document.createElement('tr');
+  tr.id = 'ae-line-' + n;
+  tr.setAttribute('data-line-id', n);
+  tr.innerHTML =
+    '<td style="padding:4px 6px">' + makeAccountSelect('ae-acct-' + n) + '</td>' +
+    '<td style="padding:4px 6px"><input type="number" id="ae-dr-' + n + '" step="any" min="0" placeholder="0.00" value="' + debitVal + '" ' +
+      'style="width:100%;padding:4px 6px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;background:var(--bg);color:var(--ink);text-align:right" ' +
+      'oninput="onAmountInput(this,' + n + ',\'debit\')" onfocus="onAmountFocus(this,' + n + ',\'debit\')"></td>' +
+    '<td style="padding:4px 6px"><input type="number" id="ae-cr-' + n + '" step="any" min="0" placeholder="0.00" value="' + creditVal + '" ' +
+      'style="width:100%;padding:4px 6px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;background:var(--bg);color:var(--ink);text-align:right" ' +
+      'oninput="onAmountInput(this,' + n + ',\'credit\')" onfocus="onAmountFocus(this,' + n + ',\'credit\')"></td>' +
+    '<td style="padding:4px 6px">' + makeCurrencySelect('ae-cur-' + n) + '</td>' +
+    '<td style="padding:4px 2px;text-align:center"><button type="button" onclick="removeLine(' + n + ')" ' +
+      'style="background:none;border:none;cursor:pointer;color:var(--ink-3);font-size:16px;padding:2px 6px" title="' + escHtml(T.removeLine) + '">&times;</button></td>';
+  document.getElementById('ae-lines-body').appendChild(tr);
+  updateTotals();
+  return n;
+}
+
+function removeLine(n) {
+  var row = document.getElementById('ae-line-' + n);
+  if (row) row.remove();
+  updateTotals();
+}
+
+function onAmountFocus(input, lineId, side) {
+  input.setAttribute('data-touched', '1');
+}
+
+function onAmountInput(input, lineId, side) {
+  input.setAttribute('data-touched', '1');
+  var val = parseFloat(input.value) || 0;
+  if (val > 0) {
+    var otherField = side === 'debit' ? document.getElementById('ae-cr-' + lineId) : document.getElementById('ae-dr-' + lineId);
+    if (otherField && parseFloat(otherField.value) > 0) {
+      otherField.value = '';
+    }
+  }
+  autoFillCounterpart();
+  updateTotals();
+}
+
+function autoFillCounterpart() {
+  var rows = document.getElementById('ae-lines-body').querySelectorAll('tr');
+  if (rows.length !== 2) return;
+
+  var ids = [rows[0].getAttribute('data-line-id'), rows[1].getAttribute('data-line-id')];
+  var dr0 = document.getElementById('ae-dr-' + ids[0]);
+  var cr0 = document.getElementById('ae-cr-' + ids[0]);
+  var dr1 = document.getElementById('ae-dr-' + ids[1]);
+  var cr1 = document.getElementById('ae-cr-' + ids[1]);
+  var cur0 = document.getElementById('ae-cur-' + ids[0]);
+  var cur1 = document.getElementById('ae-cur-' + ids[1]);
+
+  if (cur0.value !== cur1.value) return;
+
+  var d0 = parseFloat(dr0.value) || 0;
+  var c0 = parseFloat(cr0.value) || 0;
+  var d1 = parseFloat(dr1.value) || 0;
+  var c1 = parseFloat(cr1.value) || 0;
+
+  if (d0 > 0 && !cr1.getAttribute('data-touched') && c1 === 0) {
+    cr1.value = fmtAmt(d0);
+  } else if (c0 > 0 && !dr1.getAttribute('data-touched') && d1 === 0) {
+    dr1.value = fmtAmt(c0);
+  } else if (d1 > 0 && !cr0.getAttribute('data-touched') && c0 === 0) {
+    cr0.value = fmtAmt(d1);
+  } else if (c1 > 0 && !dr0.getAttribute('data-touched') && d0 === 0) {
+    dr0.value = fmtAmt(c1);
+  }
+}
+
+var fxRateCache = {};
+
+function getFxYear() {
+  var d = document.getElementById('ae-date').value;
+  return d ? d.substring(0, 4) : '{{ year }}';
+}
+
+function loadFxRates(year, callback) {
+  if (fxRateCache[year]) { if (callback) callback(); return; }
+  fetch('/fx/rates?year=' + year)
+    .then(function(r) { return r.json(); })
+    .then(function(rates) {
+      var map = {};
+      var rateDate = year + '-12-31';
+      for (var i = 0; i < rates.length; i++) {
+        if (rates[i].rate_date === rateDate && rates[i].to_currency === 'EUR') {
+          map[rates[i].from_currency] = parseFloat(rates[i].rate);
+        }
+      }
+      fxRateCache[year] = map;
+      if (callback) callback();
+    })
+    .catch(function() { if (callback) callback(); });
+}
+
+function updateTotals() {
+  var rows = document.getElementById('ae-lines-body').querySelectorAll('tr');
+  var totalDr = 0, totalCr = 0;
+  var hasFx = false;
+  var missingRates = [];
+
+  var lineData = [];
+  for (var i = 0; i < rows.length; i++) {
+    var lid = rows[i].getAttribute('data-line-id');
+    var dr = parseFloat(document.getElementById('ae-dr-' + lid).value) || 0;
+    var cr = parseFloat(document.getElementById('ae-cr-' + lid).value) || 0;
+    var cur = document.getElementById('ae-cur-' + lid).value;
+    lineData.push({dr: dr, cr: cr, cur: cur});
+    if (cur !== 'EUR') hasFx = true;
+  }
+
+  var year = getFxYear();
+  var rates = fxRateCache[year] || {};
+
+  for (var j = 0; j < lineData.length; j++) {
+    var ld = lineData[j];
+    var rate = 1;
+    if (ld.cur !== 'EUR') {
+      if (rates[ld.cur]) {
+        rate = rates[ld.cur];
+      } else if (ld.dr > 0 || ld.cr > 0) {
+        if (missingRates.indexOf(ld.cur) === -1) missingRates.push(ld.cur);
+      }
+    }
+    totalDr += ld.dr * rate;
+    totalCr += ld.cr * rate;
+  }
+
+  var suffix = hasFx ? ' EUR' : '';
+  document.getElementById('ae-total-debit').textContent = fmtAmt(totalDr) + suffix;
+  document.getElementById('ae-total-credit').textContent = fmtAmt(totalCr) + suffix;
+
+  var badge = document.getElementById('ae-balance-badge');
+  if (missingRates.length > 0 && hasFx) {
+    badge.textContent = T.noRate.replace('{year}', () => year).replace('{currencies}', () => missingRates.join(', '));
+    badge.style.background = 'var(--yellow-bg, #fff8e1)';
+    badge.style.color = 'var(--yellow-text, #b8860b)';
+  } else {
+    var diff = Math.abs(totalDr - totalCr);
+    if (diff < 0.0005 && totalDr > 0) {
+      badge.textContent = T.balanced;
+      badge.style.background = 'var(--green-bg, #e6f4ea)';
+      badge.style.color = 'var(--green, #1a7f37)';
+    } else if (totalDr === 0 && totalCr === 0) {
+      badge.textContent = '';
+      badge.style.background = 'none';
+    } else {
+      badge.textContent = T.offBy.replace('{amount}', () => fmtAmt(diff) + suffix);
+      badge.style.background = 'var(--red-bg, #fdecea)';
+      badge.style.color = 'var(--red, #d32f2f)';
+    }
+  }
+
+  if (hasFx && !fxRateCache[year]) {
+    loadFxRates(year, updateTotals);
+  }
+}
+
+function closeAddEntry() {
+  document.getElementById('add-entry-overlay').style.display = 'none';
+  document.getElementById('ae-msg').textContent = '';
+}
+
+function resetAddEntryForm() {
+  aeLineId = 0;
+  document.getElementById('ae-lines-body').innerHTML = '';
+  document.getElementById('ae-msg').textContent = '';
+  document.getElementById('ae-submit-btn').disabled = false;
+  addLine();
+  addLine();
+}
+
+document.getElementById('add-entry-overlay').addEventListener('click', function(e) {
+  if (e.target === this) closeAddEntry();
+});
+
+resetAddEntryForm();
+loadFxRates(getFxYear());
+
+document.getElementById('ae-date').addEventListener('change', function() {
+  var year = getFxYear();
+  if (!fxRateCache[year]) loadFxRates(year, updateTotals);
+  else updateTotals();
+});
+
+function submitEntry(e) {
+  e.preventDefault();
+  var btn = document.getElementById('ae-submit-btn');
+  var msg = document.getElementById('ae-msg');
+  var entryDate = document.getElementById('ae-date').value;
+  var entryYear = entryDate.substring(0, 4);
+
+  var rows = document.getElementById('ae-lines-body').querySelectorAll('tr');
+  if (rows.length < 2) {
+    msg.textContent = T.twoLines;
+    msg.style.color = 'var(--red)';
+    return false;
+  }
+
+  var lines = [];
+  var nonEurCurrencies = [];
+  for (var i = 0; i < rows.length; i++) {
+    var lid = rows[i].getAttribute('data-line-id');
+    var acct = document.getElementById('ae-acct-' + lid).value;
+    var dr = document.getElementById('ae-dr-' + lid).value || '0';
+    var cr = document.getElementById('ae-cr-' + lid).value || '0';
+    var cur = document.getElementById('ae-cur-' + lid).value;
+
+    if (!acct) {
+      msg.textContent = T.selectAccount.replace('{n}', () => i + 1);
+      msg.style.color = 'var(--red)';
+      return false;
+    }
+    if (parseFloat(dr) === 0 && parseFloat(cr) === 0) {
+      msg.textContent = T.enterAmount.replace('{n}', () => i + 1);
+      msg.style.color = 'var(--red)';
+      return false;
+    }
+    if (parseFloat(dr) > 0 && parseFloat(cr) > 0) {
+      msg.textContent = T.bothSides.replace('{n}', () => i + 1);
+      msg.style.color = 'var(--red)';
+      return false;
+    }
+
+    var line = {account_code: acct, debit: dr, credit: cr};
+    if (cur !== 'EUR') {
+      line.original_currency = cur;
+      line.original_amount = parseFloat(dr) > 0 ? dr : cr;
+      if (nonEurCurrencies.indexOf(cur) === -1) nonEurCurrencies.push(cur);
+    }
+    lines.push(line);
+  }
+
+  if (nonEurCurrencies.length === 0) {
+    var totalDr = 0, totalCr = 0;
+    for (var j = 0; j < lines.length; j++) {
+      totalDr += parseFloat(lines[j].debit) || 0;
+      totalCr += parseFloat(lines[j].credit) || 0;
+    }
+    if (Math.abs(totalDr - totalCr) >= 0.0005) {
+      msg.textContent = T.notBalanced.replace('{amount}', () => fmtAmt(Math.abs(totalDr - totalCr)));
+      msg.style.color = 'var(--red)';
+      return false;
+    }
+  }
+
+  btn.disabled = true;
+  msg.textContent = T.creating;
+  msg.style.color = 'var(--ink-3)';
+
+  fetch('/journal/entries', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      date: entryDate,
+      journal_code: document.getElementById('ae-journal').value,
+      description: document.getElementById('ae-desc').value,
+      lines: lines
+    })
+  })
+  .then(function(r) {
+    if (!r.ok) return r.json().then(function(d) { throw new Error(apiError(d, T.failed)); });
+    return r.json();
+  })
+  .then(function(data) {
+    window.location.href = '/dashboard/journal/' + data.entry_id;
+  })
+  .catch(function(err) {
+    msg.textContent = err.message;
+    msg.style.color = 'var(--red)';
+    btn.disabled = false;
+  });
+  return false;
+}
+</script>
+{% endblock %}

@@ -1,0 +1,348 @@
+{% extends "base.html" %}
+{% block title %}{{ _("Assessed taxes") }} · {{ company }}{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ _("Close", ctx="closing") }} · {{ _("Tax") }}</div>
+    <h1>{{ _("Assessed taxes (SPF)") }}</h1>
+    <div class="subtitle">
+      {{ company }} · {{ _("assessment notices — what the administration has <em>assessed</em>, per exercise") }}
+    </div>
+  </div>
+  <div class="page-actions">
+    <a href="/dashboard/biztax?year={{ year }}" class="btn-ghost">{{ _("Biztax") }}</a>
+    <a href="/dashboard/year-end?year={{ year }}" class="btn-ghost">{{ _("Year End") }}</a>
+  </div>
+</div>
+
+<div style="padding: 0 32px 40px; max-width: 980px">
+
+  {# The separation this page exists to make visible. #}
+  <div class="et-note">
+    <strong>{{ _("This is neither return data nor accounting data.") }}</strong>
+    {{ _("The provision is computed from the books; an assessment is recorded separately.") }}
+    {{ _("An ex officio assessment on a flat-rate basis (art. 342 §4 CIR92) proves what the administration <em>claims</em>, not the liability arising from the exercise's result.") }}
+    {{ _("Once the objection period has expired, the excess definitively borne is booked separately (an adjusting entry), never by rewriting the computed figure.") }}
+  </div>
+
+  {% if not rows %}
+  <div style="padding:32px;text-align:center;color:var(--ink-3)">
+    <p>{{ _("No fiscal exercise to show.") }}</p>
+  </div>
+  {% else %}
+
+  <table class="bt-table" style="margin-bottom:24px">
+    <thead>
+      <tr>
+        <th>{{ _("Exercise") }}</th>
+        <th class="right" style="width:150px">{{ _("Computed tax ({product})", product=display_name()) }}</th>
+        <th class="right" style="width:150px">{{ _("Assessed tax (AER)") }}</th>
+        <th class="right" style="width:130px">{{ _("Gap") }}</th>
+        <th style="width:190px">{{ _("Objection deadline") }}</th>
+        <th class="right" style="width:140px">{{ _("To book") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for r in rows %}
+      <tr>
+        <td>
+          <a href="/dashboard/biztax?year={{ r.year }}" style="color:inherit">
+            {%- if r.exercise_years | length > 1 -%}
+            {{ r.exercise_years[0] }}&ndash;{{ r.exercise_years[-1] }}
+            {%- else -%}
+            {{ r.year }}
+            {%- endif -%}
+          </a>
+          {% if r.enrolled %}
+          <span class="et-ref">{{ r.enrolled.reference }}</span>
+          {% if r.enrolled.note %}
+          <div style="color:var(--ink-3);font-size:11px;line-height:1.4;margin-top:2px">{{ r.enrolled.note }}</div>
+          {% endif %}
+          {% endif %}
+        </td>
+        <td class="amount">{{ r.computed_total | euros }}</td>
+        <td class="amount">
+          {%- if r.enrolled -%}{{ r.enrolled.amount | euros }}{%- else -%}
+          <span style="color:var(--ink-3)">&mdash;</span>{%- endif -%}
+        </td>
+        <td class="amount">
+          {%- if r.delta is not none -%}
+          <span {% if r.delta != zero %}style="color:var(--bad)"{% endif %}>{{ r.delta | euros }}</span>
+          {%- else -%}
+          <span style="color:var(--ink-3)">&mdash;</span>
+          {%- endif -%}
+        </td>
+        <td>
+          {% if r.status == 'none' %}
+          <span style="color:var(--ink-3)">&mdash;</span>
+          {% elif r.status == 'contested' %}
+          <span class="et-badge et-b-contested">{{ _("objection filed") }}</span>
+          {% elif r.status == 'unknown' %}
+          <span class="et-badge et-b-unknown">{{ _("dispatch date missing") }}</span>
+          {% elif r.status == 'open' %}
+          <span class="et-badge et-b-open">{{ _("open") }}</span>
+          <span class="et-ref">{{ _("until {date}", date=r.deadline) }}</span>
+          {% else %}
+          <span class="et-badge et-b-lapsed">{{ _("time-barred") }}</span>
+          <span class="et-ref">{{ r.deadline }}</span>
+          {% endif %}
+        </td>
+        <td class="amount">
+          {%- if r.write_off_state == 'booked' -%}
+          <a href="/dashboard/journal/{{ r.write_off_booked.entry_id }}"
+             style="color:var(--green,#1a7431);font-weight:600"
+             title="{{ _("Booked — entry #{entry}", entry=r.write_off_booked.entry_id) }}">
+            {{ r.write_off_booked.amount | euros }} ✓</a>
+          {%- elif r.write_off_state == 'due' -%}
+          <span style="color:var(--bad);font-weight:600">{{ r.write_off | euros }}</span>
+          {%- else -%}
+          <span style="color:var(--ink-3)">&mdash;</span>
+          {%- endif -%}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  <div class="et-hint">
+    {{ _("The gap is what an objection targets.") }}
+    {{ _("The period runs one year from the <strong>third working day after the dispatch date</strong> of the AER (art. 371 CIR92) &mdash; <em>not</em> from the date the roll was declared enforceable.") }}
+    {{ _("While it runs, or while an objection is pending, nothing is booked.") }}
+    {{ _("Once time-barred, the “to book” column is the definitive charge to book — through the exercise's panel below (a 671/412 entry linked to the register, never a hand-typed OD); once booked, the column points to the entry (public holidays not modelled: the date shown is never later than the real date).") }}
+  </div>
+
+  {# One editing panel per fiscal exercise — the single source of truth for an
+     AER (montant, référence, note).  Lock-exempt by design: an enrolled
+     assessment arrives after (or without) the company's filing. #}
+  {% for r in rows %}
+  <details class="bt-section"{% if r.year == year %} open{% endif %}>
+    <summary>
+      <span class="bt-cadre-num">{{ r.year }}</span>
+      {{ _("Assessment notice") }}
+      <span class="et-source et-source-{{ 'enrolled' if r.enrolled else 'computed' }}" style="margin-left:auto">
+        {{ _("recorded") if r.enrolled else _("none") }}
+      </span>
+    </summary>
+    <div class="bt-section-body">
+      <form method="post" action="/dashboard/enrolled-tax" class="bt-form">
+        <input type="hidden" name="year" value="{{ r.year }}">
+        <div class="filing-grid">
+          <label>{{ _("Assessed tax (EUR)") }}
+            <input type="number" step="0.01" min="0" name="amount"
+                   value="{{ r.enrolled.amount if r.enrolled else '' }}" required>
+          </label>
+          <label>{{ _("Reference (assessment notice)") }}
+            <input type="text" name="reference" value="{{ r.enrolled.reference if r.enrolled else '' }}" required>
+          </label>
+          <label>{{ _("Dispatch date (AER) — basis of the art. 371 deadline") }}
+            <input type="date" name="dispatch_date"
+                   value="{{ r.enrolled.dispatch_date if r.enrolled and r.enrolled.dispatch_date else '' }}">
+          </label>
+          <label>{{ _("Amount actually borne (if different)") }}
+            <input type="number" step="0.01" min="0" name="borne_amount"
+                   value="{{ r.enrolled.borne_amount if r.enrolled and r.enrolled.borne_amount is not none else '' }}">
+          </label>
+          <label style="flex-direction:row;align-items:center;gap:6px">
+            <input type="checkbox" name="contested" value="on"
+                   {% if r.enrolled and r.enrolled.contested %}checked{% endif %}>
+            {{ _("Objection filed (suspends the time bar)") }}
+          </label>
+          <label>{{ _("Note") }}
+            <input type="text" name="note" value="{{ r.enrolled.note if r.enrolled else '' }}">
+          </label>
+        </div>
+        <button type="submit" class="filing-save">{{ _("Save enrolled assessment") }}</button>
+        {% if r.enrolled %}
+        <label>{{ _("Reason for withdrawal") }} <input type="text" name="reason"></label>
+        <button type="submit" name="clear" value="1" class="filing-save" formnovalidate>{{ _("Clear") }}</button>
+        {% endif %}
+      </form>
+
+      {# Write-off overlay panel: three states, never a hand-typed OD. #}
+      {% if r.write_off_state == 'booked' %}
+      <div class="et-writeoff">
+        {{ _("<strong>Write-off booked</strong> &mdash; {amount} &euro; in {booked_year}, <a href=\"/dashboard/journal/{entry}\">entry #{entry}</a> (671 &rarr; 412 &middot; {reference})", amount=r.write_off_booked.amount | euros, booked_year=r.write_off_booked.booked_year, entry=r.write_off_booked.entry_id, reference=r.write_off_booked.aer_reference) }}
+        <div class="et-writeoff-detail">
+          {% if r.write_off_booked.borne_amount is not none %}{{ _("Frozen when booked: assessed {enrolled} · borne {borne} · computed {computed} · basis: {basis} · by {user}", enrolled=r.write_off_booked.enrolled_amount | euros, borne=r.write_off_booked.borne_amount | euros, computed=r.write_off_booked.computed_total | euros, basis=r.write_off_booked.basis, user=r.write_off_booked.created_by) }}{% else %}{{ _("Frozen when booked: assessed {enrolled} · computed {computed} · basis: {basis} · by {user}", enrolled=r.write_off_booked.enrolled_amount | euros, computed=r.write_off_booked.computed_total | euros, basis=r.write_off_booked.basis, user=r.write_off_booked.created_by) }}{% endif %}
+        </div>
+        <form method="post" action="/dashboard/enrolled-tax/write-off/delete"
+              style="margin-top:8px;display:flex;gap:8px;align-items:center">
+          <input type="hidden" name="year" value="{{ r.year }}">
+          <input type="text" name="reason" placeholder="{{ _("Reason for cancelling") }}" required
+                 style="flex:1;padding:5px 8px;border:1px solid var(--rule);border-radius:4px;font-size:12px">
+          <button type="submit" class="filing-save"
+                  onclick="return confirm({{ _("Cancel the {year} write-off and delete entry #{entry}?", year=r.year, entry=r.write_off_booked.entry_id) | tojson | forceescape }})">
+            {{ _("Cancel the entry") }}</button>
+        </form>
+      </div>
+      {% elif r.write_off_state == 'due' %}
+      <div class="et-writeoff et-writeoff-due">
+        {{ _("<strong>Write-off to book: {amount} &euro;</strong> &mdash; deadline lapsed on {deadline}; the excess definitively borne is booked in the exercise of the time bar ({bar_year}), debit 671 / credit 412.", amount=r.write_off | euros, deadline=r.deadline, bar_year=r.deadline.year) }}
+        {{ _("The amount is recomputed from the register when booked — never typed.") }}
+        <form method="post" action="/dashboard/enrolled-tax/write-off"
+              style="margin-top:8px;display:flex;gap:8px;align-items:center">
+          <input type="hidden" name="year" value="{{ r.year }}">
+          <input type="text" name="basis" required
+                 placeholder="{{ _("Basis (required) — why the loss is definitive") }}"
+                 style="flex:1;padding:5px 8px;border:1px solid var(--rule);border-radius:4px;font-size:12px">
+          <button type="submit" class="filing-save">{{ _("Book") }}</button>
+        </form>
+      </div>
+      {% endif %}
+    </div>
+  </details>
+  {% endfor %}
+
+  {% endif %}
+</div>
+
+<style>
+.et-note {
+  padding: 12px 14px;
+  margin-bottom: 20px;
+  border-radius: var(--radius);
+  font-size: 12px;
+  line-height: 1.5;
+  background: var(--yellow-bg, #fef7e0);
+  color: var(--yellow, #8a6d00);
+}
+.et-hint {
+  margin: -12px 0 24px;
+  font-size: 11px;
+  color: var(--ink-3);
+  line-height: 1.5;
+}
+.et-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+}
+.et-b-open { background: var(--green-bg, #e6f4ea); color: var(--green, #1a7431); }
+.et-b-lapsed { background: var(--red-bg, #fce8e6); color: var(--red, #c5221f); }
+.et-b-contested { background: var(--yellow-bg, #fef7e0); color: var(--yellow, #8a6d00); }
+.et-b-unknown { background: var(--bg-2, #f0f0f0); color: var(--ink-3); }
+.et-ref {
+  margin-left: 8px;
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+  color: var(--ink-3);
+}
+.et-source {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 1px 6px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+}
+.et-source-computed {
+  background: var(--bg-2, #f0f0f0);
+  color: var(--ink-3);
+}
+.et-source-enrolled {
+  background: var(--yellow-bg, #fef7e0);
+  color: var(--yellow, #8a6d00);
+}
+.et-writeoff {
+  margin-top: 14px;
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  font-size: 12px;
+  line-height: 1.5;
+  background: var(--green-bg, #e6f4ea);
+  color: var(--ink);
+}
+.et-writeoff-due { background: var(--red-bg, #fce8e6); }
+.et-writeoff-detail {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--ink-3);
+}
+.bt-section {
+  margin-bottom: 8px;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+}
+.bt-section summary {
+  padding: 10px 14px;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  user-select: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.bt-section summary:hover { background: var(--paper-alt); }
+.bt-section[open] summary { border-bottom: 1px solid var(--rule); }
+.bt-section-body { padding: 14px; }
+.bt-cadre-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 22px;
+  padding: 0 6px;
+  background: var(--ink);
+  color: var(--paper);
+  border-radius: 3px;
+  font-size: 11px;
+  font-weight: 700;
+  font-family: var(--font-mono, monospace);
+}
+.bt-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.bt-table th {
+  text-align: left;
+  padding: 6px 8px;
+  border-bottom: 2px solid var(--rule);
+  font-size: 11px;
+  color: var(--ink-3);
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+.bt-table th.right { text-align: right; }
+.bt-table td {
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--rule);
+}
+.bt-form .filing-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.bt-form .filing-grid label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--ink-3);
+}
+.bt-form .filing-grid input {
+  padding: 6px 8px;
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+  font-size: 13px;
+  font-family: inherit;
+}
+.bt-form .filing-save {
+  padding: 6px 16px;
+  background: var(--accent);
+  color: white;
+  border: none;
+  border-radius: 4px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.bt-form .filing-save:hover { opacity: 0.9; }
+</style>
+{% endblock %}

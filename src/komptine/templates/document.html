@@ -1,0 +1,1108 @@
+{% extends "base.html" %}
+{% from "_macros/status.html" import status_tag %}
+{% from "_macros/entity_autocomplete.html" import entity_autocomplete, entity_autocomplete_js with context %}
+{% set doc_type_options = [
+  ('purchase_invoice', _("Purchase invoice")), ('sale_invoice', _("Sale invoice")),
+  ('credit_note_purchase_reversal', _("Credit note (purchase reversal)")),
+  ('credit_note_sale_reversal', _("Credit note (sale reversal)")),
+  ('tax_govt', _("Tax/Govt")), ('receipt', _("Receipt")), ('other', _("Other"))] %}
+{% set doc_type_labels = dict(doc_type_options) %}
+{% block title %}{{ _("Document {id}", id=doc.id[:12]) }} — {{ company }}{% endblock %}
+
+{% block content %}
+{# ── Page header ─────────────────────────────────────────── #}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ _("Capture") }} · {{ _("Documents") }} · {{ _("Detail") }}</div>
+    <h1>{{ doc_type_labels.get(doc.document_type) or (doc.document_type | replace('_', ' ') | title) }}</h1>
+    <div class="subtitle">{{ doc.supplier_or_customer }} · {{ doc.document_date }}</div>
+  </div>
+  <div class="page-actions">
+    <a href="/dashboard/documents?year={{ doc.document_date[:4] }}" class="btn-ghost">&larr; {{ _("Back to documents") }}</a>
+    {% if doc.is_void %}
+      {{ status_tag('void', _("Void")) }}
+    {% elif doc.duplicate_of %}
+      {{ status_tag('duplicate', _("Duplicate")) }}
+    {% elif doc_is_partial %}
+      {{ status_tag('partial', _("Partial")) }}
+    {% else %}
+      {{ status_tag('matched', _("Active")) }}
+    {% endif %}
+  </div>
+</div>
+
+{% if deductions is defined and doc.id in deductions %}
+{% set detail = deductions[doc.id] %}
+{% set fisc = detail.doc %}
+<section class="card">
+  <h2>{{ _("Input VAT deduction status (tax)") }}</h2>
+  <p><strong>{{ fisc.state }}</strong> · {{ detail.label }}</p>
+  <dl>
+    <dt>{{ _("Purchase journal period") }}</dt><dd>{{ fisc.claimed_period or '—' }}</dd>
+    <dt>{{ _("VAT deducted in the journal") }}</dt><dd>{{ fisc.deducted_vat | euros if fisc.deducted_vat is not none else '—' }}</dd>
+    <dt>{{ _("Filing date") }}</dt><dd>{{ fisc.filed_on or '—' }}</dd>
+    <dt>{{ _("Grid 59") }}</dt><dd>{% if detail.quarter %}{{ detail.quarter.grid_59 | euros }} · {{ _("Complete quarter") if detail.quarter.complete else _("Partially filed quarter") }}{% elif fisc.claimed_period %}{{ _("No recorded filing") }}{% else %}—{% endif %}</dd>
+    <dt>{{ _("Deduction deadline") }}</dt><dd>{{ fisc.deadline or '—' }}{% if fisc.window %} · {{ {'open': _("Open"), 'expired': _("Expired"), 'closing_soon': _("Closing soon")}[fisc.window] }}{% endif %}</dd>
+    {% if detail.write_off %}<dt>{{ _("VAT write-off") }}</dt><dd><a href="/dashboard/journal/{{ detail.write_off[0] }}">{{ detail.write_off[1] | join(' / ') }} · #{{ detail.write_off[0] }}</a></dd>{% endif %}
+  </dl>
+</section>
+{% endif %}
+
+{% if doc.is_void %}
+<div style="background:var(--bad);color:#fff;text-align:center;padding:12px 32px;font-size:20px;font-weight:700;letter-spacing:0.15em;text-transform:uppercase">
+  {{ _("VOID — This document has been voided") }}
+</div>
+{% endif %}
+{% if doc.not_invoice_or_assimilated %}
+<div style="background:var(--ink-3);color:#fff;text-align:center;padding:8px 32px;font-size:14px;font-weight:600;letter-spacing:0.08em;text-transform:uppercase">
+  {{ _("Not an invoice — excluded from matching") }}
+</div>
+{% endif %}
+
+{# ── Amount hero ─────────────────────────────────────────── #}
+<div style="padding:20px 32px;border-bottom:1px solid var(--rule);display:flex;gap:32px;align-items:baseline">
+  <div>
+    <div class="eyebrow">{{ _("Amount incl. VAT") }}</div>
+    <div style="font-family:var(--font-serif);font-size:32px;font-weight:500;margin-top:4px">
+      {{ doc.amount_incl_vat | euros }}&nbsp;{{ doc.currency }}
+    </div>
+  </div>
+  <div>
+    <div class="eyebrow">{{ _("Excl. VAT") }}</div>
+    <div style="font-family:var(--font-serif);font-size:20px;font-weight:400;color:var(--ink-2);margin-top:4px">
+      {{ doc.amount_excl_vat | euros }}&nbsp;{{ doc.currency }}
+    </div>
+  </div>
+  <div>
+    <div class="eyebrow">{{ _("VAT") }}</div>
+    <div style="font-family:var(--font-serif);font-size:20px;font-weight:400;color:var(--ink-2);margin-top:4px">
+      {{ doc.vat_amount | euros }}&nbsp;{{ doc.currency }}
+    </div>
+  </div>
+</div>
+
+{# ── Document metadata ──────────────────────────────────── #}
+{% set iS = 'width:100%;padding:4px 6px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;background:transparent;color:var(--ink)' %}
+<div style="padding: 20px 32px 0">
+  <table class="ledger-table" style="max-width:700px">
+    <tbody>
+      <tr><td style="width:180px;font-weight:500">{{ _("Document type") }}</td>
+        <td>
+          <span class="ef-view">{{ doc_type_labels.get(doc.document_type) or (doc.document_type | replace('_', ' ') | title) }}</span>
+          <select class="ef-edit" data-field="document_type" style="display:none;{{ iS }}">
+            {% for val, label in doc_type_options %}
+            <option value="{{ val }}"{{ ' selected' if doc.document_type == val }}>{{ label }}</option>
+            {% endfor %}
+          </select>
+        </td>
+      </tr>
+      <tr><td style="font-weight:500">{{ _("Document number") }}</td>
+        <td>
+          <span class="ef-view cell-ident">{{ doc.document_number }}</span>
+          <input class="ef-edit" data-field="document_number" type="text" value="{{ doc.document_number or '' }}" style="display:none;{{ iS }};font-family:var(--font-mono)">
+        </td>
+      </tr>
+      <tr><td style="font-weight:500">{{ _("Date") }}</td>
+        <td>
+          <span class="ef-view cell-ident">{{ doc.document_date }}</span>
+          <input class="ef-edit" data-field="document_date" type="text" placeholder="{{ _("YYYY-MM-DD") }}" pattern="\d{4}-\d{2}-\d{2}" value="{{ doc.document_date or '' }}" style="display:none;{{ iS }};font-family:var(--font-mono)">
+        </td>
+      </tr>
+      <tr><td style="font-weight:500">{{ _("Due date") }}</td>
+        <td>
+          <span class="ef-view cell-ident">{{ doc.due_date or '—' }}</span>
+          <input class="ef-edit" data-field="due_date" type="text" placeholder="{{ _("YYYY-MM-DD") }}" pattern="\d{4}-\d{2}-\d{2}" value="{{ doc.due_date or '' }}" style="display:none;{{ iS }};font-family:var(--font-mono)">
+        </td>
+      </tr>
+      <tr><td style="font-weight:500">{{ _("Uploaded") }}</td>
+        <td>{{ doc.created_at or '—' }}</td>
+      </tr>
+      <tr><td style="font-weight:500">{{ _("Supplier / Customer") }}</td>
+        <td>
+          <span class="ef-view">{{ doc.supplier_or_customer }}</span>
+          <input class="ef-edit" data-field="supplier_or_customer" type="text" value="{{ doc.supplier_or_customer or '' }}" style="display:none;{{ iS }}">
+        </td>
+      </tr>
+      <tr><td style="font-weight:500">{{ _("Country") }}</td>
+        <td>
+          <span class="ef-view">{{ doc.supplier_country_code or '—' }}</span>
+          <input class="ef-edit" data-field="supplier_country_code" type="text" maxlength="2" value="{{ doc.supplier_country_code or '' }}" style="display:none;{{ iS }};width:80px">
+        </td>
+      </tr>
+      <tr><td style="font-weight:500">{{ _("Supplier VAT") }}</td>
+        <td>
+          <span class="ef-view cell-ident">{{ doc.supplier_vat or '—' }}</span>
+          <input class="ef-edit" data-field="supplier_vat" type="text" value="{{ doc.supplier_vat or '' }}" style="display:none;{{ iS }};font-family:var(--font-mono)">
+        </td>
+      </tr>
+      <tr><td style="font-weight:500">{{ _("Structured comm") }}</td>
+        <td>
+          <span class="ef-view cell-ident">{{ doc.structured_comm or '—' }}</span>
+          <input class="ef-edit" data-field="structured_comm" type="text" value="{{ doc.structured_comm or '' }}" style="display:none;{{ iS }};font-family:var(--font-mono)">
+        </td>
+      </tr>
+      <tr><td style="font-weight:500">{{ _("Payment reference") }}</td>
+        <td>
+          <span class="ef-view cell-ident">{{ doc.payment_reference or '—' }}</span>
+          <input class="ef-edit" data-field="payment_reference" type="text" value="{{ doc.payment_reference or '' }}" style="display:none;{{ iS }};font-family:var(--font-mono)">
+        </td>
+      </tr>
+      <tr><td style="font-weight:500">{{ _("Description") }}</td>
+        <td>
+          <span class="ef-view" style="white-space:pre-wrap">{{ doc.description or '—' }}</span>
+          <textarea class="ef-edit" data-field="description" rows="2" style="display:none;{{ iS }};font-family:var(--font-sans);resize:vertical">{{ doc.description or '' }}</textarea>
+        </td>
+      </tr>
+      <tr><td style="font-weight:500">{{ _("Currency") }}</td>
+        <td>
+          <span class="ef-view">{{ doc.currency }}</span>
+          <input class="ef-edit" data-field="currency" type="text" maxlength="3" value="{{ doc.currency or 'EUR' }}" style="display:none;{{ iS }};width:80px">
+        </td>
+      </tr>
+      <tr><td style="font-weight:500">{{ _("Source file") }}</td>
+        <td class="cell-ident" style="font-size:11px">
+          {% if doc.file_key %}<a href="/files/{{ doc.file_key }}" target="_blank" style="color:var(--ink-2)">{{ doc.source_file }}</a>
+          {% else %}{{ doc.source_file or '—' }}{% endif %}
+        </td>
+      </tr>
+      <tr><td style="font-weight:500">{{ _("File MD5") }}</td>
+        <td class="cell-ident" style="font-size:11px">{% if doc.file_key %}{{ doc.file_key }}{% else %}—{% endif %}</td>
+      </tr>
+      <tr><td style="font-weight:500">{{ _("Entity") }}</td>
+        <td>
+          <span class="ef-view">{% if doc.entity_id %}<a href="/dashboard/entity/{{ doc.entity_id }}" style="color:var(--ink-2)">{{ entity_name or doc.entity_id }}</a>{% else %}—{% endif %}</span>
+          {{ entity_autocomplete(doc.entity_id, entity_name, all_entities) }}
+        </td>
+      </tr>
+      {# Addressee = the entity whose cost/benefit this document represents
+         (own company, or another company it is paid on behalf of). NULL =
+         "not yet processed" → surfaced in /dashboard/documents/pending-addressee. #}
+      <tr><td style="font-weight:500">{{ _("Addressee") }}</td>
+        <td>
+          {% if doc.is_void %}
+          <span>{% if doc.addressee_entity_id %}{{ addressee_name or doc.addressee_entity_id }}{% else %}— <span style="color:var(--ink-3);font-size:11px">{{ _("(not yet assigned)") }}</span>{% endif %}</span>
+          {% else %}
+          <select id="addressee-select" data-field="addressee_entity_id"
+                  onchange="saveAddressee(this.value)"
+                  style="{{ iS }};max-width:300px">
+            <option value="">— {{ _("Not yet assigned") }} —</option>
+            {% for ent in all_entities %}
+            <option value="{{ ent.id }}"{{ ' selected' if doc.addressee_entity_id == ent.id }}>{{ ent.name }}</option>
+            {% endfor %}
+          </select>
+          <span id="addressee-msg" style="font-size:11px;margin-left:8px"></span>
+          {% endif %}
+        </td>
+      </tr>
+      <tr><td style="font-weight:500">{{ _("Not an invoice") }}</td>
+        <td>
+          <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
+            <input type="checkbox" id="not-invoice-cb" class="ef-edit-always" data-field="not_invoice_or_assimilated" {{ 'checked' if doc.not_invoice_or_assimilated }}
+                   onchange="toggleNotInvoice(this.checked)"
+                   style="width:16px;height:16px;cursor:pointer">
+            <span style="font-size:12px;color:var(--ink-2)">{{ _("Exclude from matching") }}</span>
+          </label>
+          <span id="not-invoice-msg" style="font-size:11px;margin-left:8px"></span>
+        </td>
+      </tr>
+      {% if doc.duplicate_of %}
+      <tr><td style="font-weight:500">{{ _("Duplicate of") }}</td>
+        <td class="cell-ident"><a href="/dashboard/document/{{ doc.duplicate_of }}" style="color:var(--ink-2)">{{ doc.duplicate_of[:16] }}...</a></td>
+      </tr>
+      {% endif %}
+    </tbody>
+  </table>
+</div>
+
+{# ── Edit parsed fields (superuser only) ────────────────── #}
+{% if is_superuser and not doc.is_void %}
+<div id="ef-controls" style="padding:8px 32px 0">
+  <button id="ef-start-btn" class="btn-ghost" onclick="startEditFields()">{{ _("Edit parsed fields") }}</button>
+</div>
+<div id="ef-save-bar" style="display:none;padding:8px 32px;gap:8px;align-items:center">
+  <button id="ef-save-btn" class="btn-primary" onclick="saveEditFields()">{{ _("Save changes") }}</button>
+  <button class="btn-ghost" onclick="cancelEditFields()">{{ _("Cancel") }}</button>
+  <span id="ef-msg" style="font-size:12px;margin-left:8px"></span>
+</div>
+{% elif not doc.is_void %}
+<div id="entity-edit-controls" style="padding:8px 32px 0">
+  <button id="entity-edit-btn" class="btn-ghost" onclick="startEntityEdit()">{{ _("Edit entity") }}</button>
+</div>
+<div id="entity-save-bar" style="display:none;padding:8px 32px;gap:8px;align-items:center">
+  <button class="btn-primary" onclick="saveEntityEdit()">{{ _("Save entity") }}</button>
+  <button class="btn-ghost" onclick="cancelEntityEdit()">{{ _("Cancel") }}</button>
+  <span id="entity-edit-msg" style="font-size:12px;margin-left:8px"></span>
+</div>
+{% endif %}
+
+{# ── VAT lines ───────────────────────────────────────────── #}
+<div style="padding: 12px 32px 0">
+  <div class="report-section-title" style="margin-bottom:8px"><span>{{ _("VAT lines") }}</span></div>
+  {# read-only view #}
+  <table id="vat-lines-view" class="ledger-table" style="max-width:600px">
+    <thead>
+      <tr>
+        <th>{{ _("Rate") }}</th>
+        <th class="right">{{ _("Base") }}</th>
+        <th class="right">{{ _("VAT") }}</th>
+        <th>{{ _("Grid") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for v in vat_lines %}
+      <tr>
+        <td>{{ v.rate }}</td>
+        <td class="amount">{{ v.base_amount | euros }}&nbsp;{{ doc.currency }}</td>
+        <td class="amount">{{ v.vat_amount | euros }}&nbsp;{{ doc.currency }}</td>
+        <td class="cell-ident">{{ v.grid_code or '' }}</td>
+      </tr>
+      {% endfor %}
+      {% if not vat_lines %}
+      <tr><td colspan="4" style="color:var(--ink-3);font-size:12px">{{ _("No VAT lines") }}</td></tr>
+      {% endif %}
+    </tbody>
+  </table>
+  {# editable view #}
+  <div id="vat-lines-edit" style="display:none;max-width:600px">
+    <table class="ledger-table" style="width:100%">
+      <thead>
+        <tr><th>{{ _("Rate") }}</th><th>{{ _("Base") }}</th><th>{{ _("VAT") }}</th><th>{{ _("Grid") }}</th><th style="width:30px"></th></tr>
+      </thead>
+      <tbody id="ef-vat-body">
+        {% for v in vat_lines %}
+        <tr class="ef-vat-row">
+          <td><select class="evl-rate" style="padding:4px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;background:var(--paper)">
+            <option value="0.21"{{ ' selected' if v.rate == '0.21' or (v.rate|string).startswith('0.21') }}>21%</option>
+            <option value="0.12"{{ ' selected' if v.rate == '0.12' or (v.rate|string).startswith('0.12') }}>12%</option>
+            <option value="0.06"{{ ' selected' if v.rate == '0.06' or (v.rate|string).startswith('0.06') }}>6%</option>
+            <option value="0.00"{{ ' selected' if v.rate == '0.00' or v.rate == '0' or (v.rate|string) == '0E-2' }}>0%</option>
+          </select></td>
+          <td><input type="text" class="evl-base" value="{{ v.base_amount }}" style="width:100px;padding:4px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;font-family:var(--font-serif);background:transparent;color:var(--ink)"></td>
+          <td><input type="text" class="evl-vat" value="{{ v.vat_amount }}" style="width:100px;padding:4px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;font-family:var(--font-serif);background:transparent;color:var(--ink)"></td>
+          <td><select class="evl-grid" style="padding:4px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;background:var(--paper)">
+            <option value="">{{ _("(none)") }}</option>
+            <option value="81"{{ ' selected' if v.grid_code == '81' }}>81 — {{ _("Goods") }}</option>
+            <option value="82"{{ ' selected' if v.grid_code == '82' }}>82 — {{ _("Services") }}</option>
+            <option value="83"{{ ' selected' if v.grid_code == '83' }}>83 — {{ _("Capex") }}</option>
+            <option value="86"{{ ' selected' if v.grid_code == '86' }}>86 — {{ _("Intra-EU goods") }}</option>
+            <option value="87"{{ ' selected' if v.grid_code == '87' }}>87 — {{ _("Other rev. charge") }}</option>
+            <option value="88"{{ ' selected' if v.grid_code == '88' }}>88 — {{ _("Intra-EU svc.") }}</option>
+            <option value="01"{{ ' selected' if v.grid_code == '01' }}>01 — {{ _("Sales 6%") }}</option>
+            <option value="02"{{ ' selected' if v.grid_code == '02' }}>02 — {{ _("Sales 12%") }}</option>
+            <option value="03"{{ ' selected' if v.grid_code == '03' }}>03 — {{ _("Sales 21%") }}</option>
+            <option value="45"{{ ' selected' if v.grid_code == '45' }}>45 — {{ _("Co-contractor") }}</option>
+            <option value="46"{{ ' selected' if v.grid_code == '46' }}>46 — {{ _("Intra-EU / exempt") }}</option>
+            <option value="47"{{ ' selected' if v.grid_code == '47' }}>47 — {{ _("Other exempt") }}</option>
+            <option value="TAX"{{ ' selected' if v.grid_code == 'TAX' }}>TAX — {{ _("Taxes / levies") }}</option>
+            <option value="OTHER"{{ ' selected' if v.grid_code == 'OTHER' }}>OTHER — {{ _("Non-VAT") }}</option>
+            <option value="WRITEOFF"{{ ' selected' if v.grid_code == 'WRITEOFF' }}>WRITEOFF — {{ _("Write-off") }}</option>
+          </select></td>
+          <td><button type="button" class="btn-danger" style="font-size:10px;padding:2px 6px" onclick="this.closest('tr').remove()">×</button></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    <button class="btn-ghost" type="button" onclick="addEditVatLine()" style="margin-top:6px;font-size:11px;padding:4px 10px">+ {{ _("Add VAT line") }}</button>
+    <details style="margin-top:8px;font-size:11px;color:var(--ink-3)">
+      <summary style="cursor:pointer">{{ _("Grid code reference") }}</summary>
+      <div style="margin-top:4px;line-height:1.6;columns:2;column-gap:24px">
+        <div><b>{{ _("Purchases") }}</b></div>
+        <div>81 — {{ _("Goods / raw materials") }}</div>
+        <div>82 — {{ _("Services / misc (default)") }}</div>
+        <div>83 — {{ _("Capital goods / capex") }}</div>
+        <div>86 — {{ _("Intra-EU goods (reverse charge)") }}</div>
+        <div>87 — {{ _("Other reverse charge (declarant owes VAT)") }}</div>
+        <div>88 — {{ _("Intra-EU services (reverse charge)") }}</div>
+        <div style="margin-top:4px"><b>{{ _("Sales") }}</b></div>
+        <div>01 — {{ _("Sales at 6%") }}</div>
+        <div>02 — {{ _("Sales at 12%") }}</div>
+        <div>03 — {{ _("Sales at 21%") }}</div>
+        <div>45 — {{ _("Co-contractor (domestic reverse charge)") }}</div>
+        <div>46 — {{ _("Intra-EU supplies / exempt exports") }}</div>
+        <div>47 — {{ _("Other exempt operations") }}</div>
+        <div style="margin-top:4px"><b>{{ _("Non-VAT") }}</b></div>
+        <div>TAX — {{ _("Government taxes / levies") }}</div>
+        <div>OTHER — {{ _("Non-VAT, non-tax charges") }}</div>
+        <div>WRITEOFF — {{ _("Rounding write-off (negative base at 0%)") }}</div>
+      </div>
+      <div style="margin-top:6px;font-style:italic">
+        {{ _("86/87/88 are treated identically for VAT computation — the distinction only affects reporting lines.") }}
+      </div>
+    </details>
+  </div>
+</div>
+
+{# ── Notes ────────────────────────────────────────────────── #}
+<div style="padding:16px 32px 0">
+  <div class="eyebrow" style="margin-bottom:6px">{{ _("Notes") }}</div>
+  <div id="notes-history" style="margin-bottom:8px">
+    {% for note in notes_history %}
+    <div style="border-left:3px solid var(--rule);padding:4px 10px;margin-bottom:6px;font-size:12.5px">
+      <div style="color:var(--ink-3);font-size:11px">
+        <strong>{{ note.username }}</strong> — {{ note.created_at }}
+      </div>
+      <div style="white-space:pre-wrap;word-break:break-word;margin-top:2px">{{ note.comment }}</div>
+    </div>
+    {% endfor %}
+  </div>
+  <div style="display:flex;gap:8px;align-items:center">
+    <input id="notes-field" type="text"
+           style="flex:1;font-family:var(--font-sans);font-size:12px;padding:6px 10px;border:1px solid var(--rule);border-radius:var(--radius);background:transparent;color:var(--ink)"
+           placeholder="{{ _("Add a note…") }}">
+    <button id="save-notes-btn" class="btn-ghost" style="padding:6px 12px">{{ _("Add") }}</button>
+  </div>
+  <p id="notes-status" style="color:var(--ink-3);font-size:11px;margin-top:4px"></p>
+</div>
+
+<script>
+(function() {
+    var field = document.getElementById('notes-field');
+    var btn = document.getElementById('save-notes-btn');
+    var status = document.getElementById('notes-status');
+    var history = document.getElementById('notes-history');
+
+    function addNote() {
+        var comment = field.value.trim();
+        if (!comment) return;
+        btn.disabled = true;
+        status.textContent = {{ _("Saving…") | tojson }};
+        fetch('/dashboard/document/{{ doc.id }}/notes', {
+            method: 'PUT',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({comment: comment})
+        }).then(function(r) {
+            if (!r.ok) throw new Error('Failed');
+            return r.json();
+        }).then(function(data) {
+            var entry = document.createElement('div');
+            entry.style.cssText = 'border-left:3px solid var(--rule);padding:4px 10px;margin-bottom:6px;font-size:12.5px';
+            var meta = document.createElement('div');
+            meta.style.cssText = 'color:var(--ink-3);font-size:11px';
+            var strong = document.createElement('strong');
+            strong.textContent = data.username;
+            meta.appendChild(strong);
+            meta.appendChild(document.createTextNode(' — ' + data.created_at));
+            var body = document.createElement('div');
+            body.style.cssText = 'white-space:pre-wrap;word-break:break-word;margin-top:2px';
+            body.textContent = data.comment;
+            entry.appendChild(meta);
+            entry.appendChild(body);
+            history.insertBefore(entry, history.firstChild);
+            field.value = '';
+            status.textContent = {{ _("Saved.") | tojson }};
+            btn.disabled = false;
+            setTimeout(function(){ status.textContent = ''; }, 2000);
+        }).catch(function() {
+            status.textContent = {{ _("Error saving note.") | tojson }};
+            status.style.color = 'var(--bad)';
+            btn.disabled = false;
+        });
+    }
+
+    btn.addEventListener('click', addNote);
+    field.addEventListener('keydown', function(e) {
+        if (e.key === 'Enter') { e.preventDefault(); addNote(); }
+    });
+})();
+</script>
+
+<script>
+async function toggleNotInvoice(checked) {
+    var msg = document.getElementById('not-invoice-msg');
+    // The flag drops the document out of matching AND every VAT computation,
+    // so the API demands a justification for the audit trail.
+    var reason = prompt(checked
+        ? {{ _("What is this document, if not an invoice? (delivery note, statement, quote/offerte, vorderingsstaat…)") | tojson }}
+        : {{ _("Why is this document an invoice after all?") | tojson }});
+    if (!reason) { document.getElementById('not-invoice-cb').checked = !checked; return; }
+    msg.textContent = {{ _("Saving…") | tojson }}; msg.style.color = 'var(--ink-3)';
+    try {
+        var resp = await fetch('/documents/{{ doc.id }}', {
+            method: 'PATCH',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({not_invoice_or_assimilated: checked, not_invoice_reason: reason})
+        });
+        if (!resp.ok) { var e = await resp.json(); throw new Error(apiError(e, resp.statusText)); }
+        window.location.reload();
+    } catch (err) {
+        msg.textContent = err.message; msg.style.color = 'var(--bad)';
+        document.getElementById('not-invoice-cb').checked = !checked;
+    }
+}
+
+async function saveAddressee(val) {
+    var msg = document.getElementById('addressee-msg');
+    msg.textContent = {{ _("Saving…") | tojson }}; msg.style.color = 'var(--ink-3)';
+    try {
+        var resp = await fetch('/documents/{{ doc.id }}', {
+            method: 'PATCH',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({addressee_entity_id: val ? parseInt(val, 10) : null})
+        });
+        if (!resp.ok) { var e = await resp.json(); throw new Error(apiError(e, resp.statusText)); }
+        msg.textContent = {{ _("Saved.") | tojson }}; msg.style.color = 'var(--ok)';
+        setTimeout(function(){ msg.textContent = ''; }, 2000);
+    } catch (err) {
+        msg.textContent = err.message; msg.style.color = 'var(--bad)';
+    }
+}
+</script>
+
+{% if not doc.is_void %}
+<div style="padding:12px 32px;display:flex;gap:8px;align-items:center">
+  {% if doc.file_key %}
+  <button id="reparse-btn" onclick="reparseDocument()" class="btn-primary">{{ _("Re-parse with AI") }}</button>
+  {% endif %}
+  <button id="void-btn" onclick="voidDocument()" class="btn-danger">{{ _("Void this document") }}</button>
+  <span id="action-msg" style="font-size:12px;margin-left:8px"></span>
+</div>
+<script>
+async function voidDocument() {
+    const msg = document.getElementById('action-msg');
+    const reason = prompt({{ _("Reason for voiding this document:") | tojson }});
+    if (!reason) return;
+    msg.textContent = {{ _("Voiding...") | tojson }}; msg.style.color = '';
+    try {
+        const resp = await fetch('/documents/{{ doc.id }}/void', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({reason: reason})
+        });
+        if (!resp.ok) { const e = await resp.json(); throw new Error(apiError(e, resp.statusText)); }
+        window.location.reload();
+    } catch (err) {
+        msg.textContent = err.message; msg.style.color = 'var(--bad)';
+    }
+}
+
+async function reparseDocument() {
+    const msg = document.getElementById('action-msg');
+    const btn = document.getElementById('reparse-btn');
+    btn.disabled = true;
+    msg.textContent = {{ _("Re-parsing with AI…") | tojson }}; msg.style.color = 'var(--ink-3)';
+    try {
+        const resp = await fetch('/documents/{{ doc.id }}/reparse', {method: 'POST'});
+        const text = await resp.text();
+        let body;
+        try { body = JSON.parse(text); } catch (_) { body = null; }
+        if (!resp.ok) { throw new Error(body ? apiError(body, resp.statusText) : resp.statusText || {{ _("Re-parse request failed") | tojson }}); }
+        if (!body) { throw new Error({{ _("Empty response from server") | tojson }}); }
+        msg.textContent = '';
+        showReparseModal(body);
+    } catch (err) {
+        msg.textContent = err.message; msg.style.color = 'var(--bad)';
+    } finally {
+        btn.disabled = false;
+    }
+}
+
+function rateToDecimal(r) {
+    var v = parseFloat(r);
+    if (isNaN(v)) return '0.00';
+    return (v >= 1 ? v / 100 : v).toFixed(2);
+}
+
+function addReparseVatLine(vl) {
+    var tbody = document.getElementById('reparse-vat-body');
+    var tr = document.createElement('tr');
+    vl = vl || {};
+    var rd = rateToDecimal(vl.vat_rate || '0');
+    tr.innerHTML =
+        '<td><select class="rvl-rate" style="padding:4px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;background:var(--paper)">' +
+            '<option value="0.21"' + (rd === '0.21' ? ' selected' : '') + '>21%</option>' +
+            '<option value="0.12"' + (rd === '0.12' ? ' selected' : '') + '>12%</option>' +
+            '<option value="0.06"' + (rd === '0.06' ? ' selected' : '') + '>6%</option>' +
+            '<option value="0.00"' + (rd === '0.00' ? ' selected' : '') + '>0%</option></select></td>' +
+        '<td><input type="text" class="rvl-base" value="' + escHtml(vl.base_amount || '') + '" style="width:100px;padding:4px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;font-family:var(--font-serif);background:transparent;color:var(--ink)"></td>' +
+        '<td><input type="text" class="rvl-vat" value="' + escHtml(vl.vat_amount || '') + '" style="width:100px;padding:4px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;font-family:var(--font-serif);background:transparent;color:var(--ink)"></td>' +
+        '<td><select class="rvl-grid" style="padding:4px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;background:var(--paper)">' +
+            '<option value="">' + escHtml({{ _("(none)") | tojson }}) + '</option>' +
+            '<option value="81"' + (vl.vat_grid_code == '81' ? ' selected' : '') + '>81 — ' + escHtml({{ _("Goods") | tojson }}) + '</option>' +
+            '<option value="82"' + (vl.vat_grid_code == '82' ? ' selected' : '') + '>82 — ' + escHtml({{ _("Services") | tojson }}) + '</option>' +
+            '<option value="83"' + (vl.vat_grid_code == '83' ? ' selected' : '') + '>83 — ' + escHtml({{ _("Capex") | tojson }}) + '</option>' +
+            '<option value="86"' + (vl.vat_grid_code == '86' ? ' selected' : '') + '>86 — ' + escHtml({{ _("Intra-EU goods") | tojson }}) + '</option>' +
+            '<option value="87"' + (vl.vat_grid_code == '87' ? ' selected' : '') + '>87 — ' + escHtml({{ _("Other rev. charge") | tojson }}) + '</option>' +
+            '<option value="88"' + (vl.vat_grid_code == '88' ? ' selected' : '') + '>88 — ' + escHtml({{ _("Intra-EU svc.") | tojson }}) + '</option>' +
+            '<option value="01"' + (vl.vat_grid_code == '01' ? ' selected' : '') + '>01 — ' + escHtml({{ _("Sales 6%") | tojson }}) + '</option>' +
+            '<option value="02"' + (vl.vat_grid_code == '02' ? ' selected' : '') + '>02 — ' + escHtml({{ _("Sales 12%") | tojson }}) + '</option>' +
+            '<option value="03"' + (vl.vat_grid_code == '03' ? ' selected' : '') + '>03 — ' + escHtml({{ _("Sales 21%") | tojson }}) + '</option>' +
+            '<option value="45"' + (vl.vat_grid_code == '45' ? ' selected' : '') + '>45 — ' + escHtml({{ _("Co-contractor") | tojson }}) + '</option>' +
+            '<option value="46"' + (vl.vat_grid_code == '46' ? ' selected' : '') + '>46 — ' + escHtml({{ _("Intra-EU / exempt") | tojson }}) + '</option>' +
+            '<option value="47"' + (vl.vat_grid_code == '47' ? ' selected' : '') + '>47 — ' + escHtml({{ _("Other exempt") | tojson }}) + '</option>' +
+            '<option value="TAX"' + (vl.vat_grid_code == 'TAX' ? ' selected' : '') + '>TAX — ' + escHtml({{ _("Taxes / levies") | tojson }}) + '</option>' +
+            '<option value="OTHER"' + (vl.vat_grid_code == 'OTHER' ? ' selected' : '') + '>OTHER — ' + escHtml({{ _("Non-VAT") | tojson }}) + '</option>' +
+            '<option value="WRITEOFF"' + (vl.vat_grid_code == 'WRITEOFF' ? ' selected' : '') + '>WRITEOFF — ' + escHtml({{ _("Write-off") | tojson }}) + '</option></select></td>' +
+        '<td><button type="button" class="btn-danger" style="font-size:10px;padding:2px 6px" onclick="this.closest(\'tr\').remove()">×</button></td>';
+    var rs = tr.querySelector('.rvl-rate'), bi = tr.querySelector('.rvl-base'), vi = tr.querySelector('.rvl-vat');
+    function recalc() {
+        var r = parseFloat(rs.value), b = parseFloat(bi.value);
+        if (!isNaN(r) && !isNaN(b)) vi.value = (b * r).toFixed(2);
+    }
+    rs.addEventListener('change', recalc);
+    bi.addEventListener('input', recalc);
+    tbody.appendChild(tr);
+}
+
+function showReparseModal(data) {
+    var overlay = document.getElementById('reparse-overlay');
+    var tbody = document.getElementById('reparse-tbody');
+    tbody.innerHTML = '';
+
+    var docTypeOpts = [
+        {v:'purchase_invoice',t:{{ _("Purchase invoice") | tojson }}},{v:'sale_invoice',t:{{ _("Sale invoice") | tojson }}},
+        {v:'credit_note_purchase_reversal',t:{{ _("Credit note (purchase reversal)") | tojson }}},
+        {v:'credit_note_sale_reversal',t:{{ _("Credit note (sale reversal)") | tojson }}},
+        {v:'tax_govt',t:{{ _("Tax/Govt") | tojson }}},{v:'receipt',t:{{ _("Receipt") | tojson }}},{v:'other',t:{{ _("Other") | tojson }}}
+    ];
+    var fields = [
+        {key:'document_type',label:{{ _("Document type") | tojson }},type:'select',opts:docTypeOpts},
+        {key:'supplier_or_customer',label:{{ _("Supplier / Customer") | tojson }},type:'text'},
+        {key:'document_number',label:{{ _("Document number") | tojson }},type:'text',mono:true},
+        {key:'document_date',label:{{ _("Date") | tojson }},type:'date'},
+        {key:'due_date',label:{{ _("Due date") | tojson }},type:'date'},
+        {key:'amount_excl_vat',label:{{ _("Amount excl. VAT") | tojson }},type:'info'},
+        {key:'vat_amount',label:{{ _("VAT amount") | tojson }},type:'info'},
+        {key:'amount_incl_vat',label:{{ _("Amount incl. VAT") | tojson }},type:'info'},
+        {key:'currency',label:{{ _("Currency") | tojson }},type:'text'},
+        {key:'description',label:{{ _("Description") | tojson }},type:'textarea'},
+        {key:'supplier_country_code',label:{{ _("Country") | tojson }},type:'text',ml:2},
+        {key:'supplier_vat',label:{{ _("Supplier VAT") | tojson }},type:'text',mono:true},
+        {key:'structured_comm',label:{{ _("Structured comm") | tojson }},type:'text',mono:true},
+        {key:'payment_reference',label:{{ _("Payment reference") | tojson }},type:'text'}
+    ];
+
+    var comp = data.comparison;
+    var iS = 'width:100%;box-sizing:border-box;padding:4px 6px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;background:transparent;color:var(--ink)';
+
+    for (var i = 0; i < fields.length; i++) {
+        var f = fields[i];
+        if (!comp[f.key]) continue;
+        var c = comp[f.key];
+        var tr = document.createElement('tr');
+        if (c.changed) tr.style.background = 'rgba(255,200,0,0.08)';
+
+        var td1 = document.createElement('td');
+        td1.style.cssText = 'font-weight:500;white-space:nowrap;vertical-align:top;padding-top:8px';
+        td1.textContent = f.label;
+        tr.appendChild(td1);
+
+        var td2 = document.createElement('td');
+        td2.style.cssText = 'vertical-align:top;padding-top:8px;overflow-wrap:anywhere';
+        if (c.old != null) td2.textContent = c.old;
+        else td2.innerHTML = '<span style="color:var(--ink-3)">—</span>';
+        tr.appendChild(td2);
+
+        var td3 = document.createElement('td');
+        td3.style.cssText = 'vertical-align:top;padding-top:8px;overflow:hidden';
+        var nv = c.new != null ? String(c.new) : '';
+
+        if (f.type === 'select') {
+            var sel = document.createElement('select');
+            sel.id = 'rp-' + f.key;
+            sel.style.cssText = iS;
+            for (var j = 0; j < f.opts.length; j++) {
+                var o = document.createElement('option');
+                o.value = f.opts[j].v; o.textContent = f.opts[j].t;
+                if (o.value === nv) o.selected = true;
+                sel.appendChild(o);
+            }
+            td3.appendChild(sel);
+        } else if (f.type === 'date') {
+            var di = document.createElement('input');
+            di.type = 'text'; di.id = 'rp-' + f.key; di.value = nv;
+            di.placeholder = {{ _("YYYY-MM-DD") | tojson }}; di.pattern = '\\d{4}-\\d{2}-\\d{2}';
+            di.style.cssText = iS + ';font-family:var(--font-mono)';
+            td3.appendChild(di);
+        } else if (f.type === 'textarea') {
+            var ta = document.createElement('textarea');
+            ta.id = 'rp-' + f.key; ta.rows = 2; ta.value = nv;
+            ta.style.cssText = iS + ';font-family:var(--font-sans);resize:vertical';
+            td3.appendChild(ta);
+        } else if (f.type === 'info') {
+            td3.style.cssText = 'vertical-align:top;padding-top:8px;font-family:var(--font-serif)';
+            td3.textContent = nv || '—';
+        } else {
+            var ti = document.createElement('input');
+            ti.type = 'text'; ti.id = 'rp-' + f.key; ti.value = nv;
+            ti.style.cssText = iS + (f.mono ? ';font-family:var(--font-mono)' : '');
+            if (f.ml) ti.maxLength = f.ml;
+            td3.appendChild(ti);
+        }
+        tr.appendChild(td3);
+
+        var td4 = document.createElement('td');
+        td4.style.cssText = 'text-align:center;vertical-align:top;padding-top:8px';
+        td4.innerHTML = c.changed
+            ? '<span style="color:var(--bad);font-weight:700">' + escHtml({{ _("Changed") | tojson }}) + '</span>'
+            : '<span style="color:var(--ok)">' + escHtml({{ _("Same") | tojson }}) + '</span>';
+        tr.appendChild(td4);
+
+        tbody.appendChild(tr);
+    }
+
+    {# VAT lines section.  Only the superuser's modal has the editable table
+       (#reparse-vat-body); a user's shows the new reading as text. #}
+    var vatSection = document.getElementById('reparse-vat-section');
+    var vatBody = document.getElementById('reparse-vat-body');
+    var vatNewText = document.getElementById('reparse-vat-new');
+    if (vatBody) vatBody.innerHTML = '';
+    if (vatNewText) vatNewText.innerHTML = '';
+
+    if (comp.vat_lines) {
+        vatSection.style.display = '';
+        var oldRef = document.getElementById('reparse-vat-old');
+        oldRef.innerHTML = '';
+        var vlOld = comp.vat_lines.old || [];
+        if (vlOld.length) {
+            for (var j = 0; j < vlOld.length; j++) {
+                var ol = vlOld[j];
+                var div = document.createElement('div');
+                div.style.cssText = 'font-size:12px;font-family:var(--font-mono);color:var(--ink-2);margin-bottom:2px';
+                div.textContent = (ol.vat_rate||'0') + ' / ' + (ol.base_amount||'0') + ' / ' + (ol.vat_amount||'0') + ' [' + (ol.vat_grid_code||'') + ']';
+                oldRef.appendChild(div);
+            }
+        } else {
+            oldRef.innerHTML = '<span style="color:var(--ink-3);font-size:12px">' + escHtml({{ _("None") | tojson }}) + '</span>';
+        }
+        var vlNew = comp.vat_lines.new || [];
+        for (var j = 0; j < vlNew.length; j++) {
+            if (vatBody) { addReparseVatLine(vlNew[j]); continue; }
+            var nl = vlNew[j];
+            var nd = document.createElement('div');
+            nd.style.cssText = 'font-size:12px;font-family:var(--font-mono);color:var(--ink-2);margin-bottom:2px';
+            nd.textContent = (nl.vat_rate||'0') + ' / ' + (nl.base_amount||'0') + ' / ' + (nl.vat_amount||'0') + ' [' + (nl.vat_grid_code||'') + ']';
+            vatNewText.appendChild(nd);
+        }
+    } else {
+        vatSection.style.display = 'none';
+    }
+
+    window._reparseData = data;
+    overlay.style.display = '';
+    document.getElementById('reparse-apply-btn').disabled = false;
+}
+
+async function applyReparse() {
+    var btn = document.getElementById('reparse-apply-btn');
+    var msg = document.getElementById('reparse-modal-msg');
+    btn.disabled = true;
+    msg.textContent = {{ _("Applying…") | tojson }}; msg.style.color = 'var(--ink-3)';
+
+    var body = {};
+    var textFields = ['document_type','supplier_or_customer','document_number',
+        'document_date','due_date','currency','description',
+        'supplier_country_code','supplier_vat','structured_comm','payment_reference'];
+    for (var i = 0; i < textFields.length; i++) {
+        var el = document.getElementById('rp-' + textFields[i]);
+        if (el) body[textFields[i]] = el.value || null;
+    }
+
+    // A user's modal has no #reparse-vat-body: Apply sends no vat_lines.
+    var vatLines = [];
+    document.querySelectorAll('#reparse-vat-body tr').forEach(function(tr) {
+        vatLines.push({
+            vat_rate: tr.querySelector('.rvl-rate').value,
+            base_amount: tr.querySelector('.rvl-base').value,
+            vat_amount: tr.querySelector('.rvl-vat').value,
+            vat_grid_code: tr.querySelector('.rvl-grid').value || null
+        });
+    });
+    if (vatLines.length) body.vat_lines = vatLines;
+
+    try {
+        var resp = await fetch('/documents/{{ doc.id }}/apply-reparse', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify(body)
+        });
+        if (!resp.ok) {
+            var text = await resp.text();
+            var e; try { e = JSON.parse(text); } catch (_) { e = null; }
+            throw new Error(e ? apiError(e, resp.statusText) : resp.statusText || {{ _("Apply failed") | tojson }});
+        }
+        window.location.reload();
+    } catch (err) {
+        msg.textContent = err.message; msg.style.color = 'var(--bad)';
+        btn.disabled = false;
+    }
+}
+
+function closeReparseModal() {
+    document.getElementById('reparse-overlay').style.display = 'none';
+    window._reparseData = null;
+}
+</script>
+{% endif %}
+
+{# ── Bank allocations ────────────────────────────────────── #}
+<div style="padding: 20px 32px 0">
+  <div class="report-section-title" style="margin-bottom:8px"><span>{{ _("Bank allocations") }} {% if allocations and doc_unallocated_amount <= 0 %}✨{% elif allocations %}◑{% endif %}</span></div>
+  {% if allocations %}
+  <table class="ledger-table">
+    <thead>
+      <tr>
+        <th>{{ _("Bank tx") }}</th>
+        <th>{{ _("Date") }}</th>
+        <th>{{ _("Account") }}</th>
+        <th>{{ _("Counterparty") }}</th>
+        <th>{{ _("Communication") }}</th>
+        <th class="right">{{ _("Tx amount") }}</th>
+        <th class="right">{{ _("Allocated") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for a in allocations %}
+      <tr>
+        <td class="cell-ident"><a href="/dashboard/bank/{{ a.tx_id }}" style="color:var(--ink-2)">#{{ a.tx_id }}</a></td>
+        <td class="cell-ident">{{ a.tx_date or '—' }}</td>
+        <td class="cell-ident">{{ a.bank_account or '—' }}</td>
+        <td>{{ a.counterparty or '—' }}</td>
+        <td class="cell-muted" style="font-size:12px">{{ a.structured_comm or a.free_comm or '—' }}</td>
+        <td class="amount">{{ a.tx_amount | euros if a.tx_amount is not none else '—' }}&nbsp;{{ a.tx_currency or '' }}</td>
+        <td class="amount">{{ a.allocated_amount | euros }}&nbsp;{{ a.tx_currency or 'EUR' }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% if doc_unallocated_amount > 0 %}
+  <p style="color:var(--warn,#b08800);padding:4px 0 0;font-size:12px">
+    {{ _("Partially allocated — {amount}&nbsp;{currency} remaining", amount=doc_unallocated_amount | euros, currency=doc.currency) }}
+  </p>
+  {% endif %}
+  {% else %}
+  <p style="color:var(--ink-3);padding:1rem 0;font-size:12.5px">{{ _("No bank transaction matched to this document.") }}</p>
+  {% endif %}
+</div>
+
+{% if not doc.is_void %}
+<div style="padding:8px 32px 0;display:flex;gap:8px;align-items:center">
+  <label for="match-tx-id" style="font-weight:500;white-space:nowrap;font-size:12px">{{ _("Match bank tx #") }}</label>
+  <input id="match-tx-id" type="number" min="1" placeholder="{{ _("tx ID") }}"
+         style="width:6rem;font-family:var(--font-mono);font-size:12px;padding:5px 8px;border:1px solid var(--rule);border-radius:var(--radius);background:transparent;color:var(--ink)">
+  <button id="match-btn" class="btn-primary" style="font-size:11px;padding:5px 12px" onclick="manualMatch()">{{ _("Match") }}</button>
+  <span id="match-msg" style="font-size:12px"></span>
+</div>
+<script>
+async function manualMatch() {
+    const txId = document.getElementById('match-tx-id').value.trim();
+    const msg = document.getElementById('match-msg');
+    if (!txId) { msg.textContent = {{ _("Enter a bank tx ID") | tojson }}; msg.style.color = 'var(--bad)'; return; }
+    const body = { bank_tx_id: parseInt(txId, 10), document_id: '{{ doc.id }}' };
+    msg.textContent = {{ _("Matching...") | tojson }}; msg.style.color = '';
+    try {
+        const resp = await fetch('/match/manual', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body) });
+        if (!resp.ok) { const e = await resp.json(); throw new Error(apiError(e, resp.statusText)); }
+        window.location.reload();
+    } catch (err) {
+        msg.textContent = err.message; msg.style.color = 'var(--bad)';
+    }
+}
+</script>
+{% endif %}
+
+{# ── Journal entries ─────────────────────────────────────── #}
+<div style="padding: 20px 32px 0">
+  <div class="report-section-title" style="margin-bottom:8px"><span>{{ _("Journal entries") }}</span></div>
+  {% if journal_entries %}
+  <table class="ledger-table">
+    <thead>
+      <tr><th>{{ _("Entry #") }}</th><th>{{ _("Date") }}</th><th>{{ _("Journal") }}</th><th>{{ _("Description") }}</th></tr>
+    </thead>
+    <tbody>
+      {% for e in journal_entries %}
+      <tr>
+        <td class="cell-ident"><a href="/dashboard/journal/{{ e.entry_id }}" style="color:var(--ink-2)">#{{ e.entry_id }}</a></td>
+        <td class="cell-ident">{{ e.entry_date }}</td>
+        <td>{{ e.journal_code }}</td>
+        <td>{{ e.description }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p style="color:var(--ink-3);padding:1rem 0;font-size:12.5px">{{ _("No journal entries linked to this document.") }}</p>
+  {% endif %}
+</div>
+
+{% if entry_doc_links %}
+{# ── Entry document links ───────────────────────────────── #}
+<div style="padding: 20px 32px 0">
+  <div class="report-section-title" style="margin-bottom:8px"><span>{{ _("OD entry links") }}</span></div>
+  <table class="ledger-table">
+    <thead>
+      <tr><th>{{ _("Entry #") }}</th><th>{{ _("Date") }}</th><th>{{ _("Journal") }}</th><th>{{ _("Description") }}</th><th class="right">{{ _("Allocated") }}</th><th>{{ _("VAT date") }}</th></tr>
+    </thead>
+    <tbody>
+      {% for e in entry_doc_links %}
+      <tr>
+        <td class="cell-ident"><a href="/dashboard/journal/{{ e.entry_id }}" style="color:var(--ink-2)">#{{ e.entry_id }}</a></td>
+        <td class="cell-ident">{{ e.entry_date }}</td>
+        <td>{{ e.journal_code }}</td>
+        <td>{{ e.description }}</td>
+        <td class="amount">{{ e.allocated_amount | euros }}</td>
+        <td class="cell-ident">{{ e.vat_date }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+
+{% if siblings %}
+{# ── Duplicates ────────────────────────────────────────────── #}
+<div style="padding: 20px 32px 40px">
+  <div class="report-section-title" style="margin-bottom:8px"><span>{{ _("Possible duplicates") }}</span></div>
+  <table class="ledger-table">
+    <thead><tr><th>{{ _("ID") }}</th><th>{{ _("Doc #") }}</th><th>{{ _("Source file") }}</th></tr></thead>
+    <tbody>
+      {% for s in siblings %}
+      <tr>
+        <td class="cell-ident" style="font-size:11px">
+          <a href="/dashboard/document/{{ s.id }}" style="color:var(--ink-2)">{{ s.id[:16] }}...</a>
+        </td>
+        <td class="cell-ident">{{ s.document_number or '' }}</td>
+        <td class="cell-muted" style="font-size:11px">{{ s.source_file or '' }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+
+{% if is_superuser and not doc.is_void %}
+<script>
+function addEditVatLine() {
+    var tbody = document.getElementById('ef-vat-body');
+    var tr = document.createElement('tr');
+    tr.className = 'ef-vat-row';
+    tr.innerHTML =
+        '<td><select class="evl-rate" style="padding:4px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;background:var(--paper)">' +
+            '<option value="0.21" selected>21%</option><option value="0.12">12%</option>' +
+            '<option value="0.06">6%</option><option value="0.00">0%</option></select></td>' +
+        '<td><input type="text" class="evl-base" value="" style="width:100px;padding:4px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;font-family:var(--font-serif);background:transparent;color:var(--ink)"></td>' +
+        '<td><input type="text" class="evl-vat" value="" style="width:100px;padding:4px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;font-family:var(--font-serif);background:transparent;color:var(--ink)"></td>' +
+        '<td><select class="evl-grid" style="padding:4px;border:1px solid var(--rule);border-radius:var(--radius);font-size:12px;background:var(--paper)">' +
+            '<option value="">' + escHtml({{ _("(none)") | tojson }}) + '</option>' +
+            '<option value="81">81 — ' + escHtml({{ _("Goods") | tojson }}) + '</option><option value="82">82 — ' + escHtml({{ _("Services") | tojson }}) + '</option><option value="83">83 — ' + escHtml({{ _("Capex") | tojson }}) + '</option>' +
+            '<option value="86">86 — ' + escHtml({{ _("Intra-EU goods") | tojson }}) + '</option><option value="87">87 — ' + escHtml({{ _("Other rev. charge") | tojson }}) + '</option><option value="88">88 — ' + escHtml({{ _("Intra-EU svc.") | tojson }}) + '</option>' +
+            '<option value="01">01 — ' + escHtml({{ _("Sales 6%") | tojson }}) + '</option><option value="02">02 — ' + escHtml({{ _("Sales 12%") | tojson }}) + '</option><option value="03">03 — ' + escHtml({{ _("Sales 21%") | tojson }}) + '</option>' +
+            '<option value="45">45 — ' + escHtml({{ _("Co-contractor") | tojson }}) + '</option><option value="46">46 — ' + escHtml({{ _("Intra-EU / exempt") | tojson }}) + '</option><option value="47">47 — ' + escHtml({{ _("Other exempt") | tojson }}) + '</option>' +
+            '<option value="TAX">TAX — ' + escHtml({{ _("Taxes / levies") | tojson }}) + '</option><option value="OTHER">OTHER — ' + escHtml({{ _("Non-VAT") | tojson }}) + '</option><option value="WRITEOFF">WRITEOFF — ' + escHtml({{ _("Write-off") | tojson }}) + '</option></select></td>' +
+        '<td><button type="button" class="btn-danger" style="font-size:10px;padding:2px 6px" onclick="this.closest(\'tr\').remove()">×</button></td>';
+    var rs = tr.querySelector('.evl-rate'), bi = tr.querySelector('.evl-base'), vi = tr.querySelector('.evl-vat');
+    function recalc() {
+        var r = parseFloat(rs.value), b = parseFloat(bi.value);
+        if (!isNaN(r) && !isNaN(b)) vi.value = (b * r).toFixed(2);
+    }
+    rs.addEventListener('change', recalc);
+    bi.addEventListener('input', recalc);
+    tbody.appendChild(tr);
+}
+
+function startEditFields() {
+    document.querySelectorAll('.ef-view').forEach(function(el) { el.style.display = 'none'; });
+    document.querySelectorAll('.ef-edit').forEach(function(el) { el.style.display = ''; });
+    document.getElementById('vat-lines-view').style.display = 'none';
+    document.getElementById('vat-lines-edit').style.display = '';
+    document.getElementById('ef-start-btn').style.display = 'none';
+    var bar = document.getElementById('ef-save-bar');
+    bar.style.display = 'flex';
+}
+
+function cancelEditFields() {
+    window.location.reload();
+}
+
+async function saveEditFields() {
+    var btn = document.getElementById('ef-save-btn');
+    var msg = document.getElementById('ef-msg');
+    btn.disabled = true;
+    msg.textContent = {{ _("Saving…") | tojson }}; msg.style.color = 'var(--ink-3)';
+
+    var body = {};
+    document.querySelectorAll('.ef-edit[data-field]').forEach(function(el) {
+        var key = el.dataset.field;
+        if (key === 'entity_id') {
+            body[key] = el.value ? parseInt(el.value, 10) : null;
+        } else {
+            body[key] = el.value || null;
+        }
+    });
+
+    var vatLines = [];
+    document.querySelectorAll('#ef-vat-body .ef-vat-row').forEach(function(tr) {
+        vatLines.push({
+            vat_rate: tr.querySelector('.evl-rate').value,
+            base_amount: tr.querySelector('.evl-base').value,
+            vat_amount: tr.querySelector('.evl-vat').value,
+            vat_grid_code: tr.querySelector('.evl-grid').value || null
+        });
+    });
+
+    try {
+        var resp = await fetch('/documents/{{ doc.id }}', {
+            method: 'PATCH',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify(body)
+        });
+        if (!resp.ok) { var e = await resp.json(); throw new Error(apiError(e, resp.statusText)); }
+
+        var resp2 = await fetch('/documents/{{ doc.id }}/vat-lines', {
+            method: 'PUT',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({vat_lines: vatLines})
+        });
+        if (!resp2.ok) { var e2 = await resp2.json(); throw new Error(apiError(e2, resp2.statusText)); }
+
+        window.location.reload();
+    } catch (err) {
+        msg.textContent = err.message; msg.style.color = 'var(--bad)';
+        btn.disabled = false;
+    }
+}
+
+document.querySelectorAll('#ef-vat-body .ef-vat-row').forEach(function(tr) {
+    var rs = tr.querySelector('.evl-rate'), bi = tr.querySelector('.evl-base'), vi = tr.querySelector('.evl-vat');
+    function recalc() {
+        var r = parseFloat(rs.value), b = parseFloat(bi.value);
+        if (!isNaN(r) && !isNaN(b)) vi.value = (b * r).toFixed(2);
+    }
+    rs.addEventListener('change', recalc);
+    bi.addEventListener('input', recalc);
+});
+</script>
+{% endif %}
+
+{# ── Audit trail ────────────────────────────────────────────── #}
+{% if audit_trail %}
+<div style="padding: 20px 32px 20px">
+  <div class="report-section-title" style="margin-bottom:8px"><span>{{ _("Audit trail") }}</span></div>
+  <table class="ledger-table" style="font-size:12px">
+    <thead>
+      <tr>
+        <th>{{ _("When") }}</th>
+        <th>{{ _("Who") }}</th>
+        <th>{{ _("Action") }}</th>
+        <th>{{ _("Changes") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for entry in audit_trail %}
+      <tr>
+        <td class="cell-ident" style="font-size:11px;white-space:nowrap">{{ entry.created_at }}</td>
+        <td>{{ entry.username }}</td>
+        <td>{{ entry.action }}</td>
+        <td style="font-size:11px">
+          {% if entry.changes %}
+            {% for field, vals in entry.changes.items() %}
+              <span style="font-weight:500">{{ field }}</span>:
+              {% if vals is mapping and ('old' in vals or 'new' in vals) %}
+                <span style="color:var(--bad);text-decoration:line-through">{{ vals.old or '∅' }}</span>
+                → <span style="color:var(--ok)">{{ vals.new or '∅' }}</span>
+              {% else %}{{ vals }}{% endif %}{% if not loop.last %}; {% endif %}
+            {% endfor %}
+          {% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+
+{# ── Re-parse comparison modal ──────────────────────────── #}
+<div id="reparse-overlay" style="display:none;position:fixed;inset:0;z-index:1000;background:rgba(0,0,0,0.5);overflow-y:auto">
+  <div style="max-width:960px;margin:40px auto;background:var(--bg);border-radius:var(--radius);box-shadow:0 8px 32px rgba(0,0,0,0.25);border:1px solid var(--rule)">
+    <div style="padding:20px 24px;border-bottom:1px solid var(--rule);display:flex;justify-content:space-between;align-items:center">
+      <h2 style="margin:0;font-size:18px">{{ _("Re-parse comparison") }}</h2>
+      <button onclick="closeReparseModal()" style="background:none;border:none;font-size:20px;cursor:pointer;color:var(--ink-2);padding:4px 8px">&times;</button>
+    </div>
+    <div style="padding:16px 24px;overflow-x:auto">
+      <table class="ledger-table" style="width:100%;table-layout:fixed">
+        <thead>
+          <tr>
+            <th style="width:130px">{{ _("Field") }}</th>
+            <th style="width:35%">{{ _("Current value") }}</th>
+            <th style="width:35%">{{ _("New (editable)") }}</th>
+            <th style="width:70px;text-align:center">{{ _("Status") }}</th>
+          </tr>
+        </thead>
+        <tbody id="reparse-tbody"></tbody>
+      </table>
+      <div id="reparse-vat-section" style="display:none;margin-top:16px">
+        <div class="report-section-title" style="margin-bottom:8px"><span>{{ _("VAT lines") }}</span></div>
+        <div style="display:flex;gap:24px;flex-wrap:wrap">
+          <div style="min-width:200px">
+            <div style="font-size:11px;color:var(--ink-3);text-transform:uppercase;letter-spacing:0.06em;margin-bottom:4px">{{ _("Current") }}</div>
+            <div id="reparse-vat-old"></div>
+          </div>
+          {% if is_superuser %}
+          <div style="flex:1;min-width:300px">
+            <div style="font-size:11px;color:var(--ink-3);text-transform:uppercase;letter-spacing:0.06em;margin-bottom:4px">{{ _("New (editable)") }}</div>
+            <table class="ledger-table" style="max-width:100%">
+              <thead>
+                <tr><th>{{ _("Rate") }}</th><th>{{ _("Base") }}</th><th>{{ _("VAT") }}</th><th>{{ _("Grid") }}</th><th style="width:30px"></th></tr>
+              </thead>
+              <tbody id="reparse-vat-body"></tbody>
+            </table>
+            <button class="btn-ghost" type="button" onclick="addReparseVatLine({})" style="margin-top:6px;font-size:11px;padding:4px 10px">+ {{ _("Add VAT line") }}</button>
+          </div>
+          {% else %}
+          {# Replacing VAT lines is the superuser's on every path (PUT vat-lines,
+             PATCH, apply-reparse): a user sees the new reading, and Apply
+             leaves the lines as they are. #}
+          <div style="flex:1;min-width:300px">
+            <div style="font-size:11px;color:var(--ink-3);text-transform:uppercase;letter-spacing:0.06em;margin-bottom:4px">{{ _("New") }}</div>
+            <div id="reparse-vat-new"></div>
+            <p class="cell-muted" style="font-size:12px;margin-top:6px">{{ _("VAT lines are replaced by a superuser only: Apply changes the other fields.") }}</p>
+          </div>
+          {% endif %}
+        </div>
+      </div>
+    </div>
+    <div style="padding:16px 24px;border-top:1px solid var(--rule);display:flex;gap:8px;align-items:center">
+      <button id="reparse-apply-btn" class="btn-primary" onclick="applyReparse()">{{ _("Apply new parsing") }}</button>
+      <button class="btn-ghost" onclick="closeReparseModal()">{{ _("Cancel") }}</button>
+      <span id="reparse-modal-msg" style="font-size:12px;margin-left:8px"></span>
+    </div>
+  </div>
+</div>
+{% if not is_superuser and not doc.is_void %}
+<script>
+function startEntityEdit() {
+    var wrap = document.querySelector('.ea-wrap');
+    var cell = wrap.closest('td');
+    cell.querySelector('.ef-view').style.display = 'none';
+    wrap.style.display = '';
+    document.getElementById('entity-edit-controls').style.display = 'none';
+    document.getElementById('entity-save-bar').style.display = 'flex';
+    var input = wrap.querySelector('.ea-input');
+    if (input) input.focus();
+}
+
+function cancelEntityEdit() { window.location.reload(); }
+
+async function saveEntityEdit() {
+    var msg = document.getElementById('entity-edit-msg');
+    msg.textContent = {{ _("Saving…") | tojson }}; msg.style.color = 'var(--ink-3)';
+    var wrap = document.querySelector('.ea-wrap');
+    var val = wrap.value;  // entity id from the hidden field, '' when cleared
+    try {
+        var resp = await fetch('/documents/{{ doc.id }}', {
+            method: 'PATCH',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({entity_id: val ? parseInt(val, 10) : null})
+        });
+        if (!resp.ok) { var e = await resp.json(); throw new Error(apiError(e, resp.statusText)); }
+        window.location.reload();
+    } catch (err) {
+        msg.textContent = err.message; msg.style.color = 'var(--bad)';
+    }
+}
+</script>
+{% endif %}
+
+<script>
+{{ entity_autocomplete_js() }}
+</script>
+{% endblock %}

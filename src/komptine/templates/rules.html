@@ -1,0 +1,176 @@
+{% extends "base.html" %}
+{% from "_macros/status.html" import stat_item %}
+{% block title %}{{ _("Rules") }} — {{ company }}{% endblock %}
+
+{% block content %}
+{# ── Page header ─────────────────────────────────────────── #}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ _("Reconcile") }} · {{ _("Rules") }}</div>
+    <h1>{{ _("Counterparty rules") }}</h1>
+    <div class="subtitle">{% if rules | length == 1 %}{{ _("1 rule") }}{% else %}{{ _("{n} rules", n=rules | length) }}{% endif %} · {{ _("auto-booking mappings") }}</div>
+  </div>
+</div>
+
+{# ── Stat strip ──────────────────────────────────────────── #}
+<div class="stat-strip" style="grid-template-columns: repeat(3, 1fr)">
+  {{ stat_item(_("Total rules"), rules | length) }}
+  {{ stat_item(_("Entities with rules"), entity_count) }}
+  {{ stat_item(_("Direction-aware"), direction_aware_count) }}
+</div>
+
+{# ── Account select macro ────────────────────────────────── #}
+{% macro account_select(name, selected='', required=false, style='') %}
+<select name="{{ name }}" {{ 'required' if required }}
+        style="font-size:12px;padding:6px 8px;border:1px solid var(--rule);border-radius:var(--radius);min-width:200px;{{ style }}">
+  <option value="">—</option>
+  {% for a in available_accounts %}
+  <option value="{{ a.code }}" {{ 'selected' if a.code == selected }}>{{ a.code }} {{ a.label }}</option>
+  {% endfor %}
+</select>
+{% endmacro %}
+
+{# ── Add rule form ───────────────────────────────────────── #}
+<div style="padding: 0 32px 24px">
+  <div class="report-section-title" style="margin-bottom:8px"><span>{{ _("Add rule") }}</span></div>
+  <form method="post" action="/dashboard/rules/add" style="display:flex;flex-wrap:wrap;gap:8px;align-items:end">
+    <div style="display:flex;flex-direction:column;gap:2px">
+      <label style="font-size:11px;color:var(--ink-3)">{{ _("Entity") }}</label>
+      <select name="entity_id" required style="font-size:12px;padding:6px 8px;border:1px solid var(--rule);border-radius:var(--radius);background:transparent;min-width:200px">
+        <option value="">{{ _("Select entity…") }}</option>
+        {% for e in entities %}
+        <option value="{{ e.id }}">{{ e.name }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div style="display:flex;flex-direction:column;gap:2px">
+      <label style="font-size:11px;color:var(--ink-3)">{{ _("Default account") }}</label>
+      {{ account_select('account_code', required=true) }}
+    </div>
+    <div style="display:flex;flex-direction:column;gap:2px">
+      <label style="font-size:11px;color:var(--ink-3)">{{ _("Description") }}</label>
+      <input name="description" placeholder="{{ _("optional") }}" style="font-size:12px;padding:6px 8px;border:1px solid var(--rule);border-radius:var(--radius);width:120px">
+    </div>
+    <div style="display:flex;flex-direction:column;gap:2px">
+      <label style="font-size:11px;color:var(--ink-3)">{{ _("Incoming acct") }}</label>
+      {{ account_select('account_code_incoming') }}
+    </div>
+    <div style="display:flex;flex-direction:column;gap:2px">
+      <label style="font-size:11px;color:var(--ink-3)">{{ _("Outgoing acct") }}</label>
+      {{ account_select('account_code_outgoing') }}
+    </div>
+    <button type="submit" class="btn-primary" style="font-size:12px;padding:6px 14px">{{ _("Add") }}</button>
+  </form>
+</div>
+
+{# ── Table filter ────────────────────────────────────────── #}
+<div style="padding: 0 32px 12px; display:flex; gap:12px; align-items:end">
+  <div style="display:flex;flex-direction:column;gap:2px">
+    <label style="font-size:11px;color:var(--ink-3)">{{ _("Filter by entity") }}</label>
+    <input id="filter-entity" type="text" placeholder="{{ _("Type to filter…") }}"
+           style="font-size:12px;padding:6px 8px;border:1px solid var(--rule);border-radius:var(--radius);width:200px">
+  </div>
+  <div style="display:flex;flex-direction:column;gap:2px">
+    <label style="font-size:11px;color:var(--ink-3)">{{ _("Filter by account") }}</label>
+    <input id="filter-account" type="text" placeholder="{{ _("Code or label…") }}"
+           style="font-size:12px;padding:6px 8px;border:1px solid var(--rule);border-radius:var(--radius);width:200px">
+  </div>
+  <button type="button" class="btn-ghost" style="font-size:11px;padding:6px 10px" onclick="clearFilters()">{{ _("Clear") }}</button>
+</div>
+
+{# ── Rules table ─────────────────────────────────────────── #}
+<div style="padding: 0 32px 40px">
+  <table class="ledger-table" id="rules-table">
+    <thead>
+      <tr>
+        <th>{{ _("Entity") }}</th>
+        <th>{{ _("Default account") }}</th>
+        <th>{{ _("Description") }}</th>
+        <th>{{ _("Incoming") }}</th>
+        <th>{{ _("Outgoing") }}</th>
+        <th></th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for r in rules %}
+      <tr id="rule-{{ r.id }}" data-entity="{{ r.entity_name | lower }}" data-accounts="{{ r.default_account_code }} {{ r.default_account_label | lower }} {{ r.account_code_incoming or '' }} {{ r.account_code_outgoing or '' }}">
+        <td>
+          <a href="/dashboard/entity/{{ r.entity_id }}" style="color:inherit">{{ r.entity_name }}</a>
+        </td>
+        <td class="cell-ident">
+          <a href="/dashboard/ledger/{{ r.default_account_code }}?year={{ year }}" style="color:var(--ink-2)">{{ r.default_account_code }}</a>
+          {% if r.default_account_label %}<span class="cell-muted"> {{ r.default_account_label }}</span>{% endif %}
+        </td>
+        <td class="cell-muted">{{ r.description or '' }}</td>
+        <td class="cell-ident">
+          {% if r.account_code_incoming %}{{ r.account_code_incoming }}{% else %}—{% endif %}
+        </td>
+        <td class="cell-ident">
+          {% if r.account_code_outgoing %}{{ r.account_code_outgoing }}{% else %}—{% endif %}
+        </td>
+        <td style="white-space:nowrap">
+          <button class="btn-ghost" style="font-size:11px;padding:2px 8px" onclick="editRule({{ r.id }})">{{ _("Edit") }}</button>
+          <form method="post" action="/dashboard/rules/{{ r.id }}/delete" style="display:inline"
+                data-entity="{{ r.entity_name }}"
+                onsubmit="return confirm({{ _("Delete rule for {entity}?", entity="{entity}") | tojson | forceescape }}.replace('{entity}', () => this.dataset.entity))">
+            <button type="submit" class="btn-ghost" style="font-size:11px;padding:2px 8px;color:var(--bad)">{{ _("Delete") }}</button>
+          </form>
+        </td>
+      </tr>
+      <tr id="edit-{{ r.id }}" class="edit-row" style="display:none;background:var(--bg-2)">
+        <td colspan="6">
+          <form method="post" action="/dashboard/rules/{{ r.id }}/edit" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:4px 0">
+            <span style="font-size:12px;color:var(--ink-2);font-weight:500">{{ r.entity_name }}</span>
+            {{ account_select('default_account_code', r.default_account_code, required=true, style='font-size:12px;padding:4px 6px;min-width:180px;') }}
+            <input name="description" value="{{ r.description or '' }}" placeholder="{{ _("Description") }}" style="font-size:12px;padding:4px 6px;border:1px solid var(--rule);border-radius:var(--radius);width:120px">
+            {{ account_select('account_code_incoming', r.account_code_incoming or '', style='font-size:12px;padding:4px 6px;min-width:180px;') }}
+            {{ account_select('account_code_outgoing', r.account_code_outgoing or '', style='font-size:12px;padding:4px 6px;min-width:180px;') }}
+            <button type="submit" class="btn-primary" style="font-size:11px;padding:4px 10px">{{ _("Save") }}</button>
+            <button type="button" class="btn-ghost" style="font-size:11px;padding:4px 10px" onclick="cancelEdit({{ r.id }})">{{ _("Cancel") }}</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}
+
+{% block extra_scripts %}
+<script>
+function editRule(id) {
+  document.getElementById('rule-' + id).style.display = 'none';
+  document.getElementById('edit-' + id).style.display = '';
+}
+function cancelEdit(id) {
+  document.getElementById('rule-' + id).style.display = '';
+  document.getElementById('edit-' + id).style.display = 'none';
+}
+
+var filterEntity = document.getElementById('filter-entity');
+var filterAccount = document.getElementById('filter-account');
+
+function applyFilters() {
+  var entity = filterEntity.value.toLowerCase();
+  var account = filterAccount.value.toLowerCase();
+  var rows = document.querySelectorAll('#rules-table tbody tr[id^="rule-"]');
+  rows.forEach(function(row) {
+    var editRow = document.getElementById('edit-' + row.id.replace('rule-', ''));
+    var entityMatch = !entity || row.dataset.entity.indexOf(entity) !== -1;
+    var accountMatch = !account || row.dataset.accounts.indexOf(account) !== -1;
+    var visible = entityMatch && accountMatch;
+    row.style.display = visible ? '' : 'none';
+    if (!visible && editRow) editRow.style.display = 'none';
+  });
+}
+
+filterEntity.addEventListener('input', applyFilters);
+filterAccount.addEventListener('input', applyFilters);
+
+function clearFilters() {
+  filterEntity.value = '';
+  filterAccount.value = '';
+  applyFilters();
+}
+</script>
+{% endblock %}

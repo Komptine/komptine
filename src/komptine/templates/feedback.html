@@ -1,0 +1,76 @@
+{% extends "base.html" %}
+{% block title %}{{ _("Feedback") }} — {{ company }}{% endblock %}
+{% block content %}
+{# ── Page header ─────────────────────────────────────────── #}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ _("Extras · Feedback") }}</div>
+    <h1>{{ _("Submit feedback") }}</h1>
+    <div class="subtitle">{{ _("Have a suggestion or found an issue? Let us know below.") }}</div>
+    <div class="subtitle">{{ _("Your message is posted, with your username, as an issue in the private GitHub repository of the people who run this installation.") }}</div>
+  </div>
+</div>
+
+<div style="padding: 20px 32px 40px; max-width: 600px">
+  <form id="feedback-form">
+    <textarea id="feedback-body" rows="8"
+      style="width:100%;font-family:var(--font-sans);font-size:13px;padding:10px 12px;border:1px solid var(--rule);border-radius:var(--radius);background:transparent;color:var(--ink);resize:vertical"
+      placeholder="{{ _("Describe your suggestion or issue...") }}"></textarea>
+    <div style="margin-top:10px">
+      <button type="submit" class="btn-primary">{{ _("Submit") }}</button>
+    </div>
+  </form>
+
+  <div id="feedback-result" style="margin-top:12px;font-size:12.5px"></div>
+</div>
+
+<script>
+const T = {
+    tooShort: {{ _("Please write at least 10 characters.") | tojson }},
+    submitting: {{ _("Submitting...") | tojson }},
+    thanks: {{ _("Thank you! Your feedback has been submitted.") | tojson }},
+    failed: {{ _("Something went wrong.") | tojson }},
+    network: {{ _("Network error. Please try again.") | tojson }},
+    submit: {{ _("Submit") | tojson }},
+};
+document.getElementById('feedback-form').addEventListener('submit', function(e) {
+    e.preventDefault();
+    var body = document.getElementById('feedback-body').value.trim();
+    var result = document.getElementById('feedback-result');
+    var btn = this.querySelector('button');
+    if (body.length < 10) {
+        result.textContent = T.tooShort;
+        result.style.color = 'var(--bad)';
+        return;
+    }
+    btn.disabled = true;
+    btn.textContent = T.submitting;
+    result.textContent = '';
+    fetch('/issues', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({body: body})
+    }).then(function(resp) {
+        return resp.json().then(function(data) { return {ok: resp.ok, data: data}; });
+    }).then(function(r) {
+        if (r.ok) {
+            result.innerHTML = escHtml(T.thanks);
+            result.style.color = 'var(--ok)';
+            document.getElementById('feedback-body').value = '';
+        } else {
+            result.textContent = apiError(r.data, T.failed);
+            result.style.color = 'var(--bad)';
+        }
+        btn.disabled = false;
+        btn.textContent = T.submit;
+        hideLoading();
+    }).catch(function() {
+        result.textContent = T.network;
+        result.style.color = 'var(--bad)';
+        btn.disabled = false;
+        btn.textContent = T.submit;
+        hideLoading();
+    });
+});
+</script>
+{% endblock %}

@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="{{ lang }}">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{% block title %}{{ company | default(display_name()) }}{% endblock %}</title>
+    <link rel="stylesheet" href="/static/fonts/fonts.css?v={{ css_version | default('1') }}">
+    <link rel="stylesheet" href="/static/style.css?v={{ css_version | default('1') }}">
+    <link rel="stylesheet" href="/static/ledger.css?v={{ css_version | default('1') }}">
+    <script>
+    /* Escapes a value for HTML text AND quoted attributes (& < > " ').  Every
+       page's JavaScript that builds HTML from data uses it: bank lines, invoice
+       fields and file names are written by third parties.  Defined in <head> so
+       scripts inside the page body can call it while they load. */
+    function escHtml(v) {
+        if (v === null || v === undefined) return '';
+        return String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    }
+    </script>
+</head>
+<body>
+    <div id="loading-overlay" class="loading-overlay" style="display:none">
+        <div class="loading-spinner"></div>
+    </div>
+    <div class="app">
+        {% include "_macros/nav.html" %}
+        <main class="main">
+            {# The language switch: top right of every page (komptine.i18n). #}
+            <div class="lang-switch" role="group" aria-label="{{ _('Language') }}">
+                {% for code, name in languages %}
+                <button type="button" data-lang="{{ code }}" lang="{{ code }}" title="{{ name }}"
+                        aria-pressed="{{ 'true' if code == lang else 'false' }}">{{ code | upper }}</button>
+                {% endfor %}
+            </div>
+            {% if show_wip_banner %}
+            <div class="wip-banner" role="status">{{ wip_disclaimer }}</div>
+            {% endif %}
+            {% block content %}{% endblock %}
+        </main>
+    </div>
+    <script>
+    function apiError(body, fallback) {
+        var d = body && body.detail;
+        if (!d) return fallback || {{ _('Unknown error') | tojson }};
+        if (typeof d === 'string') return d;
+        if (Array.isArray(d)) return d.map(function(v) { return v.msg || JSON.stringify(v); }).join('; ');
+        return JSON.stringify(d);
+    }
+    function toggleDetail(id) {
+        var el = document.getElementById(id);
+        if (el) el.classList.toggle('hidden');
+    }
+    (function() {
+        var overlay = document.getElementById('loading-overlay');
+        window.showLoading = function() { overlay.style.display = ''; };
+        window.hideLoading = function() { overlay.style.display = 'none'; };
+        document.addEventListener('click', function(e) {
+            var link = e.target.closest('a[href]');
+            if (!link) return;
+            var href = link.getAttribute('href');
+            if (!href || href.startsWith('#') || href.startsWith('javascript:')
+                || link.target === '_blank' || link.hasAttribute('download')
+                || e.ctrlKey || e.metaKey || e.shiftKey) return;
+            showLoading();
+        });
+        document.querySelectorAll('form').forEach(function(form) {
+            form.addEventListener('submit', function() { showLoading(); });
+        });
+        window.addEventListener('pageshow', function() { hideLoading(); });
+        document.querySelectorAll('.lang-switch button[data-lang]').forEach(function(b) {
+            b.addEventListener('click', function() {
+                document.cookie = {{ lang_cookie | tojson }} + '=' + b.dataset.lang
+                    + ';path=/;max-age=31536000;SameSite=Lax';
+                location.reload();
+            });
+        });
+    })();
+    </script>
+    {% block extra_scripts %}{% endblock %}
+</body>
+</html>

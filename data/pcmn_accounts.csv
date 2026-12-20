@@ -1,0 +1,309 @@
+code,label,account_type,parent_code
+10,Capital,equity,1
+100,Capital souscrit,equity,10
+101,Capital non appelé (-),equity,10
+11,Apport hors capital,equity,1
+110,Apport disponible hors capital,equity,11
+1100,Primes d'émission disponibles,equity,110
+1109,Autres apports disponibles,equity,110
+111,Apport indisponible hors capital,equity,11
+1110,Primes d'émission indisponibles,equity,111
+1119,Autres apports indisponibles,equity,111
+12,Plus-values de réévaluation,equity,1
+121,Plus-values de réévaluation sur immobilisations corporelles,equity,12
+13,Réserves,equity,1
+130,Réserve légale,equity,13
+1311,Réserves statutairement indisponibles,equity,13
+1312,Réserves indisponibles - acquisition d'actions propres,equity,13
+1313,Réserves indisponibles - soutien financier,equity,13
+1319,Autres réserves indisponibles,equity,13
+132,Réserves immunisées,equity,13
+133,Réserves disponibles,equity,13
+14,Bénéfice (perte) reporté(e),equity,1
+140,Bénéfice reporté,equity,14
+141,Perte reportée (-),equity,14
+15,Subsides en capital,equity,1
+150,Subsides en capital,equity,15
+16,Provisions et impôts différés,liability,1
+160,Provisions pour pensions et obligations similaires,liability,16
+161,Provisions pour charges fiscales,liability,16
+162,Provisions pour grosses réparations et gros entretien,liability,16
+163,Provisions pour obligations environnementales,liability,16
+164,Provisions pour autres risques et charges,liability,16
+168,Impôts différés,liability,16
+17,Dettes à plus d'un an,liability,1
+170,Emprunts subordonnés,liability,17
+172,Dettes de location-financement et dettes assimilées,liability,17
+173,Établissements de crédit,liability,17
+174,Autres emprunts,liability,17
+175,Dettes commerciales à plus d'un an,liability,17
+176,Acomptes reçus sur commandes,liability,17
+179,Dettes diverses à plus d'un an,liability,17
+19,Avance aux associés sur la répartition de l'actif net (-),equity,1
+20,Frais d'établissement,asset,2
+200,Frais de constitution et d'augmentation de capital,asset,20
+2009,Amortissements actés sur frais de constitution et d'augmentation de capital (-),asset,200
+201,Frais d'émission d'emprunts,asset,20
+2019,Amortissements actés sur frais d'émission d'emprunts (-),asset,201
+202,Autres frais d'établissement,asset,20
+2029,Amortissements actés sur autres frais d'établissement (-),asset,202
+21,Immobilisations incorporelles,asset,2
+210,Frais de développement,asset,21
+2109,Amortissements actés sur frais de développement (-),asset,210
+211,Concessions brevets licences,asset,21
+2119,Amortissements actés sur concessions brevets licences (-),asset,211
+212,Goodwill,asset,21
+2129,Amortissements actés sur goodwill (-),asset,212
+22,Terrains et constructions,asset,2
+220,Terrains,asset,22
+221,Constructions,asset,22
+2219,Amortissements actés sur constructions (-),asset,221
+23,Installations machines et outillage,asset,2
+230,Installations machines et outillage,asset,23
+2309,Amortissements actés sur installations machines et outillage (-),asset,230
+24,Mobilier et matériel roulant,asset,2
+240,Mobilier et matériel de bureau,asset,24
+2409,Amortissements actés sur mobilier et matériel de bureau (-),asset,240
+241,Matériel roulant,asset,24
+2419,Amortissements actés sur matériel roulant (-),asset,241
+25,Location-financement et droits similaires,asset,2
+250,Terrains et constructions en location-financement,asset,25
+2509,Amortissements actés sur terrains et constructions en location-financement (-),asset,250
+251,Installations machines et outillage en location-financement,asset,25
+2519,Amortissements actés sur installations machines et outillage en location-financement (-),asset,251
+26,Autres immobilisations corporelles,asset,2
+260,Autres immobilisations corporelles,asset,26
+2609,Amortissements actés sur autres immobilisations corporelles (-),asset,260
+27,Immobilisations en cours et acomptes versés,asset,2
+270,Immobilisations en cours,asset,27
+28,Immobilisations financières,asset,2
+280,Participations dans des entreprises liées,asset,28
+2800,Participations dans des entreprises liées - valeur d'acquisition,asset,280
+2809,Participations dans des entreprises liées - réductions de valeur actées (-),asset,280
+281,Créances sur des entreprises liées,asset,28
+2810,Créances sur des entreprises liées - créances en compte,asset,281
+2811,Créances sur des entreprises liées - effets à recevoir,asset,281
+2812,Créances sur des entreprises liées - titres à revenu fixe,asset,281
+282,Participations dans des entreprises avec lien de participation,asset,28
+283,Créances sur des entreprises avec lien de participation,asset,28
+284,Autres actions et parts,asset,28
+285,Autres créances,asset,28
+288,Cautionnements versés en numéraire,asset,28
+29,Créances à plus d'un an,asset,2
+290,Créances commerciales à plus d'un an,asset,29
+291,Autres créances à plus d'un an,asset,29
+34,Marchandises,asset,3
+340,Marchandises - valeur d'acquisition,asset,34
+349,Marchandises - réductions de valeur actées (-),asset,34
+37,Commandes en cours d'exécution,asset,3
+370,Commandes en cours d'exécution - valeur d'acquisition,asset,37
+40,Créances commerciales,asset,4
+400,Clients,asset,40
+401,Effets à recevoir,asset,40
+404,Produits à recevoir,asset,40
+407,Créances douteuses,asset,40
+409,Réductions de valeur créances commerciales (-),asset,40
+41,Autres créances,asset,4
+411,TVA à récupérer,asset,41
+4112,TVA déductible 21%,asset,411
+412,Impôts et versements anticipés,asset,41
+416,Créances diverses,asset,41
+42,Dettes à plus d'un an échéant dans l'année,liability,4
+420,Emprunts subordonnés échéant dans l'année,liability,42
+423,Établissements de crédit échéant dans l'année,liability,42
+424,Autres emprunts échéant dans l'année,liability,42
+43,Dettes financières,liability,4
+430,Établissements de crédit - emprunts en compte,liability,43
+431,Établissements de crédit - promesses,liability,43
+439,Autres emprunts,liability,43
+44,Dettes commerciales,liability,4
+440,Fournisseurs,liability,44
+441,Effets à payer,liability,44
+444,Factures à recevoir,liability,44
+45,Dettes fiscales salariales et sociales,liability,4
+450,Dettes fiscales estimées,liability,45
+451,TVA à payer,liability,45
+452,Impôts et taxes à payer,liability,45
+453,Précomptes retenus,liability,45
+454,ONSS,liability,45
+455,Rémunérations,liability,45
+456,Pécules de vacances,liability,45
+459,Autres dettes sociales,liability,45
+46,Acomptes reçus sur commandes,liability,4
+460,Acomptes reçus sur commandes,liability,46
+47,Dettes découlant de l'affectation du résultat,liability,4
+470,Dividendes et tantièmes d'exercices antérieurs,liability,47
+471,Dividendes de l'exercice,liability,47
+472,Tantièmes de l'exercice,liability,47
+473,Autres allocataires,liability,47
+48,Dettes diverses,liability,4
+489,Autres dettes diverses,liability,48
+49,Comptes de régularisation et comptes d'attente,asset,4
+490,Charges à reporter,asset,49
+491,Produits acquis,asset,49
+492,Charges à imputer,liability,49
+493,Produits à reporter,liability,49
+499,Compte d'attente,asset,49
+50,Actions propres,asset,5
+51,Actions et parts,asset,5
+52,Titres à revenu fixe,asset,5
+53,Dépôts à terme,asset,5
+530,Dépôts à terme de plus d'un an,asset,53
+55,Établissements de crédit,asset,5
+550,Banque compte courant,asset,55
+551,Banque compte épargne,asset,55
+56,Office des chèques postaux,asset,5
+560,Compte de chèques postaux,asset,56
+57,Caisses,asset,5
+570,Caisse espèces,asset,57
+58,Virements internes,asset,5
+580,Virements internes,asset,58
+60,Approvisionnements et marchandises,expense,6
+600,Achats de matières premières,expense,60
+601,Achats de fournitures,expense,60
+604,Achats de marchandises,expense,60
+608,Remises ristournes et rabais obtenus (-),expense,60
+609,Variation des stocks,expense,60
+61,Services et biens divers,expense,6
+610,Loyers et charges locatives,expense,61
+611,Entretien et réparations,expense,61
+612,Fournitures d'énergie,expense,61
+6122,Petit outillage et entretien,expense,612
+613,Frais de représentation,expense,61
+6130,Frais de restaurant,expense,613
+6131,Frais de réception,expense,613
+6132,Cadeaux d'affaires,expense,613
+6133,Frais vestimentaires,expense,613
+614,Frais de véhicules,expense,61
+6140,Carburant,expense,614
+6141,Entretien véhicules,expense,614
+6142,Assurance véhicules,expense,614
+6143,Taxes véhicules,expense,614
+6144,Leasing véhicules,expense,614
+6149,Autres frais de véhicules,expense,614
+615,Sous-traitants,expense,61
+616,Assurances diverses,expense,61
+617,Personnel intérimaire et personnes mises à disposition,expense,61
+618,Rémunérations d'intermédiaires et honoraires,expense,61
+6180,Honoraires comptables,expense,618
+6181,Honoraires avocats,expense,618
+6182,Honoraires consultants,expense,618
+6183,Honoraires notaire,expense,618
+6185,Rémunérations des dirigeants d'entreprise,expense,618
+619,Télécommunications et informatique,expense,61
+6190,Téléphone et internet,expense,619
+6191,Logiciels et licences,expense,619
+6192,Matériel informatique non immobilisé,expense,619
+62,Rémunérations charges sociales et pensions,expense,6
+620,Rémunérations et avantages sociaux directs,expense,62
+621,Cotisations patronales d'assurances sociales,expense,62
+622,Primes patronales pour assurances extralégales,expense,62
+623,Autres frais de personnel,expense,62
+6230,Avantages sociaux en nature,expense,623
+6232,Éco-chèques et chèques sport/culture (DNA),expense,623
+624,Pensions de retraite et de survie,expense,62
+63,Amortissements réductions de valeur et provisions,expense,6
+6300,Dotation amort. frais d'établissement,expense,63
+6301,Dotation amort. immobilisations incorporelles,expense,63
+6302,Dotation amort. immobilisations corporelles,expense,63
+6310,Dotation réductions de valeur stocks,expense,63
+6311,Reprise réductions de valeur stocks (-),expense,63
+6340,Dotation réductions de valeur créances commerciales,expense,63
+6341,Reprise réductions de valeur créances commerciales (-),expense,63
+64,Autres charges d'exploitation,expense,6
+640,Charges fiscales d'exploitation,expense,64
+6400,Taxes de circulation,expense,640
+6401,Taxes provinciales et communales,expense,640
+6402,Précompte immobilier,expense,640
+6403,TVA irrécupérable (forclusion art. 4 AR n°3),expense,640
+6404,TVA irrécupérable non admise (DNA),expense,640
+641,Moins-values sur réalisations courantes d'immob.,expense,64
+642,Moins-values sur réalisations de créances commerciales,expense,64
+643,Charges d'exploitation diverses,expense,64
+6430,Amendes et pénalités,expense,643
+644,Charges d'exploitation portées à l'actif (-),expense,64
+649,Charges d'exploitation diverses autres,expense,64
+65,Charges financières,expense,6
+650,Charges des dettes,expense,65
+6500,Intérêts d'emprunts,expense,650
+6501,Intérêts de dettes commerciales,expense,650
+6502,Intérêts de retard TVA (déductibles),expense,650
+6503,Intérêts sur dettes fiscales DNA,expense,650
+651,Réductions de valeur sur actifs circulants,expense,65
+652,Moins-values sur réalisations d'actifs circulants,expense,65
+654,Différences de change,expense,65
+655,Écarts de conversion des devises,expense,65
+656,Frais de banque,expense,65
+659,Charges financières diverses,expense,65
+66,Charges exceptionnelles,expense,6
+660,Amortissements et réductions de valeur exceptionnels,expense,66
+661,Moins-values sur réalisations d'immobilisations,expense,66
+662,Autres charges exceptionnelles,expense,66
+663,Pénalités et amendes exceptionnelles,expense,66
+67,Impôts sur le résultat,expense,6
+670,Impôts belges sur le résultat,expense,67
+671,Impôts belges sur le résultat - suppléments,expense,67
+672,Impôts étrangers sur le résultat,expense,67
+673,Impôts étrangers sur le résultat d'exercices antérieurs,expense,67
+680,Transfert aux impôts différés,expense,6
+689,Transfert aux réserves immunisées,expense,6
+69,Affectations et prélèvements,expense,6
+690,Perte reportée de l'exercice précédent,expense,69
+691,Dotation à l'apport,expense,69
+692,Dotation aux réserves,expense,69
+6920,Dotation à la réserve légale,expense,692
+6921,Dotation aux autres réserves,expense,692
+693,Bénéfice à reporter,expense,69
+694,Rémunération de l'apport,expense,69
+695,Administrateurs ou gérants,expense,69
+696,Employés,expense,69
+697,Autres allocataires,expense,69
+70,Chiffre d'affaires,income,7
+700,Ventes de marchandises,income,70
+701,Ventes de produits finis,income,70
+702,Ventes de sous-produits,income,70
+703,Ventes de services,income,70
+704,Ventes de biens immobiliers,income,70
+705,Ventes d'emballages consignés,income,70
+706,Autres ventes et prestations de services,income,70
+707,Commissions et courtages,income,70
+708,Remises ristournes et rabais accordés (-),income,70
+71,Variations des stocks et commandes en cours,income,7
+712,Variations des stocks d'en-cours,income,71
+713,Variations des stocks de produits finis,income,71
+715,Variations des immeubles construits destinés à la vente,income,71
+717,Variations des commandes en cours,income,71
+72,Production immobilisée,income,7
+74,Autres produits d'exploitation,income,7
+740,Subsides d'exploitation,income,74
+741,Plus-values sur réalisations courantes d'immob.,income,74
+742,Plus-values sur réalisations de créances commerciales,income,74
+743,Produits d'exploitation divers,income,74
+744,Récupérations de charges,income,74
+749,Produits d'exploitation divers autres,income,74
+75,Produits financiers,income,7
+750,Produits des immobilisations financières,income,75
+751,Produits des actifs circulants,income,75
+752,Plus-values sur réalisations d'actifs circulants,income,75
+754,Différences de change,income,75
+755,Écarts de conversion des devises,income,75
+756,Produits financiers divers,income,75
+7562,Reprises de réductions de valeur sur actifs circulants,income,756
+759,Produits financiers divers autres,income,75
+76,Produits exceptionnels,income,7
+760,Reprises d'amortissements et de réductions de valeur,income,76
+761,Plus-values sur réalisations d'immobilisations,income,76
+762,Autres produits exceptionnels,income,76
+763,Produits exceptionnels divers,income,76
+77,Régularisations d'impôts et reprises de provisions fiscales,income,7
+771,Impôts belges sur le résultat - régularisations,income,77
+7712,Reprises de provisions fiscales,income,771
+773,Impôts étrangers sur le résultat - régularisations,income,77
+780,Prélèvements sur les impôts différés,income,7
+789,Prélèvements sur les réserves immunisées,income,7
+79,Affectations et prélèvements,income,7
+790,Bénéfice reporté de l'exercice précédent,income,79
+791,Prélèvements sur l'apport,income,79
+792,Prélèvements sur les réserves,income,79
+793,Perte à reporter,income,79
+794,Intervention d'associés dans la perte,income,79

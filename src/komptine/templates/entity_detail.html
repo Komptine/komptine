@@ -1,0 +1,450 @@
+{% extends "base.html" %}
+{% block title %}{{ entity.name }} — {{ company }}{% endblock %}
+
+{% block content %}
+{# ── Page header ─────────────────────────────────────────── #}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ _("Reconcile") }} · {{ _("Entities") }} · {{ _("Detail") }}</div>
+    <h1 id="entity-name">{{ entity.name }}</h1>
+    <div class="subtitle" id="entity-subtitle">{{ entity.entity_type }}{% if vat_numbers %} · {{ vat_numbers[0].vat_number | format_vat }}{% endif %}</div>
+  </div>
+  <div class="page-actions">
+    <button id="btn-edit" class="btn-ghost" onclick="startEdit()">{{ _("Edit entity") }}</button>
+    <a href="/dashboard/entities" class="btn-ghost">&larr; {{ _("Back to entities") }}</a>
+  </div>
+</div>
+
+{# ── Entity metadata (read-only view) ──────────────────── #}
+<div id="entity-view" style="padding: 20px 32px 0">
+  <table class="ledger-table" style="max-width:600px">
+    <tbody>
+      <tr>
+        <td style="width:180px;font-weight:500">{{ _("Name") }}</td>
+        <td>{{ entity.name }}</td>
+      </tr>
+      <tr>
+        <td style="font-weight:500">{{ _("Type") }}</td>
+        <td>{{ entity.entity_type }}</td>
+      </tr>
+      <tr>
+        <td style="font-weight:500">{{ _("Category") }}</td>
+        <td>{{ entity.category or '—' }}</td>
+      </tr>
+      <tr>
+        <td style="font-weight:500">{% if vat_numbers | length > 1 %}{{ _("VAT numbers") }}{% else %}{{ _("VAT number") }}{% endif %}</td>
+        <td class="cell-ident">
+          {% if vat_numbers %}
+            {% for v in vat_numbers %}{{ v.vat_number | format_vat }}{% if not loop.last %}, {% endif %}{% endfor %}
+          {% else %}
+            —
+          {% endif %}
+        </td>
+      </tr>
+      {% if entity.is_intermediary %}
+      <tr>
+        <td style="font-weight:500">{{ _("Intermediary") }}</td>
+        <td>{{ _("Yes — cross-entity manual matching allowed") }}</td>
+      </tr>
+      {% endif %}
+      <tr>
+        <td style="font-weight:500">{{ _("Notes") }}</td>
+        <td>{{ entity.notes or '—' }}</td>
+      </tr>
+      <tr>
+        <td style="font-weight:500">{{ _("Aliases") }}</td>
+        <td>
+          {% for a in aliases %}
+          <span style="display:inline-block;padding:1px 6px;border:1px solid var(--rule);border-radius:2px;font-size:11px;color:var(--ink-2);margin:1px 2px">{{ a.alias }}</span>
+          {% endfor %}
+          {% if not aliases %}—{% endif %}
+        </td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+{# ── Entity metadata (edit form, hidden by default) ─────── #}
+<div id="entity-edit" style="display:none;padding:20px 32px 0">
+  <table class="ledger-table" style="max-width:600px">
+    <tbody>
+      <tr>
+        <td style="width:180px;font-weight:500">{{ _("Name") }}</td>
+        <td><input id="ed-name" type="text" value="{{ entity.name }}" style="width:100%;padding:4px 8px;border:1px solid var(--rule);border-radius:var(--radius);font-size:13px"></td>
+      </tr>
+      <tr>
+        <td style="font-weight:500">{{ _("Type") }}</td>
+        <td>
+          <select id="ed-type" style="padding:4px 8px;border:1px solid var(--rule);border-radius:var(--radius);font-size:13px">
+            <option value="supplier" {{ 'selected' if entity.entity_type == 'supplier' }}>{{ _("supplier") }}</option>
+            <option value="customer" {{ 'selected' if entity.entity_type == 'customer' }}>{{ _("customer") }}</option>
+            <option value="both" {{ 'selected' if entity.entity_type == 'both' }}>{{ _("both") }}</option>
+          </select>
+        </td>
+      </tr>
+      <tr>
+        <td style="font-weight:500">{{ _("Category") }}</td>
+        <td><input id="ed-category" type="text" value="{{ entity.category or '' }}" placeholder="{{ _("optional") }}" style="width:100%;padding:4px 8px;border:1px solid var(--rule);border-radius:var(--radius);font-size:13px"></td>
+      </tr>
+      <tr>
+        <td style="font-weight:500">{{ _("Intermediary") }}</td>
+        <td><label style="font-size:13px;cursor:pointer"><input id="ed-intermediary" type="checkbox" {{ 'checked' if entity.is_intermediary }}> {{ _("Allow cross-entity manual matching") }}</label></td>
+      </tr>
+      <tr>
+        <td style="font-weight:500">{{ _("VAT numbers") }}</td>
+        <td>
+          <div id="ed-vat-list">
+            {% for v in vat_numbers %}
+            <div class="ed-vat-row" data-vat-id="{{ v.id }}" style="display:flex;align-items:center;gap:8px;margin-bottom:4px">
+              <span class="cell-ident" style="flex:1">{{ v.vat_number | format_vat }}</span>
+              <button class="btn-ghost" style="font-size:11px;padding:1px 6px;color:var(--bad)" onclick="removeVat({{ v.id }}, this)">✕</button>
+            </div>
+            {% endfor %}
+          </div>
+          <div style="display:flex;gap:8px;margin-top:4px">
+            <input id="ed-vat-new" type="text" placeholder="{{ _("e.g. BE0123.456.789") }}" style="flex:1;padding:4px 8px;border:1px solid var(--rule);border-radius:var(--radius);font-size:13px">
+            <button class="btn-ghost" style="font-size:12px;padding:2px 10px" onclick="addVat()">{{ _("Add") }}</button>
+          </div>
+          <div id="ed-vat-msg" style="font-size:11px;margin-top:4px"></div>
+        </td>
+      </tr>
+      <tr>
+        <td style="font-weight:500">{{ _("Aliases") }}</td>
+        <td>
+          <div id="ed-alias-list">
+            {% for a in aliases %}
+            <div class="ed-alias-row" data-alias-id="{{ a.id }}" style="display:flex;align-items:center;gap:8px;margin-bottom:4px">
+              <span style="flex:1;font-size:13px">{{ a.alias }} <span style="font-size:10px;color:var(--ink-3)">({{ {'bank': _("bank", ctx="alias source"), 'document': _("document", ctx="alias source"), 'manual': _("manual", ctx="alias source")}.get(a.source, a.source) }})</span></span>
+              <button class="btn-ghost" style="font-size:11px;padding:1px 6px;color:var(--bad)" onclick="removeAlias({{ a.id }}, this)">✕</button>
+            </div>
+            {% endfor %}
+          </div>
+          <div style="display:flex;gap:8px;margin-top:4px">
+            <input id="ed-alias-new" type="text" placeholder="{{ _("New alias") }}" style="flex:1;padding:4px 8px;border:1px solid var(--rule);border-radius:var(--radius);font-size:13px">
+            <button class="btn-ghost" style="font-size:12px;padding:2px 10px" onclick="addAlias()">{{ _("Add") }}</button>
+          </div>
+          <div id="ed-alias-msg" style="font-size:11px;margin-top:4px"></div>
+        </td>
+      </tr>
+      <tr>
+        <td style="font-weight:500">{{ _("Notes") }}</td>
+        <td><textarea id="ed-notes" rows="2" style="width:100%;padding:4px 8px;border:1px solid var(--rule);border-radius:var(--radius);font-size:13px;resize:vertical">{{ entity.notes or '' }}</textarea></td>
+      </tr>
+    </tbody>
+  </table>
+  <div style="margin-top:12px;display:flex;gap:8px;align-items:center">
+    <button id="ed-save-btn" class="btn-primary" onclick="saveEntity()">{{ _("Save changes") }}</button>
+    <button class="btn-ghost" onclick="cancelEdit()">{{ _("Cancel") }}</button>
+    <span id="ed-msg" style="font-size:12px;margin-left:8px"></span>
+  </div>
+</div>
+
+{# ── Matched documents ────────────────────────────────────── #}
+<div style="padding: 20px 32px 0">
+  <div class="report-section-title" style="margin-bottom:8px">
+    <span>{{ _("Matched documents ({n})", n=matched_docs | length) }}</span>
+  </div>
+  {% if matched_docs %}
+  <table class="ledger-table">
+    <thead>
+      <tr>
+        <th>{{ _("Date") }}</th>
+        <th>{{ _("Type") }}</th>
+        <th>{{ _("Number") }}</th>
+        <th>{{ _("Supplier / Customer") }}</th>
+        <th class="right">{{ _("Amount incl. VAT") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for d in matched_docs %}
+      <tr class="clickable">
+        <td class="cell-ident">
+          <a href="/dashboard/document/{{ d.id }}" style="color:inherit;text-decoration:underline;text-decoration-color:var(--ink-4)">{{ d.date }}</a>
+        </td>
+        <td class="cell-muted">{{ d.type }}</td>
+        <td class="cell-ident">
+          <a href="/dashboard/document/{{ d.id }}" style="color:inherit;text-decoration:none">{{ d.number or d.id[:16] ~ '...' }}</a>
+        </td>
+        <td>{{ d.supplier or '' }}</td>
+        <td class="amount">{{ d.amount | euros }}&nbsp;{{ d.currency | currency_symbol }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p style="color:var(--ink-3);padding:1rem 0">{{ _("No matched documents.") }}</p>
+  {% endif %}
+</div>
+
+{# ── Unmatched documents ─────────────────────────────────── #}
+<div style="padding: 20px 32px 0">
+  <div class="report-section-title" style="margin-bottom:8px">
+    <span>{{ _("Unmatched documents ({n})", n=unmatched_docs | length) }}</span>
+  </div>
+  {% if unmatched_docs %}
+  <table class="ledger-table">
+    <thead>
+      <tr>
+        <th>{{ _("Date") }}</th>
+        <th>{{ _("Type") }}</th>
+        <th>{{ _("Number") }}</th>
+        <th>{{ _("Supplier / Customer") }}</th>
+        <th class="right">{{ _("Amount incl. VAT") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for d in unmatched_docs %}
+      <tr class="clickable">
+        <td class="cell-ident">
+          <a href="/dashboard/document/{{ d.id }}" style="color:inherit;text-decoration:underline;text-decoration-color:var(--ink-4)">{{ d.date }}</a>
+        </td>
+        <td class="cell-muted">{{ d.type }}</td>
+        <td class="cell-ident">
+          <a href="/dashboard/document/{{ d.id }}" style="color:inherit;text-decoration:none">{{ d.number or d.id[:16] ~ '...' }}</a>
+        </td>
+        <td>{{ d.supplier or '' }}</td>
+        <td class="amount">{{ d.amount | euros }}&nbsp;{{ d.currency | currency_symbol }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p style="color:var(--ink-3);padding:1rem 0">{{ _("No unmatched documents.") }}</p>
+  {% endif %}
+</div>
+
+{# ── Bank transactions ──────────────────────────────────── #}
+<div style="padding: 20px 32px 40px">
+  <div class="report-section-title" style="margin-bottom:8px">
+    <span>{{ _("Bank transactions ({n})", n=bank_txns | length) }}</span>
+  </div>
+  {% if bank_txns %}
+  <table class="ledger-table">
+    <thead>
+      <tr>
+        <th style="width:30px;text-align:center" title="{{ _("Matched to document") }}">✓</th>
+        <th>{{ _("Date") }}</th>
+        <th>{{ _("Counterparty") }}</th>
+        <th>{{ _("Bank account") }}</th>
+        <th class="right">{{ _("Amount") }}</th>
+        <th>{{ _("Communication") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for t in bank_txns %}
+      <tr class="clickable">
+        <td style="text-align:center">{% if t.matched %}<span style="color:var(--ok)">✓</span>{% elif t.offset %}<span style="color:var(--ink-3)" title="{{ _("Offset against another transaction") }}">⇄</span>{% elif t.implied %}<span style="color:var(--ink-3)" title="{{ _("Implied VAT from another transaction") }}">≈</span>{% endif %}</td>
+        <td class="cell-ident">
+          <a href="/dashboard/bank/{{ t.id }}" style="color:inherit;text-decoration:underline;text-decoration-color:var(--ink-4)">{{ t.date }}</a>
+        </td>
+        <td style="font-weight:500">
+          <a href="/dashboard/bank/{{ t.id }}" style="color:inherit;text-decoration:none">{{ t.counterparty or '—' }}</a>
+        </td>
+        <td class="cell-ident">{{ t.bank_account }}</td>
+        <td class="amount {% if t.amount >= zero %}positive{% endif %}" style="{% if t.amount < zero %}color:var(--bad){% endif %}">
+          {{ t.amount | euros }}&nbsp;{{ t.currency | currency_symbol }}
+        </td>
+        <td class="cell-muted" style="font-size:12px">{{ t.free_comm or '' }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p style="color:var(--ink-3);padding:1rem 0">{{ _("No bank transactions linked to this entity.") }}</p>
+  {% endif %}
+</div>
+
+{# ── Audit trail ────────────────────────────────────────── #}
+{% if audit_trail %}
+<div style="padding: 20px 32px 40px">
+  <div class="report-section-title" style="margin-bottom:8px"><span>{{ _("Audit trail") }}</span></div>
+  <table class="ledger-table" style="font-size:12px">
+    <thead>
+      <tr>
+        <th>{{ _("When") }}</th>
+        <th>{{ _("Who") }}</th>
+        <th>{{ _("Action") }}</th>
+        <th>{{ _("Changes") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for entry in audit_trail %}
+      <tr>
+        <td class="cell-ident" style="font-size:11px;white-space:nowrap">{{ entry.created_at }}</td>
+        <td>{{ entry.username }}</td>
+        <td>{{ entry.action }}</td>
+        <td style="font-size:11px">
+          {% if entry.changes %}
+            {% for field, vals in entry.changes.items() %}
+              <span style="font-weight:500">{{ field }}</span>:
+              <span style="color:var(--bad);text-decoration:line-through">{{ vals.old or '∅' }}</span>
+              → <span style="color:var(--ok)">{{ vals.new or '∅' }}</span>{% if not loop.last %}; {% endif %}
+            {% endfor %}
+          {% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+{% endblock %}
+
+{% block extra_scripts %}
+<script>
+const T = {
+    saving: {{ _("Saving…") | tojson }},
+    adding: {{ _("Adding…") | tojson }},
+    added: {{ _("Added {value}", value="{value}") | tojson }},
+    removed: {{ _("Removed") | tojson }}
+};
+var ENTITY_ID = {{ entity.id }};
+
+function startEdit() {
+    document.getElementById('entity-view').style.display = 'none';
+    document.getElementById('entity-edit').style.display = '';
+    document.getElementById('btn-edit').style.display = 'none';
+}
+
+function cancelEdit() {
+    window.location.reload();
+}
+
+async function saveEntity() {
+    var btn = document.getElementById('ed-save-btn');
+    var msg = document.getElementById('ed-msg');
+    btn.disabled = true;
+    msg.textContent = T.saving; msg.style.color = 'var(--ink-3)';
+
+    var body = {
+        name: document.getElementById('ed-name').value,
+        entity_type: document.getElementById('ed-type').value,
+        category: document.getElementById('ed-category').value || null,
+        notes: document.getElementById('ed-notes').value || null,
+        is_intermediary: document.getElementById('ed-intermediary').checked
+    };
+
+    try {
+        var resp = await fetch('/entities/' + ENTITY_ID, {
+            method: 'PATCH',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify(body)
+        });
+        if (!resp.ok) { var e = await resp.json(); throw new Error(apiError(e, resp.statusText)); }
+        window.location.reload();
+    } catch (err) {
+        msg.textContent = err.message; msg.style.color = 'var(--bad)';
+        btn.disabled = false;
+    }
+}
+
+async function addVat() {
+    var input = document.getElementById('ed-vat-new');
+    var vatMsg = document.getElementById('ed-vat-msg');
+    var val = input.value.trim();
+    if (!val) return;
+
+    vatMsg.textContent = T.adding; vatMsg.style.color = 'var(--ink-3)';
+
+    try {
+        var resp = await fetch('/entities/' + ENTITY_ID + '/vat-numbers', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({vat_number: val})
+        });
+        var data = await resp.json();
+        if (!resp.ok) throw new Error(apiError(data, resp.statusText));
+
+        var row = document.createElement('div');
+        row.className = 'ed-vat-row';
+        row.dataset.vatId = data.id;
+        row.style.cssText = 'display:flex;align-items:center;gap:8px;margin-bottom:4px';
+        var display = formatVat(data.vat_number);
+        row.innerHTML =
+            '<span class="cell-ident" style="flex:1">' + escapeHtml(display) + '</span>' +
+            '<button class="btn-ghost" style="font-size:11px;padding:1px 6px;color:var(--bad)" onclick="removeVat(' + data.id + ', this)">✕</button>';
+        document.getElementById('ed-vat-list').appendChild(row);
+        input.value = '';
+        vatMsg.textContent = T.added.replace('{value}', () => display); vatMsg.style.color = 'var(--ok)';
+    } catch (err) {
+        vatMsg.textContent = err.message; vatMsg.style.color = 'var(--bad)';
+    }
+}
+
+async function removeVat(vatId, btn) {
+    var vatMsg = document.getElementById('ed-vat-msg');
+    btn.disabled = true;
+
+    try {
+        var resp = await fetch('/entities/vat-numbers/' + vatId, {method: 'DELETE'});
+        if (!resp.ok && resp.status !== 204) {
+            var e = await resp.json(); throw new Error(apiError(e, resp.statusText));
+        }
+        var row = btn.closest('.ed-vat-row');
+        row.remove();
+        vatMsg.textContent = T.removed; vatMsg.style.color = 'var(--ok)';
+    } catch (err) {
+        vatMsg.textContent = err.message; vatMsg.style.color = 'var(--bad)';
+        btn.disabled = false;
+    }
+}
+
+async function addAlias() {
+    var input = document.getElementById('ed-alias-new');
+    var aliasMsg = document.getElementById('ed-alias-msg');
+    var val = input.value.trim();
+    if (!val) return;
+
+    aliasMsg.textContent = T.adding; aliasMsg.style.color = 'var(--ink-3)';
+
+    try {
+        var resp = await fetch('/entities/' + ENTITY_ID + '/aliases', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({alias: val, source: 'manual'})
+        });
+        var data = await resp.json();
+        if (!resp.ok) throw new Error(apiError(data, resp.statusText));
+
+        var row = document.createElement('div');
+        row.className = 'ed-alias-row';
+        row.dataset.aliasId = data.id;
+        row.style.cssText = 'display:flex;align-items:center;gap:8px;margin-bottom:4px';
+        row.innerHTML =
+            '<span style="flex:1;font-size:13px">' + escapeHtml(data.alias) + ' <span style="font-size:10px;color:var(--ink-3)">(' + escapeHtml({{ _("manual", ctx="alias source") | tojson }}) + ')</span></span>' +
+            '<button class="btn-ghost" style="font-size:11px;padding:1px 6px;color:var(--bad)" onclick="removeAlias(' + data.id + ', this)">✕</button>';
+        document.getElementById('ed-alias-list').appendChild(row);
+        input.value = '';
+        aliasMsg.textContent = T.added.replace('{value}', () => data.alias); aliasMsg.style.color = 'var(--ok)';
+    } catch (err) {
+        aliasMsg.textContent = err.message; aliasMsg.style.color = 'var(--bad)';
+    }
+}
+
+async function removeAlias(aliasId, btn) {
+    var aliasMsg = document.getElementById('ed-alias-msg');
+    btn.disabled = true;
+
+    try {
+        var resp = await fetch('/entities/aliases/' + aliasId, {method: 'DELETE'});
+        if (!resp.ok && resp.status !== 204) {
+            var e = await resp.json(); throw new Error(apiError(e, resp.statusText));
+        }
+        var row = btn.closest('.ed-alias-row');
+        row.remove();
+        aliasMsg.textContent = T.removed; aliasMsg.style.color = 'var(--ok)';
+    } catch (err) {
+        aliasMsg.textContent = err.message; aliasMsg.style.color = 'var(--bad)';
+        btn.disabled = false;
+    }
+}
+
+function formatVat(digits) {
+    return digits;
+}
+
+function escapeHtml(str) {
+    return escHtml(str);  // quote-safe: it also lands in attributes (base_ledger.html)
+}
+</script>
+{% endblock %}

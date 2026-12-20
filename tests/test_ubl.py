@@ -1,0 +1,700 @@
+"""Tests for the deterministic UBL 2.0 e-invoice parser + importer.
+
+Fixtures are modelled on the pièces an accountant's software exports (names
+and numbers synthetic): a plain 21% invoice, a multi-rate restaurant invoice, a
+foreign-VAT French invoice, a person-name stub, a placeholder supplier, a
+source-marked credit note, plus crafted structural edge cases.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from decimal import Decimal
+
+import pytest
+
+from komptine.db import init_db
+from komptine.documents import validate_vat_lines
+from komptine.ubl import (
+    import_ubl_batch,
+    is_belgian_enterprise_number,
+    looks_like_person_name,
+    parse_ubl_invoice,
+)
+from komptine.utils import normalize_vat_number
+from tests.synthetic import valid_vat
+
+#: A supplier's enterprise number: is_belgian_enterprise_number checks its modulo 97, so it
+#: is computed from fake digits; KBO_OTHER is a second one, NINE_DIGITS_MOD97 a 9-digit
+#: number that passes the check by coincidence.
+KBO = valid_vat(1)[2:]
+KBO_OTHER = valid_vat(2)[2:]
+NINE_DIGITS_MOD97 = valid_vat(3)[3:]
+
+_HEADER = (
+    '<?xml version="1.0" encoding="utf-8"?>'
+    '<Invoice xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:'
+    'CommonBasicComponents-2" xmlns:cac="urn:oasis:names:specification:ubl:'
+    'schema:xsd:CommonAggregateComponents-2" '
+    'xmlns="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2">'
+)
+
+
+def _ubl(
+    *,
+    doc_id="57310864",
+    date="2023-05-17",
+    type_code="380",
+    supplier="EXEMPLE CONSEIL SRL",
+    kbo=KBO,
+    country="BE",
+    payable="285.56",
+    subtotals=(("236.00", "49.56", "21.0"),),
+    note="pièce",
+) -> bytes:
+    """Build a minimal but structurally faithful UBL Invoice."""
+    party = ""
+    if supplier is not None or kbo is not None:
+        ident = (
+            f'<cac:PartyIdentification><cbc:ID schemeAgencyID="BE" '
+            f'schemeAgencyName="KBO">{kbo}</cbc:ID></cac:PartyIdentification>'
+            if kbo is not None
+            else ""
+        )
+        name = (
+            f"<cac:PartyName><cbc:Name>{supplier}</cbc:Name></cac:PartyName>"
+            if supplier is not None
+            else ""
+        )
+        addr = (
+            f"<cac:PostalAddress><cac:Country><cbc:IdentificationCode>{country}"
+            f"</cbc:IdentificationCode></cac:Country></cac:PostalAddress>"
+            if country is not None
+            else ""
+        )
+        party = (
+            f"<cac:AccountingSupplierParty><cac:Party>{ident}{name}{addr}"
+            f"</cac:Party></cac:AccountingSupplierParty>"
+        )
+    lines = ""
+    for base, vat, pct in subtotals:
+        cat = (
+            f"<cac:TaxCategory><cbc:Percent>{pct}</cbc:Percent></cac:TaxCategory>"
+            if pct is not None
+            else ""
+        )
+        lines += (
+            "<cac:TaxSubtotal>"
+            f'<cbc:TaxableAmount currencyID="EUR">{base}</cbc:TaxableAmount>'
+            f'<cbc:TaxAmount currencyID="EUR">{vat}</cbc:TaxAmount>'
+            f"{cat}</cac:TaxSubtotal>"
+        )
+    return (
+        _HEADER
+        + f"<cbc:ID>{doc_id}</cbc:ID>"
+        + f"<cbc:IssueDate>{date}</cbc:IssueDate>"
+        + f'<cbc:InvoiceTypeCode listID="UNCL1001">{type_code}</cbc:InvoiceTypeCode>'
+        + f"<cbc:Note>{note}</cbc:Note>"
+        + party
+        + f"<cac:TaxTotal>{lines}</cac:TaxTotal>"
+        + "<cac:LegalMonetaryTotal>"
+        + f'<cbc:PayableAmount currencyID="EUR">{payable}</cbc:PayableAmount>'
+        + "</cac:LegalMonetaryTotal>"
+        + "</Invoice>"
+    ).encode("utf-8")
+
+
+# --- enterprise-number / person-name helpers ------------------------------
+
+
+@pytest.mark.parametrize(
+    "num,expected",
+    [
+        (KBO, True),  # a valid BE number
+        (KBO_OTHER, True),  # another valid BE number
+        (KBO[1:], True),  # 9-digit form of a valid BE number
+        ("123456789", False),  # a foreign supplier's number
+        ("987654321", False),  # another foreign number
+        ("", False),
+        ("not-a-number", False),
+        ("12345", False),
+    ],
+)
+def test_is_belgian_enterprise_number(num, expected):
+    assert is_belgian_enterprise_number(num) is expected
+
+
+@pytest.mark.parametrize(
+    "s,expected",
+    [
+        ("Marie Exemple", True),
+        ("JEAN EXEMPLE", True),
+        ("Exemple Jean Mr", True),
+        ("57310864", False),  # invoice number
+        ("K12/2023/00731", False),
+        ("2023-0187", False),
+        ("Supermarket", False),  # single word
+        ("", False),
+        (None, False),
+    ],
+)
+def test_looks_like_person_name(s, expected):
+    assert looks_like_person_name(s) is expected
+
+
+# --- parser: happy paths --------------------------------------------------
+
+
+def test_real_invoice_belgian_vat():
+    res = parse_ubl_invoice(_ubl())
+    assert res.ok
+    p = res.parsed
+    assert p["supplier_or_customer"] == "EXEMPLE CONSEIL SRL"
+    assert p["document_number"] == "57310864"
+    assert p["document_date"] == "2023-05-17"
+    assert p["document_type"] == "purchase_invoice"
+    assert p["supplier_vat"] == KBO[1:]  # canonical core, leading zero stripped
+    assert p["supplier_country_code"] == "BE"
+    assert p["amount_incl_vat"] == "285.56"
+    assert p["vat_lines"] == [
+        {
+            "vat_rate": "0.21",
+            "base_amount": "236.00",
+            "vat_amount": "49.56",
+            "vat_grid_code": "82",
+        }
+    ]
+    # validates against the real komptine validator
+    validate_vat_lines(p["vat_lines"], document_type=p["document_type"])
+
+
+def test_multi_rate_invoice_no_kbo():
+    # A restaurant: 12% + 21%, no KBO
+    res = parse_ubl_invoice(
+        _ubl(
+            doc_id="20417/20533",
+            supplier="BISTRO EXEMPLE",
+            kbo=None,
+            country=None,
+            payable="67.00",
+            subtotals=(("46.43", "5.57", "12.0"), ("12.40", "2.60", "21.0")),
+        )
+    )
+    assert res.ok
+    assert res.parsed["supplier_vat"] is None
+    assert any("no supplier VAT id" in f for f in res.flags)
+    rates = sorted(vl["vat_rate"] for vl in res.parsed["vat_lines"])
+    assert rates == ["0.12", "0.21"]
+    validate_vat_lines(res.parsed["vat_lines"], document_type="purchase_invoice")
+
+
+def test_no_percent_zero_vat_receipt():
+    # Supermarket receipt: base only, no VAT, no percent
+    res = parse_ubl_invoice(
+        _ubl(
+            doc_id="30561/23/04718",
+            supplier="Exemple Market",
+            payable="18.35",
+            subtotals=(("18.35", "0.00", None),),
+        )
+    )
+    assert res.ok
+    line = res.parsed["vat_lines"][0]
+    assert line["vat_rate"] == "0"
+    assert line["vat_amount"] == "0.00"
+
+
+@pytest.mark.parametrize(
+    ("net", "tax", "rate", "base", "deductible"),
+    [
+        # a tax that is not the rate's exact product folds: 5.5 % is not 6 %
+        ("100.00", "5.50", "0", "105.50", "0"),
+        ("100.00", "12.50", "0", "112.50", "0"),
+        ("100.00", "6.00", "0.06", "100.00", "6.00"),
+        # a genuine 21 % invoice: 47.10 x 21 % = 9.891, stated rounded to the cent
+        ("47.10", "9.89", "0.21", "47.10", "9.89"),
+        # 6 % and 12 % both round to 0.01 on a 0.10 base: ambiguous, so it folds
+        ("0.10", "0.01", "0", "0.11", "0"),
+    ],
+)
+def test_missing_percent_requires_a_rate_that_reproduces_the_tax(net, tax, rate, base, deductible):
+    total = Decimal(net) + Decimal(tax)
+    result = parse_ubl_invoice(_ubl(subtotals=((net, tax, None),), payable=str(total)))
+    assert result.ok
+    line = result.parsed["vat_lines"][0]
+    assert (line["vat_rate"], line["base_amount"], line["vat_amount"]) == (rate, base, deductible)
+    if rate == "0":
+        # the rate is missing, not foreign: the flag must not call it non-Belgian
+        assert any("rate not stated" in flag and "unique" in flag for flag in result.flags)
+        assert not any("non-Belgian" in flag for flag in result.flags)
+
+
+def test_missing_percent_discount_line_rounds_away_from_zero():
+    # a negative subtotal (a discount) rounds like its positive twin: -9.891 -> -9.89
+    result = parse_ubl_invoice(
+        _ubl(
+            subtotals=(("100.00", "21.00", None), ("-47.10", "-9.89", None)),
+            payable="64.01",
+        )
+    )
+    assert result.ok
+    lines = result.parsed["vat_lines"]
+    assert [(x["vat_rate"], x["vat_amount"]) for x in lines] == [
+        ("0.21", "21.00"),
+        ("0.21", "-9.89"),
+    ]
+
+
+def test_foreign_vat_zeroed_and_folded():
+    # French 20% invoice — non-Belgian, not reclaimable
+    res = parse_ubl_invoice(
+        _ubl(
+            doc_id="FR-123",
+            supplier="EXEMPLE FOURNITURES SAS",
+            kbo=None,
+            country="FR",
+            payable="1662.00",
+            subtotals=(("1385.00", "277.00", "20.0"),),
+        )
+    )
+    assert res.ok
+    line = res.parsed["vat_lines"][0]
+    assert line["vat_rate"] == "0"
+    assert line["vat_amount"] == "0"
+    assert line["base_amount"] == "1662.00"  # 1385 + 277 folded
+    assert any("non-Belgian VAT" in f for f in res.flags)
+    # still reconciles to payable
+    assert res.parsed["amount_incl_vat"] == "1662.00"
+    validate_vat_lines(res.parsed["vat_lines"], document_type="purchase_invoice")
+
+
+def test_country_guard_rejects_coincidental_mod97():
+    # A 9-digit number that passes mod-97 but the supplier is in GB → name only
+    res = parse_ubl_invoice(
+        _ubl(
+            supplier="Exemple Ltd",
+            kbo=NINE_DIGITS_MOD97,
+            country="GB",
+            payable="64.80",
+            subtotals=(("64.80", "0.00", None),),
+        )
+    )
+    assert res.ok
+    assert res.parsed["supplier_vat"] is None
+    assert any("not a valid Belgian VAT" in f for f in res.flags)
+
+
+# --- parser: review gating ------------------------------------------------
+
+
+def test_person_name_stub_routed_to_review():
+    res = parse_ubl_invoice(
+        _ubl(
+            doc_id="Marie Exemple",
+            supplier="Onbekend",
+            kbo=None,
+            country=None,
+            payable="1342.70",
+            subtotals=(("1342.70", "0.00", None),),
+        )
+    )
+    assert res.status == "review"
+    assert res.parsed is None
+    # both the person-id AND placeholder-supplier triggers fire
+    assert any("person" in r for r in res.review_reasons)
+    assert any("unidentifiable supplier" in r for r in res.review_reasons)
+
+
+def test_placeholder_supplier_routed_to_review():
+    for name in ("Onbekende leverancier / Fournisseur inconnu", "Onbekend", "DCL"):
+        res = parse_ubl_invoice(_ubl(doc_id="INV-1", supplier=name, kbo=None, country=None))
+        assert res.status == "review", name
+        assert any("unidentifiable supplier" in r for r in res.review_reasons)
+
+
+def test_missing_supplier_name_routed_to_review():
+    res = parse_ubl_invoice(_ubl(supplier=None, kbo=None, country=None))
+    assert res.status == "review"
+    assert any("supplier name missing" in r for r in res.review_reasons)
+
+
+def test_credit_note_type_381_routed_to_review():
+    res = parse_ubl_invoice(_ubl(type_code="381"))
+    assert res.status == "review"
+    assert any("credit note" in r for r in res.review_reasons)
+
+
+def test_zero_amount_routed_to_review():
+    res = parse_ubl_invoice(_ubl(payable="0.00", subtotals=(("0.00", "0.00", None),)))
+    assert res.status == "review"
+    assert any("≤ 0" in r for r in res.review_reasons)
+
+
+def test_missing_date_routed_to_review():
+    res = parse_ubl_invoice(_ubl(date=""))
+    assert res.status == "review"
+    assert any("IssueDate missing" in r for r in res.review_reasons)
+
+
+def test_total_mismatch_routed_to_review():
+    # lines sum to 285.56 but payable claims 999.00
+    res = parse_ubl_invoice(_ubl(payable="999.00"))
+    assert res.status == "review"
+    assert any("do not reconcile" in r for r in res.review_reasons)
+
+
+def test_malformed_xml_routed_to_review():
+    res = parse_ubl_invoice(b"<Invoice><broken")
+    assert res.status == "review"
+    assert any("malformed XML" in r for r in res.review_reasons)
+
+
+def test_non_invoice_root_routed_to_review():
+    data = (
+        b'<?xml version="1.0"?><ClientListingConsignment '
+        b'xmlns="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2"/>'
+    )
+    res = parse_ubl_invoice(data)
+    assert res.status == "review"
+    assert any("unexpected root" in r for r in res.review_reasons)
+
+
+def test_grid_override():
+    res = parse_ubl_invoice(_ubl(), default_purchase_grid="81")
+    assert res.parsed["vat_lines"][0]["vat_grid_code"] == "81"
+    assert any("defaulted to 81" in f for f in res.flags)
+
+
+# --- batch importer (integration, in-memory DB + fake storage) ------------
+
+
+@pytest.fixture
+def batch_env(tmp_path, monkeypatch):
+    """Temp-file DB + fake R2 serving in-memory UBL bytes."""
+    db_file = tmp_path / "ubl.db"
+    conn = sqlite3.connect(str(db_file))
+    conn.row_factory = sqlite3.Row
+    init_db(conn)
+    conn.commit()
+    conn.close()
+
+    def factory(*_a, **_k):
+        c = sqlite3.connect(str(db_file))
+        c.row_factory = sqlite3.Row
+        c.execute("PRAGMA foreign_keys=ON")
+        return c
+
+    store: dict[str, bytes] = {}
+
+    def fake_download(file_id):
+        return store[file_id], f"{file_id}.xml", "application/xml"
+
+    monkeypatch.setattr("komptine.storage.download_file", fake_download)
+    _the_company(factory, vat=None)  # the batch refuses to run without the company's identity
+    return factory, store
+
+
+def _register(factory, store, file_id, data, filename, content_type="application/xml"):
+    store[file_id] = data
+    c = factory()
+    c.execute(
+        "INSERT INTO document_files (id, filename, content_type, file_size) VALUES (?, ?, ?, ?)",
+        (file_id, filename, content_type, len(data)),
+    )
+    c.commit()
+    c.close()
+
+
+@pytest.mark.parametrize(
+    "filename,content_type",
+    [
+        ("inv.xml", "text/xml"),  # what `komptine file upload` stores on Windows (mimetypes)
+        ("INV.XML", "application/octet-stream"),  # an upload that gave no XML type
+        ("inv", "text/xml"),
+    ],
+)
+def test_batch_reads_an_xml_file_whatever_its_stored_type(batch_env, filename, content_type):
+    factory, store = batch_env
+    _register(factory, store, "f" * 32, _ubl(), filename, content_type)
+    _register(factory, store, "0" * 32, b"%PDF-1.4", "scan.pdf", "application/pdf")
+    res = import_ubl_batch(factory, dry_run=True)
+    assert [o.filename for o in res.outcomes] == [filename]
+    assert res.created == 1  # planned
+
+
+def test_batch_dry_run_creates_nothing(batch_env):
+    factory, store = batch_env
+    _register(factory, store, "a" * 32, _ubl(), "inv.xml")
+    _register(
+        factory,
+        store,
+        "b" * 32,
+        _ubl(
+            doc_id="Marie Exemple",
+            supplier="Onbekend",
+            kbo=None,
+            country=None,
+            payable="10.00",
+            subtotals=(("10.00", "0.00", None),),
+        ),
+        "stub.xml",
+    )
+    res = import_ubl_batch(factory, dry_run=True)
+    assert res.total == 2
+    assert res.created == 1  # "planned"
+    assert res.review == 1
+    # dry-run wrote nothing
+    c = factory()
+    assert c.execute("SELECT COUNT(*) AS n FROM documents").fetchone()["n"] == 0
+    c.close()
+
+
+def test_batch_apply_creates_document_and_dedups(batch_env):
+    factory, store = batch_env
+    _register(factory, store, "c" * 32, _ubl(), "inv.xml")
+    res = import_ubl_batch(factory, dry_run=False)
+    assert res.created == 1
+    c = factory()
+    doc = c.execute("SELECT * FROM documents").fetchone()
+    assert doc["supplier_or_customer"] == "EXEMPLE CONSEIL SRL"
+    assert doc["amount_incl_vat"] == "285.56"
+    # entity resolved by VAT and linked
+    assert doc["entity_id"] is not None
+    vls = c.execute(
+        "SELECT * FROM document_vat_lines WHERE document_id = ?", (doc["id"],)
+    ).fetchall()
+    assert len(vls) == 1 and vls[0]["vat_grid_code"] == "82"
+    c.close()
+
+    # A second file with the SAME supplier+number+date is a composite duplicate
+    _register(factory, store, "d" * 32, _ubl(), "inv-copy.xml")
+    res2 = import_ubl_batch(factory, dry_run=False)
+    # 'c' already a document (not re-enumerated); 'd' is a composite dup → skipped
+    assert res2.duplicates == 1
+    assert res2.created == 0
+    c = factory()
+    assert c.execute("SELECT COUNT(*) AS n FROM documents").fetchone()["n"] == 1
+    c.close()
+
+
+def test_batch_no_llm_fallback(batch_env, monkeypatch):
+    """The apply path must never invoke the billable LLM entity matcher."""
+    factory, store = batch_env
+
+    def _boom(*_a, **_k):
+        raise AssertionError("LLM fuzzy-match must not be called (use_llm_fallback)")
+
+    monkeypatch.setattr("komptine.entities.llm_match_entity", _boom, raising=False)
+    # a supplier with no VAT and no existing alias → new entity by name, no LLM
+    _register(
+        factory,
+        store,
+        "e" * 32,
+        _ubl(
+            doc_id="INV-9",
+            supplier="Brand New Vendor BV",
+            kbo=None,
+            country=None,
+            payable="121.00",
+            subtotals=(("100.00", "21.00", "21.0"),),
+        ),
+        "new.xml",
+    )
+    res = import_ubl_batch(factory, dry_run=False)
+    assert res.created == 1
+
+
+# --- the company's own e-invoices ---------------------------
+
+#: The company's enterprise number (VAT number BE + it), from fake digits like KBO.
+OWN_KBO = valid_vat(7)[2:]
+
+
+def _the_company(factory, *, vat: str | None) -> None:
+    """Record the company "Alpha NV", with its own entity (holding its VAT number)."""
+    from komptine.entities import add_vat_number, ensure_own_entity
+
+    c = factory()
+    c.execute("INSERT OR REPLACE INTO company_info (key, value) VALUES ('name', 'Alpha NV')")
+    if vat is not None:
+        c.execute(
+            "INSERT OR REPLACE INTO company_info (key, value) VALUES ('vat_number', ?)", (vat,)
+        )
+    own = ensure_own_entity(c, "Alpha NV")
+    if vat is not None:
+        add_vat_number(c, own, vat)
+    c.commit()
+    c.close()
+
+
+def _own_sale(**overrides) -> bytes:
+    arguments = {"doc_id": "F2026-0042", "date": "2026-10-15", "supplier": "Alpha NV"}
+    arguments.update(overrides)
+    return _ubl(**arguments)
+
+
+def test_batch_never_reads_the_companys_own_e_invoice_as_a_purchase(batch_env):
+    """A Peppol sales invoice, the company as its seller: review list, never a purchase
+    whose output VAT would be deducted (grid 82, VAT on 59)."""
+    factory, store = batch_env
+    _the_company(factory, vat=f"BE{OWN_KBO}")
+    _register(factory, store, "a" * 32, _own_sale(kbo=OWN_KBO), "F2026-0042.xml")
+    _register(factory, store, "b" * 32, _ubl(), "purchase.xml")  # a supplier's: still read
+
+    for dry_run in (True, False):
+        res = import_ubl_batch(factory, dry_run=dry_run)
+        own = next(o for o in res.outcomes if o.filename == "F2026-0042.xml")
+        assert own.status == "review"
+        assert "issued by the company itself" in own.review_reasons[0]
+        assert f"the seller is {OWN_KBO}" in own.review_reasons[0]
+        assert "komptine doc record" in own.review_reasons[0]
+    c = factory()
+    documents = [r["supplier_or_customer"] for r in c.execute("SELECT * FROM documents")]
+    c.close()
+    assert documents == ["EXEMPLE CONSEIL SRL"]
+
+
+@pytest.mark.parametrize(
+    ("vat", "invoice"),
+    [
+        # Its name alone: no number on the invoice, none recorded.
+        (None, _own_sale(supplier="ALPHA NV", kbo=None)),
+        # Its VAT number on the tax scheme only, a GLN as the party id.
+        (
+            f"BE{OWN_KBO}",
+            _own_sale(supplier="Alpha", kbo="5400000000013").replace(
+                b"</cac:Party></cac:AccountingSupplierParty>",
+                f"<cac:PartyTaxScheme><cbc:CompanyID>BE{OWN_KBO}</cbc:CompanyID>"
+                "</cac:PartyTaxScheme></cac:Party></cac:AccountingSupplierParty>".encode(),
+            ),
+        ),
+    ],
+    ids=["by-name", "by-tax-scheme-number"],
+)
+def test_the_company_is_recognised_by_its_name_or_any_of_its_numbers(batch_env, vat, invoice):
+    factory, store = batch_env
+    _the_company(factory, vat=vat)
+    _register(factory, store, "c" * 32, invoice, "own.xml")
+    res = import_ubl_batch(factory, dry_run=True)
+    assert (res.created, res.review) == (0, 1)
+    assert "issued by the company itself" in res.outcomes[0].review_reasons[0]
+
+
+def test_ubl_batch_dry_run_says_an_own_invoice_is_not_read(batch_env, monkeypatch):
+    from click.testing import CliRunner
+
+    from komptine.cli import main
+
+    factory, store = batch_env
+    _the_company(factory, vat=f"BE{OWN_KBO}")
+    _register(factory, store, "d" * 32, _own_sale(kbo=OWN_KBO), "F2026-0042.xml")
+    monkeypatch.setattr("komptine.cli.get_connection", factory)
+    out = CliRunner().invoke(main, ["import", "ubl-batch", "--dry-run"]).output
+    assert "would create   0" in out and "review-list    1" in out
+    assert "issued by the company itself" in out
+
+
+# --- Peppol: the seller's VAT on its tax scheme, the buyer -----
+
+#: A Dutch VAT number of the right shape, from fake digits (no state's check applies here).
+NL_VAT = "NL000000001B00"
+
+
+def _tax_scheme(company_id: str, scheme: str = "VAT") -> str:
+    return (
+        f"<cac:PartyTaxScheme><cbc:CompanyID>{company_id}</cbc:CompanyID>"
+        f"<cac:TaxScheme><cbc:ID>{scheme}</cbc:ID></cac:TaxScheme></cac:PartyTaxScheme>"
+    )
+
+
+def _peppol(*, seller: str = "", buyer: str | None = None, **overrides) -> bytes:
+    """A UBL invoice with more on the seller's party and, if given, a buyer party."""
+    data = _ubl(**overrides)
+    end = b"</cac:Party></cac:AccountingSupplierParty>"
+    data = data.replace(end, seller.encode() + end)
+    if buyer is not None:
+        party = (
+            f"<cac:AccountingCustomerParty><cac:Party>{buyer}</cac:Party>"
+            "</cac:AccountingCustomerParty>"
+        )
+        data = data.replace(b"<cac:TaxTotal>", party.encode() + b"<cac:TaxTotal>")
+    return data
+
+
+def test_the_seller_s_vat_comes_from_its_tax_scheme():
+    """A GLN as the party id, the VAT number on the tax scheme: Peppol BIS's seller."""
+    res = parse_ubl_invoice(_peppol(kbo="5400000000013", seller=_tax_scheme(f"BE{KBO}")))
+    assert res.ok
+    assert res.parsed["supplier_vat"] == f"BE{KBO}"
+    assert res.parsed["supplier_country_code"] == "BE"
+    assert not any("supplier" in f for f in res.flags)  # no fallback to the name
+
+
+def test_a_foreign_seller_keeps_its_vat_number():
+    res = parse_ubl_invoice(_peppol(kbo=None, country="NL", seller=_tax_scheme(NL_VAT)))
+    assert res.parsed["supplier_vat"] == NL_VAT
+    assert res.parsed["supplier_country_code"] == "NL"
+
+
+@pytest.mark.parametrize(
+    "scheme",
+    [_tax_scheme(f"BE{KBO[:-2]}00"), _tax_scheme(f"BE{KBO_OTHER}", scheme="FC")],
+    ids=["bad-checksum", "not-a-vat-scheme"],
+)
+def test_a_tax_scheme_id_that_is_no_vat_number_is_not_used(scheme):
+    res = parse_ubl_invoice(_peppol(seller=scheme))
+    assert res.parsed["supplier_vat"] == normalize_vat_number(KBO)  # the party id, as before
+    if "FC" not in scheme:
+        assert any("is not a VAT number" in f for f in res.flags)
+
+
+def test_the_seller_s_registered_name_when_it_has_no_trading_name():
+    legal = (
+        "<cac:PartyLegalEntity><cbc:RegistrationName>Exemple Conseil SRL"
+        "</cbc:RegistrationName></cac:PartyLegalEntity>"
+    )
+    res = parse_ubl_invoice(_peppol(supplier=None, seller=legal))
+    assert res.ok and res.parsed["supplier_or_customer"] == "Exemple Conseil SRL"
+
+
+def _addressees(factory) -> list:
+    c = factory()
+    try:
+        own = c.execute("SELECT value FROM company_info WHERE key = 'own_entity_id'").fetchone()
+        rows = c.execute("SELECT addressee_entity_id FROM documents ORDER BY document_number")
+        return [r["addressee_entity_id"] == int(own["value"]) for r in rows]
+    finally:
+        c.close()
+
+
+def test_a_purchase_whose_buyer_is_the_company_is_addressed_to_it(batch_env):
+    """An e-invoice that names its buyer does not wait on the pending-addressee queue."""
+    factory, store = batch_env
+    _the_company(factory, vat=f"BE{OWN_KBO}")
+    to_us = _peppol(doc_id="INV-1", buyer=_tax_scheme(f"BE{OWN_KBO}"))
+    by_name = _peppol(
+        doc_id="INV-2", buyer="<cac:PartyName><cbc:Name>ALPHA NV</cbc:Name></cac:PartyName>"
+    )
+    to_someone = _peppol(doc_id="INV-3", buyer=_tax_scheme(f"BE{KBO_OTHER}"))
+    no_buyer = _ubl(doc_id="INV-4")
+    for n, data in enumerate((to_us, by_name, to_someone, no_buyer)):
+        _register(factory, store, f"{n}" * 32, data, f"inv-{n}.xml")
+
+    plan = import_ubl_batch(factory, dry_run=True)
+    assert (plan.created, plan.to_company) == (4, 2)
+    done = import_ubl_batch(factory, dry_run=False)
+    assert (done.created, done.to_company) == (4, 2)
+    assert _addressees(factory) == [True, True, False, False]
+
+
+def test_the_batch_refuses_a_company_it_cannot_recognise(batch_env):
+    from komptine.exceptions import ValidationError
+
+    factory, store = batch_env
+    c = factory()
+    c.execute("DELETE FROM company_info")
+    c.commit()
+    c.close()
+    _register(factory, store, "a" * 32, _ubl(), "inv.xml")
+    with pytest.raises(ValidationError, match="Record the company first"):
+        import_ubl_batch(factory, dry_run=True)

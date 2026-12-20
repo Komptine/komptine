@@ -1,0 +1,1405 @@
+{% extends "base.html" %}
+{% block title %}{{ _("Year End") }} · {{ company }}{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1>{{ _("Year End") }}</h1>
+    <p class="page-sub">{{ _("Accruals, deferrals, snapshot & integrity") }}</p>
+  </div>
+</div>
+
+{# ── Accruals / Deferrals ──────────────────────────────────── #}
+<div class="card" style="margin-bottom: 24px;">
+  <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px;">
+    <div>
+      <h2 style="margin:0;font-size:16px">{{ _("Accruals & Deferrals") }}</h2>
+      <p style="margin:4px 0 0;font-size:12px;color:var(--ink-3)">{{ _("Move a percentage of a bank transaction's P&L impact to the adjacent year (490–493)") }}</p>
+    </div>
+    <button class="btn btn-primary" onclick="toggleAddForm()" id="btn-toggle-add">+ {{ _("Add") }}</button>
+  </div>
+
+  {# ── Add form (hidden by default) ── #}
+  <div id="add-form" style="display:none;padding:16px;background:var(--bg-2, #f9fafb);border-radius:8px;margin-bottom:16px;">
+    <div style="display:grid;grid-template-columns:1fr 1fr 1fr 1fr 1fr;gap:12px;align-items:end">
+      <div>
+        <label style="font-size:12px;color:var(--ink-3);display:block;margin-bottom:4px">{{ _("Journal Entry ID") }}</label>
+        <input type="number" id="acc-entry-id" placeholder="{{ _("Entry ID") }}"
+               style="width:100%;padding:6px 8px;border:1px solid var(--rule);border-radius:var(--radius);font-size:13px;background:var(--bg);color:var(--ink);box-sizing:border-box">
+      </div>
+      <div>
+        <label style="font-size:12px;color:var(--ink-3);display:block;margin-bottom:4px">{{ _("Bank TX ID") }}</label>
+        <input type="number" id="acc-bank-tx-id" placeholder="{{ _("Bank TX ID") }}"
+               style="width:100%;padding:6px 8px;border:1px solid var(--rule);border-radius:var(--radius);font-size:13px;background:var(--bg);color:var(--ink);box-sizing:border-box">
+      </div>
+      <div>
+        <label style="font-size:12px;color:var(--ink-3);display:block;margin-bottom:4px">{{ _("Direction") }}</label>
+        <select id="acc-direction"
+                style="width:100%;padding:6px 8px;border:1px solid var(--rule);border-radius:var(--radius);font-size:13px;background:var(--bg);color:var(--ink)">
+          <option value="forward">{{ _("{year}→{next} (defer to next year)", year=year, next=year + 1) }}</option>
+          <option value="backward">{{ _("{prior}→{year} (accrue from prior year)", prior=year - 1, year=year) }}</option>
+        </select>
+      </div>
+      <div>
+        <label style="font-size:12px;color:var(--ink-3);display:block;margin-bottom:4px">{{ _("Percentage (%)") }}</label>
+        <input type="number" id="acc-pct" step="0.01" min="0.01" max="100" required
+               style="width:100%;padding:6px 8px;border:1px solid var(--rule);border-radius:var(--radius);font-size:13px;background:var(--bg);color:var(--ink);box-sizing:border-box">
+      </div>
+      <div>
+        <label style="font-size:12px;color:var(--ink-3);display:block;margin-bottom:4px">{{ _("P&L account (auto if blank)") }}</label>
+        <select id="acc-pnl-account"
+                style="width:100%;padding:6px 8px;border:1px solid var(--rule);border-radius:var(--radius);font-size:13px;background:var(--bg);color:var(--ink)">
+          <option value="">{{ _("Auto-detect") }}</option>
+          {% for a in accounts %}
+          <option value="{{ a.code }}">{{ a.code }} — {{ a.label }}</option>
+          {% endfor %}
+        </select>
+      </div>
+    </div>
+    <div style="margin-top:12px">
+      <label for="acc-reason" style="font-size:12px;color:var(--ink-3);display:block;margin-bottom:4px">{{ _("Why this share belongs to the other year (kept in the audit trail)") }}</label>
+      <input type="text" id="acc-reason" placeholder="{{ _("e.g. insurance premium covering 1 April to 31 March") }}"
+             style="width:100%;padding:6px 8px;border:1px solid var(--rule);border-radius:var(--radius);font-size:13px;background:var(--bg);color:var(--ink);box-sizing:border-box">
+    </div>
+    <div style="margin-top:12px;display:flex;gap:8px;align-items:center">
+      <button class="btn btn-primary" onclick="createAccrual()" id="btn-create-accrual">{{ _("Create") }}</button>
+      <button class="btn btn-secondary" onclick="toggleAddForm()">{{ _("Cancel") }}</button>
+      <span id="acc-msg" style="font-size:12px;margin-left:8px"></span>
+    </div>
+  </div>
+
+  {# ── Accruals table ── #}
+  {% if accruals %}
+  <table class="ledger-table" style="font-size:13px">
+    <thead>
+      <tr>
+        <th>{{ _("TX Date") }}</th>
+        <th>{{ _("Bank TX") }}</th>
+        <th>{{ _("Counterparty") }}</th>
+        <th>{{ _("TX Amount") }}</th>
+        <th>{{ _("P&L Flow") }}</th>
+        <th>%</th>
+        <th>{{ _("Deferred") }}</th>
+        <th>49x</th>
+        <th>{{ _("P&L") }}</th>
+        <th>{{ _("Entries") }}</th>
+        <th></th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for acc in accruals %}
+      {% set source_year = acc.source_date[:4]|int %}
+      {% set target_year = acc.target_date[:4]|int %}
+      <tr id="accrual-row-{{ acc.id }}">
+        <td style="white-space:nowrap;font-size:12px">{{ acc.tx_date }}</td>
+        <td><a href="/dashboard/bank/{{ acc.bank_transaction_id }}" class="cell-ident">#{{ acc.bank_transaction_id }}</a></td>
+        <td style="max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="{{ acc.counterparty_name or '' }}">{{ acc.counterparty_name or '—' }}</td>
+        <td class="amount">{{ acc.tx_amount }}</td>
+        <td style="white-space:nowrap">
+          {% if source_year == year %}
+            <span style="color:#dc2626">→ {{ _("Deferred to {year}", year=target_year) }}</span>
+          {% else %}
+            <span style="color:#16a34a">← {{ _("Received from {year}", year=source_year) }}</span>
+          {% endif %}
+        </td>
+        <td class="amount">{{ acc.percentage }}%</td>
+        <td class="amount" style="font-weight:500">{{ acc.amount }}</td>
+        <td class="cell-ident">{{ acc.accrual_account }}</td>
+        <td class="cell-ident">{{ acc.pnl_account }}</td>
+        <td style="font-size:11px">
+          <a href="/dashboard/journal/{{ acc.entry_id_source }}" class="cell-ident">#{{ acc.entry_id_source }}</a>
+          <span style="color:var(--ink-3)">/</span>
+          <a href="/dashboard/journal/{{ acc.entry_id_target }}" class="cell-ident">#{{ acc.entry_id_target }}</a>
+        </td>
+        <td>
+          <button onclick="deleteAccrual({{ acc.id }})" class="btn btn-danger" style="padding:2px 8px;font-size:11px">{{ _("Delete") }}</button>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p style="color:var(--ink-3);font-size:13px;margin:0">{{ _("No accruals or deferrals for {year}.", year=year) }}</p>
+  {% endif %}
+
+  {# ── Accrual drift warning ── #}
+  {% if accrual_drift %}
+  <div style="margin-top:16px;border:1px solid #f59e0b;background:#fffbeb;border-radius:6px;padding:12px 14px">
+    <div style="font-weight:600;color:#b45309;font-size:13px;margin-bottom:6px">
+      ⚠ {{ _("{n} accrual(s) drifted from the underlying transaction", n=accrual_drift|length) }}
+    </div>
+    <p style="color:var(--ink-2);font-size:12px;margin:0 0 10px">
+      {{ _("The deferred amount is frozen at creation time, but the bank transaction's net P&L base has since changed (a document was matched or unmatched). Delete and recreate each flagged accrual to realign it.") }}
+    </p>
+    <table class="ledger-table" style="font-size:12px">
+      <thead>
+        <tr>
+          <th>{{ _("Accrual") }}</th>
+          <th>{{ _("Bank TX") }}</th>
+          <th>{{ _("P&L") }}</th>
+          <th>{{ _("Stored") }}</th>
+          <th>{{ _("Should be") }}</th>
+          <th>{{ _("Delta") }}</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for d in accrual_drift %}
+        <tr>
+          <td class="cell-ident">#{{ d.id }}</td>
+          <td><a href="/dashboard/bank/{{ d.bank_transaction_id }}" class="cell-ident">#{{ d.bank_transaction_id }}</a></td>
+          <td class="cell-ident">{{ d.pnl_account }}</td>
+          <td class="amount">{{ d.stored_amount }}</td>
+          <td class="amount">{% if d.error %}<span style="color:#dc2626" title="{{ d.error }}">—</span>{% else %}{{ d.expected_amount }}{% endif %}</td>
+          <td class="amount" style="color:#dc2626;font-weight:500">{% if d.error %}{{ d.error }}{% else %}{{ d.delta }}{% endif %}</td>
+          <td><button onclick="deleteAccrual({{ d.id }})" class="btn btn-danger" style="padding:2px 8px;font-size:11px">{{ _("Delete") }}</button></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</div>
+
+{# ── Wage Redistribution ──────────────────────────────────── #}
+<div class="card" style="margin-bottom: 24px;">
+  <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px;">
+    <div>
+      <h2 style="margin:0;font-size:16px">{{ _("Wage Redistribution") }}</h2>
+      <p style="margin:4px 0 0;font-size:12px;color:var(--ink-3)">{{ _("Redistribute account 62 into sub-accounts (620, 621, …) based on payroll synthesis") }}</p>
+    </div>
+    {% if not wage_redist %}
+    <div style="display:flex;gap:8px">
+      {% if not no_payroll_declaration and class62_activity %}
+      <button class="btn" onclick="declareNoPayroll()" id="btn-no-payroll">{{ _("No payroll in {year}", year=year) }}</button>
+      {% endif %}
+      <button class="btn btn-primary" onclick="toggleWageForm()" id="btn-toggle-wage">+ {{ _("Add") }}</button>
+    </div>
+    {% endif %}
+  </div>
+
+  {% if no_payroll_declaration %}
+  <div style="margin-bottom:12px;padding:10px 12px;background:var(--bg-2, #f9fafb);border-radius:8px;font-size:12px;display:flex;align-items:center;gap:12px">
+    <span>
+      {{ _("<strong>{year} declared payroll-free</strong> by {user} on {date} — {explanation}",
+           year=year, user=no_payroll_declaration.validated_by,
+           date=no_payroll_declaration.validated_at,
+           explanation=no_payroll_declaration.explanation) }}
+      <br>
+      <span style="color:var(--ink-3)">
+        {{ _("The {amount} that transited account 62 is an ordinary expense, not gross payroll awaiting a split. The books cannot show this on their own, which is why it is stated here.", amount=no_payroll_declaration.amount) }}
+      </span>
+    </span>
+    <button onclick="clearNoPayroll()" class="btn" style="padding:2px 10px;font-size:11px;margin-left:auto">{{ _("Withdraw") }}</button>
+  </div>
+  {% endif %}
+
+  {% if wage_redist %}
+  <table class="ledger-table" style="font-size:13px">
+    <thead>
+      <tr><th>{{ _("Account") }}</th><th>{{ _("Label") }}</th><th style="text-align:right">{{ _("Debit") }}</th><th style="text-align:right">{{ _("Credit") }}</th></tr>
+    </thead>
+    <tbody>
+      {% for ln in wage_redist.lines %}
+      <tr>
+        <td class="cell-ident">{{ ln.account }}</td>
+        <td>{{ ln.label }}</td>
+        <td class="amount">{{ ln.debit if ln.debit != '0' else '' }}</td>
+        <td class="amount">{{ ln.credit if ln.credit != '0' else '' }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% if wage_redist.vat_lines %}
+  <div style="margin-top:8px;font-size:12px;color:var(--ink-3)">
+    {{ _("Management-fee VAT in VAT return ({date}):", date=wage_redist.entry_date) }}
+    {% for vl in wage_redist.vat_lines %}
+      {{ _("grid {grid} base {base} · VAT {vat} → grid 59", grid=vl.vat_grid_code, base=vl.base_amount, vat=vl.vat_amount) }}{% if not loop.last %};{% endif %}
+    {% endfor %}
+  </div>
+  {% endif %}
+  <div style="margin-top:12px;display:flex;align-items:center;gap:12px">
+    <span style="font-size:12px;color:var(--ink-3)">
+      {{ _("Entry") }} <a href="/dashboard/journal/{{ wage_redist.entry_id }}" class="cell-ident">#{{ wage_redist.entry_id }}</a>
+      · {{ wage_redist.entry_date }}
+    </span>
+    <button onclick="deleteWageRedist()" class="btn btn-danger" style="padding:2px 10px;font-size:11px;margin-left:auto">{{ _("Delete") }}</button>
+  </div>
+  {% else %}
+
+  {# ── Add form (hidden by default) ── #}
+  <div id="wage-form" style="display:none;padding:16px;background:var(--bg-2, #f9fafb);border-radius:8px;">
+    <div style="margin-bottom:8px;font-size:13px">
+      <strong>{{ _("Account 62 balance ({year}, for reference only):", year=year) }}</strong>
+      <span style="font-family:var(--mono);font-weight:600">{{ balance_62 }}</span>
+    </div>
+    <div style="margin-bottom:8px;font-size:12px;color:var(--ink-3)">
+      {{ _("Enter the amounts <strong>from the payroll documents</strong> (Jaarsynthese, pay slips) — they are the source of truth, not the 62 balance.") }}
+      {{ _("Positive = debit to sub-account (expense). Negative = credit (e.g. 453 précompte paid directly, 45x liability).") }}
+      {{ _("Account 62 is credited for the documented total; any residual left on 62 is reported below in Document Reconciliation and must be investigated — never adjusted away.") }}
+    </div>
+
+    <table id="wage-lines-table" style="width:100%;border-collapse:collapse;font-size:13px">
+      <thead>
+        <tr>
+          <th style="text-align:left;padding:4px 8px">{{ _("Account") }}</th>
+          <th style="text-align:left;padding:4px 8px">{{ _("Amount") }}</th>
+          <th style="width:40px"></th>
+        </tr>
+      </thead>
+      <tbody id="wage-lines-body">
+      </tbody>
+    </table>
+
+    <div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <button class="btn btn-secondary" onclick="addWageLine()" style="font-size:12px;padding:4px 12px">+ {{ _("Line") }}</button>
+      <span style="font-size:12px;color:var(--ink-3);margin-left:auto" id="wage-balance-msg"></span>
+    </div>
+
+    {# ── Management-fee VAT (frais de gestion secrétariat social) ── #}
+    <div style="margin-top:16px;padding-top:12px;border-top:1px dashed var(--rule)">
+      <div style="font-size:13px;font-weight:600;margin-bottom:4px">{{ _("Management-fee VAT (frais de gestion)") }}</div>
+      <div style="margin-bottom:8px;font-size:12px;color:var(--ink-3)">
+        {{ _("Verified vs the social secretariat's synthesis. Books a real 411 (TVA à récupérer) line and feeds the VAT return (grid base + grid 59), recognized in this entry's period.") }}
+        {{ _("Enter the expense lines above <strong>net</strong> of this VAT. Leave blank if none.") }}
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:13px">
+        <label>{{ _("Grid") }}
+          <select id="wage-vat-grid" style="padding:4px 6px;border:1px solid var(--rule);border-radius:var(--radius);font-size:13px;background:var(--bg);color:var(--ink)">
+            <option value="82" selected>82 · {{ _("Services") }}</option>
+            <option value="81">81 · {{ _("Goods") }}</option>
+            <option value="83">83 · {{ _("Capital goods") }}</option>
+          </select>
+        </label>
+        <label>{{ _("Base (excl. VAT)") }}
+          <input type="number" step="0.01" id="wage-vat-base" style="width:120px;padding:4px 6px;border:1px solid var(--rule);border-radius:var(--radius);font-size:13px;background:var(--bg);color:var(--ink)" onchange="updateWageBalance()">
+        </label>
+        <label>{{ _("VAT amount") }}
+          <input type="number" step="0.01" id="wage-vat-amount" style="width:120px;padding:4px 6px;border:1px solid var(--rule);border-radius:var(--radius);font-size:13px;background:var(--bg);color:var(--ink)" onchange="updateWageBalance()">
+        </label>
+      </div>
+    </div>
+
+    <div style="margin-top:8px;font-size:12px;color:var(--ink-3)">
+      <label>
+        <input type="checkbox" id="wage-custom-start" onchange="toggleCustomStart()">
+        {{ _("Custom start date (for multi-year first fiscal year)") }}
+      </label>
+      <input type="date" id="wage-from-date" style="display:none;margin-left:8px;padding:2px 6px;font-size:12px;border:1px solid var(--rule);border-radius:var(--radius);background:var(--bg);color:var(--ink)">
+    </div>
+
+    <div style="margin-top:12px;display:flex;gap:8px;align-items:center">
+      <button class="btn btn-primary" onclick="createWageRedist()" id="btn-create-wage">{{ _("Create") }}</button>
+      <button class="btn btn-secondary" onclick="toggleWageForm()">{{ _("Cancel") }}</button>
+      <span id="wage-msg" style="font-size:12px;margin-left:8px"></span>
+    </div>
+  </div>
+  {% endif %}
+</div>
+
+{# ── Wage Reconciliation ─────────────────────────────── #}
+{% if wage_debug %}
+<div class="card" style="margin-bottom: 24px;">
+  <h2 style="margin:0 0 4px;font-size:16px">{{ _("Wage Reconciliation") }}</h2>
+  <p style="margin:0 0 16px;font-size:12px;color:var(--ink-3)">
+    {{ _("Period {start} → {end}.", start=wage_debug.start, end=wage_debug.end) }}
+    {{ _("Reconcile GL entries on account 62 against the social secretariat's Synthèse Annuelle.") }}
+  </p>
+
+  {# ── Step 1: From bank cash to the social secretariat's theoretical ── #}
+  <table class="ledger-table" style="font-size:13px;margin-bottom:16px">
+    <thead>
+      <tr><th colspan="2">{{ _("From bank cash to redistribution") }}</th><th style="text-align:right;width:130px">{{ _("Amount") }}</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td colspan="2">{{ _("Bank payments to account 62 (ACH/FIN entries)") }}</td>
+        <td class="amount">{{ wage_debug.bank_net | euros }}</td>
+      </tr>
+      {% for adj in wage_debug.od_adjustments if adj.account == '62' %}
+      <tr>
+        <td style="padding-left:24px;color:var(--ink-3)">
+          + OD <a href="/dashboard/journal/{{ adj.entry_id }}" class="cell-ident">#{{ adj.entry_id }}</a>
+        </td>
+        <td style="font-size:12px;color:var(--ink-3)">{{ adj.description }}</td>
+        <td class="amount">{{ adj.net | euros }}</td>
+      </tr>
+      {% endfor %}
+      <tr class="total-row">
+        <td colspan="2" style="font-weight:600">= {{ _("Social secretariat theoretical (account 62 before redistribution)") }}</td>
+        <td class="amount" style="font-weight:600">{{ wage_debug.secretariat_theoretical | euros }}</td>
+      </tr>
+      <tr>
+        <td colspan="2" style="font-size:12px;color:var(--ink-3);padding-left:24px">
+          {{ _("Redistribution entry <a href=\"/dashboard/journal/{id}\" class=\"cell-ident\">#{id}</a> credits 62 for", id=wage_redist.entry_id) }}
+        </td>
+        <td class="amount" style="font-size:12px;color:var(--ink-3)">{{ wage_debug.redist_total | euros }}</td>
+      </tr>
+    </tbody>
+  </table>
+
+  {# ── Step 2: Provisions (non-62 OD entries) ── #}
+  {% set provision_rows = [] %}
+  {% for adj in wage_debug.od_adjustments if adj.account != '62' %}
+    {% if provision_rows.append(adj) %}{% endif %}
+  {% endfor %}
+  {% if provision_rows %}
+  <table class="ledger-table" style="font-size:13px;margin-bottom:16px">
+    <thead>
+      <tr><th>{{ _("Provisions & accruals (OD entries)") }}</th><th>{{ _("Account") }}</th><th style="text-align:right;width:130px">{{ _("Amount") }}</th></tr>
+    </thead>
+    <tbody>
+      {% for adj in provision_rows %}
+      <tr>
+        <td>
+          <a href="/dashboard/journal/{{ adj.entry_id }}" class="cell-ident">#{{ adj.entry_id }}</a>
+          <span style="font-size:12px;color:var(--ink-3);margin-left:4px">{{ adj.description }}</span>
+        </td>
+        <td class="cell-ident">{{ adj.account }} {{ adj.label }}</td>
+        <td class="amount">
+          {% if adj.debit %}{{ _("DR {amount}", amount=adj.debit | euros) }}{% endif %}
+          {% if adj.credit %}{{ _("CR {amount}", amount=adj.credit | euros) }}{% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+
+  {# ── Checksums ── #}
+  <div style="padding:12px;background:var(--bg-2, #f9fafb);border-radius:8px;font-size:12px">
+    <div style="font-weight:600;margin-bottom:6px">{{ _("Checksums") }}</div>
+    <div style="display:grid;grid-template-columns:auto 1fr;gap:4px 16px;font-family:var(--mono)">
+      <span style="color:var(--ink-3);font-family:inherit">{{ _("Redistribution total:") }}</span>
+      <span>{{ wage_debug.redist_total | euros }}
+        {% if wage_debug.redist_matches %}
+        <span style="color:var(--ok)">{{ _("= theoretical") }}</span>
+        {% else %}
+        <span style="color:var(--bad)">{{ _("!= theoretical {amount}", amount=wage_debug.secretariat_theoretical | euros) }}</span>
+        {% endif %}
+      </span>
+      {% if wage_debug.vat_residual %}
+      <span style="color:var(--ink-3);font-family:inherit">{{ _("VAT reclassified to 411:") }}</span>
+      <span>{{ wage_debug.vat_residual | euros }}
+        <span style="color:var(--ink-3);font-family:var(--font)">{{ _("(deducted from 62 at read time — explains the residual on account 62)") }}</span>
+      </span>
+      {% endif %}
+      <span style="color:var(--ink-3);font-family:inherit">{{ _("Account 62 GL balance:") }}</span>
+      <span>{{ balance_62 }}</span>
+    </div>
+  </div>
+</div>
+{% endif %}
+
+{# ── Document Reconciliation (payroll documents = source of truth) ── #}
+{% if wage_recon %}
+<div class="card" style="margin-bottom: 24px;">
+  <h2 style="margin:0 0 4px;font-size:16px">{{ _("Document Reconciliation") }}
+    {% if wage_recon.is_clean %}
+      <span class="badge badge-closed" style="margin-left:8px">{{ _("Clean") }}</span>
+    {% else %}
+      <span class="badge badge-open" style="margin-left:8px;background:var(--bad);color:#fff">
+        {{ _("{n} unexplained", n=wage_recon.unexplained | length) }}
+      </span>
+    {% endif %}
+  </h2>
+  <p style="margin:0 0 12px;font-size:12px;color:var(--ink-3)">
+    {{ _("The payroll documents are the source of truth — the books are checked against them.") }}
+    {{ _("Period {start} → {end}: {slips} pay slips (net {net}), {fees} fee invoices, {others} other documents.",
+         start=wage_recon.from_date, end=wage_recon.to_date,
+         slips=wage_recon.pay_slips | length, net=wage_recon.totals.pay_slips_net,
+         fees=wage_recon.fee_invoices | length, others=wage_recon.other_documents | length) }}
+    {{ _("Residual on 62: <strong>{amount}</strong>.", amount=wage_recon.residual_62) }}
+    {{ _("Every unexplained item below must be investigated and validated — never absorbed.") }}
+  </p>
+
+  {% if wage_recon.unexplained %}
+  <table class="ledger-table" style="font-size:13px;margin-bottom:12px">
+    <thead>
+      <tr><th>{{ _("Type") }}</th><th>{{ _("Ref") }}</th><th style="text-align:right">{{ _("Amount") }}</th><th>{{ _("Finding") }}</th><th></th></tr>
+    </thead>
+    <tbody>
+      {% for item in wage_recon.unexplained %}
+      <tr>
+        <td>{{ {'document': _("Document"), 'bank_tx': _("Bank transaction"), 'residual': _("Residual balance")}.get(item.item_type, item.item_type) }}</td>
+        <td class="cell-ident">
+          {% if item.item_type == 'bank_tx' %}
+            <a href="/dashboard/bank/{{ item.ref_id }}">{{ item.ref_id }}</a>
+          {% elif item.item_type == 'document' %}
+            <a href="/dashboard/document/{{ item.ref_id }}">{{ item.ref_id[:12] }}…</a>
+          {% else %}{{ item.ref_id }}{% endif %}
+        </td>
+        <td class="amount">{{ item.amount }}</td>
+        <td style="font-size:12px">{{ item.detail }}</td>
+        <td style="text-align:right">
+          {# The three values are text (a bank transaction's ref_id is its id as a
+             string) and travel in data- attributes: written into the handler with
+             `| tojson` they ended its attribute at the first double quote. #}
+          <button class="btn btn-secondary" style="font-size:11px;padding:2px 8px"
+            data-item-type="{{ item.item_type }}" data-ref-id="{{ item.ref_id }}" data-amount="{{ item.amount }}"
+            onclick="waiveWageItem(this.dataset.itemType, this.dataset.refId, this.dataset.amount)">{{ _("Waive") }}</button>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+
+  {% if wage_recon.explained %}
+  <details style="font-size:12px;color:var(--ink-3)">
+    <summary>{{ _("{n} explained & validated", n=wage_recon.explained | length) }}</summary>
+    <ul style="margin:8px 0 0">
+      {% for item in wage_recon.explained %}
+      <li>{{ item.detail }} — <em>{{ item.waiver.explanation }}</em>
+        {{ _("(validated by {user}, {date})", user=item.waiver.validated_by, date=item.waiver.validated_at[:10]) }}
+        {# A no-payroll declaration is withdrawn from its own panel above, through
+           the dedicated writer. Revoking it here would delete the row by id and
+           bypass that, so the button is deliberately absent. #}
+        {% if item.waiver.item_type == 'no_payroll' %}
+        <span style="font-size:10px;color:var(--ink-3);margin-left:6px">{{ _("declared payroll-free — withdraw above") }}</span>
+        {% else %}
+        <button class="btn btn-secondary" style="font-size:10px;padding:1px 6px;margin-left:6px"
+          data-waiver-id="{{ item.waiver.id }}"
+          onclick="revokeWageWaiver(Number(this.dataset.waiverId))">{{ _("Revoke") }}</button>
+        {% endif %}</li>
+      {% endfor %}
+    </ul>
+  </details>
+  {% endif %}
+</div>
+{% endif %}
+
+{# ── Year Close / Snapshot ─────────────────────────────────── #}
+<div class="card" style="margin-bottom: 24px;">
+  <div style="display: flex; align-items: center; gap: 16px; flex-wrap: wrap;">
+    <div>
+      <h2 style="margin:0;font-size:16px;display:inline">{{ _("Snapshot") }}</h2>
+      {% if snapshot %}
+        <span class="badge badge-closed" style="margin-left: 8px;">{{ _("Closed") }}</span>
+        <span style="margin-left: 8px; color: var(--ink-3); font-size: 13px;">
+          {{ snapshot.closed_at[:10] }}
+          {% if snapshot.closed_by %} {{ _("by {user}", user=snapshot.closed_by) }}{% endif %}
+        </span>
+      {% else %}
+        <span class="badge badge-open" style="margin-left: 8px;">{{ _("Open") }}</span>
+      {% endif %}
+    </div>
+    <div style="margin-left: auto; display: flex; gap: 8px;">
+      {% if not snapshot %}
+        <button id="btn-close" class="btn btn-primary" onclick="closeYear()">{{ _("Close Year") }}</button>
+      {% else %}
+        <button id="btn-check" class="btn btn-secondary" onclick="integrityCheck()">{{ _("Run Integrity Check") }}</button>
+        <button id="btn-reopen" class="btn btn-danger" onclick="reopenYear()">{{ _("Reopen Year") }}</button>
+      {% endif %}
+    </div>
+  </div>
+
+  {% if snapshot_history | length > (1 if snapshot else 0) %}
+  {# Snapshot history: prior closes preserved across reopen/reclose cycles. #}
+  <div style="margin-top: 16px; border-top: 1px solid var(--line); padding-top: 12px;">
+    <div style="font-size: 13px; color: var(--ink-3); margin-bottom: 6px;">
+      {{ _("Snapshot history ({n})", n=snapshot_history | length) }}
+    </div>
+    <table style="width: 100%; font-size: 13px; border-collapse: collapse;">
+      <thead>
+        <tr style="text-align: left; color: var(--ink-3);">
+          <th style="padding: 2px 8px;">#</th>
+          <th style="padding: 2px 8px;">{{ _("Closed") }}</th>
+          <th style="padding: 2px 8px;">{{ _("By") }}</th>
+          <th style="padding: 2px 8px;">{{ _("Status") }}</th>
+          <th style="padding: 2px 8px;">{{ _("Reopened") }}</th>
+          <th style="padding: 2px 8px;"></th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for s in snapshot_history %}
+        <tr style="border-top: 1px solid var(--line);">
+          <td style="padding: 2px 8px; color: var(--ink-3);">{{ s.snapshot_id }}</td>
+          <td style="padding: 2px 8px;">{{ s.closed_at[:19] | replace('T', ' ') }}</td>
+          <td style="padding: 2px 8px;">{{ s.closed_by or '—' }}</td>
+          <td style="padding: 2px 8px;">
+            {% if s.is_current %}
+              <span class="badge badge-closed">{{ _("Current") }}</span>
+            {% else %}
+              <span class="badge badge-open">{{ _("Superseded") }}</span>
+            {% endif %}
+          </td>
+          <td style="padding: 2px 8px; color: var(--ink-3);">
+            {% if s.superseded_at %}{{ s.superseded_at[:19] | replace('T', ' ') }}{% if s.superseded_by %} {{ _("by {user}", user=s.superseded_by) }}{% endif %}{% else %}—{% endif %}
+          </td>
+          <td style="padding: 2px 8px;">
+            <button class="btn btn-secondary" style="padding: 1px 8px; font-size: 12px;"
+                    onclick="integrityCheck({{ s.snapshot_id }})">{{ _("Check vs this") }}</button>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</div>
+
+{# ── Filing status — two sequential stages: BNB, then ISoc ───── #}
+{% set bnb = filing.bnb if filing else None %}
+{% set biztax = filing.biztax if filing else None %}
+<div class="card" style="margin-bottom: 24px;">
+  <h2 style="margin:0 0 4px;font-size:16px;">{{ _("Filing") }}</h2>
+  <span style="color:var(--ink-3);font-size:12px;">{{ _("File the BNB annual accounts first; the ISoc return stays open until separately filed.") }}</span>
+
+  {# Stage 1 — BNB annual accounts #}
+  <div style="display: flex; align-items: center; gap: 16px; flex-wrap: wrap; margin-top: 14px; border-top: 1px solid var(--line); padding-top: 12px;">
+    <div>
+      <strong style="font-size:14px;">{{ _("1. BNB annual accounts") }}</strong>
+      {% if bnb %}
+        <span class="badge badge-filed" style="margin-left: 8px;">{{ _("Filed") }}</span>
+        <span style="margin-left: 8px; color: var(--ink-3); font-size: 13px;">
+          {{ bnb.filed_at[:10] }}{% if bnb.filed_by %} {{ _("by {user}", user=bnb.filed_by) }}{% endif %}{% if bnb.reference %} · {{ _("ref {reference}", reference=bnb.reference) }}{% endif %}
+        </span>
+      {% else %}
+        <span class="badge badge-open" style="margin-left: 8px;">{{ _("Not filed") }}</span>
+      {% endif %}
+    </div>
+    <div style="margin-left: auto; display: flex; gap: 8px;">
+      {% if bnb %}
+        <button class="btn btn-danger" onclick="withdrawBnb()"{% if biztax %} disabled title="{{ _("Withdraw the ISoc filing first") }}"{% endif %}>{{ _("Withdraw BNB filing") }}</button>
+      {% elif snapshot %}
+        <button class="btn btn-primary" onclick="markBnbFiled()">{{ _("Mark BNB filed") }}</button>
+      {% else %}
+        <span style="color: var(--ink-3); font-size: 13px;">{{ _("Close the year before filing.") }}</span>
+      {% endif %}
+    </div>
+  </div>
+
+  {# Stage 2 — ISoc / BizTax return #}
+  <div style="display: flex; align-items: center; gap: 16px; flex-wrap: wrap; margin-top: 12px; border-top: 1px solid var(--line); padding-top: 12px;">
+    <div>
+      <strong style="font-size:14px;">{{ _("2. ISoc tax return (BizTax)") }}</strong>
+      {% if biztax %}
+        <span class="badge badge-filed" style="margin-left: 8px;">{{ _("Filed") }}</span>
+        <span style="margin-left: 8px; color: var(--ink-3); font-size: 13px;">
+          {{ biztax.filed_at[:10] }}{% if biztax.filed_by %} {{ _("by {user}", user=biztax.filed_by) }}{% endif %}{% if biztax.reference %} · {{ _("ref {reference}", reference=biztax.reference) }}{% endif %}
+        </span>
+      {% elif bnb %}
+        <span class="badge badge-open" style="margin-left: 8px;">{{ _("Open") }}</span>
+      {% else %}
+        <span class="badge badge-open" style="margin-left: 8px;">{{ _("Pending") }}</span>
+      {% endif %}
+    </div>
+    <div style="margin-left: auto; display: flex; gap: 8px;">
+      <a href="/dashboard/biztax/fill-sheet?year={{ year }}" class="btn-ghost">{{ _("BizTax fill sheet") }}</a>
+      {% if biztax %}
+        <button class="btn btn-danger" onclick="withdrawBiztax()">{{ _("Withdraw ISoc filing") }}</button>
+      {% elif bnb %}
+        <button class="btn btn-primary" onclick="markBiztaxFiled()">{{ _("Mark ISoc filed") }}</button>
+      {% else %}
+        <span style="color: var(--ink-3); font-size: 13px;">{{ _("File the BNB annual accounts first.") }}</span>
+      {% endif %}
+    </div>
+  </div>
+
+  {% if filing and filing.notes %}
+  <div style="margin-top: 12px; border-top: 1px solid var(--line); padding-top: 10px; font-size: 13px; color: var(--ink-3);">
+    {{ _("Notes: {notes}", notes=filing.notes) }}
+  </div>
+  {% endif %}
+</div>
+
+<div id="result-area"></div>
+
+<style>
+.badge { display: inline-block; padding: 2px 10px; border-radius: 12px; font-size: 12px; font-weight: 600; }
+.badge-closed { background: var(--green-bg, #dcfce7); color: var(--green-fg, #166534); }
+.badge-filed { background: var(--blue-bg, #dbeafe); color: var(--blue-fg, #1e40af); }
+.badge-open { background: var(--yellow-bg, #fef9c3); color: var(--yellow-fg, #854d0e); }
+.btn { padding: 6px 16px; border: none; border-radius: 6px; font-size: 13px; font-weight: 500; cursor: pointer; }
+.btn-primary { background: var(--accent, #2563eb); color: #fff; }
+.btn-secondary { background: var(--ink-1, #e5e7eb); color: var(--ink-5, #1f2937); }
+.btn-danger { background: #fee2e2; color: #991b1b; }
+.btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.diff-table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 12px; }
+.diff-table th, .diff-table td { padding: 6px 12px; text-align: left; border-bottom: 1px solid var(--border, #e5e7eb); }
+.diff-table th { font-weight: 600; background: var(--bg-2, #f9fafb); }
+.diff-table .delta-pos { color: #166534; }
+.diff-table .delta-neg { color: #991b1b; }
+.clean-msg { padding: 16px; background: var(--green-bg, #dcfce7); color: var(--green-fg, #166534); border-radius: 8px; font-weight: 500; }
+.warn-msg { padding: 16px; background: #fef9c3; color: #854d0e; border-radius: 8px; }
+</style>
+{% endblock %}
+
+{% block extra_scripts %}
+<script>
+/* The messages this script shows, in the language of the page. */
+var T = {
+  enterOneId: {{ _("Enter a Journal Entry ID or a Bank TX ID.") | tojson }},
+  enterOnlyOne: {{ _("Enter only one: Journal Entry ID or Bank TX ID, not both.") | tojson }},
+  pctRequired: {{ _("Percentage is required.") | tojson }},
+  sayWhy: {{ _("Say why this share belongs to the other year.") | tojson }},
+  previewing: {{ _("Previewing...") | tojson }},
+  previewFailed: {{ _("Preview failed") | tojson }},
+  createAccrual: {{ _("Create accrual?") | tojson }},
+  entity: {{ _("Entity: {entity}", entity="{entity}") | tojson }},
+  txDate: {{ _("TX date: {date}", date="{date}") | tojson }},
+  amount: {{ _("Amount: {amount}", amount="{amount}") | tojson }},
+  direction: {{ _("Direction: {direction}", direction="{direction}") | tojson }},
+  percentage: {{ _("Percentage: {percentage}%", percentage="{percentage}") | tojson }},
+  deferredAmount: {{ _("Deferred amount: {amount}", amount="{amount}") | tojson }},
+  pnlAccount: {{ _("P&L account: {account}", account="{account}") | tojson }},
+  accrualAccount: {{ _("Accrual account: {account}", account="{account}") | tojson }},
+  sourceEntry: {{ _("Source entry: {date}", date="{date}") | tojson }},
+  targetEntry: {{ _("Target entry: {date}", date="{date}") | tojson }},
+  creating: {{ _("Creating...") | tojson }},
+  creationFailed: {{ _("Creation failed") | tojson }},
+  networkError: {{ _("Network error.") | tojson }},
+  deleteAccrual: {{ _("Delete accrual #{id}? Both journal entries will be removed.", id="{id}") | tojson }},
+  whyDeleted: {{ _("Why is it deleted?") | tojson }},
+  accrualReason: {{ _("A reason is required to delete an accrual.") | tojson }},
+  deleteFailed: {{ _("Delete failed") | tojson }},
+  wageBalance: {{ _("Debits: {debits} · 62 credit: {credit} · Diff: {diff}", debits="{debits}", credit="{credit}", diff="{diff}") | tojson }},
+  addLine: {{ _("Add at least one line.") | tojson }},
+  whyNoPayroll: {{ _("Why did {year} pay no wages? The reason is kept with the year and shown wherever the audit reports it.", year=year) | tojson }},
+  declarationFailed: {{ _("Declaration failed") | tojson }},
+  withdrawNoPayroll: {{ _("Withdraw the payroll-free declaration for {year}? The year will be reported as needing a redistribution again.", year=year) | tojson }},
+  withdrawalFailed: {{ _("Withdrawal failed") | tojson }},
+  deleteWage: {{ _("Delete wage redistribution for {year}? The journal entry will be removed.", year=year) | tojson }},
+  closeYear: {{ _("Close year {year}? This will snapshot all reports and lock the year.", year=year) | tojson }},
+  runningReadiness: {{ _("Running readiness checks…") | tojson }},
+  closeFailed: {{ _("Close failed") | tojson }},
+  readinessCheck: {{ _("Readiness Check") | tojson }},
+  errorsBeforeClosing: {{ _("{n} error(s) — must fix before closing:", n="{n}") | tojson }},
+  warnings: {{ _("{n} warning(s):", n="{n}") | tojson }},
+  check: {{ _("Check") | tojson }},
+  details: {{ _("Details") | tojson }},
+  closeAnyway: {{ _("Close anyway (override warnings)") | tojson }},
+  reopenYear: {{ _("Reopen year {year}?", year=year) | tojson }},
+  reopenEffects: {{ _("The current snapshot will be kept as history (superseded, not deleted) and the year will be unlocked for edits. Every closed year after it reopens too: its opening carries this year's closing.") | tojson }},
+  typeYear: {{ _("To confirm reopening year {year}, type the year:", year=year) | tojson }},
+  reopenNoMatch: {{ _("Reopen cancelled — confirmation did not match.") | tojson }},
+  whyReopen: {{ _("Why reopen year {year}? (recorded in the audit trail)", year=year) | tojson }},
+  reopenNoReason: {{ _("Reopen cancelled — a reason is required.") | tojson }},
+  reopenFailed: {{ _("Reopen failed") | tojson }},
+  markBnb: {{ _("Mark the BNB annual accounts of {year} as filed?", year=year) | tojson }},
+  markBnbEffects: {{ _("This locks the BNB filing data and blocks reopening until the BNB filing is withdrawn. The ISoc return stays open.") | tojson }},
+  bnbReference: {{ _("BNB deposit reference (optional):") | tojson }},
+  markBnbFailed: {{ _("Mark BNB filed failed") | tojson }},
+  withdrawBnb: {{ _("Withdraw the BNB filing for {year}?", year=year) | tojson }},
+  withdrawBnbEffects: {{ _("This unlocks the BNB filing data and allows reopening the year.") | tojson }},
+  withdrawBnbFailed: {{ _("Withdraw BNB filing failed") | tojson }},
+  markBiztax: {{ _("Mark the ISoc tax return of {year} as filed?", year=year) | tojson }},
+  markBiztaxEffects: {{ _("This locks the BizTax filing data until withdrawn.") | tojson }},
+  biztaxReference: {{ _("ISoc filing reference (optional):") | tojson }},
+  markBiztaxFailed: {{ _("Mark ISoc filed failed") | tojson }},
+  withdrawBiztax: {{ _("Withdraw the ISoc filing for {year}?", year=year) | tojson }},
+  withdrawBiztaxEffects: {{ _("This unlocks the BizTax filing data so it can be corrected and refiled.") | tojson }},
+  withdrawBiztaxFailed: {{ _("Withdraw ISoc filing failed") | tojson }},
+  integrityFailed: {{ _("Integrity check failed") | tojson }},
+  waiverType: {{ _("Waiver type (e.g. accepted, timing, known):") | tojson }},
+  waiverReason: {{ _("Reason for waiving this difference:") | tojson }},
+  unknownError: {{ _("Unknown error") | tojson }},
+  waiverFailed: {{ _("Waiver failed: {error}", error="{error}") | tojson }},
+  waiverRequestFailed: {{ _("Waiver request failed") | tojson }},
+  waiverTypeAll: {{ _("Waiver type for all diffs (e.g. accepted, timing, known):") | tojson }},
+  waiverReasonAll: {{ _("Reason for waiving all differences:") | tojson }},
+  waiverFailedFor: {{ _("Waiver failed for {item}: {error}", item="{item}", error="{error}") | tojson }},
+  revokeWaiver: {{ _("Revoke this waiver?") | tojson }},
+  revokeFailed: {{ _("Revoke failed: {error}", error="{error}") | tojson }},
+  revokeRequestFailed: {{ _("Revoke request failed") | tojson }},
+  explainItem: {{ _("Explain why this item is correct as booked (it will be recorded, never absorbed):") | tojson }},
+  explanationRequired: {{ _("An explanation is required.") | tojson }},
+  revokeWageWaiver: {{ _("Revoke this wage reconciliation waiver?") | tojson }},
+  passedWaived: {{ _("Integrity check passed — {n} difference(s) waived (snapshot: {date})", n="{n}", date="{date}") | tojson }},
+  passedClean: {{ _("Integrity check passed — no differences found (snapshot: {date})", date="{date}") | tojson }},
+  integrityDiffs: {{ _("Integrity Check — {n} difference(s)", n="{n}") | tojson }},
+  integrityDeltas: {{ _("BS assets delta: {assets} · BS L+E delta: {le} · P&L net result delta: {result}", assets="{assets}", le="{le}", result="{result}") | tojson }},
+  section: {{ _("Section") | tojson }},
+  accountOrGrid: {{ _("Account / Grid") | tojson }},
+  snapshot: {{ _("Snapshot") | tojson }},
+  current: {{ _("Current") | tojson }},
+  delta: {{ _("Delta") | tojson }},
+  waive: {{ _("Waive") | tojson }},
+  waiveAll: {{ _("Waive All") | tojson }},
+  waivedDiffs: {{ _("Waived differences ({n})", n="{n}") | tojson }},
+  type: {{ _("Type") | tojson }},
+  reason: {{ _("Reason") | tojson }},
+  waivedBy: {{ _("Waived by") | tojson }},
+  waivedAt: {{ _("Waived at") | tojson }},
+  revoke: {{ _("Revoke") | tojson }}
+};
+
+/* A message with its {name} placeholders filled from `values`. */
+function fillMsg(msg, values) {
+  return msg.replace(/\{(\w+)\}/g, function(m, k) { return k in values ? String(values[k]) : m; });
+}
+
+function setButtonsDisabled(v) {
+  document.querySelectorAll('.btn').forEach(function(b) { b.disabled = v; });
+}
+
+/* ── Accrual form ────────────────────────────────────────── */
+
+function toggleAddForm() {
+  var form = document.getElementById('add-form');
+  form.style.display = form.style.display === 'none' ? '' : 'none';
+  document.getElementById('acc-msg').textContent = '';
+}
+
+function createAccrual() {
+  var entryId = document.getElementById('acc-entry-id').value;
+  var bankTxId = document.getElementById('acc-bank-tx-id').value;
+  var direction = document.getElementById('acc-direction').value;
+  var pct = document.getElementById('acc-pct').value;
+  var pnlAccount = document.getElementById('acc-pnl-account').value;
+  var reason = document.getElementById('acc-reason').value;
+  var msg = document.getElementById('acc-msg');
+
+  if (!entryId && !bankTxId) {
+    msg.textContent = T.enterOneId;
+    msg.style.color = 'var(--red, #d32f2f)';
+    return;
+  }
+  if (entryId && bankTxId) {
+    msg.textContent = T.enterOnlyOne;
+    msg.style.color = 'var(--red, #d32f2f)';
+    return;
+  }
+  if (!pct) {
+    msg.textContent = T.pctRequired;
+    msg.style.color = 'var(--red, #d32f2f)';
+    return;
+  }
+  if (!reason.trim()) {
+    msg.textContent = T.sayWhy;
+    msg.style.color = 'var(--red, #d32f2f)';
+    return;
+  }
+
+  var body = {direction: direction, percentage: pct, reason: reason};
+  if (entryId) body.entry_id = parseInt(entryId);
+  if (bankTxId) body.bank_transaction_id = parseInt(bankTxId);
+  if (pnlAccount) body.pnl_account = pnlAccount;
+
+  document.getElementById('btn-create-accrual').disabled = true;
+  msg.textContent = T.previewing;
+  msg.style.color = 'var(--ink-3)';
+
+  fetch('/accruals?dry_run=true', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(body)
+  })
+  .then(function(r) { return r.json().then(function(d) { return {ok: r.ok, data: d}; }); })
+  .then(function(res) {
+    if (!res.ok) {
+      msg.textContent = apiError(res.data, T.previewFailed);
+      msg.style.color = 'var(--red, #d32f2f)';
+      document.getElementById('btn-create-accrual').disabled = false;
+      return;
+    }
+    var p = res.data;
+    var ok = confirm(
+      T.createAccrual + '\n\n' +
+      fillMsg(T.entity, {entity: p.entity}) + '\n' +
+      fillMsg(T.txDate, {date: p.tx_date}) + '  ' + fillMsg(T.amount, {amount: p.tx_amount}) + '\n' +
+      fillMsg(T.direction, {direction: p.direction}) + '  ' + fillMsg(T.percentage, {percentage: p.percentage}) + '\n' +
+      fillMsg(T.deferredAmount, {amount: p.deferred_amount}) + '\n' +
+      fillMsg(T.pnlAccount, {account: p.pnl_account}) + '\n' +
+      fillMsg(T.accrualAccount, {account: p.accrual_account}) + '\n' +
+      fillMsg(T.sourceEntry, {date: p.source_date}) + '\n' +
+      fillMsg(T.targetEntry, {date: p.target_date})
+    );
+    if (!ok) {
+      msg.textContent = '';
+      document.getElementById('btn-create-accrual').disabled = false;
+      return;
+    }
+    msg.textContent = T.creating;
+    return fetch('/accruals', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body)
+    })
+    .then(function(r) { return r.json().then(function(d) { return {ok: r.ok, data: d}; }); })
+    .then(function(res2) {
+      if (!res2.ok) {
+        msg.textContent = apiError(res2.data, T.creationFailed);
+        msg.style.color = 'var(--red, #d32f2f)';
+        document.getElementById('btn-create-accrual').disabled = false;
+        return;
+      }
+      location.reload();
+    });
+  })
+  .catch(function() {
+    msg.textContent = T.networkError;
+    msg.style.color = 'var(--red, #d32f2f)';
+    document.getElementById('btn-create-accrual').disabled = false;
+  });
+}
+
+function deleteAccrual(id) {
+  // A reason is mandatory: it is kept with both deleted entries and in the audit trail.
+  var reason = prompt(fillMsg(T.deleteAccrual, {id: id}) + '\n\n' + T.whyDeleted);
+  if (reason === null) return;
+  if (!reason.trim()) { alert(T.accrualReason); return; }
+  showLoading();
+  fetch('/accruals/' + id, {
+    method: 'DELETE',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({reason: reason})
+  })
+  .then(function(r) { return r.json().then(function(d) { return {ok: r.ok, data: d}; }); })
+  .then(function(res) {
+    hideLoading();
+    if (!res.ok) {
+      alert(apiError(res.data, T.deleteFailed));
+      return;
+    }
+    location.reload();
+  })
+  .catch(function() { hideLoading(); });
+}
+
+/* ── Wage redistribution ────────────────────────────────── */
+
+var wageAccounts = [
+  {% for a in accounts_62x %}
+  {code: {{ a.code | tojson }}, label: {{ a.label | tojson }}},
+  {% endfor %}
+  {% for a in accounts_45x %}
+  {code: {{ a.code | tojson }}, label: {{ a.label | tojson }}},
+  {% endfor %}
+];
+var balance62 = parseFloat("{{ balance_62 }}");
+
+function toggleWageForm() {
+  var form = document.getElementById('wage-form');
+  form.style.display = form.style.display === 'none' ? '' : 'none';
+  document.getElementById('wage-msg').textContent = '';
+  if (form.style.display !== 'none' && document.getElementById('wage-lines-body').children.length === 0) {
+    addWageLine(); addWageLine(); addWageLine();
+  }
+}
+
+function toggleCustomStart() {
+  var cb = document.getElementById('wage-custom-start');
+  document.getElementById('wage-from-date').style.display = cb.checked ? '' : 'none';
+}
+
+function addWageLine() {
+  var tbody = document.getElementById('wage-lines-body');
+  var row = document.createElement('tr');
+  var opts = '<option value="">—</option>';
+  for (var i = 0; i < wageAccounts.length; i++) {
+    var a = wageAccounts[i];
+    opts += '<option value="' + escHtml(a.code) + '">' + escHtml(a.code) + ' — ' + escHtml(a.label) + '</option>';
+  }
+  row.innerHTML =
+    '<td style="padding:4px 8px"><select class="wage-acct" style="width:100%;padding:4px 6px;border:1px solid var(--rule);border-radius:var(--radius);font-size:13px;background:var(--bg);color:var(--ink)">' + opts + '</select></td>' +
+    '<td style="padding:4px 8px"><input type="number" step="0.01" class="wage-amt" style="width:100%;padding:4px 6px;border:1px solid var(--rule);border-radius:var(--radius);font-size:13px;background:var(--bg);color:var(--ink);box-sizing:border-box" onchange="updateWageBalance()"></td>' +
+    '<td style="padding:4px 8px"><button onclick="this.closest(\'tr\').remove();updateWageBalance()" style="border:none;background:none;color:#991b1b;cursor:pointer;font-size:14px">&times;</button></td>';
+  tbody.appendChild(row);
+}
+
+function updateWageBalance() {
+  var amts = document.querySelectorAll('.wage-amt');
+  var total = 0;
+  for (var i = 0; i < amts.length; i++) {
+    var v = parseFloat(amts[i].value);
+    if (!isNaN(v)) total += v;
+  }
+  // The management-fee VAT is booked as an auto-generated 411 debit, so it
+  // counts toward the debit side of the balance.
+  var vatAmt = parseFloat(document.getElementById('wage-vat-amount').value);
+  if (!isNaN(vatAmt)) total += vatAmt;
+  var diff = total - balance62;
+  var msg = document.getElementById('wage-balance-msg');
+  msg.textContent = fillMsg(T.wageBalance, {debits: total.toFixed(2), credit: balance62.toFixed(2), diff: diff.toFixed(2)});
+  msg.style.color = Math.abs(diff) < 0.02 ? 'var(--green-fg, #166534)' : 'var(--ink-3)';
+}
+
+function createWageRedist() {
+  var accts = document.querySelectorAll('.wage-acct');
+  var amts = document.querySelectorAll('.wage-amt');
+  var lines = [];
+  for (var i = 0; i < accts.length; i++) {
+    var acct = accts[i].value;
+    var amt = amts[i].value;
+    if (acct && amt && parseFloat(amt) !== 0) {
+      lines.push({account: acct, amount: amt});
+    }
+  }
+  if (lines.length === 0) {
+    document.getElementById('wage-msg').textContent = T.addLine;
+    document.getElementById('wage-msg').style.color = 'var(--red, #d32f2f)';
+    return;
+  }
+
+  var body = {year: {{ year }}, lines: lines};
+  var cb = document.getElementById('wage-custom-start');
+  if (cb.checked) {
+    var fd = document.getElementById('wage-from-date').value;
+    if (fd) body.from_date = fd;
+  }
+
+  var vatBase = document.getElementById('wage-vat-base').value;
+  var vatAmount = document.getElementById('wage-vat-amount').value;
+  if (vatBase && vatAmount && parseFloat(vatAmount) !== 0) {
+    body.vat_lines = [{
+      vat_grid_code: document.getElementById('wage-vat-grid').value,
+      base_amount: vatBase,
+      vat_amount: vatAmount
+    }];
+  }
+
+  document.getElementById('btn-create-wage').disabled = true;
+  var msg = document.getElementById('wage-msg');
+  msg.textContent = T.creating;
+  msg.style.color = 'var(--ink-3)';
+
+  fetch('/wage-redistribution', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(body)
+  })
+  .then(function(r) { return r.json().then(function(d) { return {ok: r.ok, data: d}; }); })
+  .then(function(res) {
+    if (!res.ok) {
+      msg.textContent = apiError(res.data, T.creationFailed);
+      msg.style.color = 'var(--red, #d32f2f)';
+      document.getElementById('btn-create-wage').disabled = false;
+      return;
+    }
+    location.reload();
+  })
+  .catch(function() {
+    msg.textContent = T.networkError;
+    msg.style.color = 'var(--red, #d32f2f)';
+    document.getElementById('btn-create-wage').disabled = false;
+  });
+}
+
+function declareNoPayroll() {
+  // Whether the company employed anyone is a fact the books cannot show:
+  // a company without staff still pays the social secretariat on account 62.
+  var reason = prompt(T.whyNoPayroll);
+  if (!reason || !reason.trim()) return;
+  showLoading();
+  fetch('/wage-reconciliation/no-payroll', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({year: {{ year }}, reason: reason})
+  })
+  .then(function(r) { return r.json().then(function(d) { return {ok: r.ok, data: d}; }); })
+  .then(function(res) {
+    hideLoading();
+    if (!res.ok) { alert(apiError(res.data, T.declarationFailed)); return; }
+    location.reload();
+  })
+  .catch(function() { hideLoading(); });
+}
+
+function clearNoPayroll() {
+  if (!confirm(T.withdrawNoPayroll)) return;
+  showLoading();
+  fetch('/wage-reconciliation/no-payroll/{{ year }}', {method: 'DELETE'})
+  .then(function(r) { return r.json().then(function(d) { return {ok: r.ok, data: d}; }); })
+  .then(function(res) {
+    hideLoading();
+    if (!res.ok) { alert(apiError(res.data, T.withdrawalFailed)); return; }
+    location.reload();
+  })
+  .catch(function() { hideLoading(); });
+}
+
+function deleteWageRedist() {
+  if (!confirm(T.deleteWage)) return;
+  showLoading();
+  fetch('/wage-redistribution/{{ year }}', {method: 'DELETE'})
+  .then(function(r) { return r.json().then(function(d) { return {ok: r.ok, data: d}; }); })
+  .then(function(res) {
+    hideLoading();
+    if (!res.ok) { alert(apiError(res.data, T.deleteFailed)); return; }
+    location.reload();
+  })
+  .catch(function() { hideLoading(); });
+}
+
+/* ── Year close / snapshot ───────────────────────────────── */
+
+function closeYear(forceWarnings) {
+  if (!forceWarnings && !confirm(T.closeYear)) return;
+  setButtonsDisabled(true);
+  showLoading();
+  var area = document.getElementById('result-area');
+  area.innerHTML = '<div style="padding:16px;color:var(--ink-3);font-size:13px">' + escHtml(T.runningReadiness) + '</div>';
+
+  fetch('/dashboard/year-end/readiness-check?year={{ year }}')
+  .then(function(r) { return r.json(); })
+  .then(function(readiness) {
+    if (readiness.errors && readiness.errors.length > 0) {
+      hideLoading();
+      setButtonsDisabled(false);
+      renderReadiness(readiness);
+      return;
+    }
+    if (!forceWarnings && readiness.warnings && readiness.warnings.length > 0) {
+      hideLoading();
+      setButtonsDisabled(false);
+      renderReadiness(readiness);
+      return;
+    }
+    return fetch('/fiscal-periods/close-year', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({year: {{ year }}, force_warnings: !!forceWarnings})
+    })
+    .then(function(r) { return r.json().then(function(d) { return {ok: r.ok, data: d}; }); })
+    .then(function(res) {
+      hideLoading();
+      if (!res.ok) {
+        area.innerHTML = '<div class="warn-msg">' + escHtml(apiError(res.data, T.closeFailed)) + '</div>';
+        setButtonsDisabled(false);
+        return;
+      }
+      location.reload();
+    });
+  })
+  .catch(function() { hideLoading(); setButtonsDisabled(false); });
+}
+
+function renderReadiness(data) {
+  var area = document.getElementById('result-area');
+  var html = '<div class="card">';
+  html += '<h3 style="margin:0 0 12px;font-size:16px">' + escHtml(T.readinessCheck) + '</h3>';
+  if (data.errors.length > 0) {
+    html += '<div style="margin-bottom:12px">';
+    html += '<strong style="color:#991b1b">' + escHtml(fillMsg(T.errorsBeforeClosing, {n: data.errors.length})) + '</strong>';
+    html += '<table class="diff-table"><thead><tr><th>' + escHtml(T.check) + '</th><th>' + escHtml(T.details) + '</th></tr></thead><tbody>';
+    data.errors.forEach(function(e) {
+      html += '<tr><td style="white-space:nowrap;font-weight:500;color:#991b1b">' + escHtml(e.name) + '</td><td>' + escHtml(e.details) + '</td></tr>';
+    });
+    html += '</tbody></table></div>';
+  }
+  if (data.warnings.length > 0) {
+    html += '<div style="margin-bottom:12px">';
+    html += '<strong style="color:#854d0e">' + escHtml(fillMsg(T.warnings, {n: data.warnings.length})) + '</strong>';
+    html += '<table class="diff-table"><thead><tr><th>' + escHtml(T.check) + '</th><th>' + escHtml(T.details) + '</th></tr></thead><tbody>';
+    data.warnings.forEach(function(w) {
+      html += '<tr><td style="white-space:nowrap;font-weight:500;color:#854d0e">' + escHtml(w.name) + '</td><td>' + escHtml(w.details) + '</td></tr>';
+    });
+    html += '</tbody></table></div>';
+  }
+  if (data.errors.length === 0 && data.warnings.length > 0) {
+    html += '<button class="btn btn-primary" onclick="closeYear(true)" style="margin-top:8px">' + escHtml(T.closeAnyway) + '</button>';
+  }
+  html += '</div>';
+  area.innerHTML = html;
+}
+
+function reopenYear() {
+  if (!confirm(T.reopenYear + '\n\n' + T.reopenEffects)) return;
+  var typed = prompt(T.typeYear);
+  if (typed === null) return;
+  if (typed.trim() !== '{{ year }}') {
+    document.getElementById('result-area').innerHTML =
+      '<div class="warn-msg">' + escHtml(T.reopenNoMatch) + '</div>';
+    return;
+  }
+  var why = prompt(T.whyReopen);
+  if (why === null || !why.trim()) {
+    document.getElementById('result-area').innerHTML =
+      '<div class="warn-msg">' + escHtml(T.reopenNoReason) + '</div>';
+    return;
+  }
+  setButtonsDisabled(true);
+  showLoading();
+  fetch('/fiscal-periods/reopen-year', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({year: {{ year }}, reason: why.trim()})
+  })
+  .then(function(r) { return r.json().then(function(d) { return {ok: r.ok, data: d}; }); })
+  .then(function(res) {
+    hideLoading();
+    if (!res.ok) {
+      document.getElementById('result-area').innerHTML =
+        '<div class="warn-msg">' + escHtml(apiError(res.data, T.reopenFailed)) + '</div>';
+      setButtonsDisabled(false);
+      return;
+    }
+    location.reload();
+  })
+  .catch(function() { hideLoading(); setButtonsDisabled(false); });
+}
+
+function postFiling(url, body, errLabel) {
+  setButtonsDisabled(true);
+  showLoading();
+  fetch(url, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(body)
+  })
+  .then(function(r) { return r.json().then(function(d) { return {ok: r.ok, data: d}; }); })
+  .then(function(res) {
+    hideLoading();
+    if (!res.ok) {
+      document.getElementById('result-area').innerHTML =
+        '<div class="warn-msg">' + escHtml(apiError(res.data, errLabel)) + '</div>';
+      setButtonsDisabled(false);
+      return;
+    }
+    location.reload();
+  })
+  .catch(function() { hideLoading(); setButtonsDisabled(false); });
+}
+
+function markBnbFiled() {
+  if (!confirm(T.markBnb + '\n\n' + T.markBnbEffects)) return;
+  var ref = prompt(T.bnbReference, '') || null;
+  postFiling('/fiscal-periods/bnb/mark-filed', {year: {{ year }}, reference: ref}, T.markBnbFailed);
+}
+
+function withdrawBnb() {
+  if (!confirm(T.withdrawBnb + '\n\n' + T.withdrawBnbEffects)) return;
+  postFiling('/fiscal-periods/bnb/mark-unfiled', {year: {{ year }}}, T.withdrawBnbFailed);
+}
+
+function markBiztaxFiled() {
+  if (!confirm(T.markBiztax + '\n\n' + T.markBiztaxEffects)) return;
+  var ref = prompt(T.biztaxReference, '') || null;
+  postFiling('/fiscal-periods/biztax/mark-filed', {year: {{ year }}, reference: ref}, T.markBiztaxFailed);
+}
+
+function withdrawBiztax() {
+  if (!confirm(T.withdrawBiztax + '\n\n' + T.withdrawBiztaxEffects)) return;
+  postFiling('/fiscal-periods/biztax/mark-unfiled', {year: {{ year }}}, T.withdrawBiztaxFailed);
+}
+
+function integrityCheck(snapshotId) {
+  setButtonsDisabled(true);
+  showLoading();
+  var url = '/fiscal-periods/integrity-check?year={{ year }}';
+  if (snapshotId !== undefined && snapshotId !== null) {
+    url += '&snapshot_id=' + snapshotId;
+  }
+  fetch(url)
+  .then(function(r) { return r.json().then(function(d) { return {ok: r.ok, data: d}; }); })
+  .then(function(res) {
+    hideLoading();
+    setButtonsDisabled(false);
+    if (!res.ok) {
+      document.getElementById('result-area').innerHTML =
+        '<div class="warn-msg">' + escHtml(apiError(res.data, T.integrityFailed)) + '</div>';
+      return;
+    }
+    renderIntegrityResult(res.data);
+  })
+  .catch(function() { hideLoading(); setButtonsDisabled(false); });
+}
+
+function waiveDiff(diff) {
+  var waiverType = prompt(T.waiverType, 'accepted');
+  if (waiverType === null) return;
+  var reason = prompt(T.waiverReason);
+  if (reason === null) return;
+  fetch('/fiscal-periods/integrity-waiver', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      year: {{ year }},
+      section: diff.section,
+      account_or_grid: diff.account_or_grid,
+      snapshot_value: diff.snapshot_value,
+      computed_value: diff.computed_value,
+      delta: diff.delta,
+      waiver_type: waiverType,
+      reason: reason
+    })
+  })
+  .then(function(r) { return r.json().then(function(d) { return {ok: r.ok, data: d}; }); })
+  .then(function(res) {
+    if (!res.ok) {
+      alert(fillMsg(T.waiverFailed, {error: apiError(res.data, T.unknownError)}));
+      return;
+    }
+    integrityCheck();
+  })
+  .catch(function() { alert(T.waiverRequestFailed); });
+}
+
+function waiveAll(diffs) {
+  var waiverType = prompt(T.waiverTypeAll, 'accepted');
+  if (waiverType === null) return;
+  var reason = prompt(T.waiverReasonAll);
+  if (reason === null) return;
+  var remaining = diffs.slice();
+  function next() {
+    if (remaining.length === 0) {
+      integrityCheck();
+      return;
+    }
+    var diff = remaining.shift();
+    fetch('/fiscal-periods/integrity-waiver', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        year: {{ year }},
+        section: diff.section,
+        account_or_grid: diff.account_or_grid,
+        snapshot_value: diff.snapshot_value,
+        computed_value: diff.computed_value,
+        delta: diff.delta,
+        waiver_type: waiverType,
+        reason: reason
+      })
+    })
+    .then(function(r) { return r.json().then(function(d) { return {ok: r.ok, data: d}; }); })
+    .then(function(res) {
+      if (!res.ok) {
+        alert(fillMsg(T.waiverFailedFor, {item: diff.account_or_grid, error: apiError(res.data, T.unknownError)}));
+        integrityCheck();
+        return;
+      }
+      next();
+    })
+    .catch(function() { alert(T.waiverRequestFailed); integrityCheck(); });
+  }
+  next();
+}
+
+function revokeWaiver(waiverId) {
+  if (!confirm(T.revokeWaiver)) return;
+  fetch('/fiscal-periods/integrity-waiver/' + waiverId, {
+    method: 'DELETE'
+  })
+  .then(function(r) { return r.json().then(function(d) { return {ok: r.ok, data: d}; }); })
+  .then(function(res) {
+    if (!res.ok) {
+      alert(fillMsg(T.revokeFailed, {error: apiError(res.data, T.unknownError)}));
+      return;
+    }
+    integrityCheck();
+  })
+  .catch(function() { alert(T.revokeRequestFailed); });
+}
+
+function waiveWageItem(itemType, refId, amount) {
+  var explanation = prompt(T.explainItem);
+  if (explanation === null) return;
+  if (!explanation.trim()) { alert(T.explanationRequired); return; }
+  fetch('/wage-reconciliation/waiver', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      year: {{ year }},
+      item_type: itemType,
+      ref_id: refId,
+      amount: amount,
+      explanation: explanation
+    })
+  })
+  .then(function(r) { return r.json().then(function(d) { return {ok: r.ok, data: d}; }); })
+  .then(function(res) {
+    if (!res.ok) {
+      alert(fillMsg(T.waiverFailed, {error: apiError(res.data, T.unknownError)}));
+      return;
+    }
+    location.reload();
+  })
+  .catch(function() { alert(T.waiverRequestFailed); });
+}
+
+function revokeWageWaiver(waiverId) {
+  if (!confirm(T.revokeWageWaiver)) return;
+  fetch('/wage-reconciliation/waiver/' + waiverId, {
+    method: 'DELETE'
+  })
+  .then(function(r) { return r.json().then(function(d) { return {ok: r.ok, data: d}; }); })
+  .then(function(res) {
+    if (!res.ok) {
+      alert(fillMsg(T.revokeFailed, {error: apiError(res.data, T.unknownError)}));
+      return;
+    }
+    location.reload();
+  })
+  .catch(function() { alert(T.revokeRequestFailed); });
+}
+
+var _lastIntegrityDiffs = [];
+
+function renderIntegrityResult(data) {
+  var area = document.getElementById('result-area');
+  if (data.is_clean) {
+    if (data.waived_count && data.waived_count > 0) {
+      var msg = fillMsg(T.passedWaived, {n: data.waived_count, date: data.snapshot_date.substring(0, 10)});
+      var html = '<div class="clean-msg">' + escHtml(msg) + '</div>';
+      if (data.waived_diffs && data.waived_diffs.length > 0) {
+        html += renderWaivedSection(data.waived_diffs);
+      }
+      area.innerHTML = html;
+    } else {
+      area.innerHTML = '<div class="clean-msg">' + escHtml(fillMsg(T.passedClean, {date: data.snapshot_date.substring(0, 10)})) + '</div>';
+    }
+    return;
+  }
+  _lastIntegrityDiffs = data.diffs;
+  var html = '<div class="card">';
+  html += '<h3 style="margin: 0 0 8px;">' + escHtml(fillMsg(T.integrityDiffs, {n: data.diff_count})) + '</h3>';
+  html += '<div style="margin-bottom: 12px; font-size: 13px; color: var(--ink-3);">';
+  html += escHtml(fillMsg(T.integrityDeltas, {
+    assets: data.summary.bs_total_assets_delta,
+    le: data.summary.bs_total_le_delta,
+    result: data.summary.pnl_net_result_delta
+  }));
+  html += '</div>';
+  html += '<table class="diff-table">';
+  html += '<thead><tr><th>' + escHtml(T.section) + '</th><th>' + escHtml(T.accountOrGrid) + '</th><th>' + escHtml(T.snapshot) + '</th><th>' + escHtml(T.current) + '</th><th>' + escHtml(T.delta) + '</th><th>' + escHtml(T.waive) + '</th></tr></thead>';
+  html += '<tbody>';
+  data.diffs.forEach(function(d, idx) {
+    var delta = parseFloat(d.delta);
+    var cls = delta > 0 ? 'delta-pos' : 'delta-neg';
+    html += '<tr>';
+    html += '<td>' + escHtml(d.section) + '</td>';
+    html += '<td>' + escHtml(d.account_or_grid) + '</td>';
+    html += '<td style="text-align:right">' + escHtml(d.snapshot_value) + '</td>';
+    html += '<td style="text-align:right">' + escHtml(d.computed_value) + '</td>';
+    html += '<td style="text-align:right" class="' + cls + '">' + escHtml(d.delta) + '</td>';
+    html += '<td><button class="btn btn-secondary" style="font-size:11px;padding:2px 8px" onclick="waiveDiff(_lastIntegrityDiffs[' + idx + '])">' + escHtml(T.waive) + '</button></td>';
+    html += '</tr>';
+  });
+  html += '</tbody></table>';
+  html += '<div style="margin-top: 10px;"><button class="btn btn-secondary" style="font-size:11px;padding:4px 12px" onclick="waiveAll(_lastIntegrityDiffs)">' + escHtml(T.waiveAll) + '</button></div>';
+  html += '</div>';
+  if (data.waived_diffs && data.waived_diffs.length > 0) {
+    html += renderWaivedSection(data.waived_diffs);
+  }
+  area.innerHTML = html;
+}
+
+function renderWaivedSection(waivedDiffs) {
+  var html = '<div class="card" style="margin-top: 16px; opacity: 0.7;">';
+  html += '<h3 style="margin: 0 0 8px;">' + escHtml(fillMsg(T.waivedDiffs, {n: waivedDiffs.length})) + '</h3>';
+  html += '<table class="diff-table">';
+  html += '<thead><tr><th>' + escHtml(T.section) + '</th><th>' + escHtml(T.accountOrGrid) + '</th><th>' + escHtml(T.snapshot) + '</th><th>' + escHtml(T.current) + '</th><th>' + escHtml(T.delta) + '</th><th>' + escHtml(T.type) + '</th><th>' + escHtml(T.reason) + '</th><th>' + escHtml(T.waivedBy) + '</th><th>' + escHtml(T.waivedAt) + '</th><th>' + escHtml(T.revoke) + '</th></tr></thead>';
+  html += '<tbody>';
+  waivedDiffs.forEach(function(w) {
+    var delta = parseFloat(w.delta);
+    var cls = delta > 0 ? 'delta-pos' : 'delta-neg';
+    html += '<tr>';
+    html += '<td>' + escHtml(w.section) + '</td>';
+    html += '<td>' + escHtml(w.account_or_grid) + '</td>';
+    html += '<td style="text-align:right">' + escHtml(w.snapshot_value) + '</td>';
+    html += '<td style="text-align:right">' + escHtml(w.computed_value) + '</td>';
+    html += '<td style="text-align:right" class="' + cls + '">' + escHtml(w.delta) + '</td>';
+    html += '<td>' + escHtml(w.waiver_type || '') + '</td>';
+    html += '<td>' + escHtml(w.waiver_reason || '') + '</td>';
+    html += '<td>' + escHtml(w.waiver_by || '') + '</td>';
+    html += '<td>' + escHtml(w.waiver_at ? w.waiver_at.substring(0, 16) : '') + '</td>';
+    html += '<td><button class="btn btn-secondary" style="font-size:11px;padding:2px 8px" onclick="revokeWaiver(' + w.waiver_id + ')">' + escHtml(T.revoke) + '</button></td>';
+    html += '</tr>';
+  });
+  html += '</tbody></table></div>';
+  return html;
+}
+</script>
+{% endblock %}
