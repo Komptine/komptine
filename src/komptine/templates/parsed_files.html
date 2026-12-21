@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_macros/layout.html" import documents_tabs with context %}
 {% block title %}{{ _("Parsed Files") }} — {{ company }}{% endblock %}
 
 {% block content %}
@@ -10,13 +11,12 @@
   </div>
   <div class="page-actions">
     <div class="tab-switcher">
-      <a href="/dashboard/files/unparsed" class="pill">{{ _("Unparsed") }}</a>
-      <span class="pill is-active">{{ _("Parsed") }}</span>
+      <a href="/dashboard/files/unparsed" class="pill">{{ _("To read") }}</a>
+      <span class="pill is-active">{{ _("Ready to save") }}</span>
     </div>
-    <span style="width:1px;background:var(--rule);margin:0 4px;align-self:stretch"></span>
-    <a href="/dashboard/documents?year={{ year }}" class="btn-ghost">&larr; {{ _("Documents") }}</a>
   </div>
 </div>
+{{ documents_tabs(year, 'unparsed', is_superuser) }}
 
 <div style="padding: 0 32px 40px">
 {% if files %}

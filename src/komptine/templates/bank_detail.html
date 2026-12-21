@@ -243,7 +243,8 @@
 
 {# ── Offsets ─────────────────────────────────────────────── #}
 <div style="padding: 12px 32px 0">
-  <div class="report-section-title" style="margin-bottom:8px"><span>{{ _("Offsets") }}</span></div>
+  <div class="report-section-title" style="margin-bottom:4px"><span>{{ _("Offsets") }}</span></div>
+  <p style="font-size:12px;color:var(--ink-3);margin:0 0 8px">{{ _("Link a refund or reversed payment from the same contact that cancels this transaction.") }}</p>
   {% if offsets %}
   <table class="ledger-table">
     <thead>
@@ -270,7 +271,7 @@
         <td class="amount">{{ other_amount | euros }}&nbsp;€</td>
         <td class="amount">{{ o.amount | euros }}&nbsp;€</td>
         <td style="font-size:12px;color:var(--ink-3)">{{ o.note or '' }}</td>
-        <td><button class="btn-unlink btn-danger" onclick="deleteOffset({{ o.id }})" style="font-size:11px;padding:3px 8px">{{ _("Unlink") }}</button></td>
+        <td><button type="button" class="btn-offset-unlink btn-danger btn-sm" onclick="deleteOffset({{ o.id }})">{{ _("Unlink") }}</button></td>
       </tr>
       {% endfor %}
     </tbody>
@@ -469,14 +470,21 @@ function _fmt(message, values) {
 
 (function() {
     document.querySelectorAll('.btn-unlink').forEach(function(btn) {
-        btn.addEventListener('click', function() {
+        btn.addEventListener('click', async function() {
             var allocId = btn.getAttribute('data-alloc-id');
             // A reason is mandatory: the unlink un-documents this payment and
             // withdraws the document's VAT from the computed return, and the
             // audit trail on both sides reads it back to the next reader.
-            var reason = prompt({{ _("Unlink this document from the bank transaction?") | tojson }} + '\n\n' + {{ _("Why is the link wrong?") | tojson }});
-            if (reason === null) return;
-            if (!reason.trim()) { alert({{ _("A reason is required to unlink.") | tojson }}); return; }
+            var res = await uiConfirm({
+                title: {{ _("Unlink document?") | tojson }},
+                message: {{ _("Unlink this document from the bank transaction?") | tojson }},
+                requireReason: true,
+                reasonLabel: {{ _("Why is the link wrong?") | tojson }},
+                confirmLabel: {{ _("Unlink") | tojson }},
+                danger: true
+            });
+            if (!res.confirmed) return;
+            var reason = res.reason;
             btn.disabled = true;
             btn.textContent = '…';
             fetch('/match/allocation/' + allocId, {
@@ -488,9 +496,10 @@ function _fmt(message, values) {
                     if (!r.ok) return r.json().then(function(d) { throw new Error(apiError(d, {{ _("Failed") | tojson }})); });
                     var row = document.getElementById('alloc-row-' + allocId);
                     if (row) row.remove();
+                    showToast({{ _("Document unlinked.") | tojson }}, 'ok');
                 })
                 .catch(function(err) {
-                    alert(_fmt({{ _("Error: {error}", error="{error}") | tojson }}, {error: err.message}));
+                    showToast(_fmt({{ _("Error: {error}", error="{error}") | tojson }}, {error: err.message}), 'bad');
                     btn.disabled = false;
                     btn.textContent = {{ _("Unlink") | tojson }};
                 });
@@ -675,7 +684,7 @@ async function saveEditFields() {
 function setImpliedVat() {
     var sel = document.getElementById('implied-source-select');
     var sourceId = sel.value;
-    if (!sourceId) { alert({{ _("Select a source transaction first.") | tojson }}); return; }
+    if (!sourceId) { showToast({{ _("Select a source transaction first.") | tojson }}, 'warn'); return; }
     fetch('/bank/transactions/{{ tx.id }}/implied-vat', {
         method: 'PUT',
         headers: {'Content-Type': 'application/json'},
@@ -683,17 +692,23 @@ function setImpliedVat() {
     }).then(function(resp) {
         if (!resp.ok) return resp.json().then(function(e) { throw new Error(e.detail || {{ _("Failed") | tojson }}); });
         window.location.reload();
-    }).catch(function(err) { alert(_fmt({{ _("Error: {error}", error="{error}") | tojson }}, {error: err.message})); });
+    }).catch(function(err) { showToast(_fmt({{ _("Error: {error}", error="{error}") | tojson }}, {error: err.message}), 'bad'); });
 }
 
-function clearImpliedVat() {
-    if (!confirm({{ _("Remove implied VAT link?") | tojson }})) return;
+async function clearImpliedVat() {
+    var res = await uiConfirm({
+        title: {{ _("Remove implied VAT") | tojson }},
+        message: {{ _("Remove implied VAT link?") | tojson }},
+        confirmLabel: {{ _("Remove") | tojson }},
+        danger: true
+    });
+    if (!res.confirmed) return;
     fetch('/bank/transactions/{{ tx.id }}/implied-vat', {
         method: 'DELETE'
     }).then(function(resp) {
         if (!resp.ok) return resp.json().then(function(e) { throw new Error(e.detail || {{ _("Failed") | tojson }}); });
         window.location.reload();
-    }).catch(function(err) { alert(_fmt({{ _("Error: {error}", error="{error}") | tojson }}, {error: err.message})); });
+    }).catch(function(err) { showToast(_fmt({{ _("Error: {error}", error="{error}") | tojson }}, {error: err.message}), 'bad'); });
 }
 function createOffset() {
     var txIdInput = document.getElementById('offset-tx-id');

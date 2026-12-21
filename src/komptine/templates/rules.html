@@ -7,8 +7,8 @@
 <div class="page-header">
   <div>
     <div class="eyebrow">{{ _("Reconcile") }} · {{ _("Rules") }}</div>
-    <h1>{{ _("Counterparty rules") }}</h1>
-    <div class="subtitle">{% if rules | length == 1 %}{{ _("1 rule") }}{% else %}{{ _("{n} rules", n=rules | length) }}{% endif %} · {{ _("auto-booking mappings") }}</div>
+    <h1>{{ _("Categorization rules") }}</h1>
+    <div class="subtitle">{% if rules | length == 1 %}{{ _("1 rule") }}{% else %}{{ _("{n} rules", n=rules | length) }}{% endif %} · {{ _("automatically assign a category when a bank payment arrives from a contact") }}</div>
   </div>
 </div>
 
@@ -79,7 +79,7 @@
 </div>
 
 {# ── Rules table ─────────────────────────────────────────── #}
-<div style="padding: 0 32px 40px">
+<div class="page-body table-scroll" style="padding-top:0">
   <table class="ledger-table" id="rules-table">
     <thead>
       <tr>

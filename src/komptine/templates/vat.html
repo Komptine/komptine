@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% from "_macros/status.html" import stat_item, status_tag %}
+{% from "_macros/layout.html" import vat_tabs with context %}
 {% block title %}{{ _("VAT reconciliation") }} — {{ company }}{% endblock %}
 
 {% macro grid_link(year, period, period_type, grid, value) -%}
@@ -16,7 +17,7 @@
 
 {% macro delta_cell(computed, submitted) -%}
 {% set d = computed - submitted -%}
-<td class="amount {% if d == zero %}{% elif d > zero %}text-ok{% else %}text-bad{% endif %}">
+<td class="amount {% if d == zero %}{% elif d > zero %}text-bad{% else %}text-warn{% endif %}">
   {{ d | euros }}
 </td>
 {%- endmacro %}
@@ -38,15 +39,11 @@
       <span class="pill" id="btn-trend" onclick="showView('trend')">{{ _("411/451 trend") }}</span>
     </div>
     <span style="width:1px;background:var(--rule);margin:0 4px;align-self:stretch"></span>
-    {# A company whose returns komptine prepares: they are on their own page. #}
-    {% if vat_filing_mode and not is_fiscaliste %}
-    <a href="/dashboard/vat/filing" class="btn-ghost">{{ _("VAT returns (since {start})", start=vat_filing_mode.start_label) }}</a>
-    {% endif %}
-    <a href="/dashboard/vat/reclamation" class="btn-ghost">{{ _("Prepare the VAT refund claim") }}</a>
     <a href="#discrepancies" class="btn-ghost">{{ _("Date discrepancies") }}</a>
     <button type="button" class="btn-ghost" id="btn-accrual" onclick="loadAccrualComparison()">{{ _("Cash vs accrual") }}</button>
   </div>
 </div>
+{{ vat_tabs(year, 'reconciliation', vat_filing_mode, is_fiscaliste) }}
 
 {# ── Stat strip ────────────────────────────────────────────── #}
 <div class="stat-strip" style="grid-template-columns: repeat(4, 1fr)">
@@ -176,7 +173,7 @@
 </div>
 
 {# ── Base amounts table ──────────────────────────────────── #}
-<div style="padding: 0 32px 24px;display:none" id="view-bases">
+<div class="table-scroll" style="padding: 0 32px 24px;display:none" id="view-bases">
   <style>
   #tbl-bases .col-sep { border-left: 2px solid var(--ink); }
   #tbl-bases td:nth-child(16) { border-left: 2px solid var(--ink); }

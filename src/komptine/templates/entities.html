@@ -6,9 +6,9 @@
 {# ── Page header ─────────────────────────────────────────── #}
 <div class="page-header">
   <div>
-    <div class="eyebrow">{{ _("Reconcile") }} · {{ _("Entities") }}</div>
-    <h1>{{ _("Entities") }}</h1>
-    <div class="subtitle">{% if entities | length == 1 %}{{ _("1 registered entity") }}{% else %}{{ _("{n} registered entities", n=entities | length) }}{% endif %}</div>
+    <div class="eyebrow">{{ _("Reconcile") }} · {{ _("Contacts") }}</div>
+    <h1>{{ _("Contacts") }}</h1>
+    <div class="subtitle">{% if entities | length == 1 %}{{ _("1 supplier or customer") }}{% else %}{{ _("{n} suppliers & customers", n=entities | length) }}{% endif %}</div>
   </div>
   <div style="display:flex;gap:8px;align-items:center">
     <a href="/dashboard/entities/suggest-vat" class="btn-ghost">{{ _("Suggest VAT numbers") }}</a>
@@ -402,7 +402,7 @@ const T = {
     mergeFailedFor: {{ _("Merge failed for #{id}", id="{id}") | tojson }},
     deleteN: {{ _("Delete {n} entity/ies?", n="{n}") | tojson }},
     linkedWarning: {{ _("WARNING — these entities have linked records:") | tojson }},
-    unlinkNote: {{ _("Deleting will unlink them (set entity_id to NULL).") | tojson }},
+    unlinkNote: {{ _("Deleting will unlink them from this contact (bank transactions and invoices are kept).") | tojson }},
     deleteFailed: {{ _("Delete failed") | tojson }},
     checking: {{ _("Checking…") | tojson }},
     checkFailed: {{ _("Check failed") | tojson }},
@@ -630,13 +630,13 @@ function mergeSelected() {
 
     var dialog = document.createElement('div');
     dialog.style.cssText = 'position:fixed;inset:0;z-index:9999;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,0.5)';
-    dialog.innerHTML = '<div style="background:var(--bg-1);border:1px solid var(--border);border-radius:8px;padding:24px;max-width:480px;width:90%">' +
+    dialog.innerHTML = '<div style="background:var(--paper);border:1px solid var(--rule);border-radius:6px;padding:24px;max-width:480px;width:90%;box-shadow:0 12px 32px rgba(21,19,16,0.22)">' +
         '<div class="eyebrow" style="margin-bottom:8px;color:var(--warn)">' + escHtml(T.mergeTitle) + '</div>' +
         '<p style="font-size:13px;margin-bottom:4px">' + escHtml(T.mergeMoves) + ' <strong>' + escHtml(T.cannotUndo) + '</strong></p>' +
         listHtml +
         '<div style="display:flex;gap:8px;justify-content:flex-end">' +
-            '<button class="btn-ghost" data-action="cancel" style="font-size:12px">' + escHtml(T.cancel) + '</button>' +
-            '<button class="btn" data-action="confirm" style="font-size:12px;background:var(--bad);color:#fff;border-color:var(--bad)">' + escHtml(fmtMsg(T.mergeInto, {n: sources.length, target: target})) + '</button>' +
+            '<button type="button" class="btn-ghost" data-action="cancel">' + escHtml(T.cancel) + '</button>' +
+            '<button type="button" class="btn-danger" data-action="confirm" style="background:var(--bad);color:#fff;border-color:var(--bad)">' + escHtml(fmtMsg(T.mergeInto, {n: sources.length, target: target})) + '</button>' +
         '</div></div>';
     document.body.appendChild(dialog);
 

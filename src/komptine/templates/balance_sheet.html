@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% from "_macros/status.html" import stat_item %}
+{% from "_macros/layout.html" import annual_accounts_tabs with context %}
 {% block title %}{{ _("Balance Sheet {year}", year=year) }} — {{ company }}{% endblock %}
 
 {% block content %}
@@ -11,15 +12,10 @@
     <div class="subtitle">{{ company }} · {{ _("as of {date}", date=year ~ '-12-31') }}</div>
   </div>
   <div class="page-actions">
-    {# Tab switcher #}
-    <div class="tab-switcher">
-      <span class="pill is-active">{{ _("Balance sheet") }}</span>
-      <a href="/dashboard/pnl?year={{ year }}" class="pill">{{ _("Income statement") }}</a>
-    </div>
-    <span style="width:1px;background:var(--rule);margin:0 4px;align-self:stretch"></span>
     <a href="/export/balance-sheet.xlsx?date={{ year }}-12-31" class="btn-ghost" download>{{ _("Export Excel") }}</a>
   </div>
 </div>
+{{ annual_accounts_tabs(year, 'balance-sheet', is_fiscaliste) }}
 
 {# ── Hero strip ──────────────────────────────────────────── #}
 {% set diff = bs.total_assets - bs.total_liabilities_equity %}
@@ -88,16 +84,16 @@
       {% endif %}
       {% endfor %}
     </tbody>
+    {% set a_check = ns_a.sum - bs.total_assets %}
+    {% if a_check != zero %}
     <tfoot>
-      {% set a_check = ns_a.sum - bs.total_assets %}
-      <tr style="font-size:11px;color:var(--ink-4)">
+      <tr style="font-size:11px;color:var(--bad)">
         <td></td>
         <td>{{ _("Row checksum") }}</td>
-        <td class="grid-amount {% if a_check == zero %}text-ok{% else %}text-bad{% endif %}" style="width:120px">
-          {% if a_check == zero %}OK{% else %}{{ _("{amount} off", amount=a_check | euros) }}{% endif %}
-        </td>
+        <td class="grid-amount text-bad" style="width:120px">{{ _("{amount} off", amount=a_check | euros) }}</td>
       </tr>
     </tfoot>
+    {% endif %}
   </table>
 
   {# ── Liabilities & Equity ─────────────────────────────── #}
@@ -144,16 +140,16 @@
       {% endif %}
       {% endfor %}
     </tbody>
+    {% set l_check = ns_l.sum - bs.total_liabilities_equity %}
+    {% if l_check != zero %}
     <tfoot>
-      {% set l_check = ns_l.sum - bs.total_liabilities_equity %}
-      <tr style="font-size:11px;color:var(--ink-4)">
+      <tr style="font-size:11px;color:var(--bad)">
         <td></td>
         <td>{{ _("Row checksum") }}</td>
-        <td class="grid-amount {% if l_check == zero %}text-ok{% else %}text-bad{% endif %}" style="width:120px">
-          {% if l_check == zero %}OK{% else %}{{ _("{amount} off", amount=l_check | euros) }}{% endif %}
-        </td>
+        <td class="grid-amount text-bad" style="width:120px">{{ _("{amount} off", amount=l_check | euros) }}</td>
       </tr>
     </tfoot>
+    {% endif %}
   </table>
 
   {# ── Balance check — double rule ───────────────────────── #}

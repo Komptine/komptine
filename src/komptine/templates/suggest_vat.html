@@ -8,7 +8,7 @@
     <div class="eyebrow">{{ _("Reconcile") }} · {{ _("Entities") }}</div>
     <h1>{{ _("VAT number suggestions") }}</h1>
     <div class="subtitle">
-      {% if suggestions | length == 1 %}{{ _("1 new suggestion from document supplier_vat fields") }}{% else %}{{ _("{n} new suggestions from document supplier_vat fields", n=suggestions | length) }}{% endif %}
+      {% if suggestions | length == 1 %}{{ _("1 new VAT number found on uploaded invoices") }}{% else %}{{ _("{n} new VAT numbers found on uploaded invoices", n=suggestions | length) }}{% endif %}
     </div>
   </div>
   <div style="display:flex;gap:8px;align-items:center">
@@ -23,7 +23,7 @@
 
 {% if not suggestions and not already_assigned and not conflicts %}
 <div style="padding:32px;text-align:center;color:var(--ink-3)">
-  <p>{{ _("No VAT number suggestions found.") }} {{ _("Either all documents already have their supplier VAT numbers assigned, or no documents have supplier_vat populated with entity links.") }}</p>
+  <p>{{ _("No VAT number suggestions found.") }} {{ _("All linked contacts already have the VAT numbers detected on your invoices.") }}</p>
 </div>
 {% endif %}
 

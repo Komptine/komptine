@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% from "_macros/status.html" import stat_item %}
+{% from "_macros/components.html" import journal_label with context %}
 {% block title %}{{ _("Journal") }} — {{ year }} — {{ company }}{% endblock %}
 
 {% block extra_params %}
@@ -26,9 +27,9 @@
 
 {# ── Stat strip ──────────────────────────────────────────── #}
 <div class="stat-strip" style="grid-template-columns: repeat({{ counts | length + 1 }}, 1fr)">
-  {{ stat_item(_("All entries"), total_count, _("Year to date")) }}
+  {{ stat_item(_("All entries"), total_count, _("Selected year")) }}
   {% for code in ['ACH', 'VEN', 'FIN', 'OD', 'OUV'] %}
-  {{ stat_item(code, counts.get(code, 0)) }}
+  {{ stat_item(journal_label(code), counts.get(code, 0)) }}
   {% endfor %}
 </div>
 
@@ -39,13 +40,13 @@
   {% for code in ['ACH', 'VEN', 'FIN', 'OD', 'OUV'] %}
   <a href="/dashboard/journal?year={{ year }}&code={{ code }}"
      class="pill {% if code_filter == code %}is-active{% endif %}">
-    {{ code }} ({{ counts.get(code, 0) }})
+    {{ journal_label(code) }} ({{ counts.get(code, 0) }})
   </a>
   {% endfor %}
 </div>
 
 {# ── Entries table ───────────────────────────────────────── #}
-<div style="padding: 0 32px 40px">
+<div class="page-body table-scroll" style="padding-top:0">
   <table class="ledger-table">
     <thead>
       <tr>

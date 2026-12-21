@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_macros/layout.html" import tax_tabs with context %}
 {% block title %}{{ _("DNA") }} · {{ company }}{% endblock %}
 
 {% block content %}
@@ -11,9 +12,9 @@
     </div>
   </div>
   <div class="page-actions">
-    <a href="/dashboard/biztax?year={{ dna.year if dna else '' }}" class="btn-ghost">{{ _("Biztax") }}</a>
   </div>
 </div>
+{{ tax_tabs(year, 'dna', is_superuser) }}
 
 {% if dna and dna.rows %}
 <div style="padding: 0 32px 40px">

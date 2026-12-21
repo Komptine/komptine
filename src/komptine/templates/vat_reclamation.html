@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% from "_macros/status.html" import stat_item %}
+{% from "_macros/layout.html" import vat_tabs with context %}
 {% block title %}{{ _("VAT refund claim") }} — {{ company }}{% endblock %}
 
 {% macro window_badge(status, days_left) %}
@@ -35,6 +36,7 @@
     </div>
   </form>
 </div>
+{{ vat_tabs(year, 'reclamation', vat_filing_mode | default(None), is_fiscaliste) }}
 
 {% include "_vat_claim_dossier.html" %}
 
@@ -582,22 +584,4 @@
 </div>
 
 </details>
-
-<style>
-.et-writeoff {
-  padding: 10px 12px;
-  border-radius: var(--radius);
-  font-size: 12px;
-  line-height: 1.5;
-  background: var(--green-bg, #e6f4ea);
-  color: var(--ink);
-  max-width: 78ch;
-}
-.et-writeoff-due { background: var(--red-bg, #fce8e6); }
-.et-writeoff-detail {
-  margin-top: 4px;
-  font-size: 11px;
-  color: var(--ink-3);
-}
-</style>
 {% endblock %}

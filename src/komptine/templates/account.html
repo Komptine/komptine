@@ -20,7 +20,7 @@
   {% endif %}
 
   {% if auth_disabled %}
-  <p style="font-size:13px;color:var(--ink-3)">{{ _("Authentication is disabled on this instance (<code>KOMPTINE_AUTH=0</code> or empty user store) — accounts are managed via the CLI (<code>komptine auth add-user</code>).") }}</p>
+  <p class="alert alert-info">{{ _("Sign-in is currently turned off for this local workspace.") }}</p>
   {% else %}
 
   {# ── Change password ─────────────────────────────────────── #}
@@ -47,7 +47,8 @@
   {# ── Active sessions ─────────────────────────────────────── #}
   <h2 style="font-size:15px;margin:28px 0 10px">{{ _("Active sessions") }}</h2>
   {% if sessions %}
-  <table class="bt-table">
+  <div class="table-scroll">
+  <table class="ledger-table">
     <thead>
       <tr>
         <th style="text-align:left">{{ _("Device") }}</th>
@@ -82,6 +83,7 @@
       {% endfor %}
     </tbody>
   </table>
+  </div>
   <p style="font-size:11.5px;color:var(--ink-3);margin-top:6px">{{ _("All times are UTC.") }}</p>
   {% if sessions | length > 1 %}
   <form method="post" action="/dashboard/account/sessions/revoke-others" style="margin-top:10px">

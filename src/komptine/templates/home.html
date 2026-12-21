@@ -1,0 +1,235 @@
+{% extends "base.html" %}
+{% from "_macros/status.html" import status_tag %}
+{% block title %}{{ _("Overview") }} — {{ year }} — {{ company }}{% endblock %}
+
+{% block content %}
+{# Plain-language labels and links for each playbook step #}
+{% set step_meta = {
+  '01': {'label': _("Company & bank setup"), 'href': '/dashboard/export?year=' ~ year if is_superuser else '/dashboard/explications'},
+  '02': {'label': _("Prior-year opening balances"), 'href': '/dashboard/balance-sheet?year=' ~ year if is_superuser else '/dashboard/explications'},
+  '03': {'label': _("Bank statements"), 'href': '/dashboard/bank?year=' ~ year},
+  '04': {'label': _("Invoices & receipts"), 'href': '/dashboard/documents?year=' ~ year},
+  '05': {'label': _("Match & categorize"), 'href': '/dashboard/matching?year=' ~ year},
+  '06': {'label': _("Review bookings"), 'href': '/dashboard/sanity?year=' ~ year if is_superuser else '/dashboard/coverage?year=' ~ year},
+  '07': {'label': _("Year-end close & filings"), 'href': '/dashboard/year-end?year=' ~ year if is_superuser else '/dashboard/explications'},
+  '08': {'label': _("Tax advice"), 'href': '/dashboard/tax-advice?year=' ~ year},
+  '09': {'label': _("Handover"), 'href': '/dashboard/export?year=' ~ year if is_superuser else '/dashboard/tax-advice?year=' ~ year},
+  '10': {'label': _("Quarterly VAT returns"), 'href': '/dashboard/vat/filing' if (is_superuser and vat_filing_mode) else ('/dashboard/vat?year=' ~ year if is_superuser else '/dashboard/explications')},
+} %}
+
+{# ── Page header ─────────────────────────────────────────── #}
+<div class="page-header">
+  <div>
+    <div class="eyebrow">{{ company }} · {{ _("FY {year}", year=year) }}</div>
+    <h1>{{ _("Overview") }}</h1>
+    <div class="subtitle">{{ _("Where your books stand and what needs your attention next.") }}</div>
+  </div>
+  <div class="page-actions">
+    <a href="/dashboard/bank?year={{ year }}" class="btn-ghost">{{ _("Bank") }}</a>
+    <a href="/dashboard/documents/upload?year={{ year }}" class="btn-primary">+ {{ _("Upload document") }}</a>
+  </div>
+</div>
+
+{# ── Financial snapshot ──────────────────────────────────── #}
+{% if pnl %}
+<div class="hero-strip" style="grid-template-columns: repeat(3, 1fr)">
+  <div class="hero-strip-item">
+    <div class="eyebrow">{{ _("Money in (Income)") }}</div>
+    <div class="hero-strip-value text-ok">{{ pnl.total_income | euros }}&nbsp;€</div>
+    <div class="hero-strip-sub">{{ _("Total revenue for {year}", year=year) }}</div>
+  </div>
+  <div class="hero-strip-item">
+    <div class="eyebrow">{{ _("Money out (Expenses)") }}</div>
+    <div class="hero-strip-value">{{ pnl.total_expenses | euros }}&nbsp;€</div>
+    <div class="hero-strip-sub">{{ _("Total costs for {year}", year=year) }}</div>
+  </div>
+  <div class="hero-strip-item {% if pnl.net_result >= zero %}is-highlight{% endif %}">
+    <div class="eyebrow">{{ _("Net result") }}</div>
+    <div class="hero-strip-value is-bold {% if pnl.net_result >= zero %}text-ok{% else %}text-bad{% endif %}">
+      {{ pnl.net_result | euros }}&nbsp;€
+    </div>
+    <div class="hero-strip-sub">
+      {{ _("After estimated tax") }}
+      {% if is_superuser %}
+      · <a href="/dashboard/pnl?year={{ year }}">{{ _("Full statement →") }}</a>
+      {% endif %}
+    </div>
+  </div>
+</div>
+{% endif %}
+
+{# ── Two-column dashboard: Action items + Year progress ─── #}
+<div class="home-grid">
+  <div>
+    <div class="report-section-title" style="margin-bottom:14px">
+      <span>{{ _("What needs your attention") }}</span>
+    </div>
+
+    <div class="task-list">
+      {% if counts.undocumented_tx > 0 %}
+      <a href="/dashboard/coverage?year={{ year }}" class="task-card is-urgent">
+        <div>
+          <div class="task-card-title">
+            {% if counts.undocumented_tx == 1 %}
+              {{ _("1 bank payment is missing an invoice or receipt") }}
+            {% else %}
+              {{ _("{n} bank payments are missing an invoice or receipt", n=counts.undocumented_tx) }}
+            {% endif %}
+          </div>
+          <div class="task-card-sub">{{ _("Attach the supporting invoice so VAT and expenses can be verified.") }}</div>
+        </div>
+        <span class="btn-ghost btn-sm">{{ _("Review →") }}</span>
+      </a>
+      {% endif %}
+
+      {% if counts.unmatched_docs > 0 %}
+      <a href="/dashboard/matching?year={{ year }}" class="task-card is-warn">
+        <div>
+          <div class="task-card-title">
+            {% if counts.unmatched_docs == 1 %}
+              {{ _("1 invoice is waiting to be matched to a bank payment") }}
+            {% else %}
+              {{ _("{n} invoices are waiting to be matched to bank payments", n=counts.unmatched_docs) }}
+            {% endif %}
+          </div>
+          <div class="task-card-sub">{{ _("Pair uploaded invoices with the corresponding bank movements.") }}</div>
+        </div>
+        <span class="btn-ghost btn-sm">{{ _("Match →") }}</span>
+      </a>
+      {% endif %}
+
+      {% if counts.unbooked_tx > 0 %}
+      <a href="/dashboard/bank?year={{ year }}" class="task-card is-warn">
+        <div>
+          <div class="task-card-title">
+            {% if counts.unbooked_tx == 1 %}
+              {{ _("1 bank transaction still needs a category") }}
+            {% else %}
+              {{ _("{n} bank transactions still need a category", n=counts.unbooked_tx) }}
+            {% endif %}
+          </div>
+          <div class="task-card-sub">{{ _("Assign an expense or income category (or run auto-categorize).") }}</div>
+        </div>
+        <span class="btn-ghost btn-sm">{{ _("Categorize →") }}</span>
+      </a>
+      {% endif %}
+
+      {% if is_superuser and counts.unparsed_files > 0 %}
+      <a href="/dashboard/files/unparsed" class="task-card">
+        <div>
+          <div class="task-card-title">
+            {% if counts.unparsed_files == 1 %}
+              {{ _("1 uploaded file has not been read yet") }}
+            {% else %}
+              {{ _("{n} uploaded files have not been read yet", n=counts.unparsed_files) }}
+            {% endif %}
+          </div>
+          <div class="task-card-sub">{{ _("Open the file queue to extract invoice details or skip non-invoices.") }}</div>
+        </div>
+        <span class="btn-ghost btn-sm">{{ _("Open queue →") }}</span>
+      </a>
+      {% endif %}
+
+      {% if counts.pending_addressee > 0 %}
+      <a href="/dashboard/documents/pending-addressee" class="task-card">
+        <div>
+          <div class="task-card-title">
+            {% if counts.pending_addressee == 1 %}
+              {{ _("1 document needs to be assigned to a company") }}
+            {% else %}
+              {{ _("{n} documents need to be assigned to a company", n=counts.pending_addressee) }}
+            {% endif %}
+          </div>
+          <div class="task-card-sub">{{ _("Confirm who each invoice is addressed to.") }}</div>
+        </div>
+        <span class="btn-ghost btn-sm">{{ _("Review →") }}</span>
+      </a>
+      {% endif %}
+
+      {% if not counts.has_tasks %}
+      <div class="task-card is-ok" style="cursor:default">
+        <div>
+          <div class="task-card-title">{{ _("Everything looks up to date for {year}", year=year) }}</div>
+          <div class="task-card-sub">{{ _("No missing invoices, unmatched payments, or uncategorized bank lines.") }}</div>
+        </div>
+        {{ status_tag('ok', _("All clear")) }}
+      </div>
+      {% endif %}
+    </div>
+
+    {# Quick shortcuts #}
+    <div class="report-section-title" style="margin:28px 0 12px">
+      <span>{{ _("Quick shortcuts") }}</span>
+    </div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(190px, 1fr));gap:10px">
+      <a href="/dashboard/documents/upload?year={{ year }}" class="export-card">
+        <div class="export-card-title">{{ _("Upload an invoice") }}</div>
+        <div class="export-card-desc">{{ _("Drop a PDF or photo and let AI read the amounts and VAT.") }}</div>
+      </a>
+      <a href="/dashboard/entities" class="export-card">
+        <div class="export-card-title">{{ _("Suppliers & customers") }}</div>
+        <div class="export-card-desc">{{ _("View contacts, VAT numbers, and linked invoices.") }}</div>
+      </a>
+      <a href="/dashboard/tax-advice?year={{ year }}" class="export-card">
+        <div class="export-card-title">{{ _("Tax advice") }}</div>
+        <div class="export-card-desc">{{ _("Plain-language recommendations and tax decisions for {year}.", year=year) }}</div>
+      </a>
+      <a href="/dashboard/explications" class="export-card">
+        <div class="export-card-title">{{ _("User guide") }}</div>
+        <div class="export-card-desc">{{ _("Step-by-step help and glossary of Belgian accounting terms.") }}</div>
+      </a>
+    </div>
+  </div>
+
+  {# ── Right column: Year progress checklist ─────────────── #}
+  <div>
+    <div class="report-section-title" style="margin-bottom:14px">
+      <span>{{ _("Year progress") }}</span>
+    </div>
+
+    {% if diagnosis %}
+    <div class="step-list">
+      {% for s in diagnosis.steps %}
+      {% if s.status != 'not_applicable' %}
+      {% set meta = step_meta.get(s.step, {'label': s.title, 'href': '/dashboard/explications'}) %}
+      {% set is_next = (diagnosis.next == s.step) %}
+      <a href="{{ meta.href }}" class="step-row {% if is_next %}is-next{% endif %}" style="text-decoration:none;color:inherit">
+        {% if s.status == 'done' %}
+          <span class="step-dot step-dot-done" title="{{ _('Done') }}">✓</span>
+        {% elif s.status == 'todo' %}
+          <span class="step-dot step-dot-todo" title="{{ _('Action needed') }}">!</span>
+        {% elif s.status == 'check' %}
+          <span class="step-dot step-dot-check" title="{{ _('To check') }}">?</span>
+        {% elif s.status == 'manual' %}
+          <span class="step-dot step-dot-manual" title="{{ _('Review step') }}">•</span>
+        {% else %}
+          <span class="step-dot step-dot-muted" title="{{ _('Later') }}">○</span>
+        {% endif %}
+        <div style="flex:1;min-width:0">
+          <div style="font-weight:{% if is_next %}600{% else %}500{% endif %};display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <span>{{ meta.label }}</span>
+            {% if is_next %}
+              {{ status_tag('booked', _("Next step")) }}
+            {% endif %}
+          </div>
+          {% set todo_findings = s.findings | selectattr('level', 'equalto', 'todo') | list %}
+          {% if todo_findings %}
+            <div style="font-size:11.5px;color:var(--ink-3);margin-top:2px">
+              {{ todo_findings[0].message }}
+            </div>
+          {% elif s.status == 'done' %}
+            <div style="font-size:11.5px;color:var(--ok);margin-top:2px">{{ _("Complete") }}</div>
+          {% endif %}
+        </div>
+      </a>
+      {% endif %}
+      {% endfor %}
+    </div>
+    {% else %}
+    <div class="alert alert-info">
+      {{ _("Start by importing bank statements or uploading your first invoice.") }}
+    </div>
+    {% endif %}
+  </div>
+</div>
+{% endblock %}

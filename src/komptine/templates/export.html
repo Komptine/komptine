@@ -2,17 +2,25 @@
 {% block title %}{{ _("Export") }} — {{ year }} — {{ company }}{% endblock %}
 
 {% block content %}
+<div id="export-tabs-root">
 {# ── Page header ─────────────────────────────────────────── #}
 <div class="page-header">
   <div>
-    <div class="eyebrow">{{ _("Close", ctx="closing") }} · {{ _("Export") }}</div>
-    <h1>{{ _("Export") }}</h1>
+    <div class="eyebrow">{{ _("Close", ctx="closing") }} · {{ _("Exports & filings") }}</div>
+    <h1>{{ _("Exports & filings") }}</h1>
     <div class="subtitle">{{ company }} · {{ _("FY {year}", year=year) }}</div>
   </div>
 </div>
 
-<div style="padding: 20px 32px 40px; max-width: 800px">
+<nav class="hub-tabs" role="tablist" aria-label="{{ _('Export sections') }}">
+  <button type="button" class="hub-tab is-active" role="tab" data-tab-target="excel">{{ _("Excel & SAF-T") }}</button>
+  <button type="button" class="hub-tab" role="tab" data-tab-target="belcotax">{{ _("Fee slips (281.50)") }}</button>
+  <button type="button" class="hub-tab" role="tab" data-tab-target="bnb">{{ _("NBB Annual Accounts") }}</button>
+</nav>
 
+<div class="page-body" style="max-width: 860px">
+
+  <div data-tab-panel="excel">
   {# ── Excel exports ─────────────────────────────────────── #}
   <div class="report-section-title" style="margin-bottom: 12px">
     <span>Excel</span>
@@ -48,7 +56,9 @@
       <div class="export-card-desc">{{ _("Comprehensive export (.zip) — trial balance, P&amp;L, balance sheet, journal, documents, bank, allocations, fixed assets, VAT, and more (15 sheets) bundled with the SAF-T audit file (XML)") }}</div>
     </a>
   </div>
+  </div>{# /excel #}
 
+  <div data-tab-panel="belcotax" class="hidden">
   {# ── Fiches 281.50 / relevé 325.50 (Belcotax) ──────────── #}
   <div class="report-section-title" style="margin-bottom: 12px">
     <span>{{ _("Fiches 281.50 — Belcotax") }}</span>
@@ -64,7 +74,9 @@
       <div class="export-card-desc">{{ _("Récapitulatif for income year {year} — one row per fiche (beneficiary, nature, address, country, fiscal id, 2.060/2.061), TOTAL, plus the dispensed and below-threshold lists", year=year) }}</div>
     </a>
   </div>
+  </div>{# /belcotax #}
 
+  <div data-tab-panel="bnb" class="hidden">
   {# ── XBRL — BNB Annual Accounts ────────────────────────── #}
   {% set fy_start = request.query_params.get("fy_start", "") %}
   {% set fy_sfx = "&fy_start=" ~ fy_start if fy_start else "" %}
@@ -234,8 +246,14 @@
 
   {# Filing sections overview #}
   {% if filing_sections %}
-  <div style="margin-bottom: 24px">
-    <table class="filing-table">
+  <div style="margin-bottom: 12px; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap">
+    <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--ink-2);cursor:pointer">
+      <input type="checkbox" id="bnb-filter-incomplete">
+      <span>{{ _("Show only sections needing input") }}</span>
+    </label>
+  </div>
+  <div style="margin-bottom: 24px" class="table-scroll">
+    <table class="filing-table" id="bnb-sections-table">
       <thead>
         <tr>
           <th style="width: 60px"><span>{{ _("Section") }}</span></th>
@@ -246,7 +264,7 @@
       </thead>
       <tbody>
         {% for s in filing_sections %}
-        <tr>
+        <tr data-status="{{ s.status }}">
           <td style="font-weight: 600; font-size: 12px">{{ s.display_key }}</td>
           <td>
             <span class="lang-nl" style="font-size: 13px">{{ s.label_nl }}</span>
@@ -369,9 +387,7 @@
                 <option value="{{ fn_stored }}" selected>{{ fn_stored }}</option>
                 {% endif %}
                 {% for val, nl, fr in director_functions %}
-                <option value="{{ val }}" {% if fn_stored == val %}selected{% endif %}>
-                  <span class="lang-nl">{{ nl }}</span> / <span class="lang-fr">{{ fr }}</span>
-                </option>
+                <option value="{{ val }}" {% if fn_stored == val %}selected{% endif %}>{{ nl }} / {{ fr }}</option>
                 {% endfor %}
               </select>
             </label>
@@ -931,8 +947,6 @@
       <input type="hidden" name="year" value="{{ year }}">
       <input type="hidden" name="schema" value="{{ schema }}">
 
-      <input type="hidden" name="schema" value="{{ schema }}">
-
       <label style="display: flex; align-items: center; gap: 8px; margin-bottom: 12px">
         <input type="checkbox" name="sans_objet" {% if fd.get('consolidation', {}).get('sans_objet') %}checked{% endif %}>
         <span>{{ _("Not applicable") }}</span>
@@ -1324,178 +1338,8 @@
   </div>{# /xbrl-section #}
 
 </div>
-
-<style>
-.export-card {
-  display: block;
-  padding: 16px;
-  border: 1px solid var(--rule);
-  border-radius: var(--radius);
-  text-decoration: none;
-  color: var(--ink);
-  transition: border-color .15s, background .15s;
-}
-.export-card:hover {
-  border-color: var(--accent);
-  background: var(--paper-alt);
-}
-.export-card-title {
-  font-weight: 600;
-  font-size: 13px;
-  margin-bottom: 4px;
-}
-.export-card-desc {
-  font-size: 12px;
-  color: var(--ink-3);
-  line-height: 1.4;
-}
-
-/* Filing sections table */
-.filing-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 12px;
-}
-.filing-table th {
-  text-align: left;
-  padding: 6px 8px;
-  border-bottom: 2px solid var(--rule);
-  font-size: 11px;
-  color: var(--ink-3);
-  text-transform: uppercase;
-  letter-spacing: 0.5px;
-}
-.filing-table td {
-  padding: 5px 8px;
-  border-bottom: 1px solid var(--rule);
-}
-.filing-badge {
-  display: inline-block;
-  padding: 1px 6px;
-  border-radius: 3px;
-  font-size: 10px;
-  font-weight: 600;
-  text-transform: uppercase;
-}
-.filing-badge-auto { background: var(--green-bg, #e6f4ea); color: var(--green, #1a7431); }
-.filing-badge-semi { background: var(--yellow-bg, #fef7e0); color: var(--yellow, #8a6d00); }
-.filing-badge-manual { background: var(--bg-2, #f0f0f0); color: var(--ink-3); }
-.filing-status {
-  display: inline-block;
-  padding: 1px 6px;
-  border-radius: 3px;
-  font-size: 10px;
-  font-weight: 600;
-}
-.filing-status-ok { background: var(--green-bg, #e6f4ea); color: var(--green, #1a7431); }
-.filing-status-na { background: var(--bg-2, #f0f0f0); color: var(--ink-3); }
-.filing-status-empty { background: var(--red-bg, #fce8e6); color: var(--red, #c5221f); }
-
-/* Filing entry forms */
-.filing-section {
-  margin-bottom: 8px;
-  border: 1px solid var(--rule);
-  border-radius: var(--radius);
-}
-.filing-section summary {
-  padding: 10px 14px;
-  font-size: 13px;
-  font-weight: 500;
-  cursor: pointer;
-  user-select: none;
-}
-.filing-section summary:hover {
-  background: var(--paper-alt);
-}
-.filing-section[open] summary {
-  border-bottom: 1px solid var(--rule);
-}
-.filing-form {
-  padding: 14px;
-}
-.filing-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 10px;
-  margin-bottom: 12px;
-}
-.filing-grid label {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  font-size: 11px;
-  color: var(--ink-3);
-}
-.filing-grid input, .filing-grid textarea, .filing-grid select {
-  padding: 6px 8px;
-  border: 1px solid var(--rule);
-  border-radius: 4px;
-  font-size: 13px;
-  font-family: inherit;
-}
-.filing-save {
-  padding: 6px 16px;
-  background: var(--accent);
-  color: white;
-  border: none;
-  border-radius: 4px;
-  font-size: 12px;
-  cursor: pointer;
-}
-.filing-save:hover {
-  opacity: 0.9;
-}
-
-/* Schema toggle */
-.schema-toggle {
-  display: inline-flex;
-  gap: 2px;
-  background: var(--bg-2, #f0f0f0);
-  border-radius: 4px;
-  padding: 2px;
-}
-.schema-btn {
-  padding: 2px 10px;
-  border: none;
-  border-radius: 3px;
-  font-size: 11px;
-  font-weight: 600;
-  cursor: pointer;
-  text-decoration: none;
-  color: var(--ink-3);
-  transition: background .15s, color .15s;
-}
-.schema-btn.active {
-  background: var(--accent, #1a73e8);
-  color: white;
-}
-
-/* Language toggle */
-.lang-toggle {
-  display: inline-flex;
-  gap: 2px;
-  background: var(--bg-2, #f0f0f0);
-  border-radius: 4px;
-  padding: 2px;
-}
-.lang-btn {
-  padding: 2px 10px;
-  border: none;
-  border-radius: 3px;
-  font-size: 11px;
-  font-weight: 600;
-  cursor: pointer;
-  background: transparent;
-  color: var(--ink-3);
-  transition: background .15s, color .15s;
-}
-.lang-btn.active {
-  background: var(--accent, #1a73e8);
-  color: white;
-}
-.filing-lang-nl .lang-fr,
-.filing-lang-fr .lang-nl { display: none; }
-</style>
+</div>{# /bnb #}
+</div>{# /export-tabs-root #}
 
 <script>
 (function() {
@@ -1631,15 +1475,24 @@
     codeA: {{ _("Partner with unlimited liability") | tojson }},
     codeB: {{ _("Jointly and severally liable partner") | tojson }},
     codeD: {{ _("Other") | tojson }},
+    street: {{ _("Street") | tojson }},
+    streetNo: {{ _("No.") | tojson }},
+    postcode: {{ _("Postcode") | tojson }},
+    city: {{ _("City") | tojson }},
+    country: {{ _("Country") | tojson }},
     shareholder: {{ _("Shareholder name") | tojson }},
     shareholderId: {{ _("Enterprise no. / National register no.") | tojson }},
     shares: {{ _("Number of shares") | tojson }}
   };
+  var DIR_FUNCTIONS = {{ director_functions | tojson }};
+  var dirFnOpts = '<option value="">—</option>' + DIR_FUNCTIONS.map(function(f) {
+    return '<option value="' + escHtml(f[0]) + '">' + escHtml(f[1] + ' / ' + f[2]) + '</option>';
+  }).join('');
   // A label of a repeated row: the translated text, escaped.
   function lbl(text) { return '<span>' + escHtml(text) + '</span>'; }
-  var removeBtn = '<button type="button" class="filing-remove-row" onclick="this.closest(\'fieldset\').remove()" style="font-size: 11px; color: var(--red, #c5221f); background: none; border: none; cursor: pointer; margin-top: 4px">' + lbl(T.del) + '</button>';
+  var removeBtn = '<button type="button" class="filing-remove-row" onclick="this.closest(\'fieldset\').remove()" style="font-size: 11px; color: var(--bad); background: none; border: none; cursor: pointer; margin-top: 4px">' + lbl(T.del) + '</button>';
   var templates = {
-    '2.1': '<fieldset class="filing-repeater-row" style="border: 1px solid var(--rule); border-radius: 4px; padding: 10px; margin-bottom: 8px"><div class="filing-grid"><label>' + lbl(T.firstName) + '<input type="text" name="dir_first_name" value=""></label><label>' + lbl(T.lastName) + '<input type="text" name="dir_last_name" value=""></label><label>' + lbl(T.fn) + '<select name="dir_function"><option value="bestuurder">Bestuurder / Administrateur</option><option value="gedelegeerd_bestuurder">Gedelegeerd bestuurder / Administrateur délégué</option><option value="voorzitter">Voorzitter / Président</option><option value="zaakvoerder">Zaakvoerder / Gérant</option></select></label><label>' + lbl(T.start) + '<input type="text" name="dir_start" placeholder="' + escHtml(T.dateFormat) + '" pattern="\\d{4}-\\d{2}-\\d{2}" value=""></label><label>' + lbl(T.end) + '<input type="text" name="dir_end" placeholder="' + escHtml(T.dateFormat) + '" pattern="\\d{4}-\\d{2}-\\d{2}" value=""></label></div>' + removeBtn + '</fieldset>',
+    '2.1': '<fieldset class="filing-repeater-row" style="border: 1px solid var(--rule); border-radius: 4px; padding: 10px; margin-bottom: 8px"><div class="filing-grid"><label>' + lbl(T.firstName) + '<input type="text" name="dir_first_name" value=""></label><label>' + lbl(T.lastName) + '<input type="text" name="dir_last_name" value=""></label><label>' + lbl(T.fn) + '<select name="dir_function">' + dirFnOpts + '</select></label><label>' + lbl(T.start) + '<input type="text" name="dir_start" placeholder="' + escHtml(T.dateFormat) + '" pattern="\\d{4}-\\d{2}-\\d{2}" value=""></label><label>' + lbl(T.end) + '<input type="text" name="dir_end" placeholder="' + escHtml(T.dateFormat) + '" pattern="\\d{4}-\\d{2}-\\d{2}" value=""></label><label>' + lbl(T.street) + '<input type="text" name="dir_street" value=""></label><label>' + lbl(T.streetNo) + '<input type="text" name="dir_street_number" value="" style="max-width:80px"></label><label>' + lbl(T.postcode) + '<input type="text" name="dir_postal_code" value="" style="max-width:80px"></label><label>' + lbl(T.city) + '<input type="text" name="dir_city" value=""></label><label>' + lbl(T.country) + '<input type="text" name="dir_country" value="BE" style="max-width:80px"></label></div>' + removeBtn + '</fieldset>',
     '7.1': '<fieldset class="filing-repeater-row" style="border: 1px solid var(--rule); border-radius: 4px; padding: 10px; margin-bottom: 8px"><div class="filing-grid"><label>' + lbl(T.companyName) + '<input type="text" name="part_name" value=""></label><label>' + lbl(T.enterpriseNo) + '<input type="text" name="part_enterprise_nr" value=""></label><label>' + lbl(T.held) + '<input type="number" step="0.01" name="part_pct" value=""></label><label>' + lbl(T.equity) + '<input type="number" step="0.01" name="part_equity" value=""></label><label>' + lbl(T.result) + '<input type="number" step="0.01" name="part_result" value=""></label><label>' + lbl(T.bookValue) + '<input type="number" step="0.01" name="part_book_value" value=""></label></div>' + removeBtn + '</fieldset>',
     '7.2': '<fieldset class="filing-repeater-row" style="border: 1px solid var(--rule); border-radius: 4px; padding: 10px; margin-bottom: 8px"><div class="filing-grid"><label>' + lbl(T.companyName) + '<input type="text" name="ul_name" value=""></label><label>' + lbl(T.legalForm) + '<input type="text" name="ul_legal_form" value=""></label><label>' + lbl(T.address) + '<input type="text" name="ul_address" value=""></label><label>' + lbl(T.enterpriseNo) + '<input type="text" name="ul_enterprise_nr" value=""></label><label>' + lbl(T.code) + '<select name="ul_code"><option value="A">A — ' + escHtml(T.codeA) + '</option><option value="B">B — ' + escHtml(T.codeB) + '</option><option value="D">D — ' + escHtml(T.codeD) + '</option></select></label></div>' + removeBtn + '</fieldset>',
     '8': '<fieldset class="filing-repeater-row" style="border: 1px solid var(--rule); border-radius: 4px; padding: 10px; margin-bottom: 8px"><div class="filing-grid"><label>' + lbl(T.shareholder) + '<input type="text" name="sh_name" value=""></label><label>' + lbl(T.shareholderId) + '<input type="text" name="sh_id_number" value=""></label><label>' + lbl(T.shares) + '<input type="number" name="sh_shares" value=""></label><label>' + lbl(T.held) + '<input type="number" step="0.01" name="sh_pct" value=""></label></div>' + removeBtn + '</fieldset>'
@@ -1660,6 +1513,16 @@
       if (section) section.className = 'filing-lang-' + lang;
     });
   });
+  var bnbFilter = document.getElementById('bnb-filter-incomplete');
+  if (bnbFilter) {
+    bnbFilter.addEventListener('change', function() {
+      var onlyIncomplete = bnbFilter.checked;
+      document.querySelectorAll('#bnb-sections-table tbody tr').forEach(function(tr) {
+        tr.style.display = (!onlyIncomplete || tr.dataset.status === 'empty') ? '' : 'none';
+      });
+    });
+  }
+  window.initHubTabs('#export-tabs-root');
 })();
 </script>
 {% endblock %}

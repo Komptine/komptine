@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% from "_macros/status.html" import stat_item %}
+{% from "_macros/layout.html" import annual_accounts_tabs with context %}
 {% block title %}{{ _("Income Statement {year}", year=year) }} — {{ company }}{% endblock %}
 
 {% block content %}
@@ -11,33 +12,22 @@
     <div class="subtitle">{{ company }} · {% if fy_start %}{{ _("{start} to {end}", start=fy_start, end=year ~ '-12-31') }}{% else %}{{ year }}-12-31{% endif %}</div>
   </div>
   <div class="page-actions">
-    {# Tab switcher #}
-    <div class="tab-switcher">
-      {# The balance sheet is a point-in-time report at year-end: fy_start has no
-         meaning there and the route ignores it, so it is not propagated. #}
-      <a href="/dashboard/balance-sheet?year={{ year }}" class="pill">{{ _("Balance sheet") }}</a>
-      <span class="pill is-active">{{ _("Income statement") }}</span>
-    </div>
-    <span style="width:1px;background:var(--rule);margin:0 4px;align-self:stretch"></span>
-    {# Links carry the YEAR: _parse_fy_start accepts YYYY only, so re-emitting
-       the resolved date would 400 on the page's own navigation. #}
-    <a href="/dashboard/pnl-by-entity?year={{ year }}{% if fy_start_year %}&fy_start={{ fy_start_year }}{% endif %}" class="btn-ghost">{{ _("By entity") }}</a>
-    <a href="/dashboard/pnl-by-year" class="btn-ghost">{{ _("By year") }}</a>
     <a href="/export/pnl.xlsx?from={% if fy_start %}{{ fy_start }}{% else %}{{ year }}-01-01{% endif %}&to={{ year }}-12-31" class="btn-ghost" download>{{ _("Export Excel") }}</a>
   </div>
 </div>
+{{ annual_accounts_tabs(year, 'pnl', is_fiscaliste, fy_start_year) }}
 
 {# ── Hero strip ──────────────────────────────────────────── #}
 <div class="hero-strip" style="grid-template-columns: repeat(3, auto); max-width: 640px">
   <div class="hero-strip-item">
     <div class="eyebrow">{{ _("Total income") }}</div>
     <div class="hero-strip-value text-ok">{{ pnl.total_income | euros }}&nbsp;€</div>
-    <div class="hero-strip-sub">{{ _("Revenue classes 7x") }}</div>
+    <div class="hero-strip-sub">{{ _("All sales and revenue") }}</div>
   </div>
   <div class="hero-strip-item">
     <div class="eyebrow">{{ _("Total expenses") }}</div>
     <div class="hero-strip-value">{{ pnl.total_expenses | euros }}&nbsp;€</div>
-    <div class="hero-strip-sub">{{ _("Expense classes 6x") }}</div>
+    <div class="hero-strip-sub">{{ _("All business costs") }}</div>
   </div>
   <div class="hero-strip-item {% if pnl.net_result >= zero %}is-highlight{% endif %}">
     <div class="eyebrow">{{ _("Net result for the period") }}</div>

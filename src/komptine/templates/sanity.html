@@ -25,9 +25,9 @@
 {# ── Page header ─────────────────────────────────────────── #}
 <div class="page-header">
   <div>
-    <div class="eyebrow">{{ _("Extras") }} · {{ _("Sanity") }}</div>
-    <h1>{{ _("Sanity checks") }}</h1>
-    <div class="subtitle">{{ company }} · {{ _("FY {year}", year=year) }}</div>
+    <div class="eyebrow">{{ _("Accounting & tools") }} · {{ _("Health checks") }}</div>
+    <h1>{{ _("Bookkeeping health checks") }}</h1>
+    <div class="subtitle">{{ company }} · {{ _("FY {year}", year=year) }} · {{ _("Automated consistency checks and optional AI spot-checks.") }}</div>
   </div>
 </div>
 
@@ -35,7 +35,7 @@
 <div style="padding: 20px 32px 0" id="ai-review-card">
   <div class="report-section-title" style="margin-bottom:8px"><span>{{ _("AI review — documents ↔ entries") }}</span></div>
   <div class="text-muted" style="margin-bottom:10px;font-size:12px;max-width:840px">
-    {{ _("A <strong>random</strong> draw of document↔entry pairs; Sonnet 5 rereads each original document and compares it with the entry (amount, supplier, addressee, date, VAT, account, document type). An independent second look: flagged pairs are to be <strong>confirmed by a human</strong>, nothing is corrected automatically.") }}
+    {{ _("A <strong>random</strong> sample of matched invoices and bookings; the AI re-reads each original file and compares it against what is recorded (amount, supplier, date, VAT, category). Flagged items are always <strong>reviewed by a human</strong> — nothing is changed automatically.") }}
     <br>{{ _("<strong>{pairs}</strong> documented pair(s) · <strong>{entries}</strong> entry(ies) for FY {year}.", pairs=ai_documented_pairs, entries=ai_total_entries, year=year) }}
   </div>
 
@@ -49,8 +49,7 @@
       <input id="ai-n" type="number" min="1" max="{{ ai_max_sample }}" value="20"
              style="width:72px;margin-left:6px;padding:3px 6px"></label>
     <span class="text-muted" style="font-size:11px">{{ _("(max {n} per batch)", n=ai_max_sample) }}</span>
-    <button id="ai-run-btn" onclick="runAiCheck()"
-            style="padding:6px 14px;font-size:13px;font-weight:600;cursor:pointer;border:1px solid var(--ink);background:var(--ink);color:var(--paper);border-radius:var(--radius)">{{ _("Run the review") }}</button>
+    <button id="ai-run-btn" class="btn-primary" onclick="runAiCheck()">{{ _("Run the review") }}</button>
     <span id="ai-status" style="font-size:12px;color:var(--ink-3)"></span>
   </div>
 

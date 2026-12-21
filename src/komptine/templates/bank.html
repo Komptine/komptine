@@ -40,7 +40,7 @@
      style="text-decoration:none;color:inherit" title="{{ _("Open the document-coverage page") }}">
     {{ stat_item(_("Undocumented"), stats.unallocated, _("need a document →"), 'var(--bad)' if stats.unallocated > 0 else '') }}
   </a>
-  {{ stat_item(_("Unattributed"), stats.unattributed, _("no GL account"), 'var(--bad)' if stats.unattributed > 0 else '') }}
+  {{ stat_item(_("Uncategorized"), stats.unattributed, _("no category yet"), 'var(--bad)' if stats.unattributed > 0 else '') }}
   {{ stat_item(_("Net movement"), (stats.net | euros) ~ ' €', '', 'var(--ok)' if stats.net >= zero else 'var(--bad)') }}
 </div>
 
@@ -119,7 +119,7 @@
   <span class="filter-sep"></span>
 
   <input type="text" id="bank-search" class="filter-search"
-         placeholder="{{ _("Search all fields… (entity=name or entity=ID)") }}">
+         placeholder="{{ _("Search by counterparty, communication, or amount…") }}">
 </div>
 
 {% if year == 'all' %}
@@ -135,7 +135,7 @@
 {% endif %}
 
 {# ── Transaction table ───────────────────────────────────── #}
-<div style="padding: 0 32px 40px">
+<div class="page-body table-scroll" style="padding-top:0">
   <table class="ledger-table" id="bank-table">
     <thead>
       <tr>
@@ -210,11 +210,13 @@
           {{ status_tag(status_key, doc_status_labels.get(tx.doc_status, tx.doc_status)) }}
         </td>
         <td class="lock-indicator" onclick="event.stopPropagation()">
+          {% if is_superuser %}
           <input type="checkbox" class="lock-cb"
                  data-tx-id="{{ tx.id }}"
                  {% if tx.account_locked %}checked{% endif %}
                  onchange="toggleLock(this)"
                  title="{{ _("Lock account attribution") }}">
+          {% elif tx.account_locked %}🔒{% endif %}
         </td>
       </tr>
       <tr id="detail-{{ tx.id }}" class="detail-row" style="display:none">
@@ -613,7 +615,8 @@ function assignEntity(sel) {
         var cpTd = row.querySelector('td:nth-child(5)');
         if (cpTd) {
             cpTd.style.color = '';
-            cpTd.innerHTML = '<a href="/dashboard/entity/' + entityId + '" style="color:inherit;text-decoration:none;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + escapeHtml(name) + '</a>';
+            var cpText = cpTd.textContent.trim() || name;
+            cpTd.innerHTML = '<a href="/dashboard/entity/' + entityId + '" style="color:inherit;text-decoration:none;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + escHtml(cpText) + '">' + escHtml(cpText) + '</a>';
         }
     }).catch(function(err) {
         sel.disabled = false;
@@ -1603,9 +1606,10 @@ function _renderTxRow(tx) {
         + '<option value="">\u2014</option></select></td>';
     h += '<td><span class="status-tag status-tag-' + sk + '">' + escapeHtml(_DOC_STATUS_LABELS[tx.doc_status] || tx.doc_status) + '</span></td>';
     h += '<td class="lock-indicator" onclick="event.stopPropagation()">'
-        + '<input type="checkbox" class="lock-cb" data-tx-id="' + tx.id + '"'
+        + ({% if is_superuser %}'<input type="checkbox" class="lock-cb" data-tx-id="' + tx.id + '"'
         + (tx.account_locked ? ' checked' : '')
-        + ' onchange="toggleLock(this)" title="' + escHtml(T.lockAttribution) + '"></td>';
+        + ' onchange="toggleLock(this)" title="' + escHtml(T.lockAttribution) + '">'
+        {% else %}(tx.account_locked ? '🔒' : ''){% endif %}) + '</td>';
     h += '</tr>';
     h += '<tr id="detail-' + tx.id + '" class="detail-row" style="display:none"><td colspan="11"></td></tr>';
     return h;

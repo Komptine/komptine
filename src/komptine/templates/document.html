@@ -2,10 +2,10 @@
 {% from "_macros/status.html" import status_tag %}
 {% from "_macros/entity_autocomplete.html" import entity_autocomplete, entity_autocomplete_js with context %}
 {% set doc_type_options = [
-  ('purchase_invoice', _("Purchase invoice")), ('sale_invoice', _("Sale invoice")),
-  ('credit_note_purchase_reversal', _("Credit note (purchase reversal)")),
-  ('credit_note_sale_reversal', _("Credit note (sale reversal)")),
-  ('tax_govt', _("Tax/Govt")), ('receipt', _("Receipt")), ('other', _("Other"))] %}
+  ('purchase_invoice', _("Supplier invoice")), ('sale_invoice', _("Customer invoice")),
+  ('credit_note_purchase_reversal', _("Supplier credit note")),
+  ('credit_note_sale_reversal', _("Customer credit note")),
+  ('tax_govt', _("Tax notice")), ('receipt', _("Receipt")), ('other', _("Other"))] %}
 {% set doc_type_labels = dict(doc_type_options) %}
 {% block title %}{{ _("Document {id}", id=doc.id[:12]) }} — {{ company }}{% endblock %}
 
@@ -411,10 +411,19 @@ async function toggleNotInvoice(checked) {
     var msg = document.getElementById('not-invoice-msg');
     // The flag drops the document out of matching AND every VAT computation,
     // so the API demands a justification for the audit trail.
-    var reason = prompt(checked
-        ? {{ _("What is this document, if not an invoice? (delivery note, statement, quote/offerte, vorderingsstaat…)") | tojson }}
-        : {{ _("Why is this document an invoice after all?") | tojson }});
-    if (!reason) { document.getElementById('not-invoice-cb').checked = !checked; return; }
+    var res = await uiConfirm({
+        title: checked ? {{ _("Exclude from invoices?") | tojson }} : {{ _("Treat as an invoice?") | tojson }},
+        message: checked
+            ? {{ _("This excludes the document from matching and VAT calculations.") | tojson }}
+            : {{ _("This includes the document in matching and VAT calculations again.") | tojson }},
+        requireReason: true,
+        reasonLabel: checked
+            ? {{ _("What is this document? (e.g. delivery note, quote, statement)") | tojson }}
+            : {{ _("Why is this document an invoice after all?") | tojson }},
+        confirmLabel: {{ _("Save") | tojson }}
+    });
+    if (!res.confirmed) { document.getElementById('not-invoice-cb').checked = !checked; return; }
+    var reason = res.reason;
     msg.textContent = {{ _("Saving…") | tojson }}; msg.style.color = 'var(--ink-3)';
     try {
         var resp = await fetch('/documents/{{ doc.id }}', {
@@ -975,8 +984,10 @@ document.querySelectorAll('#ef-vat-body .ef-vat-row').forEach(function(tr) {
 
 {# ── Audit trail ────────────────────────────────────────────── #}
 {% if audit_trail %}
-<div style="padding: 20px 32px 20px">
-  <div class="report-section-title" style="margin-bottom:8px"><span>{{ _("Audit trail") }}</span></div>
+<div class="page-body" style="padding-top:16px">
+  <details class="bt-section">
+    <summary>{{ _("Change history ({n})", n=audit_trail | length) }}</summary>
+    <div class="bt-section-body table-scroll">
   <table class="ledger-table" style="font-size:12px">
     <thead>
       <tr>
@@ -1007,6 +1018,8 @@ document.querySelectorAll('#ef-vat-body .ef-vat-row').forEach(function(tr) {
       {% endfor %}
     </tbody>
   </table>
+    </div>
+  </details>
 </div>
 {% endif %}
 
@@ -1054,7 +1067,7 @@ document.querySelectorAll('#ef-vat-body .ef-vat-row').forEach(function(tr) {
           <div style="flex:1;min-width:300px">
             <div style="font-size:11px;color:var(--ink-3);text-transform:uppercase;letter-spacing:0.06em;margin-bottom:4px">{{ _("New") }}</div>
             <div id="reparse-vat-new"></div>
-            <p class="cell-muted" style="font-size:12px;margin-top:6px">{{ _("VAT lines are replaced by a superuser only: Apply changes the other fields.") }}</p>
+            <p class="cell-muted" style="font-size:12px;margin-top:6px">{{ _("VAT lines can only be changed by an administrator: Apply updates the other fields.") }}</p>
           </div>
           {% endif %}
         </div>

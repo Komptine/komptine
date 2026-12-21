@@ -17,13 +17,25 @@
         return String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
             .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
     }
+    window.UI_LABELS = {
+        ok: {{ _("Confirm") | tojson }},
+        cancel: {{ _("Cancel") | tojson }},
+        required: {{ _("This field is required.") | tojson }}
+    };
     </script>
 </head>
 <body>
     <div id="loading-overlay" class="loading-overlay" style="display:none">
         <div class="loading-spinner"></div>
     </div>
+    <div id="toast-container" class="toast-container" aria-live="polite"></div>
+    <dialog id="ui-dialog" class="ui-dialog" aria-modal="true"></dialog>
+    <div class="nav-backdrop" aria-hidden="true"></div>
     <div class="app">
+        <div class="mobile-bar">
+            <a href="/dashboard/" class="mobile-bar-brand">{{ display_name() }}</a>
+            <button type="button" class="mobile-nav-toggle" data-nav-toggle>{{ _("Menu") }}</button>
+        </div>
         {% include "_macros/nav.html" %}
         <main class="main">
             {# The language switch: top right of every page (komptine.i18n). #}
@@ -64,8 +76,10 @@
                 || e.ctrlKey || e.metaKey || e.shiftKey) return;
             showLoading();
         });
-        document.querySelectorAll('form').forEach(function(form) {
-            form.addEventListener('submit', function() { showLoading(); });
+        document.addEventListener('submit', function(e) {
+            if (!e.defaultPrevented && e.target && e.target.tagName === 'FORM' && !e.target.closest('dialog')) {
+                showLoading();
+            }
         });
         window.addEventListener('pageshow', function() { hideLoading(); });
         document.querySelectorAll('.lang-switch button[data-lang]').forEach(function(b) {
@@ -77,6 +91,7 @@
         });
     })();
     </script>
+    <script src="/static/app.js?v={{ css_version | default('1') }}"></script>
     {% block extra_scripts %}{% endblock %}
 </body>
 </html>

@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_macros/components.html" import doc_type_label with context %}
 {% block title %}{{ entity.name }} — {{ company }}{% endblock %}
 
 {% block content %}
@@ -157,11 +158,11 @@
     </thead>
     <tbody>
       {% for d in matched_docs %}
-      <tr class="clickable">
+      <tr class="clickable" data-href="/dashboard/document/{{ d.id }}">
         <td class="cell-ident">
           <a href="/dashboard/document/{{ d.id }}" style="color:inherit;text-decoration:underline;text-decoration-color:var(--ink-4)">{{ d.date }}</a>
         </td>
-        <td class="cell-muted">{{ d.type }}</td>
+        <td class="cell-muted">{{ doc_type_label(d.type) }}</td>
         <td class="cell-ident">
           <a href="/dashboard/document/{{ d.id }}" style="color:inherit;text-decoration:none">{{ d.number or d.id[:16] ~ '...' }}</a>
         </td>
@@ -194,11 +195,11 @@
     </thead>
     <tbody>
       {% for d in unmatched_docs %}
-      <tr class="clickable">
+      <tr class="clickable" data-href="/dashboard/document/{{ d.id }}">
         <td class="cell-ident">
           <a href="/dashboard/document/{{ d.id }}" style="color:inherit;text-decoration:underline;text-decoration-color:var(--ink-4)">{{ d.date }}</a>
         </td>
-        <td class="cell-muted">{{ d.type }}</td>
+        <td class="cell-muted">{{ doc_type_label(d.type) }}</td>
         <td class="cell-ident">
           <a href="/dashboard/document/{{ d.id }}" style="color:inherit;text-decoration:none">{{ d.number or d.id[:16] ~ '...' }}</a>
         </td>
@@ -232,7 +233,7 @@
     </thead>
     <tbody>
       {% for t in bank_txns %}
-      <tr class="clickable">
+      <tr class="clickable" data-href="/dashboard/bank/{{ t.id }}">
         <td style="text-align:center">{% if t.matched %}<span style="color:var(--ok)">✓</span>{% elif t.offset %}<span style="color:var(--ink-3)" title="{{ _("Offset against another transaction") }}">⇄</span>{% elif t.implied %}<span style="color:var(--ink-3)" title="{{ _("Implied VAT from another transaction") }}">≈</span>{% endif %}</td>
         <td class="cell-ident">
           <a href="/dashboard/bank/{{ t.id }}" style="color:inherit;text-decoration:underline;text-decoration-color:var(--ink-4)">{{ t.date }}</a>

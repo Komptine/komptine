@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_macros/layout.html" import annual_accounts_tabs with context %}
 {% block title %}{{ _("Income Statement by Entity {year}", year=year) }} — {{ company }}{% endblock %}
 
 {% block content %}
@@ -10,15 +11,10 @@
     <div class="subtitle">{{ company }} · {% if fy_start %}{{ _("{start} to {end}", start=fy_start, end=year ~ '-12-31') }}{% else %}{{ year }}-12-31{% endif %} · {{ _("net of VAT, sorted by impact") }}</div>
   </div>
   <div class="page-actions">
-    <div class="tab-switcher">
-      {# The YEAR, never the resolved date — see pnl.html. #}
-      <a href="/dashboard/pnl?year={{ year }}{% if fy_start_year %}&fy_start={{ fy_start_year }}{% endif %}" class="pill">{{ _("By account") }}</a>
-      <span class="pill is-active">{{ _("By entity") }}</span>
-    </div>
-    <span style="width:1px;background:var(--rule);margin:0 4px;align-self:stretch"></span>
     <a href="/dashboard/pnl-by-entity?year=all" class="btn-ghost">{{ _("All years") }}</a>
   </div>
 </div>
+{{ annual_accounts_tabs(year, 'pnl-entity', is_fiscaliste, fy_start_year) }}
 
 {# ── Hero strip ──────────────────────────────────────────── #}
 <div class="hero-strip" style="grid-template-columns: repeat(3, auto); max-width: 640px">

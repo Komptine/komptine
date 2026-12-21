@@ -46,6 +46,7 @@ _CSS_VERSION = str(
     max(
         int((_STATIC_DIR / "style.css").stat().st_mtime),
         int((_STATIC_DIR / "ledger.css").stat().st_mtime),
+        int((_STATIC_DIR / "app.js").stat().st_mtime),
     )
 )
 
@@ -490,13 +491,94 @@ def _get_linked_documents(
 
 @router.get("/", response_class=HTMLResponse)
 def dashboard_index(request: Request):
-    """Redirect to pnl (fiscaliste) or explications (everyone else)."""
+    """Render the Overview home page, or redirect fiscaliste to annual accounts."""
     from komptine.auth import get_authenticated_user, is_fiscaliste
+    from komptine.doctor import diagnose
+    from komptine.exceptions import KomptineError
+    from komptine.reports import profit_and_loss
+    from komptine.vat_filing import filing_mode
 
     user = get_authenticated_user(request)
     if is_fiscaliste(user):
         return RedirectResponse(url="/dashboard/pnl", status_code=302)
-    return RedirectResponse(url="/dashboard/explications", status_code=302)
+
+    conn = _conn(request)
+    try:
+        ctx = _base_context(conn, request, "home")
+        year = ctx["year"] if ctx["year"] != "all" else ctx["years"][0]
+        ctx["year"] = year
+
+        try:
+            ctx["pnl"] = profit_and_loss(conn, f"{year}-01-01", f"{year}-12-31")
+        except (KomptineError, ValueError):
+            ctx["pnl"] = None
+
+        try:
+            ctx["diagnosis"] = diagnose(conn, year, today=datetime.date.today(), linked_conn=None)
+        except (KomptineError, ValueError):
+            ctx["diagnosis"] = None
+
+        try:
+            ctx["vat_filing_mode"] = filing_mode(conn)
+        except (KomptineError, ValueError):
+            ctx["vat_filing_mode"] = None
+
+        # Quick actionable counts for the selected year
+        year_start = f"{year}-01-01"
+        year_end = f"{year}-12-31"
+        tx_rows = conn.execute(
+            _BANK_TX_BASE_SQL + "WHERE bt.tx_date >= ? AND bt.tx_date <= ? "
+            "GROUP BY bt.id ORDER BY bt.tx_date, bt.id",
+            [year_start, year_end],
+        ).fetchall()
+        from komptine.accounts import get_doc_exempt_info
+
+        enriched = _enrich_bank_txs(tx_rows, _bank_account_names(conn), get_doc_exempt_info(conn))
+        undocumented_tx = sum(
+            1 for tx in enriched if tx["doc_status"] in ("Undocumented", "Partial")
+        )
+        unbooked_tx = sum(1 for tx in enriched if not tx["target_account"])
+
+        unmatched_docs = conn.execute(
+            "SELECT COUNT(*) AS n FROM documents d "
+            "WHERE d.is_void = 0 AND d.not_invoice_or_assimilated = 0 "
+            "AND d.duplicate_of IS NULL "
+            "AND d.document_date >= ? AND d.document_date <= ? "
+            "AND NOT EXISTS (SELECT 1 FROM allocations a WHERE a.document_id = d.id) "
+            "AND NOT EXISTS (SELECT 1 FROM entry_document_links e WHERE e.document_id = d.id)",
+            (year_start, year_end),
+        ).fetchone()["n"]
+
+        pending_addressee = conn.execute(
+            "SELECT COUNT(*) AS n FROM documents "
+            "WHERE is_void = 0 AND not_invoice_or_assimilated = 0 "
+            "AND addressee_entity_id IS NULL",
+        ).fetchone()["n"]
+
+        unparsed_files = conn.execute(
+            "SELECT COUNT(*) AS n FROM document_files df "
+            "WHERE df.skip_parse = 0 "
+            "AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.id = df.id)",
+        ).fetchone()["n"]
+
+        has_tasks = bool(
+            undocumented_tx
+            or unmatched_docs
+            or unbooked_tx
+            or pending_addressee
+            or (ctx["is_superuser"] and unparsed_files)
+        )
+        ctx["counts"] = {
+            "undocumented_tx": undocumented_tx,
+            "unbooked_tx": unbooked_tx,
+            "unmatched_docs": unmatched_docs,
+            "pending_addressee": pending_addressee,
+            "unparsed_files": unparsed_files,
+            "has_tasks": has_tasks,
+        }
+        return templates.TemplateResponse(request, "home.html", context=ctx)
+    finally:
+        conn.close()
 
 
 @router.get("/balance-sheet", response_class=HTMLResponse)
@@ -3392,7 +3474,7 @@ def dashboard_upload_document(request: Request):
     """Render the document upload page with AI parsing."""
     conn = _conn(request)
     try:
-        ctx = _base_context(conn, request, "documents")
+        ctx = _base_context(conn, request, "upload")
         return templates.TemplateResponse(request, "upload_document.html", context=ctx)
     finally:
         conn.close()
@@ -3403,7 +3485,7 @@ def dashboard_bulk_upload(request: Request):
     """Render the bulk file upload page."""
     conn = _conn(request)
     try:
-        ctx = _base_context(conn, request, "documents")
+        ctx = _base_context(conn, request, "upload")
         return templates.TemplateResponse(request, "bulk_upload.html", context=ctx)
     finally:
         conn.close()
@@ -5539,7 +5621,7 @@ def dashboard_entry_detail(request: Request, entry_id: int):
     """Render detail page for a single journal entry with its lines."""
     conn = _conn(request)
     try:
-        ctx = _base_context(conn, request, "")
+        ctx = _base_context(conn, request, "journal")
 
         je = conn.execute(
             "SELECT id, entry_date, journal_code, description, "
@@ -6284,7 +6366,7 @@ def dashboard_ledger(request: Request, account_code: str):
 
     conn = _conn(request)
     try:
-        ctx = _base_context(conn, request, "")
+        ctx = _base_context(conn, request, "ledger")
         year = ctx["year"] if ctx["year"] != "all" else ctx["years"][0]
 
         acct = conn.execute(

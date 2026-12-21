@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_macros/layout.html" import vat_tabs with context %}
 {% block title %}{{ _("VAT returns") }} · {{ company }}{% endblock %}
 
 {% macro issues(list) -%}
@@ -27,6 +28,7 @@
     </div>
   </div>
 </div>
+{{ vat_tabs(year, 'filing', mode, is_fiscaliste) }}
 
 <style>
   .vat-filing h2 { font-size: 16px; margin: 28px 0 8px; }

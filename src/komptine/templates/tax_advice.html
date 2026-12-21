@@ -32,7 +32,9 @@
   </div>
   {{ advice_html | safe }}
   {% else %}
-  <p>{{ _("The tax advice is written at the end of the year, from the figures in the books (<code>komptine tax facts --year {year}</code>), then published with <code>komptine advice publish</code>.", year=year) }}</p>
+  <div class="alert alert-info">
+    {{ _("No tax advice has been published for {year} yet. Tax recommendations are prepared once the year's books are complete.", year=year) }}
+  </div>
   {% endif %}
   {% if advice_years %}
   <p style="margin-top: 28px; color: var(--ink-3); font-size: 12.5px">

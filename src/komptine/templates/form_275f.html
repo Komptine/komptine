@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% from "_macros/status.html" import stat_item %}
+{% from "_macros/layout.html" import tax_tabs with context %}
 {% block title %}{{ _("Form 275F") }} {{ year }} — {{ company }}{% endblock %}
 
 {% block content %}
@@ -15,6 +16,7 @@
     <a href="/dashboard/form-275f.xlsx?year={{ year }}" class="btn-ghost" download>{{ _("Export to Excel") }}</a>
   </div>
 </div>
+{{ tax_tabs(year, 'form-275f', is_superuser) }}
 
 {# ── Stat strip ──────────────────────────────────────────── #}
 <div class="stat-strip" style="grid-template-columns: repeat(3, 1fr)">
@@ -71,13 +73,14 @@
       </tr>
       {% endfor %}
       {% endfor %}
-      <tr>
+      {% if result.declarable %}
+      <tr class="total-row">
         <td style="font-weight:700">{{ _("TOTAL DECLARABLE") }}</td>
         <td colspan="2"></td>
         <td class="amount" style="font-weight:700">{{ result.total_declarable_eur | euros }}</td>
         <td colspan="2"></td>
       </tr>
-      {% if not result.declarable %}
+      {% else %}
       <tr><td colspan="6" style="text-align:center;color:var(--ok);padding:2rem">{{ _("No declarable payment for the exercise.") }}</td></tr>
       {% endif %}
     </tbody>
