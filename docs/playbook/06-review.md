@@ -67,8 +67,10 @@ rates below are those in force in 2025: check each for the year you keep.
 - **Look for:** monthly remuneration, withholding tax payments, social contributions paid by the
   company, benefits in kind.
 - **Rule:** the reduced rate (20 % on the first €100,000) requires, among other conditions, a
-  remuneration of at least €45,000 to one director, or at least equal to the taxable income
-  (art. 215 CIR92); when that test fails, a separate assessment may be due on the shortfall
+  remuneration to one director of at least the year's minimum (€45,000 up to assessment year
+  2026, €51,000 for 2027, indexed after), or at least equal to the taxable income; from
+  assessment year 2027 the flat-rate benefits in kind may not exceed 20 % of the directors'
+  total remuneration (art. 215 al. 3, 4° and 5° CIR92); when that test fails, a separate assessment may be due on the shortfall
   (art. 219quinquies CIR92). Withholding tax applies to the remuneration (art. 270 CIR92), which is
   reported on a 281.20 slip.
 - **Do:** book the remuneration on `6185`; compute the total for the year (net pay, withholding

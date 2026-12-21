@@ -896,6 +896,48 @@ def test_sme_remuneration_check_met(biztax_db):
     assert result.shortfall == ZERO
 
 
+def test_the_remuneration_minimum_follows_the_assessment_year():
+    """€45,000 up to assessment year 2026, the indexed €25,000 base (€51,000) from 2027."""
+    from komptine.biztax import sme_remuneration_minimum
+
+    assert sme_remuneration_minimum(2019) == (Decimal("45000"), True)
+    assert sme_remuneration_minimum(2026) == (Decimal("45000"), True)
+    assert sme_remuneration_minimum(2027) == (Decimal("51000"), True)
+    # A year whose indexed amount is not known yet: the latest known one, said so.
+    assert sme_remuneration_minimum(2028) == (Decimal("51000"), False)
+
+
+def test_the_2026_exercise_is_held_to_the_2027_minimum(biztax_db):
+    """Books of 2026 are assessed in 2027: €48,000 no longer clears the test."""
+    add_account(biztax_db, "6185", "Rémunérations des dirigeants", "expense")
+    for year in (2025, 2026):
+        create_journal_entry(
+            biztax_db,
+            f"{year}-12-31",
+            "OD",
+            "Director fees",
+            [
+                JournalEntryLine("6185", Decimal("48000"), Decimal("0")),
+                JournalEntryLine("440", Decimal("0"), Decimal("48000")),
+            ],
+        )
+    biztax_db.commit()
+
+    before = check_sme_remuneration(biztax_db, 2025, Decimal("100000"))
+    after = check_sme_remuneration(biztax_db, 2026, Decimal("100000"))
+    assert (before.minimum, before.condition_met) == (Decimal("45000"), True)
+    assert (after.minimum, after.threshold, after.condition_met) == (
+        Decimal("51000"),
+        Decimal("51000"),
+        False,
+    )
+    assert after.shortfall == Decimal("3000.00")
+    assert after.minimum_confirmed is True
+    # A taxable result below the minimum still sets the bar.
+    lower = check_sme_remuneration(biztax_db, 2026, Decimal("40000"))
+    assert (lower.threshold, lower.condition_met) == (Decimal("40000"), True)
+
+
 def test_sme_remuneration_check_not_met(biztax_db):
     """Condition not met when director remuneration < threshold."""
     add_account(biztax_db, "6185", "Rémunérations des dirigeants", "expense")

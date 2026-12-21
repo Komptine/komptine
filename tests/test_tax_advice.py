@@ -114,6 +114,8 @@ def test_tax_facts_gathers_the_figures_of_the_exercise(books):
         "account": "6185",
         "amount": "30000.00",
         "threshold": "45000.00",
+        "minimum": "45000.00",
+        "minimum_confirmed": True,
         "shortfall": "15000.00",
         "condition_met": False,
     }

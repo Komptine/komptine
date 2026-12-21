@@ -143,6 +143,7 @@ What works today and what is still being built. Each 🚧 item says how to work 
 | Client listing and intra-EU listing, with their Intervat XML (`vat client-listing`, `vat intra-listing`) | ✅ (companies set up with komptine) |
 | Dashboard page of the VAT returns: each quarter's status, the grids, the downloads (`/dashboard/vat/filing`) | ✅ (companies set up with komptine) |
 | Monthly VAT returns and listings, triangular operations, corrections of a filed listing | 🚧 planned |
+| An SNC/VOF or SComm/CommV that files no annual accounts with the National Bank (a small one, or one whose partners with unlimited liability are all individuals, art. 3:9 CSA) | 🚧 not supported: the year end works towards the filing |
 
 **Known model limit:** komptine's books follow payments — an invoice counts once it is linked to a
 booked bank payment or to a journal entry. Invoices still unpaid at year end must be listed and

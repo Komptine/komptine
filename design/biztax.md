@@ -241,7 +241,7 @@ answer three different questions:
 | Record | Article | What it gates |
 |---|---|---|
 | `small_company` | art. 1:24 CSA | the ordinary 275U column (0 % outside it) |
-| `sme_rate` | art. 215 al. 3 | the reduced corporate rate — art. 1:24 **plus** four negative conditions and a €45.000 director-remuneration floor |
+| `sme_rate` | art. 215 al. 3 | the reduced corporate rate — art. 1:24 **plus** the exclusions of al. 3, a director-remuneration floor among them |
 | — | art. 218 §2 | the majoration exemption in the first three periods |
 
 They diverge in practice: a company without payroll can fail the art. 215 floor
@@ -334,8 +334,8 @@ unattested energy asset.
 
 **The size condition**: the ordinary column is reserved to a
 *petite société* at art. 1:24 CSA — a different test from the art. 215 al. 3
-`sme_rate` decision already in `biztax_filing_data`, which adds four negative
-conditions and a remuneration floor. It is recorded as `small_company` (above).
+`sme_rate` decision already in `biztax_filing_data`, which adds the exclusions
+of art. 215 al. 3, a remuneration floor among them. It is recorded as `small_company` (above).
 
 ## No accroissement d'impôt is modelled (art. 444 CIR92)
 
@@ -752,7 +752,7 @@ actually due, so a missing rate can never be mistaken for a zero one.
 **three first accounting periods from the constitution**, for a company that is
 *petite* under art. 1:24 §§1–6 CSA. That test must **never** be gated on
 `is_sme` / section `sme_rate`: those encode art. 215 al. 3, which adds a
-€45.000 remuneration floor, a participation test and a dividend cap. A company
+remuneration floor and a participation test, among other exclusions. A company
 that flunks art. 215 is still exempt from the majoration in its first three
 periods; sharing the flag would silently deny the exemption.
 
@@ -828,11 +828,16 @@ computation → booked entry.
 ## The SME reduced rate is a per-year decision, and the return shows the rate it used
 
 Art. 215 al. 3 CIR92 grants 20 % on the first €100.000 to a *petite société*
-that also clears four negative conditions (participations > 50 % of revalued
-capital+reserves, being 50 %-or-more held by companies, dividends above 13 % of
-paid-up capital, and no director paid €45.000 — or the taxable result where it
-is lower). Those conditions are assessed **per taxable period** and most of
-their inputs (shareholding, group structure) are nowhere in the books, so the
+that none of its exclusions reaches: participations above 50 % of the revalued
+paid-up capital and reserves (1°), half or more of the shares held by companies
+(2°), no director paid the minimum (4°: €45.000 up to assessment year 2026; from
+2027 a base of €25.000 indexed with art. 178 §3 al. 1, 2°, €51.000 for 2027 —
+or the taxable result where it is lower), and from 2027 flat-rate benefits in
+kind above 20 % of the directors' total remuneration (5°, art. 2 §1, 25°; law
+of 15 July 2026). The remuneration test applies from the fifth taxable period.
+The dividend test of the former 3° (13 % of the paid-up capital) was repealed
+from assessment year 2019 (law of 25 December 2017, art. 54, 2°).
+Those conditions are assessed **per taxable period** and most of their inputs (shareholding, group structure) are nowhere in the books, so the
 decision is *recorded*, not computed: `biztax_filing_data` section `sme_rate`
 (`{applies, basis, note}`), with **no row falling back** to the company-wide
 `company_info.is_sme` flag.

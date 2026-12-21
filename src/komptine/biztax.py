@@ -547,6 +547,10 @@ class SmeRemunerationCheck:
     threshold: Decimal
     condition_met: bool
     shortfall: Decimal
+    #: The art. 215 al. 3, 4° amount of the assessment year, before the taxable-result cap.
+    minimum: Decimal
+    #: False when the year's indexed amount is not known yet and an earlier year's stands in.
+    minimum_confirmed: bool
 
 
 @dataclass(frozen=True)
@@ -2318,7 +2322,26 @@ def fiscal_details_for_range(
 # SME remuneration check (Art. 215 §3 CIR/92)
 # ---------------------------------------------------------------------------
 
-_SME_REMUNERATION_MINIMUM = Decimal("45000")
+#: The minimum director remuneration of art. 215 al. 3, 4° CIR92, by assessment year. Up to
+#: 2026 a fixed €45,000. From 2027 (law of 15 July 2026, arts. 80 and 88) a base of €25,000
+#: indexed with the coefficient of art. 178 §3 al. 1, 2° and rounded to the nearest €1,000:
+#: €51,000 for 2027. A later year's figure is added here once the indexed amount is
+#: published; until then the latest known figure is used and the check says so.
+SME_REMUNERATION_MINIMUM = {2026: Decimal("45000"), 2027: Decimal("51000")}
+
+
+def sme_remuneration_minimum(assessment_year: int) -> tuple[Decimal, bool]:
+    """The art. 215 al. 3, 4° minimum for an assessment year, and whether it is the year's own.
+
+    False: the year's indexed amount is not in :data:`SME_REMUNERATION_MINIMUM` yet, and the
+    latest known one stands in for it.
+    """
+    latest = max(SME_REMUNERATION_MINIMUM)
+    if assessment_year > latest:
+        return SME_REMUNERATION_MINIMUM[latest], False
+    year = max((y for y in SME_REMUNERATION_MINIMUM if y <= assessment_year), default=None)
+    return SME_REMUNERATION_MINIMUM[min(SME_REMUNERATION_MINIMUM) if year is None else year], True
+
 
 # Director remuneration for the Art. 215 §2 minimum-remuneration test lives in
 # account 6185 ("Rémunérations des dirigeants d'entreprise") ONLY.  The wider
@@ -2342,8 +2365,9 @@ def check_sme_remuneration(
 ) -> SmeRemunerationCheck:
     """Check the minimum director remuneration condition for SME reduced rate.
 
-    For the 20% rate on the first 100k, at least one director must draw
-    minimum 45,000 EUR (or the taxable result if lower). Remuneration is read
+    For the 20% rate on the first 100k, at least one director must draw the
+    minimum of the assessment year (:func:`sme_remuneration_minimum`: €45,000 up to
+    2026, €51,000 for 2027), or the taxable result if lower. Remuneration is read
     from account 6185 ("Rémunérations des dirigeants d'entreprise") — NOT the
     surrounding 6180-6184 honoraires accounts, which are third-party fees.
 
@@ -2368,7 +2392,9 @@ def check_sme_remuneration(
     ).fetchone()
     director_remuneration = Decimal(str(row["total"])).quantize(_Q)
 
-    threshold = min(_SME_REMUNERATION_MINIMUM, taxable_base)
+    # The exercise ending in ``year`` is assessed the year after (calendar exercises).
+    minimum, minimum_confirmed = sme_remuneration_minimum(year + 1)
+    threshold = min(minimum, taxable_base)
     if threshold < ZERO:
         threshold = ZERO
     condition_met = director_remuneration >= threshold
@@ -2379,6 +2405,8 @@ def check_sme_remuneration(
         threshold=threshold,
         condition_met=condition_met,
         shortfall=shortfall,
+        minimum=minimum,
+        minimum_confirmed=minimum_confirmed,
     )
 
 
@@ -2633,9 +2661,9 @@ def load_small_company(conn: Connection, year: int) -> bool | None:
       of the investment deduction** (art. 201 §1 1°; a company outside it
       deducts 0 %) and the 275U.
     * **art. 215 al. 3** (``sme_rate``) — the reduced-rate test: art. 1:24
-      *plus* four negative conditions and a €45.000 director-remuneration
-      floor. A company without payroll separates the two: it can fail the
-      floor and still be a petite société.
+      *plus* the exclusions of al. 3, the director-remuneration floor among
+      them. A company without payroll separates the two: it can fail the floor
+      and still be a petite société.
     * **art. 218 §2** — the majoration exemption, whose own docs already carry
       this warning.
 
@@ -2834,13 +2862,14 @@ def load_sme_rate(conn: Connection, year: int) -> bool | None:
     """Per-year SME reduced-rate decision, or None when never assessed.
 
     art. 215 CIR92 grants 20% on the first EUR 100,000 to a *petite société*
-    that also clears four negative conditions (al. 3): no participations
-    exceeding 50% of revalued capital + reserves; not 50%-or-more held by
-    other companies; dividends at most 13% of paid-up capital; and at least
-    one director paid EUR 45,000 — or, where the taxable result is lower,
-    at least that result (see :func:`check_sme_remuneration`).  A small
-    company is exempt from the remuneration condition during its first four
-    taxable periods (al. 5).
+    that none of the exclusions of al. 3 reaches: participations exceeding 50% of
+    the revalued paid-up capital and reserves (1°); half or more of the shares held
+    by other companies (2°); no director paid the minimum of the assessment year —
+    or, where the taxable result is lower, at least that result (4°, see
+    :func:`check_sme_remuneration`); and from assessment year 2027, flat-rate
+    benefits in kind above 20 % of the directors' total remuneration (5°, art. 2
+    §1, 25°).  The remuneration test applies from the fifth taxable period since
+    the company's constitution.
 
     Those conditions are assessed **per year** and most of their inputs are
     not derivable from the books (shareholding, group structure), which is

@@ -3301,7 +3301,7 @@ def create_app() -> FastAPI:
                     "format 'komptine-tax-facts/1': the figures komptine already computes for "
                     "the return and the accounts, in one call (company, exercise, final, "
                     "blockers, accounts incl. equity, corporate_tax, "
-                    "director_remuneration against the €45,000 test, advance_payments "
+                    "director_remuneration against the art. 215 minimum, advance_payments "
                     "with the art. 218 majoration and the payment per quarter that would "
                     "neutralise it, non_deductible_expenses, investment_deduction with "
                     "its lots {origin_year, regime, amount, last_year (null = no "
@@ -9617,8 +9617,8 @@ def create_app() -> FastAPI:
     def api_biztax_facts(request: Request, year: int = Query(...)):
         """The figures behind the year's tax advice (``komptine tax facts``).
 
-        Result, corporate tax and rate, director remuneration against the €45,000
-        test, advance payments and the art. 218 surcharge, non-deductible expenses,
+        Result, corporate tax and rate, director remuneration against the art. 215
+        minimum, advance payments and the art. 218 surcharge, non-deductible expenses,
         investment deduction lot by lot, vehicles, equity, VAT returns filed against
         computed — each the figure komptine files or publishes, amounts as strings.
         ``final`` is false while the BizTax fill sheet has a blocker. 409 on a stub
