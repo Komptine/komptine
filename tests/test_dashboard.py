@@ -643,6 +643,39 @@ class TestDashboardPages:
         assert resp.status_code == 200
         assert "Overview" in resp.text
 
+    def test_overview_of_empty_books_says_where_to_start(self, client):
+        """Nothing imported for the year is not « all clear »."""
+        resp = client.get("/dashboard/?year=2025")
+        assert resp.status_code == 200
+        assert "Nothing recorded for 2025 yet" in resp.text
+        assert "Everything looks up to date" not in resp.text
+
+    def test_overview_with_a_bank_line_lists_its_work(self, notes_client):
+        registered = notes_client.post(
+            "/bank/accounts", json={"iban": "BE123", "currency": "EUR", "label": "Current"}
+        )
+        assert registered.status_code == 200, registered.text
+        resp = notes_client.get("/dashboard/?year=2025")
+        assert resp.status_code == 200
+        assert "Nothing recorded for 2025 yet" not in resp.text
+        assert "1 bank transaction still needs a category" in resp.text
+
+    def test_overview_does_not_hide_an_error(self, seeded_app, monkeypatch):
+        """A failing figure is a 500, as on the page it comes from, never a blank panel."""
+
+        def broken(*args, **kwargs):
+            raise ValueError("broken on purpose")
+
+        monkeypatch.setattr("komptine.doctor.diagnose", broken)
+        with TestClient(seeded_app, raise_server_exceptions=False) as c:
+            assert c.get("/dashboard/?year=2025").status_code == 500
+
+    def test_guide_numbers_its_steps_once(self, client):
+        resp = client.get("/dashboard/explications")
+        assert resp.status_code == 200
+        assert "<strong>Upload your invoices and receipts</strong>" in resp.text
+        assert "<strong>1." not in resp.text
+
     def test_balance_sheet(self, client):
         resp = client.get("/dashboard/balance-sheet?year=2025")
         assert resp.status_code == 200

@@ -35,23 +35,23 @@
 
 <ol style="padding-left:20px;display:flex;flex-direction:column;gap:10px">
   <li>
-    <strong>{{ _("1. Upload your invoices and receipts") }}</strong> —
+    <strong>{{ _("Upload your invoices and receipts") }}</strong> —
     {{ _("Drop PDFs or photos on <a href=\"/dashboard/documents/upload?year={year}\">Upload</a> (or many at once on <a href=\"/dashboard/documents/bulk-upload?year={year}\">Bulk upload</a>). AI reads the supplier, dates, amounts, and VAT for you to review.", year=year) }}
   </li>
   <li>
-    <strong>{{ _("2. Review bank movements") }}</strong> —
+    <strong>{{ _("Review bank movements") }}</strong> —
     {{ _("Check <a href=\"/dashboard/bank?year={year}\">Bank</a> to see every incoming and outgoing payment. Each line gets a contact (supplier or customer) and an expense/income category.", year=year) }}
   </li>
   <li>
-    <strong>{{ _("3. Match payments to invoices") }}</strong> —
+    <strong>{{ _("Match payments to invoices") }}</strong> —
     {{ _("Open <a href=\"/dashboard/matching?year={year}\">Matching</a> to preview suggested pairs and confirm them in one click. Anything still missing an invoice appears under <a href=\"/dashboard/coverage?year={year}\">Missing documents</a>.", year=year) }}
   </li>
   <li>
-    <strong>{{ _("4. Follow VAT and results") }}</strong> —
+    <strong>{{ _("Follow VAT and results") }}</strong> —
     {{ _("Check your profit and loss under <em>Annual accounts</em>, and your quarterly VAT position under <em>VAT</em>. {product} prepares the figures and files; you (or your accountant) upload them on Intervat or BizTax.", product=display_name()) }}
   </li>
   <li>
-    <strong>{{ _("5. Close the year and export") }}</strong> —
+    <strong>{{ _("Close the year and export") }}</strong> —
     {{ _("At year end, check <em>Year End</em> for adjustments and closing, review <em>Corporate tax</em> and <em>Tax advice</em>, and download your NBB annual accounts or Excel workbook from <em>Exports &amp; filings</em>.") }}
   </li>
 </ol>

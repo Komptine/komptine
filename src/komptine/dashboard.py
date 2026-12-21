@@ -494,7 +494,6 @@ def dashboard_index(request: Request):
     """Render the Overview home page, or redirect fiscaliste to annual accounts."""
     from komptine.auth import get_authenticated_user, is_fiscaliste
     from komptine.doctor import diagnose
-    from komptine.exceptions import KomptineError
     from komptine.reports import profit_and_loss
     from komptine.vat_filing import filing_mode
 
@@ -508,20 +507,11 @@ def dashboard_index(request: Request):
         year = ctx["year"] if ctx["year"] != "all" else ctx["years"][0]
         ctx["year"] = year
 
-        try:
-            ctx["pnl"] = profit_and_loss(conn, f"{year}-01-01", f"{year}-12-31")
-        except (KomptineError, ValueError):
-            ctx["pnl"] = None
-
-        try:
-            ctx["diagnosis"] = diagnose(conn, year, today=datetime.date.today(), linked_conn=None)
-        except (KomptineError, ValueError):
-            ctx["diagnosis"] = None
-
-        try:
-            ctx["vat_filing_mode"] = filing_mode(conn)
-        except (KomptineError, ValueError):
-            ctx["vat_filing_mode"] = None
+        # Empty books compute too (zero figures, step 00 next): an error here is a real
+        # one and surfaces, as it does on the pages these figures come from.
+        ctx["pnl"] = profit_and_loss(conn, f"{year}-01-01", f"{year}-12-31")
+        ctx["diagnosis"] = diagnose(conn, year, today=datetime.date.today(), linked_conn=None)
+        ctx["vat_filing_mode"] = filing_mode(conn)
 
         # Quick actionable counts for the selected year
         year_start = f"{year}-01-01"
@@ -546,6 +536,12 @@ def dashboard_index(request: Request):
             "AND d.document_date >= ? AND d.document_date <= ? "
             "AND NOT EXISTS (SELECT 1 FROM allocations a WHERE a.document_id = d.id) "
             "AND NOT EXISTS (SELECT 1 FROM entry_document_links e WHERE e.document_id = d.id)",
+            (year_start, year_end),
+        ).fetchone()["n"]
+
+        documents_in_year = conn.execute(
+            "SELECT COUNT(*) AS n FROM documents "
+            "WHERE is_void = 0 AND document_date >= ? AND document_date <= ?",
             (year_start, year_end),
         ).fetchone()["n"]
 
@@ -575,6 +571,8 @@ def dashboard_index(request: Request):
             "pending_addressee": pending_addressee,
             "unparsed_files": unparsed_files,
             "has_tasks": has_tasks,
+            # Nothing of the year imported yet: not « all clear », but where to start.
+            "empty_year": not enriched and not documents_in_year,
         }
         return templates.TemplateResponse(request, "home.html", context=ctx)
     finally:
