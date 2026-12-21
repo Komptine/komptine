@@ -267,6 +267,8 @@ def tax_facts(conn: Connection, year: int, *, linked_conn: Connection | None) ->
             "account": "6185",
             "amount": _money(remuneration.director_remuneration),
             "threshold": _money(remuneration.threshold),
+            "minimum": _money(remuneration.minimum),
+            "minimum_confirmed": remuneration.minimum_confirmed,
             "shortfall": _money(remuneration.shortfall),
             "condition_met": remuneration.condition_met,
         },

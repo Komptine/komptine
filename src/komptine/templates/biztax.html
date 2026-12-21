@@ -543,8 +543,11 @@
                 {% else %}
                 <span style="color:var(--bad);font-weight:600">{{ _("not met, short by {amount}", amount=r.shortfall | euros) }}</span>
                 {% endif %}
-                {% if r.threshold < 45000 %}
-                {{ _("(threshold reduced to the taxable income, below 45.000)") }}
+                {% if r.threshold < r.minimum %}
+                {{ _("(threshold reduced to the taxable income, below {amount})", amount=r.minimum | euros) }}
+                {% endif %}
+                {% if not r.minimum_confirmed %}
+                {{ _("(the indexed minimum of this assessment year is not known yet: the latest known one, {amount}, is used)", amount=r.minimum | euros) }}
                 {% endif %}
               </div>
               {% endif %}

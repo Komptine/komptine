@@ -23,7 +23,7 @@ say in the advice that its figures are provisional and why.
 |---|---|
 | `accounts` | turnover, result before tax, tax, net result, balance sheet total, equity by heading |
 | `corporate_tax` | taxable base, whether the reduced rate was applied and the recorded decisions behind it, the tax, the art. 218 surcharge, losses carried forward |
-| `director_remuneration` | what account `6185` carries over the exercise against the €45,000 test (or the taxable base, if lower), and the shortfall |
+| `director_remuneration` | what account `6185` carries over the exercise against the year's minimum (`minimum`; `minimum_confirmed` false when the year's indexed amount is not known yet) or the taxable base, if lower, and the shortfall |
 | `advance_payments` | what was paid per quarter, the surcharge rate on file, and the payment per quarter that would have neutralised the surcharge |
 | `non_deductible_expenses` | the add-backs account by account (`of_which_tax` is the corporate tax itself) |
 | `investment_deduction` | qualifying assets, excluded ones and why, assets still to verify; what carries in, is used, `expired` this year and carries out — lot by lot under `lots`, each with its `last_year` (`null` = no limit) and the `rule` that limits it |
@@ -39,17 +39,16 @@ exemption of a small company during its first four taxable periods (`exercise.co
 
 For each topic: the figures, the test, and — when it applies — the lead, with its legal basis.
 
-1. **Director remuneration and the tax rate.** Does a director receive at least €45,000, or at
-   least the taxable income? If not, the reduced 20 % rate is lost and a separate assessment may
-   apply (art. 215 and 219quinquies CIR92). Show the amounts and what adjusting the remuneration
+1. **Director remuneration and the tax rate.** Does a director receive at least the year's
+   minimum (`director_remuneration.minimum`), or at least the taxable income? From assessment
+   year 2027, do the flat-rate benefits in kind stay within 20 % of the directors' total
+   remuneration? If not, the reduced 20 % rate is lost and a separate assessment may apply
+   (art. 215 al. 3, 4° and 5°, and 219quinquies CIR92). Show the amounts and what adjusting the remuneration
    would change, including social contributions and personal income tax.
 2. **Profit distribution, and the order in which money leaves the company.**
    - Repaying a director's loan or current account is not taxed: it comes before a dividend.
    - Dividends: withholding tax 30 %, reduced VVPRbis rates under art. 269 §2 CIR92 when the
      shares qualify.
-   - A dividend above 13 % of the paid-up capital at the start of the period costs the reduced
-     rate for the whole period (art. 215 al. 3, 3° CIR92). Fewer, larger distributions then cost
-     less than one every year: show the amount.
    - The liquidation reserve: 10 % contribution (art. 184quater and 219quater CIR92), then a
      reduced withholding tax on later distribution. Or keep the profit in the company.
    - Check the SRL distribution tests (art. 5:142–5:143 CSA).

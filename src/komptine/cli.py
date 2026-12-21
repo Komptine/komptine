@@ -7280,9 +7280,11 @@ def biztax_set_sme_rate(
 ) -> None:
     """Record the reduced-rate decision for an exercise (art. 215 al. 3 CIR92).
 
-    20 % on the first €100,000, for a petite société that also clears the four negative
-    conditions and pays a director €45,000 (or the taxable result, when lower). It is not the
-    small-company decision (art. 1:24 CSA, `komptine biztax set-small-company`).
+    20 % on the first €100,000, for a petite société that no exclusion of art. 215 al. 3
+    reaches: among them, a director paid the year's minimum (€45,000 up to assessment year
+    2026, €51,000 for 2027) or the taxable result when lower, and from 2027 flat-rate benefits
+    in kind of at most 20 % of the directors' pay. It is not the small-company decision
+    (art. 1:24 CSA, `komptine biztax set-small-company`).
     """
     from komptine.biztax import SME_RATE_SECTION, record_decision, save_sme_rate
     from komptine.exceptions import KomptineError

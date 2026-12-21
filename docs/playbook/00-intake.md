@@ -25,7 +25,8 @@ human's reply you can work alone. Adapt the language (French, Dutch, English) to
 
 | Batch | Question | Options |
 |---|---|---|
-| Company | Legal form? | SRL/BV · SA/NV · SC/CV · other |
+| Company | Legal form? | SRL/BV · SA/NV · SC/CV · SNC/VOF or SComm/CommV · other |
+| | For an SNC/VOF or SComm/CommV: are all the partners with unlimited liability individuals? | yes · no, at least one is a company |
 | | Does the financial year follow the calendar year? | yes · no (first year longer than 12 months) · no (other) |
 | | How does the company file its VAT today? | quarterly returns · monthly returns · partly exempt (pro-rata deduction) · no periodic return (franchise or exempt) |
 | | Who files the VAT returns today, and the last one filed? | the company on Intervat · an accountant · not yet registered |
@@ -41,6 +42,11 @@ human's reply you can work alone. Adapt the language (French, Dutch, English) to
 | Tax and expectations | Tax losses or investment deductions carried forward? | yes · no · don't know |
 | | Shares issued under the VVPRbis regime? | yes · no · don't know |
 | | What do you expect? (multi-select) | books · VAT check · annual accounts · tax return figures · tax advice |
+
+An SNC/VOF or SComm/CommV files its annual accounts with the National Bank only when it is large
+and at least one partner with unlimited liability is a company (art. 3:9 CSA). komptine's year end
+(steps 07 to 09) works towards that filing, so it does not keep the books of one that files
+nothing yet: tell the human so before anything else, and stop there.
 
 Free text, in the plain message: a contact phone number (the 281.50 slips need one), the
 enterprise number if you could not find it, the names of the
