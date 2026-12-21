@@ -146,7 +146,14 @@
       </a>
       {% endif %}
 
-      {% if not counts.has_tasks %}
+      {% if not counts.has_tasks and counts.empty_year %}
+      <div class="task-card" style="cursor:default">
+        <div>
+          <div class="task-card-title">{{ _("Nothing recorded for {year} yet", year=year) }}</div>
+          <div class="task-card-sub">{{ _("Start by importing bank statements or uploading your first invoice.") }}</div>
+        </div>
+      </div>
+      {% elif not counts.has_tasks %}
       <div class="task-card is-ok" style="cursor:default">
         <div>
           <div class="task-card-title">{{ _("Everything looks up to date for {year}", year=year) }}</div>
@@ -187,7 +194,6 @@
       <span>{{ _("Year progress") }}</span>
     </div>
 
-    {% if diagnosis %}
     <div class="step-list">
       {% for s in diagnosis.steps %}
       {% if s.status != 'not_applicable' %}
@@ -225,11 +231,6 @@
       {% endif %}
       {% endfor %}
     </div>
-    {% else %}
-    <div class="alert alert-info">
-      {{ _("Start by importing bank statements or uploading your first invoice.") }}
-    </div>
-    {% endif %}
   </div>
 </div>
 {% endblock %}
