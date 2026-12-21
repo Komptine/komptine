@@ -1,0 +1,56 @@
+{# Shared UI component macros (import `with context` so `_()` works). #}
+
+{# Plain-language document type label #}
+{% macro doc_type_label(code) -%}
+{% if code == 'purchase_invoice' %}{{ _("Supplier invoice") }}
+{%- elif code == 'sale_invoice' %}{{ _("Customer invoice") }}
+{%- elif code == 'credit_note_purchase_reversal' %}{{ _("Supplier credit note") }}
+{%- elif code == 'credit_note_sale_reversal' %}{{ _("Customer credit note") }}
+{%- elif code == 'tax_govt' %}{{ _("Tax notice") }}
+{%- elif code == 'receipt' %}{{ _("Receipt") }}
+{%- elif code == 'other' %}{{ _("Other") }}
+{%- else %}{{ code | replace('_', ' ') | title }}{% endif %}
+{%- endmacro %}
+
+{# Plain-language journal code badge #}
+{% macro journal_label(code) -%}
+{% if code == 'ACH' %}{{ _("Purchases (ACH)") }}
+{%- elif code == 'VEN' %}{{ _("Sales (VEN)") }}
+{%- elif code == 'FIN' %}{{ _("Bank (FIN)") }}
+{%- elif code == 'OD' %}{{ _("Adjustments (OD)") }}
+{%- elif code == 'OUV' %}{{ _("Opening (OUV)") }}
+{%- else %}{{ code }}{% endif %}
+{%- endmacro %}
+
+{# Shared audit trail table (used by document, bank_detail, entity_detail) #}
+{% macro audit_trail_section(audit_entries) %}
+{% if audit_entries %}
+<div class="page-body" style="padding-top:16px">
+  <details class="bt-section">
+    <summary>{{ _("Change history ({n})", n=audit_entries | length) }}</summary>
+    <div class="bt-section-body table-scroll">
+      <table class="ledger-table">
+        <thead>
+          <tr>
+            <th>{{ _("When") }}</th>
+            <th>{{ _("User") }}</th>
+            <th>{{ _("Action") }}</th>
+            <th>{{ _("Details") }}</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for a in audit_entries %}
+          <tr>
+            <td class="cell-ident">{{ a.created_at[:19] if a.created_at else '—' }}</td>
+            <td class="cell-muted">{{ a.username or '—' }}</td>
+            <td class="cell-ident">{{ a.action }}</td>
+            <td class="cell-muted" style="white-space:normal;max-width:460px">{{ a.changes or '' }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </details>
+</div>
+{% endif %}
+{% endmacro %}

@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_macros/layout.html" import documents_tabs with context %}
 {% block title %}{{ _("Upload Document") }} — {{ company }}{% endblock %}
 
 {% block content %}
@@ -10,14 +11,9 @@
     <div class="subtitle">{{ _("PDF, JPG, or PNG — parsed by AI") }}</div>
   </div>
   <div class="page-actions">
-    <div class="tab-switcher">
-      <span class="pill is-active">{{ _("New document") }}</span>
-      <a href="/dashboard/documents/bulk-upload" class="pill">{{ _("Bulk upload files") }}</a>
-    </div>
-    <span style="width:1px;background:var(--rule);margin:0 4px;align-self:stretch"></span>
-    <a href="/dashboard/documents?year={{ year }}" class="btn-ghost">&larr; {{ _("Back to documents") }}</a>
   </div>
 </div>
+{{ documents_tabs(year, 'upload', is_superuser) }}
 
 <div style="padding: 20px 32px 40px; max-width: 800px">
 
@@ -200,6 +196,7 @@
         entityLinked: {{ _("Linked to entity: {entity}", entity="{entity}") | tojson }},
         docCreated: {{ _("Document created successfully.") | tojson }},
         viewDoc: {{ _("View document →") | tojson }},
+        uploadAnother: {{ _("Upload another document") | tojson }},
         failedDot: {{ _("Failed.") | tojson }}
     };
     // Loading overlay + error helper (not inherited from base_ledger)
@@ -437,8 +434,9 @@
                 '<option value="TAX"' + (vl.vat_grid_code === 'TAX' ? ' selected' : '') + '>TAX — ' + escHtml(T.grids['TAX']) + '</option>' +
                 '<option value="OTHER"' + (vl.vat_grid_code === 'OTHER' ? ' selected' : '') + '>OTHER — ' + escHtml(T.grids['OTHER']) + '</option>' +
                 '<option value="WRITEOFF"' + (vl.vat_grid_code === 'WRITEOFF' ? ' selected' : '') + '>WRITEOFF — ' + escHtml(T.grids['WRITEOFF']) + '</option></select></td>' +
-            '<td><button type="button" class="btn-danger" style="font-size:10px;padding:2px 6px" onclick="this.closest(\'tr\').remove(); validateAmounts()">×</button></td>';
+            '<td><button type="button" class="btn-danger btn-sm vl-remove">×</button></td>';
         var rs = tr.querySelector('.vl-rate'), bi = tr.querySelector('.vl-base'), vi = tr.querySelector('.vl-vat'), ds = tr.querySelector('.vl-delta');
+        tr.querySelector('.vl-remove').addEventListener('click', function() { tr.remove(); validateAmounts(); });
         function showDelta() {
             var r = parseFloat(rs.value), b = parseFloat(bi.value), v = parseFloat(vi.value);
             if (isNaN(r) || isNaN(b) || isNaN(v) || r === 0) { ds.style.display = 'none'; validateAmounts(); return; }
@@ -509,14 +507,18 @@
             status.textContent = '';
             if (r.ok) {
                 var entityNote = (r.data.entity_created ? T.entityCreated : T.entityLinked).replace('{entity}', r.data.entity_name);
-                document.getElementById('step-3').innerHTML = '<div style="padding:20px;border:1px solid var(--ok);border-radius:var(--radius);background:var(--ok-soft)"><strong style="color:var(--ok)">' + escHtml(T.docCreated) + '</strong><br><span style="font-size:12px;color:var(--ink-2)">' + escHtml(entityNote) + '</span><br><br><a href="/dashboard/document/' + encodeURIComponent(r.data.document_id) + '" class="btn-primary" style="font-size:12px">' + escHtml(T.viewDoc) + '</a></div>';
+                document.getElementById('step-3').innerHTML = '<div class="alert alert-ok"><strong>' + escHtml(T.docCreated) + '</strong><br><span style="font-size:12.5px;color:var(--ink-2)">' + escHtml(entityNote) + '</span><div style="margin-top:14px;display:flex;gap:8px;flex-wrap:wrap"><a href="/dashboard/document/' + encodeURIComponent(r.data.document_id) + '" class="btn-primary">' + escHtml(T.viewDoc) + '</a><a href="/dashboard/documents/upload" class="btn-ghost">' + escHtml(T.uploadAnother) + '</a></div></div>';
                 showStep(3);
             } else { status.textContent = apiError(r.data, T.failedDot); status.style.color = 'var(--bad)'; btn.disabled = false; }
         })
         .catch(function() { status.textContent = T.networkErrorDot; status.style.color = 'var(--bad)'; btn.disabled = false; });
     });
 
-    document.getElementById('back-btn').addEventListener('click', function() { showStep(1); parseBtn.disabled = false; });
+    document.getElementById('back-btn').addEventListener('click', function() {
+        if (urlFileId) { window.location.assign('/dashboard/documents/upload'); return; }
+        showStep(1);
+        parseBtn.disabled = false;
+    });
 
     function showStep(n) {
         document.getElementById('step-1').style.display = n === 1 ? '' : 'none';

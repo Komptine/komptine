@@ -1,5 +1,7 @@
 {% extends "base.html" %}
 {% from "_macros/status.html" import status_bar, status_tag, stat_item %}
+{% from "_macros/layout.html" import documents_tabs with context %}
+{% from "_macros/components.html" import doc_type_label with context %}
 {% block title %}{{ _("Document coverage {year}", year=year) }} — {{ company }}{% endblock %}
 
 {% block content %}
@@ -14,23 +16,25 @@
     <a href="/dashboard/coverage.xlsx?year={{ year }}" class="btn-ghost" download>{{ _("Export to Excel") }}</a>
   </div>
 </div>
+{{ documents_tabs(year, 'coverage', is_superuser) }}
 
 {# ── Stat strip ──────────────────────────────────────────── #}
 <div class="stat-strip" style="grid-template-columns: repeat(4, 1fr)">
-  {{ stat_item(_("TX gaps"), tx_gaps | length, _("booked, need a document"), 'var(--bad)' if tx_gaps else 'var(--ok)') }}
-  {{ stat_item(_("Doc gaps"), doc_gaps | length, _("invoices not fully matched"), 'var(--warn)' if doc_gaps else 'var(--ok)') }}
-  {{ stat_item(_("N/A overrides"), na_txs | length, _("per-transaction exemptions")) }}
-  {{ stat_item(_("Exempt accounts"), exempt_accounts | length, _("doc_required = 0 with activity")) }}
+  {{ stat_item(_("Missing invoices"), tx_gaps | length, _("bank payments needing an invoice"), 'var(--bad)' if tx_gaps else 'var(--ok)') }}
+  {{ stat_item(_("Unmatched invoices"), doc_gaps | length, _("invoices not fully matched"), 'var(--warn)' if doc_gaps else 'var(--ok)') }}
+  {{ stat_item(_("Marked N/A"), na_txs | length, _("transactions marked no invoice needed")) }}
+  {{ stat_item(_("Exempt categories"), exempt_accounts | length, _("categories needing no invoice")) }}
 </div>
 
 {# ── a) TX-side gaps ─────────────────────────────────────── #}
-<div style="padding: 20px 32px 0">
+<div class="page-body" style="padding-bottom:0">
   <div class="report-section-title" style="margin-bottom:8px">
-    <span>{{ _("Transactions missing a document") }} (<span id="tx-gaps-count">{{ tx_gaps | length }}</span>)</span>
+    <span>{{ _("Payments missing an invoice or receipt") }} (<span id="tx-gaps-count">{{ tx_gaps | length }}</span>)</span>
   </div>
-  <div class="text-muted" style="margin-bottom:8px;font-size:12px">
-    {{ _("Booked bank transactions of {year} whose contra account requires a document (status Undocumented or Partial — same derivation as the bank page).", year=year) }}
+  <div class="text-muted" style="margin-bottom:8px;font-size:12.5px">
+    {{ _("Bank payments in {year} that still need a supporting invoice or receipt.", year=year) }}
   </div>
+  <div class="table-scroll">
   <table class="ledger-table">
     <thead>
       <tr>
@@ -61,16 +65,18 @@
       {% endif %}
     </tbody>
   </table>
+  </div>
 </div>
 
 {# ── b) Doc-side gaps ────────────────────────────────────── #}
-<div style="padding: 20px 32px 0">
+<div class="page-body" style="padding-bottom:0">
   <div class="report-section-title" style="margin-bottom:8px">
     <span>{{ _("Invoices not fully matched") }} (<span id="doc-gaps-count">{{ doc_gaps | length }}</span>)</span>
   </div>
-  <div class="text-muted" style="margin-bottom:8px;font-size:12px">
-    {{ _("Non-void invoices (and assimilated) dated {year} with an unallocated remainder across allocations and direct entry links — same derivation as the Documents page.", year=year) }}
+  <div class="text-muted" style="margin-bottom:8px;font-size:12.5px">
+    {{ _("Invoices dated {year} that are not yet fully linked to a bank payment.", year=year) }}
   </div>
+  <div class="table-scroll">
   <table class="ledger-table">
     <thead>
       <tr>
@@ -91,7 +97,7 @@
         {{ status_bar(status_key) }}
         <td class="cell-ident">{{ d.document_date }}</td>
         <td>{{ d.supplier_or_customer or '—' }}</td>
-        <td style="font-size:12px">{{ d.document_type }}</td>
+        <td style="font-size:12px">{{ doc_type_label(d.document_type) }}</td>
         <td class="amount">{{ d.amount_incl_vat | euros }}&nbsp;{{ d.currency | currency_symbol }}</td>
         <td class="amount">{{ d.allocated | euros }}</td>
         <td class="amount" style="font-weight:600">{{ d.remaining | euros }}</td>
@@ -103,16 +109,18 @@
       {% endif %}
     </tbody>
   </table>
+  </div>
 </div>
 
 {# ── c) N/A registry ─────────────────────────────────────── #}
-<div style="padding: 20px 32px 0">
+<div class="page-body" style="padding-bottom:0">
   <div class="report-section-title" style="margin-bottom:8px">
-    <span>{{ _("N/A registry — per-transaction overrides") }} (<span id="na-tx-count">{{ na_txs | length }}</span>)</span>
+    <span>{{ _("Payments marked “no invoice needed”") }} (<span id="na-tx-count">{{ na_txs | length }}</span>)</span>
   </div>
-  <div class="text-muted" style="margin-bottom:8px;font-size:12px">
-    {{ _("Transactions of {year} flagged <code>doc_not_required</code>, with the latest audit-log justification for the flag when one exists.", year=year) }}
+  <div class="text-muted" style="margin-bottom:8px;font-size:12.5px">
+    {{ _("Bank payments in {year} explicitly marked as requiring no invoice, with the recorded reason.", year=year) }}
   </div>
+  <div class="table-scroll">
   <table class="ledger-table">
     <thead>
       <tr>
@@ -146,16 +154,17 @@
       {% endif %}
     </tbody>
   </table>
+  </div>
 </div>
 
-<div style="padding: 20px 32px 40px">
+<div class="page-body">
   <div class="report-section-title" style="margin-bottom:8px">
-    <span>{{ _("N/A registry — account-level exemptions with activity") }} (<span id="exempt-accounts-count">{{ exempt_accounts | length }}</span>)</span>
+    <span>{{ _("Categories that don't require an invoice") }} (<span id="exempt-accounts-count">{{ exempt_accounts | length }}</span>)</span>
   </div>
-  <div class="text-muted" style="margin-bottom:8px;font-size:12px">
-    {{ _("Accounts with <code>doc_required = 0</code> that received booked bank transactions in {year}.", year=year) }}
-    {{ _("Class 1, 3-5 accounts need no document beyond the bank statement by chart-of-accounts default (settlements, tax payments, internal transfers).") }}
+  <div class="text-muted" style="margin-bottom:8px;font-size:12.5px">
+    {{ _("Categories active in {year} where the bank statement itself is sufficient proof (e.g. internal transfers, tax payments, payroll settlements).", year=year) }}
   </div>
+  <div class="table-scroll">
   <table class="ledger-table">
     <thead>
       <tr>
@@ -177,7 +186,7 @@
           {% if acc.audit %}
             {% if acc.audit.reason %}{{ acc.audit.reason }} — {% endif %}<span class="cell-muted">{{ acc.audit.username }} · {{ acc.audit.created_at }}</span>
           {% else %}
-            <span class="cell-muted">{{ _("Chart-of-accounts default (doc_required = 0)") }}</span>
+            <span class="cell-muted">{{ _("No invoice required for this category") }}</span>
           {% endif %}
         </td>
       </tr>
@@ -187,6 +196,6 @@
       {% endif %}
     </tbody>
   </table>
+  </div>
 </div>
-
 {% endblock %}

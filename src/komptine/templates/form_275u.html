@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% from "_macros/status.html" import stat_item %}
+{% from "_macros/layout.html" import tax_tabs with context %}
 {% block title %}{{ _("Form 275 U") }} — {{ _("AY {year}", year=result.assessment_year) }} — {{ company }}{% endblock %}
 
 {% block content %}
@@ -21,9 +22,9 @@
     <a href="/dashboard/form-275u.pdf?year={{ year }}" class="btn-ghost" download>{{ _("Form 275 U (PDF)") }}</a>
     {% endif %}
     <a href="/dashboard/form-275u.xlsx?year={{ year }}" class="btn-ghost" download>{{ _("Export to Excel") }}</a>
-    <a href="/dashboard/biztax?year={{ year }}" class="btn-ghost">Cadre VI</a>
   </div>
 </div>
+{{ tax_tabs(year, 'form-275u', is_superuser) }}
 
 {# ── Stat strip ──────────────────────────────────────────── #}
 <div class="stat-strip" style="grid-template-columns: repeat(4, 1fr)">

@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_macros/layout.html" import tax_tabs with context %}
 {% block title %}{{ _("BizTax fill sheet") }} — {{ _("AY {year}", year=sheet.assessment_year) }} — {{ company }}{% endblock %}
 
 {% block content %}
@@ -10,10 +11,9 @@
       {{ _("period from {start} to {end}", start=sheet.period_from, end=sheet.period_to) }}</div>
   </div>
   <div class="page-actions">
-    <a href="/dashboard/biztax?year={{ year }}" class="btn-ghost">{{ _("Computation (BizTax)") }}</a>
-    <a href="/dashboard/form-275u?year={{ year }}" class="btn-ghost">{{ _("Form 275 U") }}</a>
   </div>
 </div>
+{{ tax_tabs(year, 'fill-sheet', is_superuser) }}
 
 <div class="fs-body">
   <p class="fs-lead">

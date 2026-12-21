@@ -500,7 +500,7 @@ def test_facts_read_the_linked_company_like_the_fill_sheet(app_db, monkeypatch):
 def test_dashboard_page(client, app_db):
     empty = client.get("/dashboard/tax-advice?year=2025", auth=("boss", "pw"))
     assert empty.status_code == 200
-    assert "written at the end of the year" in empty.text
+    assert "No tax advice has been published" in empty.text
     # The menu's link, and nothing else yet: no advice is published.
     assert empty.text.count('href="/dashboard/tax-advice?year=2025"') == 1
 

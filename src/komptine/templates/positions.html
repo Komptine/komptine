@@ -32,7 +32,8 @@
     {% endif %}
   </div>
   {% if positions %}
-  <table class="table" style="font-size:13px">
+  <div class="table-scroll">
+  <table class="ledger-table" style="font-size:13px">
     <thead>
       <tr>
         <th>ID</th>
@@ -96,6 +97,7 @@
       {% endfor %}
     </tbody>
   </table>
+  </div>
   {% else %}
   <p style="color:var(--ink-3)">{{ _("No positions registered.") }}</p>
   {% endif %}
@@ -266,7 +268,7 @@
     </tbody>
   </table>
   {% else %}
-  <p style="color:var(--ink-3);padding:1rem 0">{{ _("No FX rates in database. Seed with <code style=\"font-family:var(--font-mono)\">komptine fx seed</code>.") }}</p>
+  <p style="color:var(--ink-3);padding:1rem 0">{{ _("No exchange rates recorded yet.") }}</p>
   {% endif %}
 </div>
 {% endblock %}

@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_macros/layout.html" import documents_tabs with context %}
 {% block title %}{{ _("Bulk Upload Files") }} — {{ company }}{% endblock %}
 
 {% block content %}
@@ -7,17 +8,12 @@
   <div>
     <div class="eyebrow">{{ _("Capture") }} · {{ _("Import") }}</div>
     <h1>{{ _("Bulk upload files") }}</h1>
-    <div class="subtitle">{{ _("Upload many files or folders to R2 storage") }}</div>
+    <div class="subtitle">{{ _("Upload multiple invoices or folders at once") }}</div>
   </div>
   <div class="page-actions">
-    <div class="tab-switcher">
-      <a href="/dashboard/documents/upload" class="pill">{{ _("New document") }}</a>
-      <span class="pill is-active">{{ _("Bulk upload files") }}</span>
-    </div>
-    <span style="width:1px;background:var(--rule);margin:0 4px;align-self:stretch"></span>
-    <a href="/dashboard/documents?year={{ year }}" class="btn-ghost">&larr; {{ _("Back to documents") }}</a>
   </div>
 </div>
+{{ documents_tabs(year, 'bulk-upload', is_superuser) }}
 
 <div style="padding: 20px 32px 40px; max-width: 800px">
 

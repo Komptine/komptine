@@ -1,23 +1,18 @@
 {% extends "base.html" %}
+{% from "_macros/layout.html" import documents_tabs with context %}
+{% from "_macros/components.html" import doc_type_label with context %}
 {% block title %}{{ _("Pending addressee") }} — {{ company }}{% endblock %}
 
 {% block content %}
-{% set doc_type_labels = {
-  'purchase_invoice': _("Purchase invoice"), 'sale_invoice': _("Sale invoice"),
-  'credit_note_purchase_reversal': _("Credit note (purchase reversal)"),
-  'credit_note_sale_reversal': _("Credit note (sale reversal)"),
-  'tax_govt': _("Tax/Govt"), 'receipt': _("Receipt"), 'other': _("Other")} %}
 {# ── Page header ─────────────────────────────────────────── #}
 <div class="page-header">
   <div>
     <div class="eyebrow">{{ _("Capture") }} · {{ _("Documents") }} · {{ _("Review queue") }}</div>
-    <h1>{{ _("Pending addressee") }}</h1>
-    <div class="subtitle">{{ _("Documents not yet attributed to a beneficiary entity") }}</div>
-  </div>
-  <div class="page-actions">
-    <a href="/dashboard/documents" class="btn-ghost">&larr; {{ _("All documents") }}</a>
+    <h1>{{ _("Assign company (addressee)") }}</h1>
+    <div class="subtitle">{{ _("Invoices where it is not yet confirmed which company the expense belongs to") }}</div>
   </div>
 </div>
+{{ documents_tabs(year, 'documents', is_superuser) }}
 
 <div style="padding: 0 32px 40px; max-width: 1000px">
 <p style="color:var(--ink-2);font-size:13px;line-height:1.6">
@@ -41,7 +36,7 @@
     {% for d in documents %}
     <tr>
       <td class="cell-ident" style="white-space:nowrap">{{ d.document_date }}</td>
-      <td>{{ doc_type_labels.get(d.document_type) or (d.document_type | replace('_', ' ') | title) }}</td>
+      <td>{{ doc_type_label(d.document_type) }}</td>
       <td><a href="/dashboard/document/{{ d.id }}" style="color:var(--ink-2)">{{ d.supplier_or_customer }}</a></td>
       <td class="cell-ident">{{ d.document_number or '—' }}</td>
       <td>{{ d.entity_name or '—' }}</td>

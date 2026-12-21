@@ -12,9 +12,9 @@
 <div class="page-header">
   <div>
     <div class="eyebrow">{{ _("Reconcile") }} · {{ _("Matching") }}</div>
-    <h1>{{ _("Matching board") }}</h1>
+    <h1>{{ _("Match payments & invoices") }}</h1>
     <div class="subtitle" id="match-subtitle">
-      {{ _("Run a dry-run to preview matches, then apply the ones you want.") }}
+      {{ _("Preview suggested links between bank payments and invoices, then apply the ones you want.") }}
     </div>
   </div>
   <div class="page-actions">
@@ -43,15 +43,12 @@
 
 {% if dup_extras %}
 {# ── Duplicate-documents warning ────────────────────────── #}
-<div style="margin:0 32px 16px;padding:10px 14px;background:var(--warn-soft);border:1px solid var(--rule);border-radius:6px;font-size:12px;color:var(--ink-2)">
+<div class="alert alert-warn" style="margin:0 32px 16px;font-size:12.5px">
   {% if dup_extras == 1 %}
-  {{ _("<strong>1 duplicate document copy</strong> across 1 group impairs matching — identical live candidates defeat the exactly-one-candidate rules.") }}
-  {% elif dup_groups == 1 %}
-  {{ _("<strong>{n} duplicate document copies</strong> across 1 group impair matching — identical live candidates defeat the exactly-one-candidate rules.", n=dup_extras) }}
+  {{ _("<strong>1 duplicate invoice copy</strong> could block automatic matching — void the extra copy on the Documents page so only the original stays active.") }}
   {% else %}
-  {{ _("<strong>{n} duplicate document copies</strong> across {groups} groups impair matching — identical live candidates defeat the exactly-one-candidate rules.", n=dup_extras, groups=dup_groups) }}
+  {{ _("<strong>{n} duplicate invoice copies</strong> could block automatic matching — void the extra copies on the Documents page so only the originals stay active.", n=dup_extras) }}
   {% endif %}
-  {{ _("Void the extra copies (<code>duplicate_of</code> &rarr; the authoritative copy).") }}
 </div>
 {% endif %}
 
@@ -613,7 +610,7 @@ function _appendMatchRow(tbody, m, idx) {
               ? '<span title="' + escHtml(T.fillsRemainder) + '">' + mAmt.toFixed(2) + ' <span style="font-size:10px;color:var(--ink-3)">/ ' + bAmt.toFixed(2) + '</span></span>' + amtIcon
               : Number(m.amount).toFixed(2) + amtIcon) + '</td>' +
         '<td style="text-align:center;font-family:var(--font-mono);font-size:11px;color:var(--ink-3)">' + daysDiff + '</td>' +
-        '<td style="font-size:12px;color:' + strategyColor + '">' + m.strategy +
+        '<td style="font-size:12px;color:' + strategyColor + '">' + escHtml(_strategyLabels[m.strategy] || m.strategy) +
         (isComplement ? ' <span style="font-size:10px;padding:1px 5px;border-radius:3px;background:var(--accent);color:#fff">' + escHtml(T.complement) + '</span>' :
          isReplacement ? ' <span style="font-size:10px;padding:1px 5px;border-radius:3px;background:var(--warn);color:#fff">' + escHtml(T.replaces) + '</span>' : '') +
         '</td>';

@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_macros/layout.html" import documents_tabs with context %}
 {% block title %}{{ _("Unparsed Files") }} — {{ company }}{% endblock %}
 
 {% block content %}
@@ -10,14 +11,13 @@
   </div>
   <div class="page-actions">
     <div class="tab-switcher">
-      <span class="pill is-active">{{ _("Unparsed") }}</span>
-      <a href="/dashboard/files/parsed" class="pill">{{ _("Parsed") }}</a>
+      <span class="pill is-active">{{ _("To read") }}</span>
+      <a href="/dashboard/files/parsed" class="pill">{{ _("Ready to save") }}</a>
     </div>
-    <button id="btn-backfill-pages" class="btn-ghost" onclick="backfillPages(this)">{{ _("Backfill pages") }}</button>
-    <span style="width:1px;background:var(--rule);margin:0 4px;align-self:stretch"></span>
-    <a href="/dashboard/documents?year={{ year }}" class="btn-ghost">&larr; {{ _("Documents") }}</a>
+    <button id="btn-backfill-pages" class="btn-ghost" onclick="backfillPages(this)">{{ _("Count pages") }}</button>
   </div>
 </div>
+{{ documents_tabs(year, 'unparsed', is_superuser) }}
 
 <div style="padding: 0 20px 40px">
 {% if files %}
@@ -78,8 +78,8 @@
     </tbody>
   </table>
 {% else %}
-  <div style="text-align:center;color:var(--ink-3);padding:3rem">
-    {{ _("No unparsed files.") }} {{ _("Upload files via <code>POST /files</code> or the import page.") }}
+  <div class="empty-state">
+    {{ _("No files waiting to be read.") }} <a href="/dashboard/documents/upload">{{ _("Upload a document →") }}</a>
   </div>
 {% endif %}
 </div>

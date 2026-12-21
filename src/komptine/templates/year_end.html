@@ -2,13 +2,26 @@
 {% block title %}{{ _("Year End") }} · {{ company }}{% endblock %}
 
 {% block content %}
+<div id="ye-tabs-root">
 <div class="page-header">
   <div>
-    <h1>{{ _("Year End") }}</h1>
-    <p class="page-sub">{{ _("Accruals, deferrals, snapshot & integrity") }}</p>
+    <div class="eyebrow">{{ _("Close", ctx="closing") }} · {{ _("Year End") }}</div>
+    <h1>{{ _("Year-end close") }}</h1>
+    <div class="subtitle">{{ company }} · {{ _("FY {year}", year=year) }} · {{ _("Close the year, record filings, and manage year-end adjustments.") }}</div>
   </div>
 </div>
 
+<nav class="hub-tabs" role="tablist" aria-label="{{ _('Year-end sections') }}">
+  <button type="button" class="hub-tab is-active" role="tab" data-tab-target="close">{{ _("1. Close & filings") }}</button>
+  <button type="button" class="hub-tab" role="tab" data-tab-target="accruals">
+    {{ _("2. Year-end adjustments") }}
+    {% if accruals %}<span class="tab-count">{{ accruals | length }}</span>{% endif %}
+  </button>
+  <button type="button" class="hub-tab" role="tab" data-tab-target="payroll">{{ _("3. Payroll") }}</button>
+</nav>
+
+<div class="page-body">
+<div data-tab-panel="accruals" class="hidden">
 {# ── Accruals / Deferrals ──────────────────────────────────── #}
 <div class="card" style="margin-bottom: 24px;">
   <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px;">
@@ -70,6 +83,7 @@
 
   {# ── Accruals table ── #}
   {% if accruals %}
+  <div class="table-scroll">
   <table class="ledger-table" style="font-size:13px">
     <thead>
       <tr>
@@ -118,6 +132,7 @@
       {% endfor %}
     </tbody>
   </table>
+  </div>
   {% else %}
   <p style="color:var(--ink-3);font-size:13px;margin:0">{{ _("No accruals or deferrals for {year}.", year=year) }}</p>
   {% endif %}
@@ -160,7 +175,9 @@
   </div>
   {% endif %}
 </div>
+</div>{# /accruals #}
 
+<div data-tab-panel="payroll" class="hidden">
 {# ── Wage Redistribution ──────────────────────────────────── #}
 <div class="card" style="margin-bottom: 24px;">
   <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px;">
@@ -468,7 +485,9 @@
   {% endif %}
 </div>
 {% endif %}
+</div>{# /payroll #}
 
+<div data-tab-panel="close">
 {# ── Year Close / Snapshot ─────────────────────────────────── #}
 <div class="card" style="margin-bottom: 24px;">
   <div style="display: flex; align-items: center; gap: 16px; flex-wrap: wrap;">
@@ -605,24 +624,22 @@
 </div>
 
 <div id="result-area"></div>
+</div>{# /close #}
+</div>{# /page-body #}
+</div>{# /ye-tabs-root #}
 
 <style>
 .badge { display: inline-block; padding: 2px 10px; border-radius: 12px; font-size: 12px; font-weight: 600; }
-.badge-closed { background: var(--green-bg, #dcfce7); color: var(--green-fg, #166534); }
-.badge-filed { background: var(--blue-bg, #dbeafe); color: var(--blue-fg, #1e40af); }
-.badge-open { background: var(--yellow-bg, #fef9c3); color: var(--yellow-fg, #854d0e); }
-.btn { padding: 6px 16px; border: none; border-radius: 6px; font-size: 13px; font-weight: 500; cursor: pointer; }
-.btn-primary { background: var(--accent, #2563eb); color: #fff; }
-.btn-secondary { background: var(--ink-1, #e5e7eb); color: var(--ink-5, #1f2937); }
-.btn-danger { background: #fee2e2; color: #991b1b; }
-.btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.badge-closed { background: var(--ok-soft); color: var(--ok); }
+.badge-filed { background: var(--info-soft); color: var(--info); }
+.badge-open { background: var(--warn-soft); color: var(--warn); }
 .diff-table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 12px; }
-.diff-table th, .diff-table td { padding: 6px 12px; text-align: left; border-bottom: 1px solid var(--border, #e5e7eb); }
-.diff-table th { font-weight: 600; background: var(--bg-2, #f9fafb); }
-.diff-table .delta-pos { color: #166534; }
-.diff-table .delta-neg { color: #991b1b; }
-.clean-msg { padding: 16px; background: var(--green-bg, #dcfce7); color: var(--green-fg, #166534); border-radius: 8px; font-weight: 500; }
-.warn-msg { padding: 16px; background: #fef9c3; color: #854d0e; border-radius: 8px; }
+.diff-table th, .diff-table td { padding: 6px 12px; text-align: left; border-bottom: 1px solid var(--rule); }
+.diff-table th { font-weight: 600; background: var(--paper-alt); }
+.diff-table .delta-pos { color: var(--ok); }
+.diff-table .delta-neg { color: var(--bad); }
+.clean-msg { padding: 14px 16px; background: var(--ok-soft); color: var(--ok); border-radius: var(--radius); font-weight: 500; }
+.warn-msg { padding: 14px 16px; background: var(--warn-soft); color: var(--warn); border-radius: var(--radius); }
 </style>
 {% endblock %}
 
@@ -1095,27 +1112,26 @@ function renderReadiness(data) {
   area.innerHTML = html;
 }
 
-function reopenYear() {
-  if (!confirm(T.reopenYear + '\n\n' + T.reopenEffects)) return;
-  var typed = prompt(T.typeYear);
-  if (typed === null) return;
-  if (typed.trim() !== '{{ year }}') {
-    document.getElementById('result-area').innerHTML =
-      '<div class="warn-msg">' + escHtml(T.reopenNoMatch) + '</div>';
-    return;
-  }
-  var why = prompt(T.whyReopen);
-  if (why === null || !why.trim()) {
-    document.getElementById('result-area').innerHTML =
-      '<div class="warn-msg">' + escHtml(T.reopenNoReason) + '</div>';
-    return;
-  }
+async function reopenYear() {
+  var res = await uiConfirm({
+    title: T.reopenYear,
+    message: T.reopenEffects,
+    requireTyped: '{{ year }}',
+    typedLabel: T.typeYear,
+    typedError: T.reopenNoMatch,
+    requireReason: true,
+    reasonLabel: T.whyReopen,
+    reasonError: T.reopenNoReason,
+    confirmLabel: {{ _("Reopen Year") | tojson }},
+    danger: true
+  });
+  if (!res.confirmed) return;
   setButtonsDisabled(true);
   showLoading();
   fetch('/fiscal-periods/reopen-year', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({year: {{ year }}, reason: why.trim()})
+    body: JSON.stringify({year: {{ year }}, reason: res.reason})
   })
   .then(function(r) { return r.json().then(function(d) { return {ok: r.ok, data: d}; }); })
   .then(function(res) {
@@ -1401,5 +1417,6 @@ function renderWaivedSection(waivedDiffs) {
   html += '</tbody></table></div>';
   return html;
 }
+window.initHubTabs('#ye-tabs-root');
 </script>
 {% endblock %}

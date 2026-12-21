@@ -1,10 +1,11 @@
 {% extends "base.html" %}
 {% from "_macros/status.html" import status_bar, status_tag, stat_item %}
+{% from "_macros/layout.html" import documents_tabs with context %}
 {% set doc_type_labels = {
-  'purchase_invoice': _("Purchase invoice"), 'sale_invoice': _("Sale invoice"),
-  'credit_note_purchase_reversal': _("Credit note (purchase reversal)"),
-  'credit_note_sale_reversal': _("Credit note (sale reversal)"),
-  'tax_govt': _("Tax/Govt"), 'receipt': _("Receipt"), 'other': _("Other")} %}
+  'purchase_invoice': _("Supplier invoice"), 'sale_invoice': _("Customer invoice"),
+  'credit_note_purchase_reversal': _("Supplier credit note"),
+  'credit_note_sale_reversal': _("Customer credit note"),
+  'tax_govt': _("Tax notice"), 'receipt': _("Receipt"), 'other': _("Other")} %}
 {% block title %}{{ _("Documents {year}", year=year) }} — {{ company }}{% endblock %}
 
 {% block extra_params %}
@@ -26,18 +27,19 @@
     </div>
   </div>
   <div class="page-actions">
-    <a href="/dashboard/documents/upload" class="btn-ghost">{{ _("Import CSV") }}</a>
+    <a href="/dashboard/documents/bulk-upload" class="btn-ghost">{{ _("Bulk upload") }}</a>
     <a href="/dashboard/documents/upload" class="btn-primary">+ {{ _("New document") }}</a>
   </div>
 </div>
+{{ documents_tabs(year, 'documents', is_superuser) }}
 
 {# ── Stat strip ──────────────────────────────────────────── #}
 {% set match_pct = ((stats.matched / stats.total * 100) | round | int) if stats.total > 0 else 0 %}
 <div class="stat-strip" style="grid-template-columns: repeat(6, 1fr)">
-  {{ stat_item(_("Total documents"), stats.total, _("Year to date")) }}
+  {{ stat_item(_("Total documents"), stats.total, _("All years") if date_range == 'all' else _("Selected period")) }}
   {{ stat_item(_("Matched"), stats.matched, match_pct ~ '%', 'var(--ok)') }}
-  {{ stat_item(_("Partial"), stats.partial, _("partially allocated"), 'var(--warn)' if stats.partial > 0 else '') }}
-  {{ stat_item(_("Booked"), stats.booked, _("awaiting reconciliation")) }}
+  {{ stat_item(_("Partial"), stats.partial, _("partially paid"), 'var(--warn)' if stats.partial > 0 else '') }}
+  {{ stat_item(_("Booked"), stats.booked, _("in ledger, awaiting payment"), '') }}
   <a href="/dashboard/coverage{% if year != 'all' %}?year={{ year }}{% endif %}"
      class="stat-strip-item" style="text-decoration:none;color:inherit"
      title="{{ _("Open the document-coverage page: everything still missing a document") }}">
@@ -82,7 +84,7 @@
   <span class="filter-sep"></span>
 
   <input type="text" id="entity-filter" class="filter-search"
-         placeholder="{{ _("Search all fields… (entity=name or entity=ID, partial hash)") }}"
+         placeholder="{{ _("Search by supplier, invoice number, or amount…") }}"
          value="{{ request.query_params.get('q', '') }}">
 </div>
 
@@ -91,7 +93,7 @@
 </div>
 
 {# ── Document table ──────────────────────────────────────── #}
-<div style="padding: 0 32px 40px">
+<div class="page-body table-scroll" style="padding-top:0">
   <div id="docs-spinner" style="display:flex;align-items:center;justify-content:center;padding:3rem 0;gap:10px;color:var(--ink-3)">
     <span style="display:inline-block;width:20px;height:20px;border:2.5px solid var(--rule);border-top-color:var(--accent);border-radius:50%;animation:spin .7s linear infinite"></span>
     <span style="font-size:13px">{{ _("Loading documents…") }}</span>
@@ -121,7 +123,7 @@
         <td style="font-weight:500">{{ doc.supplier_or_customer }}</td>
         <td class="cell-ident">{{ doc.document_number }}</td>
         <td class="cell-muted">{{ doc_type_labels.get(doc.document_type) or (doc.document_type | replace('_', ' ') | title) }}</td>
-        <td class="amount {% if doc.amount_incl_vat > 0 %}positive{% endif %}">
+        <td class="amount {% if doc.document_type in ('sale_invoice', 'credit_note_purchase_reversal') and doc.amount_incl_vat > 0 %}positive{% endif %}">
           {{ doc.amount_incl_vat | euros }}&nbsp;{{ doc.currency | currency_symbol }}
         </td>
         <td>

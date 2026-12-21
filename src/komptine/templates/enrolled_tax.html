@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_macros/layout.html" import tax_tabs with context %}
 {% block title %}{{ _("Assessed taxes") }} · {{ company }}{% endblock %}
 
 {% block content %}
@@ -11,10 +12,10 @@
     </div>
   </div>
   <div class="page-actions">
-    <a href="/dashboard/biztax?year={{ year }}" class="btn-ghost">{{ _("Biztax") }}</a>
     <a href="/dashboard/year-end?year={{ year }}" class="btn-ghost">{{ _("Year End") }}</a>
   </div>
 </div>
+{{ tax_tabs(year, 'enrolled-tax', is_superuser) }}
 
 <div style="padding: 0 32px 40px; max-width: 980px">
 
@@ -155,7 +156,7 @@
         <button type="submit" class="filing-save">{{ _("Save enrolled assessment") }}</button>
         {% if r.enrolled %}
         <label>{{ _("Reason for withdrawal") }} <input type="text" name="reason"></label>
-        <button type="submit" name="clear" value="1" class="filing-save" formnovalidate>{{ _("Clear") }}</button>
+        <button type="submit" name="clear" value="1" class="btn-danger" formnovalidate>{{ _("Clear") }}</button>
         {% endif %}
       </form>
 
@@ -196,153 +197,4 @@
 
   {% endif %}
 </div>
-
-<style>
-.et-note {
-  padding: 12px 14px;
-  margin-bottom: 20px;
-  border-radius: var(--radius);
-  font-size: 12px;
-  line-height: 1.5;
-  background: var(--yellow-bg, #fef7e0);
-  color: var(--yellow, #8a6d00);
-}
-.et-hint {
-  margin: -12px 0 24px;
-  font-size: 11px;
-  color: var(--ink-3);
-  line-height: 1.5;
-}
-.et-badge {
-  display: inline-block;
-  padding: 1px 6px;
-  border-radius: 3px;
-  font-size: 10px;
-  font-weight: 600;
-  text-transform: uppercase;
-}
-.et-b-open { background: var(--green-bg, #e6f4ea); color: var(--green, #1a7431); }
-.et-b-lapsed { background: var(--red-bg, #fce8e6); color: var(--red, #c5221f); }
-.et-b-contested { background: var(--yellow-bg, #fef7e0); color: var(--yellow, #8a6d00); }
-.et-b-unknown { background: var(--bg-2, #f0f0f0); color: var(--ink-3); }
-.et-ref {
-  margin-left: 8px;
-  font-family: var(--font-mono, monospace);
-  font-size: 11px;
-  color: var(--ink-3);
-}
-.et-source {
-  display: inline-block;
-  margin-left: 8px;
-  padding: 1px 6px;
-  border-radius: 3px;
-  font-size: 10px;
-  font-weight: 600;
-  text-transform: uppercase;
-}
-.et-source-computed {
-  background: var(--bg-2, #f0f0f0);
-  color: var(--ink-3);
-}
-.et-source-enrolled {
-  background: var(--yellow-bg, #fef7e0);
-  color: var(--yellow, #8a6d00);
-}
-.et-writeoff {
-  margin-top: 14px;
-  padding: 10px 12px;
-  border-radius: var(--radius);
-  font-size: 12px;
-  line-height: 1.5;
-  background: var(--green-bg, #e6f4ea);
-  color: var(--ink);
-}
-.et-writeoff-due { background: var(--red-bg, #fce8e6); }
-.et-writeoff-detail {
-  margin-top: 4px;
-  font-size: 11px;
-  color: var(--ink-3);
-}
-.bt-section {
-  margin-bottom: 8px;
-  border: 1px solid var(--rule);
-  border-radius: var(--radius);
-}
-.bt-section summary {
-  padding: 10px 14px;
-  font-size: 13px;
-  font-weight: 500;
-  cursor: pointer;
-  user-select: none;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-.bt-section summary:hover { background: var(--paper-alt); }
-.bt-section[open] summary { border-bottom: 1px solid var(--rule); }
-.bt-section-body { padding: 14px; }
-.bt-cadre-num {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 28px;
-  height: 22px;
-  padding: 0 6px;
-  background: var(--ink);
-  color: var(--paper);
-  border-radius: 3px;
-  font-size: 11px;
-  font-weight: 700;
-  font-family: var(--font-mono, monospace);
-}
-.bt-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 13px;
-}
-.bt-table th {
-  text-align: left;
-  padding: 6px 8px;
-  border-bottom: 2px solid var(--rule);
-  font-size: 11px;
-  color: var(--ink-3);
-  text-transform: uppercase;
-  letter-spacing: 0.5px;
-}
-.bt-table th.right { text-align: right; }
-.bt-table td {
-  padding: 5px 8px;
-  border-bottom: 1px solid var(--rule);
-}
-.bt-form .filing-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 10px;
-  margin-bottom: 12px;
-}
-.bt-form .filing-grid label {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  font-size: 11px;
-  color: var(--ink-3);
-}
-.bt-form .filing-grid input {
-  padding: 6px 8px;
-  border: 1px solid var(--rule);
-  border-radius: 4px;
-  font-size: 13px;
-  font-family: inherit;
-}
-.bt-form .filing-save {
-  padding: 6px 16px;
-  background: var(--accent);
-  color: white;
-  border: none;
-  border-radius: 4px;
-  font-size: 12px;
-  cursor: pointer;
-}
-.bt-form .filing-save:hover { opacity: 0.9; }
-</style>
 {% endblock %}

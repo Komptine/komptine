@@ -638,11 +638,10 @@ class TestAttributionAuditRebookAlert:
 class TestDashboardPages:
     """Verify all dashboard pages render successfully."""
 
-    def test_index_redirects(self, client):
+    def test_index_renders_overview(self, client):
         resp = client.get("/dashboard/", follow_redirects=False)
-        assert resp.status_code == 302
-        # Index lands on explications (superusers) or documents (normal users).
-        assert "/dashboard/explications" in resp.headers["location"]
+        assert resp.status_code == 200
+        assert "Overview" in resp.text
 
     def test_balance_sheet(self, client):
         resp = client.get("/dashboard/balance-sheet?year=2025")
@@ -1957,9 +1956,9 @@ class TestCoveragePage:
     def test_exempt_account_registry_row(self, coverage_client):
         """Account 440 (doc_required = 0) with activity is listed and justified."""
         resp = coverage_client.get("/dashboard/coverage?year=2025")
-        registry = resp.text.split("account-level exemptions")[1]
+        registry = resp.text.split('id="exempt-accounts-count"')[1]
         assert "440" in registry
-        assert "Chart-of-accounts default" in registry
+        assert "No invoice required for this category" in registry
 
     def test_status_derivation_matches_bank_page(self, coverage_client):
         """The coverage page and the bank page agree on the two gap statuses."""

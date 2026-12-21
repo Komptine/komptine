@@ -1,0 +1,95 @@
+{# Shared page layout & hub-navigation macros (import `with context` so `_()` works). #}
+
+{% macro hub_tabs(items, active_key) %}
+<nav class="hub-tabs" aria-label="{{ _('Section navigation') }}">
+  {% for item in items %}
+  <a href="{{ item.href }}"
+     class="hub-tab {% if active_key == item.key %}is-active{% endif %}"
+     {% if active_key == item.key %}aria-current="page"{% endif %}>
+    <span>{{ item.label }}</span>
+    {% if item.count is defined and item.count is not none and item.count > 0 %}
+    <span class="tab-count">{{ item.count }}</span>
+    {% endif %}
+  </a>
+  {% endfor %}
+</nav>
+{% endmacro %}
+
+{% macro alert_box(kind, message) %}
+<div class="alert alert-{{ kind }}" role="{% if kind == 'bad' %}alert{% else %}status{% endif %}">
+  {{ message }}
+</div>
+{% endmacro %}
+
+{% macro empty_state(message, colspan=0) %}
+{% if colspan > 0 %}
+<tr><td colspan="{{ colspan }}" class="empty-state">{{ message }}</td></tr>
+{% else %}
+<div class="empty-state">{{ message }}</div>
+{% endif %}
+{% endmacro %}
+
+{# Shared hub tab bars for multi-page areas #}
+{% macro annual_accounts_tabs(year, active_key, is_fiscaliste=False, fy_start_year=None) %}
+{% set fy_q = '&fy_start=' ~ fy_start_year if fy_start_year else '' %}
+{% set tabs = [
+  {'key': 'pnl', 'label': _("Income statement"), 'href': '/dashboard/pnl?year=' ~ year ~ fy_q},
+  {'key': 'balance-sheet', 'label': _("Balance sheet"), 'href': '/dashboard/balance-sheet?year=' ~ year},
+  {'key': 'pnl-by-year', 'label': _("All years"), 'href': '/dashboard/pnl-by-year'},
+] %}
+{% if not is_fiscaliste %}
+{% set tabs = tabs + [
+  {'key': 'pnl-entity', 'label': _("By contact"), 'href': '/dashboard/pnl-by-entity?year=' ~ year ~ fy_q},
+] %}
+{% endif %}
+{{ hub_tabs(tabs, active_key) }}
+{% endmacro %}
+
+{% macro vat_tabs(year, active_key, vat_filing_mode=None, is_fiscaliste=False) %}
+{% set tabs = [
+  {'key': 'reconciliation', 'label': _("Summary"), 'href': '/dashboard/vat?year=' ~ year},
+] %}
+{% if vat_filing_mode and not is_fiscaliste %}
+{% set tabs = tabs + [
+  {'key': 'filing', 'label': _("Quarterly returns"), 'href': '/dashboard/vat/filing'},
+] %}
+{% endif %}
+{% set tabs = tabs + [
+  {'key': 'reclamation', 'label': _("Refund claim"), 'href': '/dashboard/vat/reclamation'},
+] %}
+{{ hub_tabs(tabs, active_key) }}
+{% endmacro %}
+
+{% macro tax_tabs(year, active_key, is_superuser=False) %}
+{% set tabs = [] %}
+{% if is_superuser %}
+{% set tabs = tabs + [
+  {'key': 'biztax', 'label': _("Tax computation"), 'href': '/dashboard/biztax?year=' ~ year},
+  {'key': 'fill-sheet', 'label': _("BizTax fill sheet"), 'href': '/dashboard/biztax/fill-sheet?year=' ~ year},
+  {'key': 'dna', 'label': _("Non-deductible (DNA)"), 'href': '/dashboard/dna?year=' ~ year},
+  {'key': 'vehicles', 'label': _("Vehicles"), 'href': '/dashboard/vehicles?year=' ~ year},
+  {'key': 'enrolled-tax', 'label': _("Tax assessments"), 'href': '/dashboard/enrolled-tax?year=' ~ year},
+] %}
+{% endif %}
+{% set tabs = tabs + [
+  {'key': 'form-275u', 'label': _("Investment deduction (275U)"), 'href': '/dashboard/form-275u?year=' ~ year},
+  {'key': 'form-275f', 'label': _("Tax havens (275F)"), 'href': '/dashboard/form-275f?year=' ~ year},
+] %}
+{{ hub_tabs(tabs, active_key) }}
+{% endmacro %}
+
+{% macro documents_tabs(year, active_key, is_superuser=False) %}
+{% set yq = '?year=' ~ year if year else '' %}
+{% set tabs = [
+  {'key': 'documents', 'label': _("All documents"), 'href': '/dashboard/documents' ~ yq},
+  {'key': 'upload', 'label': _("Upload"), 'href': '/dashboard/documents/upload' ~ yq},
+  {'key': 'bulk-upload', 'label': _("Bulk upload"), 'href': '/dashboard/documents/bulk-upload' ~ yq},
+  {'key': 'coverage', 'label': _("Missing documents"), 'href': '/dashboard/coverage' ~ (yq if year != 'all' else '')},
+] %}
+{% if is_superuser %}
+{% set tabs = tabs + [
+  {'key': 'unparsed', 'label': _("File queue"), 'href': '/dashboard/files/unparsed'},
+] %}
+{% endif %}
+{{ hub_tabs(tabs, active_key) }}
+{% endmacro %}

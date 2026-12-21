@@ -1,38 +1,36 @@
 {# Sidebar navigation — pass `active` from each route #}
+{% set advanced_active = active in (
+  'fixed-assets', 'journal', 'ledger', 'rules', 'journal-links',
+  'entity-accounts', 'positions', 'sanity', 'intercompany', 'explications', 'feedback'
+) %}
 <aside class="nav">
   <div class="nav-brand">
-    <div class="nav-brand-logo">{{ display_name() }}</div>
-    <div class="nav-brand-sub">{{ company | default(display_name()) }} · {{ year }}</div>
+    <a href="/dashboard/{% if is_fiscaliste %}pnl?year={{ year }}{% endif %}">
+      <div class="nav-brand-logo">{{ display_name() }}</div>
+      <div class="nav-brand-sub">{{ company | default(display_name()) }} · {{ year }}</div>
+    </a>
   </div>
 
   {% if not is_fiscaliste %}
+  {# ── Essentials ──────────────────────── #}
+  <div class="nav-group">
+    <a href="/dashboard/?year={{ year }}"
+       class="nav-item {% if active == 'home' %}is-active{% endif %}">
+      <span>{{ _("Overview") }}</span>
+    </a>
+  </div>
+
   {# ── Capture ─────────────────────────── #}
   <div class="nav-group">
     <div class="nav-group-title">{{ _("Capture") }}</div>
     <a href="/dashboard/documents?year={{ year }}"
-       class="nav-item {% if active == 'documents' %}is-active{% endif %}">
+       class="nav-item {% if active in ('documents', 'upload', 'coverage', 'unparsed-files') %}is-active{% endif %}">
       <span>{{ _("Documents") }}</span>
-      {% if nav_counts is defined and nav_counts.documents is defined %}
-        <span class="nav-count">{{ nav_counts.documents }}</span>
-      {% endif %}
     </a>
     <a href="/dashboard/bank?year={{ year }}"
        class="nav-item {% if active == 'bank' %}is-active{% endif %}">
       <span>{{ _("Bank") }}</span>
-      {% if nav_counts is defined and nav_counts.bank is defined %}
-        <span class="nav-count">{{ nav_counts.bank }}</span>
-      {% endif %}
     </a>
-    <a href="/dashboard/documents/upload?year={{ year }}"
-       class="nav-item {% if active == 'upload' %}is-active{% endif %}">
-      <span>{{ _("Import") }}</span>
-    </a>
-    {% if is_superuser %}
-    <a href="/dashboard/files/unparsed"
-       class="nav-item {% if active == 'unparsed-files' %}is-active{% endif %}">
-      <span>{{ _("Files") }}</span>
-    </a>
-    {% endif %}
   </div>
 
   {# ── Reconcile ───────────────────────── #}
@@ -41,55 +39,17 @@
     <a href="/dashboard/matching?year={{ year }}"
        class="nav-item {% if active == 'matching' %}is-active{% endif %}">
       <span>{{ _("Matching") }}</span>
-      {% if nav_counts is defined and nav_counts.unmatched is defined %}
-        <span class="nav-count {% if nav_counts.unmatched > 0 %}is-urgent{% endif %}">{{ nav_counts.unmatched }}</span>
-      {% endif %}
     </a>
     <a href="/dashboard/entities"
        class="nav-item {% if active == 'entities' %}is-active{% endif %}">
-      <span>{{ _("Entities") }}</span>
+      <span>{{ _("Contacts") }}</span>
     </a>
-    {% if is_superuser %}
-    <a href="/dashboard/rules"
-       class="nav-item {% if active == 'rules' %}is-active{% endif %}">
-      <span>{{ _("Rules") }}</span>
-    </a>
-    <a href="/dashboard/journal-links?year={{ year }}"
-       class="nav-item {% if active == 'journal-links' %}is-active{% endif %}">
-      <span>{{ _("Entry links") }}</span>
-      {% if nav_counts is defined and nav_counts.orphan_docs is defined and nav_counts.orphan_docs > 0 %}
-        <span class="nav-count is-urgent">{{ nav_counts.orphan_docs }}</span>
-      {% endif %}
-    </a>
-    <a href="/dashboard/entity-accounts?year={{ year }}"
-       class="nav-item {% if active == 'entity-accounts' %}is-active{% endif %}">
-      <span>{{ _("Entity accounts") }}</span>
-    </a>
-    {% endif %}
   </div>
   {% endif %}
 
-  {# ── Close ───────────────────────────── #}
+  {# ── Reports & Taxes ─────────────────── #}
   <div class="nav-group">
-    <div class="nav-group-title">{{ _("Close", ctx="closing") }}</div>
-    {% if is_superuser %}
-    <a href="/dashboard/vat?year={{ year }}"
-       class="nav-item {% if active == 'vat' or active == 'vat-detail' %}is-active{% endif %}">
-      <span>{{ _("VAT") }}</span>
-    </a>
-    <a href="/dashboard/journal?year={{ year }}"
-       class="nav-item {% if active == 'journal' or active == 'ledger' %}is-active{% endif %}">
-      <span>{{ _("Journal & Ledger") }}</span>
-    </a>
-    {% endif %}
-    {# Fixed-asset register — read-only for normal users (the register's write
-       actions are superuser-only, both in-route and in the template). #}
-    {% if not is_fiscaliste %}
-    <a href="/dashboard/fixed-assets?year={{ year }}"
-       class="nav-item {% if active == 'fixed-assets' %}is-active{% endif %}">
-      <span>{{ _("Fixed assets") }}</span>
-    </a>
-    {% endif %}
+    <div class="nav-group-title">{{ _("Reports & taxes") }}</div>
     {% if is_superuser or is_fiscaliste %}
     <a href="/dashboard/pnl?year={{ year }}"
        class="nav-item {% if active in ('pnl', 'pnl-entity', 'balance-sheet') %}is-active{% endif %}">
@@ -97,29 +57,18 @@
     </a>
     {% endif %}
     {% if is_superuser %}
-    <a href="/dashboard/positions?year={{ year }}"
-       class="nav-item {% if active == 'positions' %}is-active{% endif %}">
-      <span>{{ _("Positions & FX") }}</span>
+    <a href="/dashboard/vat?year={{ year }}"
+       class="nav-item {% if active in ('vat', 'vat-detail') %}is-active{% endif %}">
+      <span>{{ _("VAT") }}</span>
     </a>
     <a href="/dashboard/biztax?year={{ year }}"
-       class="nav-item {% if active == 'biztax' %}is-active{% endif %}">
-      <span>{{ _("Biztax") }}</span>
+       class="nav-item {% if active in ('biztax', 'biztax-fill-sheet', 'enrolled-tax', 'vehicles', 'form-275u', 'form-275f') %}is-active{% endif %}">
+      <span>{{ _("Corporate tax") }}</span>
     </a>
-    <a href="/dashboard/biztax/fill-sheet?year={{ year }}"
-       class="nav-item {% if active == 'biztax-fill-sheet' %}is-active{% endif %}">
-      <span>{{ _("BizTax fill sheet") }}</span>
-    </a>
-    <a href="/dashboard/enrolled-tax?year={{ year }}"
-       class="nav-item {% if active == 'enrolled-tax' %}is-active{% endif %}">
-      <span>{{ _("Assessed taxes") }}</span>
-    </a>
-    <a href="/dashboard/year-end?year={{ year }}"
-       class="nav-item {% if active == 'year-end' %}is-active{% endif %}">
-      <span>{{ _("Year End") }}</span>
-    </a>
-    <a href="/dashboard/export?year={{ year }}"
-       class="nav-item {% if active == 'export' %}is-active{% endif %}">
-      <span>{{ _("Export") }}</span>
+    {% elif not is_fiscaliste %}
+    <a href="/dashboard/form-275u?year={{ year }}"
+       class="nav-item {% if active in ('form-275u', 'form-275f') %}is-active{% endif %}">
+      <span>{{ _("Tax forms") }}</span>
     </a>
     {% endif %}
     {% if not is_fiscaliste %}
@@ -128,16 +77,50 @@
       <span>{{ _("Tax advice") }}</span>
     </a>
     {% endif %}
+    {% if is_superuser %}
+    <a href="/dashboard/year-end?year={{ year }}"
+       class="nav-item {% if active == 'year-end' %}is-active{% endif %}">
+      <span>{{ _("Year End") }}</span>
+    </a>
+    <a href="/dashboard/export?year={{ year }}"
+       class="nav-item {% if active == 'export' %}is-active{% endif %}">
+      <span>{{ _("Exports & filings") }}</span>
+    </a>
+    {% endif %}
   </div>
 
   {% if not is_fiscaliste %}
-  {# ── Extras ──────────────────────────── #}
-  <div class="nav-group">
-    <div class="nav-group-title">{{ _("Verify and more") }}</div>
+  {# ── Accounting & Tools (collapsible) ── #}
+  <details class="nav-details" {% if advanced_active %}open{% endif %}>
+    <summary>{{ _("Accounting & tools") }}</summary>
+    <a href="/dashboard/fixed-assets?year={{ year }}"
+       class="nav-item {% if active == 'fixed-assets' %}is-active{% endif %}">
+      <span>{{ _("Fixed assets") }}</span>
+    </a>
     {% if is_superuser %}
+    <a href="/dashboard/journal?year={{ year }}"
+       class="nav-item {% if active in ('journal', 'ledger') %}is-active{% endif %}">
+      <span>{{ _("Journal & Ledger") }}</span>
+    </a>
+    <a href="/dashboard/rules"
+       class="nav-item {% if active == 'rules' %}is-active{% endif %}">
+      <span>{{ _("Rules") }}</span>
+    </a>
+    <a href="/dashboard/journal-links?year={{ year }}"
+       class="nav-item {% if active == 'journal-links' %}is-active{% endif %}">
+      <span>{{ _("Entry links") }}</span>
+    </a>
+    <a href="/dashboard/entity-accounts?year={{ year }}"
+       class="nav-item {% if active == 'entity-accounts' %}is-active{% endif %}">
+      <span>{{ _("Entity accounts") }}</span>
+    </a>
+    <a href="/dashboard/positions?year={{ year }}"
+       class="nav-item {% if active == 'positions' %}is-active{% endif %}">
+      <span>{{ _("Positions & FX") }}</span>
+    </a>
     <a href="/dashboard/sanity?year={{ year }}"
        class="nav-item {% if active == 'sanity' %}is-active{% endif %}">
-      <span>{{ _("Sanity") }}</span>
+      <span>{{ _("Health checks") }}</span>
     </a>
     <a href="/dashboard/intercompany?year={{ year }}"
        class="nav-item {% if active == 'intercompany' %}is-active{% endif %}">
@@ -146,21 +129,13 @@
     {% endif %}
     <a href="/dashboard/explications"
        class="nav-item {% if active == 'explications' %}is-active{% endif %}">
-      <span>{{ _("Explanations") }}</span>
-    </a>
-    <a href="/dashboard/form-275f?year={{ year }}"
-       class="nav-item {% if active == 'form-275f' %}is-active{% endif %}">
-      <span>{{ _("Form 275F") }}</span>
-    </a>
-    <a href="/dashboard/form-275u?year={{ year }}"
-       class="nav-item {% if active == 'form-275u' %}is-active{% endif %}">
-      <span>{{ _("Form 275U") }}</span>
+      <span>{{ _("User guide") }}</span>
     </a>
     <a href="/dashboard/feedback"
        class="nav-item {% if active == 'feedback' %}is-active{% endif %}">
       <span>{{ _("Feedback") }}</span>
     </a>
-  </div>
+  </details>
   {% endif %}
 
   {# ── Selectors & user ───────────────── #}
@@ -175,7 +150,6 @@
         <option value="{{ y }}" {% if y == year %}selected{% endif %}>{{ y }}</option>
         {% endfor %}
       </select>
-      
       {% block extra_params %}{% endblock %}
     </form>
     {% if auth_user %}
@@ -187,7 +161,7 @@
       · <a href="/logout" style="color: var(--ink-3);">{{ _("Log out") }}</a>
     </div>
     {% if git_commit %}
-    <div style="margin-top: 4px; font-size: 10px; color: var(--ink-4); font-family: var(--font-mono, 'JetBrains Mono', monospace);">
+    <div style="margin-top: 4px; font-size: 10px; color: var(--ink-4); font-family: var(--font-mono);">
       {{ git_commit }}
     </div>
     {% endif %}

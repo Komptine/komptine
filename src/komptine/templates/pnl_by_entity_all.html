@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_macros/layout.html" import annual_accounts_tabs with context %}
 {% block title %}{{ _("Income Statement by Entity · All years") }} — {{ company }}{% endblock %}
 
 {% block content %}
@@ -10,14 +11,10 @@
     <div class="subtitle">{{ company }} · {{ _("net contribution per entity, one column per fiscal year") }}</div>
   </div>
   <div class="page-actions">
-    <div class="tab-switcher">
-      <a href="/dashboard/pnl?year={{ matrix.years[0] }}" class="pill">{{ _("By account") }}</a>
-      <span class="pill is-active">{{ _("By entity") }}</span>
-    </div>
-    <span style="width:1px;background:var(--rule);margin:0 4px;align-self:stretch"></span>
     <a href="/dashboard/pnl-by-entity?year={{ matrix.years[0] }}" class="btn-ghost">{{ _("Single year") }}</a>
   </div>
 </div>
+{{ annual_accounts_tabs(matrix.years[0], 'pnl-entity', is_fiscaliste) }}
 
 {# ── Hero strip ──────────────────────────────────────────── #}
 <div class="hero-strip" style="grid-template-columns: repeat(2, auto); max-width: 520px">
