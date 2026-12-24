@@ -1326,6 +1326,19 @@ def apply_migration(conn, name: str, sql: str) -> None:
 FIRST_MIGRATION = "500_first_rows.sql"
 
 
+_ADD_COLUMN_RE = re.compile(r"ALTER\s+TABLE\s+(\w+)\s+ADD\s+COLUMN\s+(\w+)", re.IGNORECASE)
+
+
+def _columns_added(migration_files: list[Path]) -> set[str]:
+    """The ``table.column`` the migrations add: ``schema.sql`` holds them too, and a database
+    that lacks one is not too old, it is about to get it."""
+    return {
+        f"{table}.{column}"
+        for path in migration_files
+        for table, column in _ADD_COLUMN_RE.findall(path.read_text(encoding="utf-8"))
+    }
+
+
 def _missing_columns(conn) -> list[str]:
     """The ``table.column`` of ``schema.sql`` that the database does not have."""
     reference = sqlite3.connect(":memory:")
@@ -1373,7 +1386,12 @@ def migrate(conn, migrations_dir: Path) -> list[str]:
     migration_files = _migration_files(migrations_dir)
     applied = get_applied_migrations(conn)
     first = FIRST_MIGRATION in {f.name for f in migration_files}
-    if first and applied and FIRST_MIGRATION not in applied and (missing := _missing_columns(conn)):
+    if (
+        first
+        and applied
+        and FIRST_MIGRATION not in applied
+        and (missing := sorted(set(_missing_columns(conn)) - _columns_added(migration_files)))
+    ):
         raise RuntimeError(
             "the database is older than the first schema of this version and cannot be brought"
             f" up to date: it lacks {', '.join(missing)}"
