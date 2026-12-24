@@ -124,7 +124,7 @@ reference for the grids; paragraph numbers below):
 | Credit note issued (n° 98, 108, 131, 141) | never deducted from those grids: base in 48 (on 44/46) or 49, VAT in 64 |
 | Purchase (n° 149, 161, 162) | in 81 / 82 / 83 by nature (the line's grid, else the account: class 2 → 83, 60 → 81, else 82), **with the VAT that is not deductible added**; the deductible VAT in 59 |
 | Reverse charge | also the base in 86 / 87 / 88 (without the non-deductible VAT), VAT due at 21 % in 55 (86/88) or 56 (87), its deductible share in 59 |
-| Credit note received (n° 163, 171, 233) | deducted from the purchase grids, never below zero, **and** its whole base declared in 85 (84 on 86/88); its VAT, as far as it was deducted, in 63 |
+| Credit note received (n° 163, 171, 175, 233) | deducted from the purchase grids, never below zero, **and** its whole base declared in 85 (84 on 86/88); its VAT, as far as it was deducted, in 63. Grid 85 is the amount « T.V.A. non comprise » (AR n° 1, annex II; n° 175 a), so the base alone, while the purchase grids give back what the invoice had put there, non-deductible VAT included. The notice has no sentence on the non-deductible VAT of a credit note; the other reading, 85 mirroring the deduction from 81–83, is not followed |
 | Credit note received on a reverse charge (n° 230) | it shows no VAT: the deduction is given back in 61 and the VAT paid recovered in 62 |
 | Regularisation (n° 61, 62) | `vat_regularisations`, with its basis |
 
@@ -169,7 +169,7 @@ filings before it left over:
 |---|---|
 | A purchase or credit note dated in a filed quarter, never declared | declared normally, with a `late_document` warning: a deduction is exercised once the invoice is held |
 | A purchase invoice of that kind after the deduction time limit (art. 4 AR n° 3, `vat.deduction_deadline`) | left out, `deduction_lapsed` warning. Not a blocker: nothing could ever resolve it. A credit note received is never left out: its 63 is VAT given back, which no deduction deadline cancels |
-| A sale dated in a filed quarter, never declared | its VAT in 61 (an under-declaration found by the declarant), its base nowhere; `late_sale` warning (late-payment interest, art. 91 CTVA) |
+| A sale dated in a filed quarter, never declared | declared whole: its base in its turnover grid and its VAT in 54 (notice n° 100, 136, 144, 210: a positive correction of the base goes where the operation would have gone; AR n° 1 art. 17 §4), with a `late_sale` warning (late-payment interest, art. 91 CTVA). Grid 61 is for a correction of the tax alone (n° 226–227): with the VAT there and the base nowhere, the turnover of the returns fell short of the sales |
 | A document that places nothing (only TAX/OTHER/WRITEOFF lines, or zero amounts) | nothing: it is late only once it places something |
 | A declared document whose figures changed, or that was voided | the difference of tax in 61 (for the State) or 62 (for the company), `PreparedReturn.corrections`; a base already declared is never declared again |
 | Credit notes received that the previous filing's grids could not absorb | deducted from the same grids (`carried_in`), credit note by credit note, and so on until absorbed. One voided or reduced since its declaration takes its carry down with it (`carried_credit_note_changed`); one that grew adds nothing (its base delta is not declared again) |

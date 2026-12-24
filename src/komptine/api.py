@@ -3622,7 +3622,7 @@ def create_app() -> FastAPI:
                     "warnings; 409 for a quarter komptine does not prepare. The prepared "
                     "return also carries what filed quarters left over: documents dated "
                     "in a filed quarter but never declared (late_documents: a purchase "
-                    "or credit note declared normally, a sale's VAT in 61), declared "
+                    "or credit note declared normally, a sale whole: base and VAT in 54), declared "
                     "documents whose figures changed (corrections: tax difference in 61 "
                     "or 62), credit notes the previous grids could not absorb "
                     "(carried_in); due_date is the 25th of the next month; once filed it "
@@ -10767,7 +10767,7 @@ def create_app() -> FastAPI:
         Blockers include unknown deduction rates, missing FX, a zero-rate sale
         without grid 00/44/45/46/47, an unconfirmed addressee, implied VAT on a sale.
         late_documents brings undeclared filed-quarter documents forward:
-        purchases/credit notes normally, a sale's VAT in 61. corrections uses
+        purchases/credit notes normally, a sale whole (base and VAT in 54). corrections uses
         tax differences in 61/62; carried_in holds credit notes earlier grids
         could not absorb. due_date is the 25th of the next month.
         For the human, /dashboard/vat/filing?period=YYYY-Qn shows each
