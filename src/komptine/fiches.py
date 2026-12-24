@@ -5,12 +5,15 @@ pattern (``saft.py`` for single-file XML, ``biztax.py`` for the compute/write
 split + filing-data persistence):
 
 * :func:`compute_fiches` — pure compute over komptine's own ledger. Cash-paid
-  basis (art. 57 CIR92: *sommes payées ou attribuées*, hors TVA): per
-  canonical beneficiary, the signed sum of the year's bank payments whose
-  journal **expense leg** hits a fee-nature account, floored at €0. Payment-
-  date FX (ECB daily rates in ``exchange_rates``; nearest on-or-before, then
-  year-end fallback). Gates: nature, EEA+invoice dispense (art. 57 al. 3),
-  €250 de-minimis (art. 30 §1 AR/CIR92). The box: 2.061 (fees) unless the
+  basis (art. 57 CIR92: *sommes payées ou attribuées*), **excluding VAT** as
+  cadre 3 of the slip asks: per canonical beneficiary, the signed sum of the
+  year's bank payments whose journal **expense leg** hits a fee-nature
+  account, less the VAT of the invoices those payments settle, floored at €0.
+  Payment-date FX (ECB daily rates in ``exchange_rates``; nearest on-or-before,
+  then year-end fallback). Gates: nature, the art. 57 al. 3 exemption **per
+  supply** (a payment linked to the invoice of an EEA-established payee is
+  exempt, the same payee's other payments are not), €250 de-minimis on what
+  is left (art. 30 §1 AR/CIR92). The box: 2.061 (fees) unless the
   beneficiary's override says 2.060 (commissions).
 * :func:`write_belcotax_xml` — byte-valid Belcotax-on-web XML (stdlib
   ElementTree, no namespace, CRLF, integer cents, optional tags omitted,
@@ -61,22 +64,28 @@ CODE_COMMISSIONS = "2.060"  # Cadre 3a — commissions, courtages, ristournes co
 CODE_HONORAIRES = "2.061"  # Cadre 3b — honoraires ou vacations
 
 #: Fee-nature accounts (the *journal expense leg*, never the 55x cash leg): the PCMN's
-#: 603 « sous-traitances générales » and 618, where komptine's chart books the fees
-#: (``data/pcmn_accounts.csv``: 6180 honoraires comptables … 6183 notaire). Not 613:
-#: komptine's chart and its deductibility tables read 613x as frais de représentation
-#: (6131 réception, 6135 hôtels). A company whose chart departs from this records its
-#: own accounts (:class:`FeeAccounts`).
-FEE_ACCOUNT_PREFIXES: tuple[str, ...] = ("603", "618")
+#: 603 « sous-traitances générales », the chart's 615 « sous-traitants » and 618, where
+#: komptine's chart books the fees (``data/pcmn_accounts.csv``: 6180 honoraires
+#: comptables … 6183 notaire). Not 613: komptine's chart and its deductibility tables
+#: read 613x as frais de représentation (6131 réception, 6135 hôtels). A company whose
+#: chart departs from this records its own accounts (:class:`FeeAccounts`).
+FEE_ACCOUNT_PREFIXES: tuple[str, ...] = ("603", "615", "618")
+
+#: Under those prefixes but never a fee: 6185, the chart's directors' remuneration, which
+#: goes on a 281.20 (art. 57, 2° CIR92). A company that books fees there says so
+#: (``fiche_fee_accounts``).
+NON_FEE_ACCOUNT_PREFIXES: tuple[str, ...] = ("6185",)
 
 
 @dataclass(frozen=True)
 class FeeAccounts:
     """The company's exceptions to :data:`FEE_ACCOUNT_PREFIXES`, exact account codes.
 
-    ``fee``: accounts outside 603 and 618 that hold fees (a chart that books them under
-    613, say), the company setting ``fiche_fee_accounts``. ``non_fee``: accounts under
-    603 or 618 that hold none — a director's remuneration, which goes on a 281.20, not a
-    281.50 — the setting ``fiche_non_fee_accounts``. ``FeeAccounts()``: none recorded.
+    ``fee``: accounts outside 603, 615 and 618 that hold fees (a chart that books them
+    under 613, say), the company setting ``fiche_fee_accounts``. ``non_fee``: accounts
+    under those prefixes that hold none — a director's remuneration booked elsewhere than
+    6185, which goes on a 281.20, not a 281.50 — the setting ``fiche_non_fee_accounts``.
+    ``FeeAccounts()``: none recorded.
     """
 
     fee: frozenset[str] = frozenset()
@@ -227,13 +236,16 @@ _CENT = Decimal("0.01")
 def is_fee_account(account_code: str, accounts: FeeAccounts) -> bool:
     """True iff *account_code* is a declarable fee-nature (honoraires) account.
 
-    603x and 618x, give or take the company's own *accounts* (:func:`fee_accounts`).
+    603x, 615x and 618x without 6185x, give or take the company's own *accounts*
+    (:func:`fee_accounts`).
     """
     code = str(account_code)
     if code in accounts.non_fee:
         return False
     if code in accounts.fee:
         return True
+    if code.startswith(NON_FEE_ACCOUNT_PREFIXES):
+        return False
     return code.startswith(FEE_ACCOUNT_PREFIXES)
 
 
@@ -241,8 +253,10 @@ def parse_fee_accounts(key: str, text: str) -> frozenset[str]:
     """The account codes of the setting *key* (``fiche_fee_accounts`` or
     ``fiche_non_fee_accounts``), separated by commas.
 
-    A fee account must lie outside 603 and 618 (inside, it is a fee already), a non-fee
-    account inside them (outside, it is no fee anyway): each one changes the rule.
+    A fee account must be one the rule does not read as a fee (outside 603, 615 and 618,
+    or the director's 6185), a non-fee account one that lies under those prefixes (outside,
+    it is no fee anyway). 6185 stays accepted as a non-fee: books recorded it when the rule
+    still read it as a fee.
     """
     codes = frozenset(part.strip() for part in text.split(",") if part.strip())
     if not codes:
@@ -252,7 +266,7 @@ def parse_fee_accounts(key: str, text: str) -> frozenset[str]:
     prefixes = ", ".join(FEE_ACCOUNT_PREFIXES)
     for code in sorted(codes):
         under = code.startswith(FEE_ACCOUNT_PREFIXES)
-        if key == "fiche_fee_accounts" and under:
+        if key == "fiche_fee_accounts" and under and not code.startswith(NON_FEE_ACCOUNT_PREFIXES):
             raise ValidationError(f"{key}: {code} is a fee account already ({prefixes})")
         if key == "fiche_non_fee_accounts" and not under:
             raise ValidationError(f"{key}: {code} is not a fee account anyway ({prefixes})")
@@ -314,8 +328,8 @@ class Fiche:
 
     name: str
     entity_ids: list[int]
-    amount_eur: Decimal
-    native_totals: dict[str, Decimal]  # per-currency signed cash paid
+    amount_eur: Decimal  # what the slip carries: excluding VAT, without the exempt part
+    native_totals: dict[str, Decimal]  # per-currency signed cash paid, as it left the bank
     accounts: list[str]  # fee-nature accounts hit
     payments: int  # number of bank transactions
     fx_method: str  # 'eur_only' or +-joined {payment_date, nearest_prior, year_end}
@@ -324,6 +338,9 @@ class Fiche:
     code_overridden: bool
     identity: BeneficiaryIdentity | None
     issues: list[str] = field(default_factory=list)
+    #: The part of the year's payments left out as exempt: linked to an invoice of an
+    #: EEA-established payee (art. 57 al. 3), excluding VAT.
+    covered_eur: Decimal = Decimal("0.00")
 
 
 @dataclass
@@ -757,6 +774,44 @@ ORDER BY bt.tx_date, bt.id
 """
 
 
+def _invoice_coverage(conn: Connection, year: int) -> dict[int, tuple[Decimal, Decimal, set[str]]]:
+    """Per bank payment of ``year``: how much of it invoices cover, and how much is VAT.
+
+    ``tx_id: (covered, vat, invoices)``, the first two as fractions of the bank amount.
+    *covered* is the part allocated to invoices (the supplies « pour lesquelles une facture
+    a été délivrée », art. 57 al. 3 CIR92); *vat* is the VAT inside that part, each
+    allocation taking its invoice's own share of VAT. A payment linked to no invoice has
+    neither: nothing shows its VAT, so its whole amount stands.
+    """
+    rows = conn.execute(
+        "SELECT a.bank_transaction_id AS tx_id, a.allocated_amount, a.document_id, "
+        "       bt.amount AS paid, d.vat_amount, d.amount_incl_vat "
+        "FROM allocations a "
+        "JOIN bank_transactions bt ON bt.id = a.bank_transaction_id "
+        "JOIN documents d ON d.id = a.document_id "
+        "WHERE substr(bt.tx_date, 1, 4) = ? AND d.is_void = 0 "
+        "AND d.not_invoice_or_assimilated = 0 AND d.document_type IN (?, ?)",
+        (str(year), *_INVOICE_DOC_TYPES),
+    ).fetchall()
+    sums: dict[int, list] = {}
+    for r in rows:
+        paid = abs(_d(r["paid"]))
+        if not paid:
+            continue
+        allocated = abs(_d(r["allocated_amount"]))
+        gross = abs(_d(r["amount_incl_vat"]))
+        vat_share = abs(_d(r["vat_amount"])) / gross if gross else Decimal(0)
+        entry = sums.setdefault(r["tx_id"], [Decimal(0), Decimal(0), set(), paid])
+        entry[0] += allocated
+        entry[1] += allocated * vat_share
+        entry[2].add(r["document_id"])
+    coverage = {}
+    for tx_id, (allocated, vat, invoices, paid) in sums.items():
+        covered = min(Decimal(1), allocated / paid)
+        coverage[tx_id] = (covered, min(covered, vat / paid), invoices)
+    return coverage
+
+
 def compute_fiches(
     conn: Connection,
     year: int,
@@ -799,6 +854,7 @@ def compute_fiches(
 
     # payments per beneficiary group root (and per anonymous counterparty)
     accounts = fee_accounts(conn)
+    coverage = _invoice_coverage(conn, year)
     paid: dict[object, dict] = {}
     for tx_id, tx in sorted(txs.items()):
         fee_legs = [(code, net) for code, net in tx["legs"] if is_fee_account(code, accounts)]
@@ -821,9 +877,24 @@ def compute_fiches(
             key = f"?{(tx['counterparty_name'] or 'unknown counterparty').casefold()}"
         bucket = paid.setdefault(
             key,
-            {"payments": [], "accounts": set(), "entity_ids": set(), "no_entity": []},
+            {
+                "payments": [],
+                "accounts": set(),
+                "entity_ids": set(),
+                "no_entity": [],
+                "invoices": set(),
+            },
         )
-        bucket["payments"].append((tx_id, tx["tx_date"], tx["currency"], contribution))
+        # Excluding VAT, and the part an invoice covers: a refund (negative) has neither.
+        covered, vat, invoices = coverage.get(tx_id, (Decimal(0), Decimal(0), set()))
+        if contribution <= 0:
+            covered = vat = Decimal(0)
+        net = contribution * (1 - vat)
+        covered_net = contribution * (covered - vat)
+        bucket["payments"].append(
+            (tx_id, tx["tx_date"], tx["currency"], contribution, net, covered_net)
+        )
+        bucket["invoices"].update(invoices)
         bucket["accounts"].update(code for code, _ in fee_legs)
         if entity_id is not None:
             bucket["entity_ids"].add(entity_id)
@@ -855,9 +926,7 @@ def compute_fiches(
         if len(cc) == 2 and cc.isalpha():
             vat_countries.setdefault(r["entity_id"], cc)
 
-    rate_book = _RateBook(
-        conn, {ccy for b in paid.values() for _, _, ccy, _ in b["payments"]}, year
-    )
+    rate_book = _RateBook(conn, {p[2] for b in paid.values() for p in b["payments"]}, year)
 
     # --- per-beneficiary gates ----------------------------------------------
     candidates: list[Fiche] = []
@@ -884,12 +953,13 @@ def compute_fiches(
         else:
             name = str(key)[1:]  # anonymous counterparty key
 
-        amount_eur = Decimal("0.00")
+        amount_eur = Decimal("0.00")  # the year's payments, excluding VAT
+        covered_eur = Decimal("0.00")  # of which linked to an invoice
         native_totals: dict[str, Decimal] = {}
         methods: set[str] = set()
-        for tx_id, tx_date, ccy, contribution in bucket["payments"]:
+        for tx_id, tx_date, ccy, contribution, net, covered_net in bucket["payments"]:
             native_totals[ccy] = native_totals.get(ccy, Decimal(0)) + contribution
-            eur, method = rate_book.convert(contribution, ccy, tx_date)
+            eur, method = rate_book.convert(net, ccy, tx_date)
             if eur is None:
                 result.warnings.append(
                     f"{name}: no {ccy}→EUR rate on or before {tx_date} and no "
@@ -897,6 +967,7 @@ def compute_fiches(
                 )
                 continue
             amount_eur += eur
+            covered_eur += rate_book.convert(covered_net, ccy, tx_date)[0]
             if method != "eur":
                 methods.add(method)
         fx_method = "+".join(sorted(methods)) if methods else "eur_only"
@@ -916,9 +987,10 @@ def compute_fiches(
                     country = str(doc_countries[eid]).strip().upper()
                     break
 
-        invoice_count = sum(invoice_counts.get(eid, 0) for eid in group)
+        invoice_count = len(bucket["invoices"])  # the invoices its payments settle
+        on_file = sum(invoice_counts.get(eid, 0) for eid in group)
 
-        # de-minimis / negative floor (fiche amounts are never negative)
+        # negative floor (fiche amounts are never negative)
         floored = max(amount_eur, Decimal("0.00"))
         if amount_eur <= 0:
             result.below_threshold.append(
@@ -930,7 +1002,26 @@ def compute_fiches(
                 )
             )
             continue
-        if amount_eur < DE_MINIMIS_EUR:
+
+        # Exemption (art. 57 al. 3 CIR92): the supplies of an EEA-established payee for
+        # which an invoice was issued, so payment by payment. The human's override
+        # decides for the whole payee, either way.
+        override = identity.dispense_override if identity else None
+        exempt_eur = Decimal("0.00")
+        if override is None and country in EEA_COUNTRIES:
+            exempt_eur = min(max(covered_eur, Decimal("0.00")), amount_eur)
+        reportable_eur = amount_eur - exempt_eur
+        if override is None and country in EEA_COUNTRIES and reportable_eur and on_file:
+            unlinked = on_file - invoice_count
+            if unlinked > 0:
+                result.warnings.append(
+                    f"{name}: {unlinked} invoice(s) of {year} on file are linked to no payment "
+                    f"— the art. 57 al. 3 exemption covers a payment linked to its invoice; "
+                    f"match them, or the {reportable_eur} EUR without an invoice go on a fiche"
+                )
+
+        # €250 de-minimis on what would go on the fiche (art. 30 §1 AR/CIR92)
+        if override != 1 and not exempt_eur and reportable_eur < DE_MINIMIS_EUR:
             result.below_threshold.append(
                 BelowThresholdBeneficiary(
                     name=name,
@@ -940,9 +1031,6 @@ def compute_fiches(
                 )
             )
             continue
-
-        # dispense (art. 57 al. 3 CIR92): EEA-established AND invoice on file
-        override = identity.dispense_override if identity else None
         if override == 1:
             result.dispensed.append(
                 DispensedBeneficiary(
@@ -955,7 +1043,12 @@ def compute_fiches(
                 )
             )
             continue
-        if override is None and country in EEA_COUNTRIES and invoice_count > 0:
+        if exempt_eur and reportable_eur < DE_MINIMIS_EUR:
+            rest = (
+                f"; {reportable_eur} EUR without an invoice, under the €250 de-minimis"
+                if reportable_eur
+                else ""
+            )
             result.dispensed.append(
                 DispensedBeneficiary(
                     name=name,
@@ -964,8 +1057,8 @@ def compute_fiches(
                     country_code=country,
                     invoice_count=invoice_count,
                     reason=(
-                        f"EEA-established ({country}) with {invoice_count} compliant "
-                        f"invoice(s) on file (art. 57 al. 3 CIR92)"
+                        f"EEA-established ({country}), payments linked to {invoice_count} "
+                        f"invoice(s) (art. 57 al. 3 CIR92){rest}"
                     ),
                 )
             )
@@ -994,7 +1087,8 @@ def compute_fiches(
             Fiche(
                 name=name,
                 entity_ids=member_ids,
-                amount_eur=amount_eur,
+                amount_eur=reportable_eur,
+                covered_eur=exempt_eur,
                 native_totals=native_totals,
                 accounts=sorted(bucket["accounts"]),
                 payments=len(bucket["payments"]),

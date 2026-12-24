@@ -59,13 +59,10 @@ komptine checkout: `uv run` runs there, and git would see the files.
    the schema by the size criteria (playbook 07).
 5. **Slips:** `uv run compta <slug> export fiches --year <year> --reconcile-only` and
    `uv run compta <slug> export form-275u --year <year> --output <workspace>/275u-<year>.pdf`.
-   The 281.50 reconciliation counts every `603x` and `618x` account as fees, so the director's
-   remuneration on `6185` reads as a fee to declare. When the director's 281.20 covers it (the
-   pay slips or the social secretariat's reports show it), record it once and run the
-   reconciliation again:
-   `uv run compta <slug> company set --fiche-non-fee-accounts 6185 --username agent`
-   (playbook 07). Without a 281.20, ask the human: a fee left off the 281.50 is a slip not
-   filed.
+   The 281.50 reconciliation reads `603x`, `615x` and `618x` as fees, without `6185` (the
+   director's remuneration, which goes on a 281.20). A payment is exempt only when it is
+   linked to the invoice of a payee established in the EEA, so finish the matching first: a
+   payment without its invoice goes on a slip. Amounts are excluding VAT (playbook 07).
 6. **Checks:** `uv run compta <slug> audit` without errors, the balance sheet foots, the bank
    equals the statements at 31 December. The year-end entries changed the books the review (06)
    was marked on: look at what they added and mark 06 again. `uv run compta <slug> doctor` lists
