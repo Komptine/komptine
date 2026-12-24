@@ -129,7 +129,9 @@ same kind of connection, so the code paths are the tested ones. Each connection 
 first instead of failing at once. `KOMPTINE_FILES_DIR` names the documents folder
 behind the same `storage` functions as R2 (the file under its MD5 key, its
 original name and type in `.meta/<key>.json`, written through a temporary file
-and `os.replace`).
+and `os.replace`). The R2 client is cached with the settings it was built from:
+a process that serves a second company (`db._invalidate_cache()`, then the other
+environment) gets another client.
 
 - **Never both.** A company has one database and one file store: both
   `KOMPTINE_DB_PATH` and `TURSO_DATABASE_URL`, or both `KOMPTINE_FILES_DIR` and the
@@ -265,6 +267,12 @@ A small **pool per worker process** (`db._Pool`), used by the server only:
   unusable after an ambiguous outcome (`turso_http.Connection.unusable`), or
   its rollback raised or left a transaction open. Closing rolls back on the
   server too. The next request opens a fresh connection.
+- **`conn.rollback()` exists on the wrapper**, as on `sqlite3.Connection`: the
+  error paths that undo a half-done change call it. A protocol error during it
+  means the stream took the transaction with it, so the connection is rebuilt and
+  marked uncertain and nothing is raised: the caller's own error surfaces. One
+  test checks that every method the code calls on a connection exists on the
+  wrapper, since the suite itself runs on sqlite3.
 - Connections are opened on demand, up to **`KOMPTINE_DB_POOL_SIZE`** (default 4)
   per worker. A request that finds none free polls, without blocking the event
   loop, for up to **`KOMPTINE_DB_POOL_TIMEOUT`** seconds (default 30), then

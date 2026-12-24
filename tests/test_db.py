@@ -976,6 +976,12 @@ class _CountingConn:
     def commit(self):
         return self._raw.commit()
 
+    def rollback(self):
+        return self._raw.rollback()
+
+    def cursor(self):
+        return self._raw.cursor()
+
 
 def _seed_counting_conn():
     raw = _CountingConn()
@@ -1421,3 +1427,106 @@ def test_a_database_with_every_column_of_the_first_schema_goes_on():
 def test_the_first_migration_is_the_first_file():
     files = sorted(path.name for path in shipped_path("migrations").glob("*.sql"))
     assert files[0] == FIRST_MIGRATION
+
+
+# ---------------------------------------------------------------------------
+# The Turso wrapper is a connection like sqlite3's
+# ---------------------------------------------------------------------------
+
+
+def test_the_turso_wrapper_rolls_back_like_sqlite3(tmp_path):
+    """Error paths call ``conn.rollback()``; the wrapper has it, and the open writes go.
+    The wrapper sits over a local SQLite file, as in the cursor test above: no network."""
+    raw = sqlite3.connect(str(tmp_path / "books.db"))
+    raw.execute("CREATE TABLE t(v TEXT)")
+    raw.commit()
+    conn = _LibsqlConnectionWrapper(raw)
+    conn.execute("INSERT INTO t(v) VALUES ('kept')")
+    conn.commit()
+    conn.execute("INSERT INTO t(v) VALUES ('gone')")
+
+    conn.rollback()
+
+    assert [row[0] for row in conn.execute("SELECT v FROM t")] == ["kept"]
+    raw.close()
+
+
+def test_a_rollback_on_a_lost_stream_reconnects_and_does_not_raise():
+    """A lost stream took the transaction with it: the rollback's purpose is met. The
+    connection is rebuilt and marked uncertain, so the pool never lends it again, and the
+    caller's own error is the one that surfaces."""
+
+    class _LostStream(_FakeRawConn):
+        def rollback(self):
+            raise ValueError("Hrana: `stream not found`")
+
+    wrapper = _LibsqlConnectionWrapper(_LostStream())
+    with patch.object(_LibsqlConnectionWrapper, "_reconnect") as reconnect:
+        wrapper.rollback()
+    reconnect.assert_called_once()
+    assert wrapper._uncertain is True
+
+
+def test_a_rollback_that_fails_for_another_reason_raises():
+    class _Broken(_FakeRawConn):
+        def rollback(self):
+            raise RuntimeError("disk I/O error")
+
+    with pytest.raises(RuntimeError, match="disk I/O error"):
+        _LibsqlConnectionWrapper(_Broken()).rollback()
+
+
+def test_every_connection_method_the_code_calls_exists_on_the_turso_wrapper():
+    """The tests run on sqlite3; a method the wrapper lacks fails on Turso alone."""
+    import ast
+
+    called: set[str] = set()
+    for path in (Path(db_module.__file__).parent).glob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "conn"
+                and not node.func.attr.startswith("_")
+            ):
+                called.add(node.func.attr)
+    assert {"execute", "commit", "rollback", "close"} <= called
+    assert sorted(name for name in called if not hasattr(_LibsqlConnectionWrapper, name)) == []
+
+
+def test_a_turso_row_unpacks_floats_as_decimals():
+    """``a, b = row`` gives what ``row[0], row[1]`` give."""
+    from komptine.db import _LibsqlRow
+
+    row = _LibsqlRow((("amount",), ("label",)), (1.5, "x"))
+    amount, label = row
+    assert isinstance(amount, Decimal) and amount == Decimal("1.5")
+    assert (amount, label) == (row[0], row[1])
+
+
+def test_render_cache_forgets_its_reads_after_a_rollback():
+    from komptine.db import RenderCacheConnection
+
+    raw = _seed_counting_conn()
+    raw.commit()
+    conn = RenderCacheConnection(raw)
+    conn.execute("INSERT INTO t(id, v) VALUES (4, 'd')")
+    assert len(conn.execute("SELECT id FROM t").fetchall()) == 4
+
+    conn.rollback()
+
+    assert len(conn.execute("SELECT id FROM t").fetchall()) == 3
+
+
+def test_render_cache_forgets_its_reads_when_a_cursor_is_taken():
+    """A cursor writes past the cache: taking one drops what was cached."""
+    from komptine.db import RenderCacheConnection
+
+    raw = _seed_counting_conn()
+    conn = RenderCacheConnection(raw)
+    assert len(conn.execute("SELECT id FROM t").fetchall()) == 3
+
+    conn.cursor().execute("DELETE FROM t WHERE id = 3")
+
+    assert len(conn.execute("SELECT id FROM t").fetchall()) == 2

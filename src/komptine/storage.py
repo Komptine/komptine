@@ -19,6 +19,9 @@ from urllib.parse import quote, unquote
 from komptine.exceptions import StorageError
 
 _client = None
+#: ``(client, R2 settings)`` of the client :func:`_get_client` built, so that another
+#: company's settings in the same process get another client.
+_built: tuple[object, tuple[str, ...]] | None = None
 
 NOT_CONFIGURED = (
     "File storage is not configured: set KOMPTINE_FILES_DIR (a folder on this computer, "
@@ -70,12 +73,26 @@ def is_configured() -> bool:
     return backend() is not None
 
 
+def _r2_settings(prefix: str) -> tuple[str, ...]:
+    names = ("ENDPOINT_URL", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY", "REGION")
+    return tuple(os.environ.get(f"{prefix}_{name}", "") for name in names)
+
+
 def _get_client():
-    global _client
-    if _client is not None:
-        return _client
+    """The R2 client of the current settings.
+
+    One process can serve two companies in turn (``db._invalidate_cache()`` then the other
+    company's environment): the client built for the first must not serve the second.
+    """
+    global _client, _built
+    settings = _r2_settings("R2")
+    if _client is not None and (
+        _built is None or _built[0] is not _client or _built[1] == settings
+    ):
+        return _client  # set from outside, or built for these settings
 
     _client = _new_r2_client("R2")
+    _built = (_client, settings)
     return _client
 
 
