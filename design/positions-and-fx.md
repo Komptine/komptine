@@ -281,7 +281,8 @@ expense/income line, write-off line). `book_bank_transaction()` propagates it fr
 `bank_transactions.currency`; manual OD entries must set it explicitly. `original_amount`
 stores the same value as `debit`/`credit` (amounts are stored native, never pre-converted).
 Cross-currency entries (e.g. buy GBP with USD) are intentionally unbalanced at the raw storage
-level — `_validate_lines()` skips the balance check when `original_currency` is set, and the
+level — `_validate_lines()` skips the balance check for an entry that mixes currencies (an entry in one
+currency, euro or not, must balance in it), and the
 balanced-entry audit excludes entries with more than one distinct `original_currency`.
 
 `create_position()` verifies that every line on the linked entry targeting the position's
