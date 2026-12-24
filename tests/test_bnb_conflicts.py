@@ -68,7 +68,7 @@ def test_without_text_the_deposit_is_byte_identical(tmp_path):
 
 def test_ixbrl_renders_the_section_in_the_filing_language(tmp_path):
     out = tmp_path / "c.html"
-    write_ixbrl(_data(_REPORT), out, language="fr", schema="micro")
+    write_ixbrl(_data(_REPORT), out, language="fr", schema="micro", allow_incomplete=True)
     content = out.read_text(encoding="utf-8")
     assert "13 — Conflits d&#x27;intérêts et contrats" in content or (
         "13 — Conflits d'intérêts et contrats" in content
@@ -76,7 +76,7 @@ def test_ixbrl_renders_the_section_in_the_filing_language(tmp_path):
     assert 'name="met:str1"' in content
     assert "bas:m109" in content
     assert "m07-f.xsd" in content
-    write_ixbrl(_data(_REPORT), out, language="nl", schema="abridged")
+    write_ixbrl(_data(_REPORT), out, language="nl", schema="abridged", allow_incomplete=True)
     content = out.read_text(encoding="utf-8")
     assert "14 — Belangenconflicten en overeenkomsten" in content
     assert "m01-f.xsd" in content

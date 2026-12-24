@@ -203,7 +203,7 @@ class TestTurnoverDisclosure:
         data["identification"] = {"name": "Test NV", "legal_form": "NV"}
         data["directors"] = []
         out = tmp_path / "fold.html"
-        write_ixbrl(data, out, schema="micro")
+        write_ixbrl(data, out, schema="micro", allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
         assert "34567.89" not in content.replace(",", "")
         assert "Chiffre d" not in content  # no Chiffre d'affaires row
@@ -215,7 +215,7 @@ class TestTurnoverDisclosure:
         data["identification"] = {"name": "Test NV", "legal_form": "NV"}
         data["directors"] = []
         out = tmp_path / "disclose.html"
-        write_ixbrl(data, out, schema="micro")
+        write_ixbrl(data, out, schema="micro", allow_incomplete=True)
         content = out.read_text(encoding="utf-8").replace(",", "")
         assert "34567.89" in content
         assert "98765.43" in content
@@ -1182,7 +1182,7 @@ class TestOffBalanceSheet:
         )
         data = compute_annual_accounts(bnb_db, 2025)
         out = tmp_path / "test.html"
-        write_ixbrl(data, out)
+        write_ixbrl(data, out, allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
         assert "500,000.00" in content
         assert "250,000.00" in content
@@ -1251,14 +1251,14 @@ class TestWriteIxbrl:
 
     def test_produces_html(self, tmp_path):
         out = tmp_path / "test.html"
-        write_ixbrl(self._minimal_data(), out)
+        write_ixbrl(self._minimal_data(), out, allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
         assert "<html" in content
         assert "</html>" in content
 
     def test_has_ix_header(self, tmp_path):
         out = tmp_path / "test.html"
-        write_ixbrl(self._minimal_data(), out)
+        write_ixbrl(self._minimal_data(), out, allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
         assert "ix:header" in content
         assert "ix:references" in content
@@ -1266,14 +1266,14 @@ class TestWriteIxbrl:
 
     def test_has_schema_ref_abridged(self, tmp_path):
         out = tmp_path / "test.html"
-        write_ixbrl(self._minimal_data(), out, schema="abridged")
+        write_ixbrl(self._minimal_data(), out, schema="abridged", allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
         assert "m01-a.xsd" in content
         assert "link:schemaRef" in content
 
     def test_has_schema_ref_micro(self, tmp_path):
         out = tmp_path / "test.html"
-        write_ixbrl(self._minimal_data(), out, schema="micro")
+        write_ixbrl(self._minimal_data(), out, schema="micro", allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
         assert "m07-a.xsd" in content
         assert "link:schemaRef" in content
@@ -1288,7 +1288,7 @@ class TestWriteIxbrl:
         text = "I. Règles générales\n\nLes règles d'évaluation sont établies\nconformément à l'AR."
         data["sections"]["valuation"] = {"text": text}
         out = tmp_path / "val.html"
-        write_ixbrl(data, out, language="fr", schema="micro")
+        write_ixbrl(data, out, language="fr", schema="micro", allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
         # met:str1 (xbrli:stringItemType) keeps the paragraphs; str2 is a token.
         assert 'name="met:str1"' in content
@@ -1313,7 +1313,7 @@ class TestWriteIxbrl:
             data = self._minimal_data()
             data["sections"]["valuation"] = section
             out = tmp_path / "none.html"
-            write_ixbrl(data, out, language="fr", schema="micro")
+            write_ixbrl(data, out, language="fr", schema="micro", allow_incomplete=True)
             assert "bas:m107" not in out.read_text(encoding="utf-8"), section
 
     def test_other_info_uses_its_own_taxonomy_coordinates(self, tmp_path):
@@ -1321,7 +1321,7 @@ class TestWriteIxbrl:
         data = self._minimal_data()
         data["sections"]["other_info"] = {"text": "Conformément à l'article 7:228 CSA…"}
         out = tmp_path / "oi.html"
-        write_ixbrl(data, out, language="fr", schema="micro")
+        write_ixbrl(data, out, language="fr", schema="micro", allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
         assert "bas:m108" in content
         assert "typ:m2" in content
@@ -1334,7 +1334,7 @@ class TestWriteIxbrl:
         import html as _html
 
         fr = tmp_path / "fr.html"
-        write_ixbrl(self._minimal_data(), fr, language="fr")
+        write_ixbrl(self._minimal_data(), fr, language="fr", allow_incomplete=True)
         content_fr = _html.unescape(fr.read_text(encoding="utf-8"))
         for label in ("Numéro d'entreprise", "Dénomination", "Rue", "Commune", "Exercice du"):
             assert label in content_fr, label
@@ -1342,7 +1342,7 @@ class TestWriteIxbrl:
             assert leak not in content_fr, leak
 
         nl = tmp_path / "nl.html"
-        write_ixbrl(self._minimal_data(), nl, language="nl")
+        write_ixbrl(self._minimal_data(), nl, language="nl", allow_incomplete=True)
         content_nl = _html.unescape(nl.read_text(encoding="utf-8"))
         for label in ("Ondernemingsnummer", "Straat", "Gemeente", "Boekjaar van"):
             assert label in content_nl, label
@@ -1379,7 +1379,7 @@ class TestWriteIxbrl:
         ends in it and the label repeats it."""
         data = self._enum_tagged_data()
         out = tmp_path / "ident.html"
-        write_ixbrl(data, out, schema="micro")
+        write_ixbrl(data, out, schema="micro", allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
 
         body = content[content.index("</ix:header>") :]
@@ -1401,7 +1401,7 @@ class TestWriteIxbrl:
         director's address type and country."""
         data = self._enum_tagged_data()
         out = tmp_path / "hidden.html"
-        write_ixbrl(data, out, schema="micro")
+        write_ixbrl(data, out, schema="micro", allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
 
         assert content.index("<ix:hidden>") < content.index("<ix:references>")
@@ -1427,7 +1427,7 @@ class TestWriteIxbrl:
         data = self._minimal_data()
         data["identification"]["legal_form"] = "Vennootschap onder onbekende vorm"
         out = tmp_path / "plain.html"
-        write_ixbrl(data, out, schema="micro")
+        write_ixbrl(data, out, schema="micro", allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
         assert "ix:hidden" not in content
         assert "Vennootschap onder onbekende vorm" in content
@@ -1449,7 +1449,7 @@ class TestWriteIxbrl:
         silently did — the note then also tagged rubrics, e.g. 66A on part:m6,
         that the deposit XBRL does not carry)."""
         out = tmp_path / "test.html"
-        write_ixbrl(self._minimal_data(), out, schema="micro")
+        write_ixbrl(self._minimal_data(), out, schema="micro", allow_incomplete=True)
         heads = self._annex_headings(out.read_text(encoding="utf-8"))
         annex = [h for h in heads if h.startswith("6.")]
         for absent in (
@@ -1468,7 +1468,7 @@ class TestWriteIxbrl:
 
     def test_abridged_annex_keeps_its_own_sections(self, tmp_path):
         out = tmp_path / "test.html"
-        write_ixbrl(self._minimal_data(), out, schema="abridged")
+        write_ixbrl(self._minimal_data(), out, schema="abridged", allow_incomplete=True)
         heads = self._annex_headings(out.read_text(encoding="utf-8"))
         assert any(h.startswith("6.3 — Staat schulden") for h in heads)
         assert any(h.startswith("6.4 — Resultaten") for h in heads)
@@ -1479,7 +1479,7 @@ class TestWriteIxbrl:
         """6.2 reports treasury shares — never the company's own capital — and
         the micro model reports only those the company holds itself."""
         out = tmp_path / "test.html"
-        write_ixbrl(self._minimal_data(), out, schema="micro")
+        write_ixbrl(self._minimal_data(), out, schema="micro", allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
         assert "6.2 — Staat van de inbreng" in content
         assert "Staat van het kapitaal" not in content
@@ -1487,7 +1487,7 @@ class TestWriteIxbrl:
         # 8731/8732 (held by subsidiaries) are abridged-only.
         assert ">8731<" not in content and ">8732<" not in content
         abridged = tmp_path / "abridged.html"
-        write_ixbrl(self._minimal_data(), abridged, schema="abridged")
+        write_ixbrl(self._minimal_data(), abridged, schema="abridged", allow_incomplete=True)
         assert ">8731<" in abridged.read_text(encoding="utf-8")
 
     def test_equity_and_debt_rubric_captions_match_the_model(self, tmp_path):
@@ -1495,7 +1495,7 @@ class TestWriteIxbrl:
         position against the taxonomy dimensions it is tagged with (1311 =
         rsn:m2 'Statutair', 1312 = rsn:m3 'Inkoop eigen aandelen', ...)."""
         out = tmp_path / "test.html"
-        write_ixbrl(self._minimal_data(), out, schema="micro")
+        write_ixbrl(self._minimal_data(), out, schema="micro", allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
         for code, caption in (
             ("10/11", "Inbreng"),
@@ -1512,7 +1512,7 @@ class TestWriteIxbrl:
 
     def test_has_contexts_and_unit(self, tmp_path):
         out = tmp_path / "test.html"
-        write_ixbrl(self._minimal_data(), out)
+        write_ixbrl(self._minimal_data(), out, allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
         assert "xbrli:context" in content
         assert "xbrli:unit" in content
@@ -1520,7 +1520,7 @@ class TestWriteIxbrl:
 
     def test_numeric_facts_tagged(self, tmp_path):
         out = tmp_path / "test.html"
-        write_ixbrl(self._minimal_data(), out)
+        write_ixbrl(self._minimal_data(), out, allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
         assert "ix:nonFraction" in content
         assert "60,000.00" in content
@@ -1531,14 +1531,14 @@ class TestWriteIxbrl:
         out = tmp_path / "test.html"
         data = self._minimal_data()
         data["sections"]["3.1"]["20"] = "0.00"
-        write_ixbrl(data, out)
+        write_ixbrl(data, out, allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
         tagged_zeros = re.findall(r"ix:nonFraction[^>]*>0\.00<", content)
         assert len(tagged_zeros) == 0
 
     def test_identification_facts(self, tmp_path):
         out = tmp_path / "test.html"
-        write_ixbrl(self._minimal_data(), out)
+        write_ixbrl(self._minimal_data(), out, allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
         assert "ix:nonNumeric" in content
         assert "0123456789" in content
@@ -1546,13 +1546,15 @@ class TestWriteIxbrl:
 
     def test_entity_identifier_in_context(self, tmp_path):
         out = tmp_path / "test.html"
-        write_ixbrl(self._minimal_data(), out, enterprise_number="0123.456.789")
+        write_ixbrl(
+            self._minimal_data(), out, enterprise_number="0123.456.789", allow_incomplete=True
+        )
         content = out.read_text(encoding="utf-8")
         assert "0123456789" in content
 
     def test_language_nl(self, tmp_path):
         out = tmp_path / "test.html"
-        write_ixbrl(self._minimal_data(), out, language="nl")
+        write_ixbrl(self._minimal_data(), out, language="nl", allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
         assert "Jaarrekening" in content
         assert "TOTAAL DER ACTIVA" in content
@@ -1560,7 +1562,7 @@ class TestWriteIxbrl:
 
     def test_language_fr(self, tmp_path):
         out = tmp_path / "test.html"
-        write_ixbrl(self._minimal_data(), out, language="fr")
+        write_ixbrl(self._minimal_data(), out, language="fr", allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
         assert "Comptes annuels" in content
         assert "Bilan" in content
@@ -1568,20 +1570,20 @@ class TestWriteIxbrl:
 
     def test_dimensional_contexts(self, tmp_path):
         out = tmp_path / "test.html"
-        write_ixbrl(self._minimal_data(), out)
+        write_ixbrl(self._minimal_data(), out, allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
         assert "xbrldi:explicitMember" in content
         assert "dim:" in content
 
     def test_signed_rubric_uses_am2(self, tmp_path):
         out = tmp_path / "test.html"
-        write_ixbrl(self._minimal_data(), out)
+        write_ixbrl(self._minimal_data(), out, allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
         assert "met:am2" in content
 
     def test_all_sections_rendered(self, tmp_path):
         out = tmp_path / "test.html"
-        write_ixbrl(self._minimal_data(), out, schema="abridged")
+        write_ixbrl(self._minimal_data(), out, schema="abridged", allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
         assert "3.1" in content
         assert "3.2" in content
@@ -1609,7 +1611,7 @@ class TestWriteIxbrl:
             "8903": "0.00",
         }
         out = tmp_path / "test.html"
-        write_ixbrl(data, out, schema="abridged")
+        write_ixbrl(data, out, schema="abridged", allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
         assert "Staat schulden" in content
         assert "50,000.00" in content
@@ -1649,7 +1651,7 @@ class TestWriteIxbrl:
         data["sections"]["debts"]["901"] = "30000.00"
         data["sections"]["debts"]["9062"] = "0.00"
         out = tmp_path / "test.html"
-        write_ixbrl(data, out, schema="abridged")
+        write_ixbrl(data, out, schema="abridged", allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
         assert "Gewaarborgde schulden" in content
         assert "120,000.00" in content
@@ -1974,7 +1976,7 @@ class TestDirectorsIxbrl:
 
     def test_ixbrl_renders_director_table(self, tmp_path):
         out = tmp_path / "test.html"
-        write_ixbrl(self._data_with_directors(), out)
+        write_ixbrl(self._data_with_directors(), out, allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
         assert "Bestuurders" in content
         assert "Jan Peeters" in content
@@ -1982,13 +1984,13 @@ class TestDirectorsIxbrl:
 
     def test_ixbrl_director_table_french(self, tmp_path):
         out = tmp_path / "test.html"
-        write_ixbrl(self._data_with_directors(), out, language="fr")
+        write_ixbrl(self._data_with_directors(), out, language="fr", allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
         assert "Administrateurs" in content
 
     def test_ixbrl_directors_use_psn_m12(self, tmp_path):
         out = tmp_path / "test.html"
-        write_ixbrl(self._data_with_directors(), out)
+        write_ixbrl(self._data_with_directors(), out, allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
         assert 'name="met:str2"' in content
         assert "psn:m12" in content
@@ -1999,7 +2001,7 @@ class TestDirectorsIxbrl:
 
     def test_ixbrl_directors_dates_as_text(self, tmp_path):
         out = tmp_path / "test.html"
-        write_ixbrl(self._data_with_directors(), out)
+        write_ixbrl(self._data_with_directors(), out, allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
         assert "2020-01-01" in content
         assert "2025-12-31" in content
@@ -2010,7 +2012,7 @@ class TestDirectorsIxbrl:
         French filings too).  Hidden means ix:hidden, not a display:none span —
         the span left the token in the text stream."""
         out = tmp_path / "test.html"
-        write_ixbrl(self._data_with_directors(), out)
+        write_ixbrl(self._data_with_directors(), out, allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
         assert "Woonadres" not in content
         assert "atc:m001" in content[: content.index("</ix:hidden>")]
@@ -2029,7 +2031,7 @@ class TestDirectorsIxbrl:
             }
         ]
         out = tmp_path / "test.html"
-        write_ixbrl(data, out)
+        write_ixbrl(data, out, allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
         # The reader sees the ISO code once; the enum token stays machine-side.
         body = content[content.index("</ix:header>") :]
@@ -2040,7 +2042,7 @@ class TestDirectorsIxbrl:
         data = self._data_with_directors()
         data["directors"] = []
         out = tmp_path / "test.html"
-        write_ixbrl(data, out)
+        write_ixbrl(data, out, allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
         assert "2.1 — " not in content
         assert "psn:m12" not in content
@@ -2371,14 +2373,14 @@ class TestBilanSocialIxbrl:
 
     def test_ixbrl_renders_social_section(self, tmp_path):
         out = tmp_path / "test.html"
-        write_ixbrl(self._data(), out)
+        write_ixbrl(self._data(), out, allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
         assert "Sociale balans" in content
         assert "1,840" in content
 
     def test_ixbrl_social_sub_tables(self, tmp_path):
         out = tmp_path / "test.html"
-        write_ixbrl(self._data(), out)
+        write_ixbrl(self._data(), out, allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
         assert "I.A" in content
         assert "I.B" in content
@@ -2387,7 +2389,7 @@ class TestBilanSocialIxbrl:
 
     def test_ixbrl_social_french(self, tmp_path):
         out = tmp_path / "test.html"
-        write_ixbrl(self._data(), out, language="fr")
+        write_ixbrl(self._data(), out, language="fr", allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
         assert "Bilan social" in content
         assert "Moyennes" in content
@@ -2398,13 +2400,13 @@ class TestBilanSocialIxbrl:
         data["sections"]["social"] = {"1003": "0.00", "105_ft": "0.00"}
         data["social_joint_committees"] = []
         out = tmp_path / "test.html"
-        write_ixbrl(data, out)
+        write_ixbrl(data, out, allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
         assert "Sociale balans" not in content
 
     def test_ixbrl_social_has_ix_tags(self, tmp_path):
         out = tmp_path / "test.html"
-        write_ixbrl(self._data(), out)
+        write_ixbrl(self._data(), out, allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
         assert "ix:nonFraction" in content
         assert "part:m8" in content
@@ -2447,7 +2449,7 @@ class TestCapitalState:
         data = TestWriteIxbrl()._minimal_data()
         data["sections"]["capital"] = {"8721": "1000", "8722": "50"}
         out = tmp_path / "test.html"
-        write_ixbrl(data, out, schema="abridged")
+        write_ixbrl(data, out, schema="abridged", allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
         assert "met:int2" in content
         assert 'unitRef="PURE"' in content
@@ -2507,7 +2509,7 @@ class TestResultsDetail:
         data = TestWriteIxbrl()._minimal_data()
         data["sections"]["results"] = {"9087": "5", "76": "1000.00"}
         out = tmp_path / "test.html"
-        write_ixbrl(data, out, schema="abridged")
+        write_ixbrl(data, out, schema="abridged", allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
         assert "met:int3" in content
 
@@ -2554,7 +2556,7 @@ class TestCSAInfo:
         data = TestWriteIxbrl()._minimal_data()
         data["sections"]["csa"] = {"9072": "50000.00"}
         out = tmp_path / "test.html"
-        write_ixbrl(data, out)
+        write_ixbrl(data, out, allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
         assert "ix:nonFraction" in content
         assert "50,000.00" in content
@@ -2822,19 +2824,35 @@ class TestWriteIxbrlApp:
 
     def test_schema_ref_micro_app(self, tmp_path):
         out = tmp_path / "test.html"
-        write_ixbrl(self._minimal_data_app(), out, schema="micro", legal_form="app")
+        write_ixbrl(
+            self._minimal_data_app(), out, schema="micro", legal_form="app", allow_incomplete=True
+        )
         content = out.read_text(encoding="utf-8")
         assert "m87-a.xsd" in content
 
     def test_subtitle_nl_app(self, tmp_path):
         out = tmp_path / "test.html"
-        write_ixbrl(self._minimal_data_app(), out, language="nl", schema="micro", legal_form="app")
+        write_ixbrl(
+            self._minimal_data_app(),
+            out,
+            language="nl",
+            schema="micro",
+            legal_form="app",
+            allow_incomplete=True,
+        )
         content = out.read_text(encoding="utf-8")
         assert "BV/SRL zonder kapitaal" in content
 
     def test_subtitle_fr_app(self, tmp_path):
         out = tmp_path / "test.html"
-        write_ixbrl(self._minimal_data_app(), out, language="fr", schema="micro", legal_form="app")
+        write_ixbrl(
+            self._minimal_data_app(),
+            out,
+            language="fr",
+            schema="micro",
+            legal_form="app",
+            allow_incomplete=True,
+        )
         content = out.read_text(encoding="utf-8")
         assert "SRL/BV sans capital" in content
 
@@ -2842,14 +2860,14 @@ class TestWriteIxbrlApp:
         data = self._minimal_data_app()
         data["sections"]["3.2"]["100"] = "50000.00"
         out = tmp_path / "test.html"
-        write_ixbrl(data, out, schema="micro", legal_form="app")
+        write_ixbrl(data, out, schema="micro", legal_form="app", allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
         assert "bas:m39" not in content
 
     def test_kap_legal_form_ixbrl(self, tmp_path):
         data = TestWriteIxbrl()._minimal_data()
         out = tmp_path / "test.html"
-        write_ixbrl(data, out, schema="micro", legal_form="kap")
+        write_ixbrl(data, out, schema="micro", legal_form="kap", allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
         assert "m07-a.xsd" in content
         assert "NV/SA met kapitaal" in content
@@ -3635,6 +3653,20 @@ class TestWriteXbrlGuard:
             write_xbrl(data, out)
         assert "identification.court" in str(exc.value)
 
+    def test_the_readable_version_meets_the_same_check(self, tmp_path):
+        """The iXBRL holds the same accounts: it is refused where the XBRL is."""
+        out = tmp_path / "accounts.html"
+        write_ixbrl(self._complete_data(), out)
+        assert "Peeters" in out.read_text(encoding="utf-8")
+
+        data = self._complete_data()
+        data["identification"]["court"] = ""
+        bad = tmp_path / "bad.html"
+        with pytest.raises(ValidationError) as exc:
+            write_ixbrl(data, bad)
+        assert "identification.court" in str(exc.value)
+        assert not bad.exists()
+
     def test_missing_directors_raises(self, tmp_path):
         data = self._complete_data()
         data["directors"] = []
@@ -4335,7 +4367,7 @@ class TestIxbrlHideZerosToggle:
         data = TestBilanSocialXbrl()._data(social=dict(TestBilanSocialXbrl._SOCIAL))
         data["identification"] = {"name": "Test SRL", "legal_form": "SRL"}
         out = tmp_path / "t.html"
-        write_ixbrl(data, out, language="fr")
+        write_ixbrl(data, out, language="fr", allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
         assert "Masquer les lignes à zéro" in content
         assert 'class="zero-row"' in content
@@ -4349,7 +4381,7 @@ class TestIxbrlHideZerosToggle:
         data = TestBilanSocialXbrl()._data(social=dict(TestBilanSocialXbrl._SOCIAL))
         data["identification"] = {"name": "Test SRL", "legal_form": "SRL"}
         out = tmp_path / "t.html"
-        write_ixbrl(data, out, language="fr")
+        write_ixbrl(data, out, language="fr", allow_incomplete=True)
         content = out.read_text(encoding="utf-8")
         n_facts = content.count("<ix:nonFraction")
         assert n_facts > 0

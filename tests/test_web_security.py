@@ -227,11 +227,23 @@ def test_serve_refuses_a_server_without_users(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 # Headers and stored files
 # ---------------------------------------------------------------------------
+def test_the_api_pages_keep_the_narrower_policy(boss):
+    """FastAPI's /docs fetches its viewer from a CDN, which ``default-src 'self'`` would stop."""
+    docs = boss.get("/docs")
+    assert docs.status_code == 200
+    policy = docs.headers["content-security-policy"]
+    assert "frame-ancestors 'none'" in policy and "default-src" not in policy
+
+
 def test_every_response_carries_the_security_headers(env):
     client = TestClient(env.app, base_url="https://testserver")
     page = client.get("/login")
     assert page.headers["x-frame-options"] == "DENY"
-    assert "frame-ancestors 'none'" in page.headers["content-security-policy"]
+    policy = page.headers["content-security-policy"]
+    assert "frame-ancestors 'none'" in policy
+    # A page loads from this site and sends to this site, nowhere else.
+    assert "default-src 'self'" in policy and "http" not in policy
+
     assert page.headers["referrer-policy"] == "same-origin"
     assert page.headers["cache-control"] == "no-store"
     assert page.headers["x-content-type-options"] == "nosniff"

@@ -91,8 +91,11 @@ operator revokes them when an earlier holder of the name left them, for instance
 user removed by editing `users.json`. Only a user the file already holds, whose
 entry is replaced, loses its sessions and links.
 
-`/logout` revokes the server-side row (`revoke_session_by_token`) before
-deleting the cookie, so a copied cookie stops working too. A revocation failure on logout
+`POST /logout` revokes the server-side row (`revoke_session_by_token`) before
+deleting the cookie, so a copied cookie stops working too. It is a POST, sent by the
+form in the navigation: a link, an image or a page elsewhere cannot log a user out
+(the session cookie is `SameSite=Lax`, so it does not travel with a cross-site POST).
+`GET /logout` only redirects to the dashboard. A revocation failure on logout
 is reported loudly but never traps the user logged in.
 
 ### The account page
@@ -381,6 +384,9 @@ issue/list/revoke`) is the operator's.
 
 ### Problem
 
+- **The login limiter is a brake, in memory.** `api.AttemptLimiter` counts failures per
+  address and typed username, drops a key with no recent failure and keeps a bounded
+  number of keys. Each worker counts for itself and a restart forgets.
 - **Basic auth goes around the login limiter.** Accepted on every protected path with no
   attempt limit, `Authorization: Basic …` leaves nothing of the form's 5 failures per
   15 minutes. A 401 that advertises `Basic realm="komptine"` also makes a browser whose
@@ -434,12 +440,18 @@ cache after `/logout`, readable on a shared computer.
 | `X-Content-Type-Options` | `nosniff` | every response |
 | `Referrer-Policy` | `same-origin` | every response |
 | `Cache-Control` | `no-store` | every response outside `/static/` |
-| `Content-Security-Policy` | `frame-ancestors 'none'; base-uri 'self'; object-src 'none'; form-action 'self'` | HTML responses |
+| `Content-Security-Policy` | `default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'; form-action 'self'` | HTML responses |
 
 - **It wraps the auth middleware** (it is added after it), so the 401, the 403
   and the redirect to `/login` carry the headers too. It sits inside
   `_RequestConnection` and touches no database connection
   (`tests/test_request_rollback.py` pins the order).
+- **A page loads from this site and sends to this site.** `default-src 'self'` covers
+  scripts, styles, fonts, images, frames and `fetch`. Inline scripts and styles stay
+  allowed, because the templates carry them: a script injected into a page could still
+  act on this site, but could neither load code from elsewhere nor send the books
+  elsewhere. FastAPI's `/docs` and `/redoc` fetch their viewer from a CDN and keep the
+  policy without `default-src`.
 - **A route's own header wins** (`setdefault`): the « Conseil fiscal » page
   keeps its stricter `TAX_ADVICE_CSP`, and a stored file keeps the headers of
   `stored_file_headers` (`design/documents-and-files.md`).

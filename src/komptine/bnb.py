@@ -6555,8 +6555,17 @@ def write_ixbrl(
     language: str = "nl",
     schema: str = "micro",
     legal_form: str = "kap",
+    *,
+    allow_incomplete: bool = False,
 ) -> None:
-    """Write a BNB iXBRL document — human-readable HTML with embedded XBRL facts."""
+    """Write a BNB iXBRL document — human-readable HTML with embedded XBRL facts.
+
+    The same accounts as :func:`write_xbrl`, so the same check first: identification,
+    directors and prior figures are validated unless ``allow_incomplete=True``.
+    """
+    if not allow_incomplete:
+        _validate_identification_for_xbrl(data)
+
     if enterprise_number is None:
         enterprise_number = data["entity"]["enterprise_number"]
     ent_num = enterprise_number.replace(".", "")

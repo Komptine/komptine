@@ -7,6 +7,10 @@
     <link rel="stylesheet" href="/static/fonts/fonts.css?v={{ css_version | default('1') }}">
     <link rel="stylesheet" href="/static/style.css?v={{ css_version | default('1') }}">
     <link rel="stylesheet" href="/static/ledger.css?v={{ css_version | default('1') }}">
+    {# In the head, before any page script: a page's own script calls its functions
+       (initHubTabs, showToast, apiFetch…) while it loads. It only defines functions and
+       listens on the document, so it needs no element yet. #}
+    <script src="/static/app.js?v={{ css_version | default('1') }}"></script>
     <script>
     /* Escapes a value for HTML text AND quoted attributes (& < > " ').  Every
        page's JavaScript that builds HTML from data uses it: bank lines, invoice
@@ -91,7 +95,6 @@
         });
     })();
     </script>
-    <script src="/static/app.js?v={{ css_version | default('1') }}"></script>
     {% block extra_scripts %}{% endblock %}
 </body>
 </html>

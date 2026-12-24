@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import ipaddress
@@ -10,6 +11,7 @@ import json
 import os
 import secrets
 import sqlite3
+import tempfile
 from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
@@ -75,10 +77,24 @@ def load_users(path: Path | None = None) -> dict[str, str]:
 
 
 def save_users(users: dict, path: Path | None = None) -> None:
+    """Write the users file whole or not at all, readable by its owner alone.
+
+    Through a temporary file beside it, then a rename: a crash or a second writer never
+    leaves half a file, which would lock everyone out. Mode 0600 where the system has
+    modes: the file holds the password hashes.
+    """
     path = path or _users_file_path()
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(users, f, indent=2)
-        f.write("\n")
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(users, f, indent=2)
+            f.write("\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
 
 
 def get_user_role(username: str) -> str:

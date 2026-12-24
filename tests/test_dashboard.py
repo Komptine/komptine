@@ -3869,6 +3869,17 @@ class TestXbrlDownloadSpinner:
     completion event), so both cards are fetched by JS instead.
     """
 
+    @pytest.mark.parametrize(
+        "page", ["/dashboard/export?year=2021", "/dashboard/year-end?year=2021"]
+    )
+    def test_the_shared_script_loads_before_the_page_calls_it(self, client, page):
+        """The tabs of these two pages are set up by ``initHubTabs`` while the page loads:
+        loaded after the page's own script, the function did not exist yet and no tab opened."""
+        text = client.get(page).text
+        assert "initHubTabs(" in text
+        assert text.index("/static/app.js") < text.index("initHubTabs(")
+        assert text.index("/static/app.js") < text.index("</head>")
+
     def test_both_cards_carry_the_fetch_hook(self, client):
         resp = client.get("/dashboard/export?year=2021")
         assert resp.status_code == 200
