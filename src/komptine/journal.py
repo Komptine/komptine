@@ -213,11 +213,12 @@ def _validate_lines(conn: Connection, lines: list[JournalEntryLine]) -> None:
 
     _validate_bs_currency(conn, lines)
 
-    # Skip balance check for multi-currency entries — each line carries its
-    # own currency amount; FX gains/losses are derived at year-end. Euro lines,
-    # tagged EUR or untagged, always balance: mixing the two must not read as
-    # multi-currency, or debit 100 / credit 1 would pass.
-    is_multi_currency = currencies != {None}
+    # Skip the balance check only for an entry that mixes currencies — each line
+    # carries its own currency's amount and the exchange result is derived at year
+    # end. An entry in ONE currency balances in it, euro or not: debit 100 USD /
+    # credit 50 USD is as wrong as the same in euros. Euro lines, tagged EUR or
+    # untagged, are one currency.
+    is_multi_currency = len(currencies) > 1
     if not is_multi_currency and total_debit != total_credit:
         raise UnbalancedEntryError(str(total_debit), str(total_credit))
 

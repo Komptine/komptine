@@ -780,6 +780,46 @@ def test_bs_currency_lock_does_not_affect_pnl(seeded_db):
     )
 
 
+# --- an entry in one foreign currency balances in it -----------
+
+
+def _usd_accounts(conn):
+    from komptine.accounts import add_account
+
+    add_account(conn, "5501", "Banque USD", "asset")
+    add_account(conn, "4001", "Clients USD", "asset")
+
+
+def test_an_entry_in_one_foreign_currency_must_balance(seeded_db):
+    """Debit 100 USD / credit 50 USD passed as « multi-currency »: it holds one currency."""
+    _usd_accounts(seeded_db)
+    lines = [
+        JournalEntryLine("5501", Decimal("100"), Decimal("0"), original_currency="USD"),
+        JournalEntryLine("4001", Decimal("0"), Decimal("50"), original_currency="USD"),
+    ]
+    with pytest.raises(UnbalancedEntryError):
+        create_journal_entry(seeded_db, "2025-03-01", "OD", "Exemple", lines)
+
+
+def test_an_entry_in_one_foreign_currency_that_balances_passes(seeded_db):
+    _usd_accounts(seeded_db)
+    lines = [
+        JournalEntryLine("5501", Decimal("100"), Decimal("0"), original_currency="USD"),
+        JournalEntryLine("4001", Decimal("0"), Decimal("100"), original_currency="USD"),
+    ]
+    assert create_journal_entry(seeded_db, "2025-03-01", "OD", "Exemple", lines) > 0
+
+
+def test_an_entry_mixing_currencies_is_not_checked_for_balance(seeded_db):
+    """Each line is in its own currency: the amounts cannot be compared."""
+    _usd_accounts(seeded_db)
+    lines = [
+        JournalEntryLine("5501", Decimal("100"), Decimal("0"), original_currency="USD"),
+        JournalEntryLine("550", Decimal("0"), Decimal("92.00")),
+    ]
+    assert create_journal_entry(seeded_db, "2025-03-01", "OD", "Exemple", lines) > 0
+
+
 # --- euro lines balance, tagged EUR or not ---------------------
 
 

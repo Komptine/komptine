@@ -127,7 +127,8 @@ mismatch > 0.01. That list *is* the worklist of balances that still need a posit
 
 Converting CHF→EUR (or CHF→JPY) inside the account is one entry with legs in two currencies,
 each tagged `original_currency`, intentionally **unbalanced at the raw storage level** —
-`_validate_lines()` skips the balance check, and the balanced-entry audit excludes entries with
+`_validate_lines()` skips the balance check for an entry that mixes currencies (one in a single
+currency must balance), and the balanced-entry audit excludes entries with
 more than one distinct `original_currency`. Example, selling CHF for EUR:
 
 ```
