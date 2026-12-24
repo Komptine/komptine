@@ -1,6 +1,6 @@
 ---
 name: komptine-tax-advice
-description: "Write a Belgian company's tax advice from komptine's own figures and publish it on the dashboard's « Conseil fiscal » page: what to do first, ranked by the money at stake, each recommendation with its amount, action, deadline and legal basis, then the risks to regularise and the assumptions. Use when someone asks for tax advice or what the tax advice is (conseil fiscal, fiscaal advies), how to pay less corporate tax, what to do about dividends, the director's remuneration, advance payments, a vehicle or a pension, or once the year-end figures are ready."
+description: "Write a Belgian company's tax advice from komptine's own figures and publish it on the dashboard's « Conseil fiscal » page: what to do first, ranked by the money at stake, each recommendation with its amount, action, deadline and legal basis, then the risks to regularise and the assumptions. Use when someone asks for tax advice or what the tax advice is (conseil fiscal, fiscaal advies), how to lower the corporate tax within the law, what to do about dividends, the director's remuneration, advance payments, a vehicle or a pension, or once the year-end figures are ready."
 ---
 
 # komptine-tax-advice — what to do, ranked by what it is worth

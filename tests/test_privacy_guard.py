@@ -696,7 +696,10 @@ def test_ci_gives_the_guard_the_approvals_of_the_latest_commit():
     assert job["permissions"]["pull-requests"] == "read"
     *_, approvals, run = job["steps"]
     assert "commit_id == env.HEAD_SHA" in approvals["run"]
-    assert "--approved-by" in run["run"]
+    # One login per line, read into an array: no word is split or globbed on its way in.
+    assert 'mapfile -t approvers < "$RUNNER_TEMP/approved-by"' in run["run"]
+    assert '--approved-by "${approvers[@]}"' in run["run"]
+    assert "$(cat" not in run["run"]
 
 
 def test_ci_runs_the_guard_as_the_merge_base_has_it():

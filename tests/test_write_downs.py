@@ -303,7 +303,7 @@ def test_a_share_position_sold_at_a_loss_goes_to_1217(books):
     assert f"position #{pid} (652) : 1000,00" in sheet.line("1217").source
     (shares,) = [c for c in sheet.fx if "actions ou parts" in c.label]
     assert shares.accounts == "652"
-    assert not any("cryptoactifs" in c.label for c in sheet.fx)
+    assert not any("réalisées sur postes non monétaires" in c.label for c in sheet.fx)
 
 
 def test_an_eth_position_impairment_keeps_the_generic_blocker(books):

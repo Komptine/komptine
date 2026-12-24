@@ -68,7 +68,7 @@ it.
 
 `fiche_beneficiaries` holds what komptine's schema cannot
 express: person/company flag, surname/firstname split, address, Belcotax/ONSS
-numeric country code, one clean fiscal ID (entity_vat_numbers is polluted),
+numeric country code, one clean fiscal ID (entity_vat_numbers can hold several numbers, some unverified),
 and the two judgment-call overrides (art. 57 al.3 dispense; 2.060/2.061
 routing). `compute_fiches` tolerates the table missing (à la
 `load_vat_deductibility_overrides`) — candidates without a complete identity

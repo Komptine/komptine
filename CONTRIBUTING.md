@@ -21,7 +21,8 @@ komptine improves through its maintainers' pull requests, most of them written b
    ([`REVIEW.md`](REVIEW.md)) is run by hand when a maintainer wants one.
 5. **Another maintainer approves and merges.** Nobody merges their own pull request, and an
    agent merges only when its maintainer tells it to, never a pull request opened by the account
-   it acts as.
+   it acts as. While the repository has a single maintainer account, its human reads and merges
+   the pull requests the agent opened under it.
 
 ## Branches and pull requests
 
@@ -177,10 +178,12 @@ accounting or tax.
 ## Repository settings (admin)
 
 - **Merges**: allow rebase merging only (Settings → General → Pull Requests).
-- **Code owners**: [`.github/CODEOWNERS`](.github/CODEOWNERS) makes the two owners the code owners of
+- **Code owners**: [`.github/CODEOWNERS`](.github/CODEOWNERS) names the code owners of
   `.github/` — the checks, the workflows and the allowlist. The privacy guard already requires an
   owner's approval for a change to the allowlist; branch protection's "Require review from Code
-  Owners" would require it for the rest of `.github/` too.
+  Owners" would require it for the rest of `.github/` too. While the file names a single owner, a
+  change to the allowlist is opened from another account: GitHub lets nobody approve their own
+  pull request.
 - **Commit identities**: the allowlist's `identity:` lines name the noreply addresses of the
   accounts that may commit. Once it names one, the privacy guard refuses a commit whose author or
   committer is anyone else; with none, it does not check who commits.

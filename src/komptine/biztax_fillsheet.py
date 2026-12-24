@@ -1822,8 +1822,8 @@ def _fx_components(
         components.append(
             FxComponent(
                 M_(
-                    "Realised capital gains and losses on non-monetary items (crypto-assets)",
-                    fr="Plus- et moins-values réalisées sur postes non monétaires (cryptoactifs)",
+                    "Realised capital gains and losses on non-monetary items",
+                    fr="Plus- et moins-values réalisées sur postes non monétaires",
                 ),
                 acc("realised"),
                 buckets["realised"].quantize(_Q),

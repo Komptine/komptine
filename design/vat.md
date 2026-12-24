@@ -159,7 +159,7 @@ Both require `vat_rate = 0` and `vat_amount = 0`. The base_amount equals the ful
 
 **Downstream safety:** Identical to TAX/OTHER — falls through all grid-code `if/elif` chains without contributing to any VAT return grid. No 411/451 expansion (vat_amount is 0).
 
-## VAT submissions are not authoritative
+## A filed VAT return records what was filed; it is not the source of the books
 
 **Context:** VAT returns filed outside komptine (by an accountant) are stored in `vat_submissions` with `grid_data` JSON. The three-way reconciliation compares computed (from document_vat_lines) vs filed (from vat_submissions) vs paid (from 451 journal entries).
 

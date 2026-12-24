@@ -67,8 +67,9 @@ jobs:
         run: |
           base=$(git merge-base "origin/$BASE_REF" HEAD)
           git show "$base:.github/scripts/privacy_guard.py" > "$RUNNER_TEMP/privacy_guard.py"
+          mapfile -t approvers < "$RUNNER_TEMP/approved-by"
           python "$RUNNER_TEMP/privacy_guard.py" --base "origin/$BASE_REF" \
-            --approved-by $(cat "$RUNNER_TEMP/approved-by")
+            --approved-by "${approvers[@]}"
 
   credentials:
     name: credentials (gitleaks)
