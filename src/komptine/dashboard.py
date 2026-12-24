@@ -2414,6 +2414,7 @@ async def dashboard_add_vehicle(request: Request):
             "acquisition_date": str(form["acquisition_date"]),
             "co2_gkm": int(co2) if co2 else None,
             "license_plate": str(form["license_plate"]) if form.get("license_plate") else None,
+            "order_date": str(form["order_date"]) if form.get("order_date") else None,
         }
         vehicle_id = add_vehicle(conn, _commit=False, **fields)
         log_audit(

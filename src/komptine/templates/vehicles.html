@@ -55,6 +55,9 @@
           <label>{{ _("Acquisition date") }}
             <input type="date" name="acquisition_date" required>
           </label>
+          <label>{{ _("Ordered, or lease signed, on (if earlier)") }}
+            <input type="date" name="order_date">
+          </label>
         </div>
         <button type="submit" class="filing-save">{{ _("Add vehicle") }}</button>
       </form>
@@ -97,6 +100,12 @@
             <td style="color:var(--ink-3)">{{ _("Acquisition date") }}</td>
             <td>{{ v.acquisition_date }}</td>
           </tr>
+          {% if v.order_date %}
+          <tr>
+            <td style="color:var(--ink-3)">{{ _("Ordered, or lease signed, on") }}</td>
+            <td>{{ v.order_date }}</td>
+          </tr>
+          {% endif %}
           {% if v.disposal_date %}
           <tr>
             <td style="color:var(--ink-3)">{{ _("Disposal date") }}</td>

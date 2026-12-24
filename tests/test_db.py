@@ -1424,6 +1424,20 @@ def test_a_database_with_every_column_of_the_first_schema_goes_on():
     assert FIRST_MIGRATION in migrate(conn, shipped_path("migrations"))
 
 
+def test_a_database_of_an_older_history_gets_the_columns_later_migrations_add():
+    """``schema.sql`` holds a column a later migration adds. A database that other migrations
+    built and that lacks it is not « older than the first schema »: it is about to get it."""
+    conn = get_memory_connection()
+    init_db(conn)
+    conn.execute("ALTER TABLE vehicles DROP COLUMN order_date")
+    conn.execute("INSERT INTO _migrations (name) VALUES ('100_other.sql')")
+
+    applied = migrate(conn, shipped_path("migrations"))
+
+    assert {FIRST_MIGRATION, "502_vehicle_order_date.sql"} <= set(applied)
+    assert "order_date" in {row["name"] for row in conn.execute("PRAGMA table_info(vehicles)")}
+
+
 def test_the_first_migration_is_the_first_file():
     files = sorted(path.name for path in shipped_path("migrations").glob("*.sql"))
     assert files[0] == FIRST_MIGRATION

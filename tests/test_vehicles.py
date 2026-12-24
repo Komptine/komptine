@@ -49,6 +49,7 @@ def _make_vehicle(
     fuel_type: str = "diesel",
     co2_gkm: int | None = 120,
     acquisition_date: str = "2020-06-01",
+    order_date: str | None = None,
 ) -> Vehicle:
     """Create a Vehicle dataclass for formula tests (no DB needed)."""
     return Vehicle(
@@ -60,7 +61,73 @@ def _make_vehicle(
         acquisition_date=acquisition_date,
         disposal_date=None,
         is_active=True,
+        order_date=order_date,
     )
+
+
+class TestOrderDate:
+    """The regime of the law of 25 November 2021 follows the day a car was ordered, or its
+    lease contract signed (circular 2024/C/50), not the day it was delivered."""
+
+    def test_a_car_ordered_before_july_2023_and_delivered_after_keeps_the_old_regime(self):
+        delivered = _make_vehicle("diesel", 40, "2023-09-01")
+        ordered = _make_vehicle("diesel", 40, "2023-09-01", order_date="2023-06-15")
+        assert compute_vehicle_deductibility(delivered, 2027) == Decimal("0.25")  # capped
+        assert compute_vehicle_deductibility(ordered, 2027) == Decimal("1.00")
+
+    def test_a_car_ordered_in_2025_and_delivered_in_2026_is_not_at_zero(self):
+        delivered = _make_vehicle("diesel", 40, "2026-02-01")
+        ordered = _make_vehicle("diesel", 40, "2026-02-01", order_date="2025-11-20")
+        assert compute_vehicle_deductibility(delivered, 2026) == ZERO
+        assert compute_vehicle_deductibility(ordered, 2026) == Decimal("0.50")
+
+    def test_an_electric_car_ordered_in_2026_keeps_100_per_cent(self):
+        delivered = _make_vehicle("electric", None, "2027-03-01")
+        ordered = _make_vehicle("electric", None, "2027-03-01", order_date="2026-12-10")
+        assert compute_vehicle_deductibility(delivered, 2027) < Decimal("1")
+        assert compute_vehicle_deductibility(ordered, 2027) == Decimal("1")
+
+    def test_a_database_without_the_column_reads_no_order_date(self, db_conn):
+        """Before migration 502 the register has no order date: its cars read as before."""
+        from komptine.vehicles import add_vehicle, list_vehicles
+
+        add_vehicle(
+            db_conn,
+            description="Voiture",
+            fuel_type="diesel",
+            co2_gkm=40,
+            acquisition_date="2023-09-01",
+        )
+        db_conn.execute("ALTER TABLE vehicles DROP COLUMN order_date")
+        (car,) = list_vehicles(db_conn)
+        assert car.order_date is None and car.regime_date == "2023-09-01"
+
+    def test_the_register_keeps_it_and_refuses_an_order_after_the_delivery(self, db_conn):
+        from komptine.exceptions import ValidationError
+        from komptine.vehicles import add_vehicle, get_vehicle, update_vehicle
+
+        vid = add_vehicle(
+            db_conn,
+            description="Voiture",
+            fuel_type="diesel",
+            co2_gkm=40,
+            acquisition_date="2023-09-01",
+            order_date="2023-06-15",
+        )
+        assert get_vehicle(db_conn, vid).order_date == "2023-06-15"
+        update_vehicle(db_conn, vid, order_date=None)
+        assert get_vehicle(db_conn, vid).order_date is None
+        with pytest.raises(ValidationError, match="order"):
+            update_vehicle(db_conn, vid, order_date="2023-10-01")
+        with pytest.raises(ValidationError, match="order"):
+            add_vehicle(
+                db_conn,
+                description="Autre",
+                fuel_type="diesel",
+                co2_gkm=40,
+                acquisition_date="2023-09-01",
+                order_date="2024-01-01",
+            )
 
 
 # ---------------------------------------------------------------------------

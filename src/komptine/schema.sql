@@ -834,7 +834,8 @@ CREATE TABLE IF NOT EXISTS vehicles (
     co2_gkm INTEGER,
     acquisition_date TEXT NOT NULL,
     disposal_date TEXT,
-    is_active INTEGER NOT NULL DEFAULT 1
+    is_active INTEGER NOT NULL DEFAULT 1,
+    order_date TEXT  -- ordered, or lease signed, that day: decides the art. 66 regime (NULL: the acquisition date)
 );
 
 CREATE TABLE IF NOT EXISTS vehicle_expense_mapping (

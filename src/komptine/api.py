@@ -478,12 +478,14 @@ class VehicleIn(BaseModel):
     acquisition_date: str
     co2_gkm: int | None = None
     license_plate: str | None = None
+    #: The day the car was ordered, or its lease contract signed: it decides the regime.
+    order_date: str | None = None
 
 
 #: The vehicle fields whose explicit null is a value, since their column takes NULL: an
-#: electric car's CO2, a plate or a disposal date removed. A null for any other field
-#: means « unchanged », as an absent field does.
-VEHICLE_NULLABLE_FIELDS = ("license_plate", "co2_gkm", "disposal_date")
+#: electric car's CO2, a plate, a disposal date or an order date removed. A null for any
+#: other field means « unchanged », as an absent field does.
+VEHICLE_NULLABLE_FIELDS = ("license_plate", "co2_gkm", "disposal_date", "order_date")
 
 
 class VehiclePatchIn(BaseModel):
@@ -496,6 +498,7 @@ class VehiclePatchIn(BaseModel):
     acquisition_date: str | None = None
     disposal_date: str | None = None
     is_active: bool | None = None
+    order_date: str | None = None
 
 
 class VehicleExpenseAccountIn(BaseModel):
@@ -3410,14 +3413,17 @@ def create_app() -> FastAPI:
                     "hybrid_diesel/hybrid_gasoline (self-charging hybrid = fossil), "
                     "plugin_hybrid_diesel/plugin_hybrid_gasoline (PHEV: fossil fuel on "
                     "6140 has its own cap, every other cost follows the order-date "
-                    "regime). GET /vehicles/dna?year=YYYY — per-vehicle DNA breakdown: "
+                    "regime). order_date (optional) is the day the car was ordered, or "
+                    "its lease contract signed, when that is before acquisition_date: "
+                    "it decides the regime, and without it acquisition_date stands in. "
+                    "GET /vehicles/dna?year=YYYY — per-vehicle DNA breakdown: "
                     "one row per mapped expense account plus one row per linked fixed "
                     "asset's depreciation (asset_id set). GET /vehicles/{id}?year=YYYY — "
                     "one vehicle with its expense_accounts. POST /vehicles, "
                     "PATCH /vehicles/{id} and DELETE /vehicles/{id} (which also drops the "
                     "car's expense mappings and unlinks its assets) manage the register, "
                     "superuser only (PATCH: an explicit null clears co2_gkm, "
-                    "license_plate or disposal_date, so a diesel car becomes electric "
+                    "license_plate, disposal_date or order_date, so a diesel car becomes electric "
                     "with {fuel_type: electric, co2_gkm: null}; a null elsewhere "
                     "changes nothing). GET|POST /vehicles/{id}/expense-accounts, "
                     "DELETE /vehicles/{id}/expense-accounts/{code} — map expense accounts "
@@ -9848,6 +9854,7 @@ def create_app() -> FastAPI:
                 acquisition_date=body.acquisition_date,
                 co2_gkm=body.co2_gkm,
                 license_plate=body.license_plate,
+                order_date=body.order_date,
                 _commit=False,
             )
             _log_audit(

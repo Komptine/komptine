@@ -2,7 +2,8 @@
 
 Belgian corporate tax law ties the income deductibility of vehicle expenses
 to a formula based on fuel type and CO2 emissions (g/km).  Regimes, by the
-ORDER date (komptine's proxy: the acquisition date):
+ORDER date — the day a purchase was ordered or a lease contract signed (circular
+2024/C/50), ``Vehicle.order_date``; not recorded, the acquisition date stands in:
 
 1. Fossil/hybrid ordered before 01.07.2023: formula, floored at 50 % (40 % from
    200 g/km), capped at 100 %.
@@ -126,6 +127,14 @@ class Vehicle:
     acquisition_date: str
     disposal_date: str | None
     is_active: bool
+    #: The day it was ordered, or its lease contract signed. It decides the art. 66
+    #: regime; None, the acquisition date stands in (:attr:`regime_date`).
+    order_date: str | None = None
+
+    @property
+    def regime_date(self) -> str:
+        """The date that places the car in a regime of the law of 25 November 2021."""
+        return self.order_date or self.acquisition_date
 
 
 def held_during(vehicle: Vehicle, from_date: str, to_date: str) -> bool:
@@ -204,6 +213,10 @@ def _row_to_vehicle(row: Row) -> Vehicle:
         # sale before every year (held_during compares dates).
         disposal_date=row["disposal_date"] or None,
         is_active=bool(row["is_active"]),
+        # A database that migration 502 has not reached has no such column yet: no order
+        # date is recorded there, which is what None says. Writing one names the migration.
+        # (`in row` would look among a Row's values, hence keys().)
+        order_date=(row["order_date"] or None) if "order_date" in row.keys() else None,  # noqa: SIM118
     )
 
 
@@ -226,6 +239,15 @@ def _check_fuel_and_co2(fuel_type: object, co2_gkm: object) -> None:
         raise ValidationError("co2_gkm must be null for electric vehicles")
 
 
+def _check_order_date(order_date: object, acquisition_date: object) -> None:
+    """An order precedes its delivery: a later one is a field filled with the wrong date."""
+    if order_date and str(order_date) > str(acquisition_date):
+        raise ValidationError(
+            f"order_date {order_date} is after the acquisition date {acquisition_date}: "
+            "it is the day the car was ordered, or its lease contract signed"
+        )
+
+
 def add_vehicle(
     conn: Connection,
     *,
@@ -234,17 +256,19 @@ def add_vehicle(
     acquisition_date: str,
     co2_gkm: int | None = None,
     license_plate: str | None = None,
+    order_date: str | None = None,
     vehicle_id: str | None = None,
     _commit: bool = True,
 ) -> str:
     """Create a vehicle; callers using ``_commit=False`` commit with their audit row."""
     _check_fuel_and_co2(fuel_type, co2_gkm)
+    _check_order_date(order_date, acquisition_date)
 
     vid = vehicle_id or uuid.uuid4().hex[:12]
     conn.execute(
         "INSERT INTO vehicles (id, license_plate, description, fuel_type, co2_gkm, "
-        "acquisition_date) VALUES (?, ?, ?, ?, ?, ?)",
-        (vid, license_plate, description, fuel_type, co2_gkm, acquisition_date),
+        "acquisition_date, order_date) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (vid, license_plate, description, fuel_type, co2_gkm, acquisition_date, order_date or None),
     )
     if _commit:
         conn.commit()
@@ -314,6 +338,7 @@ def update_vehicle(
         "acquisition_date",
         "disposal_date",
         "is_active",
+        "order_date",
     }
     invalid = set(fields) - allowed
     if invalid:
@@ -329,6 +354,15 @@ def update_vehicle(
         _check_fuel_and_co2(
             fields.get("fuel_type", current.fuel_type),
             fields.get("co2_gkm", current.co2_gkm),
+        )
+
+    if "order_date" in fields or "acquisition_date" in fields:
+        current = get_vehicle(conn, vehicle_id)
+        if current is None:
+            raise ValidationError(f"Vehicle {vehicle_id} not found")
+        fields = {**fields, "order_date": fields.get("order_date", current.order_date) or None}
+        _check_order_date(
+            fields["order_date"], fields.get("acquisition_date", current.acquisition_date)
         )
 
     sets = ", ".join(f"{k} = ?" for k in fields)
@@ -736,7 +770,7 @@ def compute_vehicle_deductibility(
     ``fuel`` asks for the rate of its fossil FUEL, which differs from the rate
     of its other costs only for a plug-in hybrid bought from 2023.
     """
-    acquired = vehicle.acquisition_date
+    acquired = vehicle.regime_date  # ordered, or leased, on that day
     acq_year = int(acquired[:4])
 
     # Electric vehicles: ramp-down by acquisition year
