@@ -731,8 +731,9 @@ class Contribution:
     amount: Decimal
     #: "document", "wage_vat", "regularisation", "carried_out" (credit notes received the
     #: grid could not absorb, carried on to the next return); in a prepared return also
-    #: "correction" (a declared document that changed), "late_sale" and "carried" (the
-    #: credit notes carried in from the previous return).
+    #: "correction" (a declared document that changed) and "carried" (the credit notes
+    #: carried in from the previous return). "late_sale" is read from returns filed when
+    #: a late sale's VAT went to 61 alone; a late sale now places "document" lines.
     source: str
     source_id: str
     line_id: int | None = None
@@ -1589,19 +1590,21 @@ def prepare_return(conn: Connection, year: int, quarter: int) -> PreparedReturn:
             placed += now
             continue
         if docs.types[doc_id] == "sale_invoice":
+            # A sale left out of a filed return is declared whole in the next one: its
+            # base in its turnover grid, its VAT in 54 (SPF notice n° 100, 136, 144, 210;
+            # AR n° 1 art. 17 §4). Grid 61 is for a correction of the tax alone
+            # (n° 226-227): the VAT there and the base nowhere left the turnover of the
+            # returns short of the sales.
             late.append(doc_id)
             natural += now
-            due, deductible = _sides(_grid_sums(now))
-            if due - deductible:
-                placed.append(
-                    Contribution("61", due - deductible, "late_sale", doc_id, note="late sale")
-                )
+            placed += now
             warnings.append(
                 Issue(
                     "late_sale",
                     M_(
-                        "a sale of {day} missing from the filed return: its VAT is declared in 61;"
-                        " late-payment interest may be due (art. 91 CTVA)",
+                        "a sale of {day} missing from the filed return: it is declared in"
+                        " this one, base and VAT; late-payment interest may be due"
+                        " (art. 91 CTVA)",
                         day=day,
                     ),
                     doc_id,
@@ -1713,8 +1716,9 @@ def _intra_homes(conn: Connection) -> dict[str, tuple[int, int]]:
     """The quarter whose filed return placed each document's 44/46/48 base.
 
     That return's listing holds the document's intra-Community supply, whatever the
-    document's date becomes. A late sale places no base (its VAT goes to 61), and a
-    correction never places a base again: neither gives a document a quarter here.
+    document's date becomes. A sale left out of a filed return places its base in the
+    return that declares it, which is then its quarter here. A correction never places
+    a base again and gives a document no quarter.
     """
     homes: dict[str, tuple[int, int]] = {}
     for r in conn.execute(

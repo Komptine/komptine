@@ -338,11 +338,15 @@ def test_late_documents_go_to_the_next_return(books):
     late_sale = books.doc("sale_invoice", [("0.21", "100.00", "21.00", "03")])
 
     prepared = prepare_return(books.conn, 2026, 4)
-    # A purchase is deducted once its invoice is held; a sale's VAT is regularised (61).
+    # A purchase is deducted once its invoice is held. A sale left out of a filed return is
+    # declared whole in the next one: its base in its turnover grid, its VAT in 54 (notice
+    # n° 100, 136, 144, 210). Grid 61 is for a correction of the tax alone (n° 226-227):
+    # with the VAT there and the base nowhere, the turnover of the returns fell short.
     assert prepared.grids["82"] == Decimal("200.00")
     assert prepared.grids["59"] == Decimal("42.00")
-    assert prepared.grids["61"] == Decimal("21.00")
-    assert prepared.grids["03"] == Decimal("0")
+    assert prepared.grids["03"] == Decimal("100.00")
+    assert prepared.grids["54"] == Decimal("21.00")
+    assert prepared.grids["61"] == Decimal("0")
     assert sorted(prepared.late_documents) == sorted([late_purchase, late_sale])
     assert {w.code for w in prepared.warnings} >= {"late_sale", "late_document"}
 
@@ -1012,7 +1016,8 @@ def test_cli_vat_return_of_a_covered_quarter_is_the_prepared_one(connect, tmp_pa
     assert "filed on 2026-10-21" in filed
     assert "Grid 03:      1000.00" in filed and "1500.00" not in filed
     to_file = runner.invoke(main, ["vat", "return", "--period", "2026-Q4"]).output
-    assert "Grid 61:       105.00" in to_file and "late_sale" in to_file
+    assert "Grid 03:       500.00" in to_file and "Grid 54:       105.00" in to_file
+    assert "Grid 61:" not in to_file and "late_sale" in to_file
     assert to_file == runner.invoke(main, ["vat", "prepare", "--period", "2026-Q4"]).output
 
 

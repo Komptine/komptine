@@ -2597,7 +2597,7 @@
     "a co-contractor sale (45) without the customer's Belgian VAT number": "une vente en cocontractant (45) sans le numéro de TVA belge du client",
     "a credit note carried into grid {grid} was voided or reduced since it was declared: {amount} of the carry is no longer deducted": "une note de crédit reportée en grille {grid} a été annulée ou réduite depuis sa déclaration : {amount} du report n'est plus déduit",
     "a sale at {rate} % cannot sit in {grid}": "une vente à {rate} % ne peut pas figurer en {grid}",
-    "a sale of {day} missing from the filed return: its VAT is declared in 61; late-payment interest may be due (art. 91 CTVA)": "une vente du {day} absente de la déclaration déposée : sa TVA est déclarée en 61 ; des intérêts de retard peuvent être dus (art. 91 CTVA)",
+    "a sale of {day} missing from the filed return: it is declared in this one, base and VAT; late-payment interest may be due (art. 91 CTVA)": "une vente du {day} absente de la déclaration déposée : elle est déclarée dans celle-ci, base et TVA ; des intérêts de retard peuvent être dus (art. 91 CTVA)",
     "a sale of {quarter} is blocked ({codes}): it may carry intra-Community goods, and the goods of {quarter} decide whether the listing is monthly (above €50,000 a quarter): resolve it first": "une vente de {quarter} est bloquée ({codes}) : elle peut porter des biens intracommunautaires, et les biens de {quarter} décident si le relevé est mensuel (au-delà de 50 000 € par trimestre) : résolvez-la d'abord",
     "accounting period {period} counted from the constitution ({date})": "période comptable {period} comptée depuis la constitution ({date})",
     "accounting year from {start} to {end}": "exercice comptable du {start} au {end}",

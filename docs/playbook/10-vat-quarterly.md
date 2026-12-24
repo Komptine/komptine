@@ -89,8 +89,8 @@ which quarter.
      <year>`). The last return of the year says whether that listing is nil: resolve it first.
 4. **Read the warnings.** They change nothing by themselves:
    - `late_document`: a document dated in a filed quarter, declared now.
-   - `late_sale`: a sale missing from a filed return. Its VAT goes to grid 61, and late-payment
-     interest may be due.
+   - `late_sale`: a sale missing from a filed return. It is declared in this one, its base in
+     its turnover grid and its VAT in 54, and late-payment interest may be due.
    - `correction`: a declared document changed since its filing. The tax difference goes to 61
      (for the State) or 62 (for the company).
    - `deduction_lapsed`: the VAT of a late purchase can no longer be deducted. A late credit note

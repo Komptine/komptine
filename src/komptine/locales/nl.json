@@ -2809,7 +2809,7 @@
     "a company without a number": "een vennootschap zonder nummer",
     "a credit note carried into grid {grid} was voided or reduced since it was declared: {amount} of the carry is no longer deducted": "een creditnota overgedragen naar rooster {grid} werd vernietigd of verminderd sinds ze werd aangegeven: {amount} van de overdracht wordt niet langer afgetrokken",
     "a sale at {rate} % cannot sit in {grid}": "een verkoop tegen {rate} % hoort niet in {grid}",
-    "a sale of {day} missing from the filed return: its VAT is declared in 61; late-payment interest may be due (art. 91 CTVA)": "een verkoop van {day} die ontbreekt in de ingediende aangifte: de btw ervan wordt aangegeven in 61; nalatigheidsinteresten kunnen verschuldigd zijn (art. 91 WBTW)",
+    "a sale of {day} missing from the filed return: it is declared in this one, base and VAT; late-payment interest may be due (art. 91 CTVA)": "een verkoop van {day} die ontbreekt in de ingediende aangifte: ze wordt in deze aangifte aangegeven, maatstaf en btw; nalatigheidsinteresten kunnen verschuldigd zijn (art. 91 WBTW)",
     "a sale of {quarter} is blocked ({codes}): it may carry intra-Community goods, and the goods of {quarter} decide whether the listing is monthly (above €50,000 a quarter): resolve it first": "een verkoop van {quarter} is geblokkeerd ({codes}): ze kan intracommunautaire goederen bevatten, en de goederen van {quarter} bepalen of de opgave maandelijks is (boven 50.000 € per kwartaal): los dit eerst op",
     "account {prefix}": "rekening {prefix}",
     "accounting period {period} counted from the constitution ({date})": "boekjaar {period} geteld vanaf de oprichting ({date})",
