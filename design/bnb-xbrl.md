@@ -245,6 +245,37 @@ An explicit `fy_start` (query param year via `_parse_fy_start`, CLI `--fy-start`
 
 Inline XBRL is a human-readable presentation with the machine facts embedded in the markup: the tagged facts are normative, the HTML around them is free. The iXBRL header carries a checkbox that CSS-hides (`body.hide-zeros tr.zero-row`) every non-total row whose current AND prior cells are all zero — main tables (`_table`) and the bilan-social tables alike. Display-only by construction: the rows (and any facts) stay in the document, so the inline-XBRL fact set is byte-invariant to the toggle (pinned by `TestIxbrlHideZerosToggle`), and `@media print` hides the checkbox itself. The BNB deposit is the plain `.xbrl` anyway — the iXBRL is komptine's reading render.
 
+## Non-recurring charges and income: operating or financial by the legal chart
+
+Annex 1 of the royal decree of 21 October 2018 splits classes 66 and 76 between operating
+(rubrics 66A, 76A) and financial (66B, 76B), partly on the fourth digit:
+
+| Financial (66B / 76B) | Operating (66A / 76A) |
+|---|---|
+| 661 write-downs on financial fixed assets; 761 their reversals | 660 depreciation and write-downs; 760 their reversals |
+| 6621 provisions for financial risks; 7621 | 6620 provisions for operating risks, and a bare 662; 7620 |
+| 6631 losses on disposal of financial fixed assets; 7631 gains | 6630 losses on disposal of other fixed assets, and a bare 663; 7630 |
+| 668 other financial charges; 769 other financial income | 664–667 other operating charges; 764–768 |
+| 6691 | 6690, and a bare 669 |
+
+`bnb._non_recurring_split` reads `_NON_RECURRING_FINANCIAL`: every account of the class that
+is not financial is operating, so no account of 66 or 76 falls outside the rubrics and
+9904 = 9905 holds. Until this rule 660–664 were operating, 665 financial and 666–669
+nowhere; an exercise already deposited keeps that split (`legal_chart=False`), current column
+and comparative each by its own year.
+
+**The seeded chart follows.** `data/pcmn_accounts.csv` carries the legal labels, with 6640
+« Amendes et pénalités non récurrentes » for the fines an earlier chart kept on 663. A book
+seeded earlier keeps its labels: `accounts.SUPERSEDED_SEED_LABELS` names 661, 662, 663, 761,
+762 and 763, and the « Seeded chart labels » audit check lists them with the years they were
+posted in. Its fines on 663 stay non-deductible through an override (migration 501,
+`design/vat.md`).
+
+**One departure stays.** The chart books third-party fees on 6180–6183, while the legal chart
+keeps 618 for the remuneration of directors (6185 here). Both are rubric 61, so no figure of
+the deposit moves; the numbering is tied to the 281.50 rule and the deductibility tables, and
+is left as it is.
+
 ## Rubric 649 is the restructuring contra, not a sundry-expense bucket
 
 Rubric 649 in the BNB model is «Charges d'exploitation portées à l'actif au titre de frais de restructuration (−)» — a **contra**-expense the 9901 chain ADDS back. A chart may use 649x for ordinary sundry charges and donations (e.g. 649 diverses, 6490 Libéralités, 6491 dons), so mapping them by prefix would (a) declare donations as capitalised restructuring costs and (b) add them to 9904 instead of subtracting them: 9904 and 9905 (the authoritative `net_result`) would differ by twice the donations.

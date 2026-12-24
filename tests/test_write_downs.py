@@ -57,6 +57,7 @@ def books(db_conn):
         ("2809", "Participations dans des entreprises liées - réductions de valeur", "asset"),
         ("660", "Amortissements et réductions de valeur exceptionnels", "expense"),
         ("661", "Moins-values sur réalisations d'immobilisations", "expense"),
+        ("6631", "Moins-values sur réalisation d'immobilisations financières", "expense"),
         ("760", "Reprises d'amortissements et de réductions de valeur", "income"),
     )
     _je(db_conn, "2024-01-01", "OUV", _l("550", debit="100000"), _l("100", credit="100000"))
@@ -151,6 +152,27 @@ def test_a_realised_loss_on_a_share_sale_is_added_back_on_1217(books):
     line = compute_fill_sheet(books, 2025).line("1217")
     assert line.amount == Decimal("3000.00")
     assert "(661) : 3000,00" in line.source
+
+
+def test_the_legal_charts_loss_account_is_read_too(books):
+    """6631, « moins-values sur réalisation d'immobilisations financières » of the legal
+    chart: the loss on a share sale booked there is added back like one on 661."""
+    _buy_participation(books)
+    _je(
+        books,
+        "2025-06-01",
+        "OD",
+        _l("550", debit="7000"),
+        _l("6631", debit="3000"),
+        _l("2800", credit="10000"),
+    )
+    books.commit()
+
+    tr = compute_tax_return(books, 2025)
+    assert _share_row(tr).non_deductible_amount == Decimal("3000.00")
+    line = compute_fill_sheet(books, 2025).line("1217")
+    assert line.amount == Decimal("3000.00")
+    assert "(6631) : 3000,00" in line.source
 
 
 def test_a_write_down_that_leaves_with_its_shares_is_not_a_reversal(books):

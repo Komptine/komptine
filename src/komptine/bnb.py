@@ -2628,7 +2628,43 @@ def _under(code: str, prefixes: list[str]) -> bool:
     return any(code.startswith(p) for p in prefixes if not p.startswith("!"))
 
 
-def _compute_pnl_rubrics(tb_rows: list) -> dict[str, Decimal]:
+#: The FINANCIAL non-recurring accounts of the legal chart (annex 1 of the royal decree
+#: of 21 October 2018), by class: 661 write-downs on financial fixed assets, 6621
+#: provisions for financial risks, 6631 losses on disposal of financial fixed assets, 668
+#: other financial charges, 6691; 761, 7621, 7631 and 769 on the income side. Every other
+#: account of 66 or 76 is operating (66A, 76A).
+_NON_RECURRING_FINANCIAL: dict[str, tuple[str, ...]] = {
+    "66": ("661", "6621", "6631", "668", "6691"),
+    "76": ("761", "7621", "7631", "769"),
+}
+
+
+def _non_recurring_split(
+    amounts: dict[str, Decimal], cls: str, *, legal_chart: bool = True
+) -> tuple[Decimal, Decimal]:
+    """``(operating, financial)`` of the class-66 or class-76 accounts in ``amounts``.
+
+    ``legal_chart=False`` is the split of an exercise deposited before the legal chart
+    was followed: 6x0-6x4 operating, 6x5 financial, the rest in neither. Such an exercise
+    keeps the rubrics it was deposited with.
+    """
+    if not legal_chart:
+        operating = tuple(f"{cls}{digit}" for digit in "01234")
+        return (
+            sum((v for c, v in amounts.items() if c.startswith(operating)), ZERO),
+            sum((v for c, v in amounts.items() if c.startswith(f"{cls}5")), ZERO),
+        )
+    financial = _NON_RECURRING_FINANCIAL[cls]
+    return (
+        sum(
+            (v for c, v in amounts.items() if c.startswith(cls) and not c.startswith(financial)),
+            ZERO,
+        ),
+        sum((v for c, v in amounts.items() if c.startswith(financial)), ZERO),
+    )
+
+
+def _compute_pnl_rubrics(tb_rows: list, *, legal_chart: bool = True) -> dict[str, Decimal]:
     """Compute P&L rubrics from trial balance rows (class 6/7)."""
     acct_balances: dict[str, Decimal] = {}
     for row in tb_rows:
@@ -2665,10 +2701,9 @@ def _compute_pnl_rubrics(tb_rows: list) -> dict[str, Decimal]:
     # genuine capitalisation account exists (it would need its own mapping).
     r["640/8"] = _sum_prefix("64")
     r["649"] = ZERO
-    r["66A"] = _sum_prefix("660", "661", "662", "663", "664")
-    r["66B"] = _sum_prefix("665")
-    r["76A"] = -_sum_prefix("760", "761", "762", "763", "764")
-    r["76B"] = -_sum_prefix("765")
+    r["66A"], r["66B"] = _non_recurring_split(acct_balances, "66", legal_chart=legal_chart)
+    income = _non_recurring_split(acct_balances, "76", legal_chart=legal_chart)
+    r["76A"], r["76B"] = -income[0], -income[1]
     r["75"] = -_sum_prefix("75")
     r["753"] = -_sum_prefix("753")
     r["65"] = _sum_prefix("65")
@@ -3182,6 +3217,8 @@ def _advances_as_deposited(passiva: dict[str, Decimal]) -> None:
 def _aggregate_pnl_rows(
     pnl_rows: list,
     net_result: Decimal,
+    *,
+    legal_chart: bool = True,
 ) -> dict[str, Decimal]:
     """Aggregate PnlRow list into BNB P&L rubrics.
 
@@ -3215,10 +3252,8 @@ def _aggregate_pnl_rows(
     # comment in _compute_pnl_rubrics).
     r["640/8"] = _sum_prefix("64")
     r["649"] = ZERO
-    r["66A"] = _sum_prefix("660", "661", "662", "663", "664")
-    r["66B"] = _sum_prefix("665")
-    r["76A"] = _sum_prefix("760", "761", "762", "763", "764")
-    r["76B"] = _sum_prefix("765")
+    r["66A"], r["66B"] = _non_recurring_split(acct_amounts, "66", legal_chart=legal_chart)
+    r["76A"], r["76B"] = _non_recurring_split(acct_amounts, "76", legal_chart=legal_chart)
     r["75"] = _sum_prefix("75")
     r["753"] = _sum_prefix("753")
     r["65"] = _sum_prefix("65")
@@ -3649,13 +3684,19 @@ def compute_annual_accounts(
     _reclass_wrong_side(assets_prior, passiva_prior, bs_prior, f"{year - 1}-12-31")
 
     # Aggregate P&L into BNB rubrics
+    # An exercise already deposited keeps the 66/76 split it was deposited with.
+    from komptine.year_close import bnb_filed_calendar_years
+
+    deposited = bnb_filed_calendar_years(conn)
     pnl_rubrics_current = _aggregate_pnl_rows(
         pnl_current.rows,
         pnl_current.net_result,
+        legal_chart=year not in deposited,
     )
     pnl_rubrics_prior = _aggregate_pnl_rows(
         pnl_prior.rows,
         pnl_prior.net_result,
+        legal_chart=(year - 1) not in deposited,
     )
 
     # Prior year override — when a filed XBRL from the previous year has been

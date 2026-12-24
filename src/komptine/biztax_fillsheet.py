@@ -53,6 +53,9 @@ _DNA_CODE_BY_PREFIX: dict[str, str] = {
     # Every fines prefix of vat.DNA_INCOME_DEDUCTIBILITY (art. 53, 6° CIR/92).
     "6430": "1203",
     "658": "1203",
+    "6640": "1203",
+    # Not a fines prefix any more (the legal 663 is a disposal loss, deductible): reached
+    # only by a book that kept its fines there under the earlier chart, by its override.
     "663": "1203",
     "614": "1205",
     "6130": "1208",

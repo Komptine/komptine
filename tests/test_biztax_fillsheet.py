@@ -237,17 +237,17 @@ def test_the_write_off_dna_follows_the_nature_of_each_piece(profit_db):
 
 
 def test_fines_go_on_1203_whichever_fines_account_carries_them(profit_db):
-    """6430 (ordinary fines), 663 (exceptional ones) and 658x are the fines
+    """6430 (ordinary fines), 6640 (non-recurring ones) and 658x are the fines
     prefixes of vat.DNA_INCOME_DEDUCTIBILITY: all three are art. 53, 6°, so
     all three are declared on 1203 — none falls to 1239 with a note."""
     for code, label in (
         ("6430", "Amendes et pénalités"),
-        ("663", "Pénalités et amendes exceptionnelles"),
+        ("6640", "Amendes et pénalités non récurrentes"),
         ("6580", "Amendes"),
     ):
         add_account(profit_db, code, label, "expense")
     _je(profit_db, "2025-05-01", "OD", [_line("6430", debit="100"), _line("550", credit="100")])
-    _je(profit_db, "2025-06-01", "OD", [_line("663", debit="200"), _line("550", credit="200")])
+    _je(profit_db, "2025-06-01", "OD", [_line("6640", debit="200"), _line("550", credit="200")])
     _je(profit_db, "2025-07-01", "OD", [_line("6580", debit="300"), _line("550", credit="300")])
     profit_db.commit()
 
@@ -255,7 +255,60 @@ def test_fines_go_on_1203_whichever_fines_account_carries_them(profit_db):
     assert sheet.line("1203").amount == Decimal("600.00")
     with pytest.raises(KeyError, match="1239"):
         sheet.line("1239")
-    assert not any(code in n for n in sheet.notes for code in ("6430", "663", "6580"))
+    assert not any(code in n for n in sheet.notes for code in ("6430", "6640", "6580"))
+
+
+def test_a_loss_on_the_disposal_of_a_fixed_asset_is_no_fine(profit_db):
+    """663 is the legal chart's « moins-values sur réalisation d'actifs immobilisés »: an
+    earlier chart kept fines there, and a disposal loss booked on it was added back whole."""
+    from komptine.vat import resolve_income_deductibility
+
+    assert resolve_income_deductibility("663") == Decimal("1")
+    assert resolve_income_deductibility("6630") == Decimal("1")
+    add_account(profit_db, "6630", "Moins-values sur réalisation d'immobilisations", "expense")
+    _je(profit_db, "2025-06-01", "OD", [_line("6630", debit="200"), _line("550", credit="200")])
+    profit_db.commit()
+
+    sheet = compute_fill_sheet(profit_db, 2025)
+    with pytest.raises(KeyError, match="1203"):
+        sheet.line("1203")
+
+
+def test_a_book_that_kept_its_fines_on_663_keeps_them_non_deductible(profit_db):
+    """Migration 501: the earlier label on 663 and a posting mean fines were booked there.
+    Each posted account gets an override at 0 %, so no figure of that book moves."""
+    from komptine.db import shipped_path
+    from komptine.vat import load_income_deductibility_overrides, resolve_income_deductibility
+
+    migration = (shipped_path("migrations") / "501_fines_on_the_former_663.sql").read_text(
+        encoding="utf-8"
+    )
+    add_account(profit_db, "663", "Pénalités et amendes exceptionnelles", "expense")
+    profit_db.executescript(migration)
+    assert load_income_deductibility_overrides(profit_db) == {}  # nothing posted: nothing kept
+
+    _je(profit_db, "2025-06-01", "OD", [_line("663", debit="200"), _line("550", credit="200")])
+    profit_db.commit()
+    profit_db.executescript(migration)
+    profit_db.executescript(migration)  # running it again changes nothing
+    overrides = load_income_deductibility_overrides(profit_db)
+    assert overrides == {"663": Decimal("0")}
+    assert resolve_income_deductibility("663", overrides) == Decimal("0")
+    assert compute_fill_sheet(profit_db, 2025).line("1203").amount == Decimal("200.00")
+
+
+def test_a_book_on_the_legal_chart_gets_no_override(profit_db):
+    from komptine.db import shipped_path
+    from komptine.vat import load_income_deductibility_overrides
+
+    migration = (shipped_path("migrations") / "501_fines_on_the_former_663.sql").read_text(
+        encoding="utf-8"
+    )
+    add_account(profit_db, "663", "Moins-values sur réalisation d'actifs immobilisés", "expense")
+    _je(profit_db, "2025-06-01", "OD", [_line("663", debit="200"), _line("550", credit="200")])
+    profit_db.commit()
+    profit_db.executescript(migration)
+    assert load_income_deductibility_overrides(profit_db) == {}
 
 
 def test_every_seeded_fines_account_is_added_back_on_1203():
@@ -276,7 +329,8 @@ def test_every_seeded_fines_account_is_added_back_on_1203():
             for row in csv.DictReader(f)
             if row["account_type"] == "expense" and re.search(r"amende|pénalit", row["label"], re.I)
         ]
-    assert {"6430", "663"} <= set(fines)
+    assert {"6430", "6640"} <= set(fines)
+    assert "663" not in fines
     for code in fines:
         assert resolve_income_deductibility(code) == ZERO, code
         assert _dna_code(code, set()) == "1203", code

@@ -216,7 +216,10 @@ Per-position-group choice (`positions.revaluation_rule`): `frozen`, `impairment_
   GAAP traditionally defers unrealised exchange **gains** on monetary items (latent, via 4950/4951)
   while recognising unrealised **losses** — `impairment_only` approximates the asset-side of that;
   the symmetric treatment is `mark_to_market`. **This is an accounting-policy call for the company's
-  accountant, not a code default** — surface both options, don't silently pick one.
+  accountant, not a code default** — surface both options, don't silently pick one. The CNC's
+  opinion 152/1 recommends the deferral and tolerates taking every difference to the result as a
+  permanent policy, on condition that the valuation rules say so: write it in the annex text
+  (`komptine bnb set-text`), whichever is chosen.
 - **`frozen`** — only for genuinely fixed historical-cost items; wrong for a loan or live cash.
 
 Whatever the choice, make it **per group and apply it consistently across years**. Document the
