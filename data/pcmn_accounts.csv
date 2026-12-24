@@ -235,11 +235,19 @@ code,label,account_type,parent_code
 655,Écarts de conversion des devises,expense,65
 656,Frais de banque,expense,65
 659,Charges financières diverses,expense,65
-66,Charges exceptionnelles,expense,6
-660,Amortissements et réductions de valeur exceptionnels,expense,66
-661,Moins-values sur réalisations d'immobilisations,expense,66
-662,Autres charges exceptionnelles,expense,66
-663,Pénalités et amendes exceptionnelles,expense,66
+66,Charges non récurrentes,expense,6
+660,Amortissements et réductions de valeur non récurrents,expense,66
+661,Réductions de valeur sur immobilisations financières,expense,66
+662,Provisions pour risques et charges non récurrents,expense,66
+6620,Provisions pour risques et charges d'exploitation non récurrents,expense,662
+6621,Provisions pour risques et charges financiers non récurrents,expense,662
+663,Moins-values sur réalisation d'actifs immobilisés,expense,66
+6630,Moins-values sur réalisation d'immobilisations incorporelles et corporelles,expense,663
+6631,Moins-values sur réalisation d'immobilisations financières,expense,663
+664,Autres charges d'exploitation non récurrentes,expense,66
+6640,Amendes et pénalités non récurrentes,expense,664
+668,Autres charges financières non récurrentes,expense,66
+669,Charges non récurrentes portées à l'actif (frais de restructuration),expense,66
 67,Impôts sur le résultat,expense,6
 670,Impôts belges sur le résultat,expense,67
 671,Impôts belges sur le résultat - suppléments,expense,67
@@ -290,11 +298,17 @@ code,label,account_type,parent_code
 756,Produits financiers divers,income,75
 7562,Reprises de réductions de valeur sur actifs circulants,income,756
 759,Produits financiers divers autres,income,75
-76,Produits exceptionnels,income,7
+76,Produits non récurrents,income,7
 760,Reprises d'amortissements et de réductions de valeur,income,76
-761,Plus-values sur réalisations d'immobilisations,income,76
-762,Autres produits exceptionnels,income,76
-763,Produits exceptionnels divers,income,76
+761,Reprises de réductions de valeur sur immobilisations financières,income,76
+762,Reprises de provisions pour risques et charges non récurrents,income,76
+7620,Reprises de provisions pour risques et charges d'exploitation non récurrents,income,762
+7621,Reprises de provisions pour risques et charges financiers non récurrents,income,762
+763,Plus-values sur réalisation d'actifs immobilisés,income,76
+7630,Plus-values sur réalisation d'immobilisations incorporelles et corporelles,income,763
+7631,Plus-values sur réalisation d'immobilisations financières,income,763
+764,Autres produits d'exploitation non récurrents,income,76
+769,Autres produits financiers non récurrents,income,76
 77,Régularisations d'impôts et reprises de provisions fiscales,income,7
 771,Impôts belges sur le résultat - régularisations,income,77
 7712,Reprises de provisions fiscales,income,771

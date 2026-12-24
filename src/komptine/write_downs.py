@@ -76,11 +76,12 @@ _FIXED_SHARE_PREFIXES = ("280", "282", "284")
 #: is a trading pool, not shares). An entry crediting one disposes of shares.
 SHARE_ASSET_PREFIXES = (*_FIXED_SHARE_PREFIXES, "510")
 
-#: Loss-on-realisation accounts of komptine's chart: 661 « Moins-values sur
-#: réalisations d'immobilisations » and 652 « Moins-values sur réalisations
-#: d'actifs circulants », sub-accounts included. Not 663: komptine's chart keeps
-#: its exceptional fines there, a DNA in full already (1203).
-REALISATION_LOSS_PREFIXES = ("652", "661")
+#: Loss-on-realisation accounts, sub-accounts included: 663 « Moins-values sur
+#: réalisation d'actifs immobilisés » (6631 for financial fixed assets) and 652
+#: « Moins-values sur réalisations d'actifs circulants » of the legal chart, and 661,
+#: where an earlier chart booked the losses on fixed assets. They are read only in an
+#: entry that disposes of shares, where a debit on any of them is the loss on those shares.
+REALISATION_LOSS_PREFIXES = ("652", "661", "663")
 
 #: Contras of the write-downs on bonds and fixed-income securities (52).
 BOND_WRITE_DOWN_CONTRAS = ("529",)

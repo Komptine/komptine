@@ -1174,9 +1174,12 @@ car ORDERED 01.07.2023–31.12.2025 keeps the ordinary formula through the tax
 period starting in 2024, then — without the 50 % floor — is capped at **75 %
 (2025), 50 % (2026), 25 % (2027), 0 % (2028+)**; ordered from 2026, 0 %. The
 formula's coefficient is 1 for diesel and **0,95** for petrol and hybrids,
-and the floor is **40 % from 200 g/km**. The order date decides — for a used car
-the buyer's own contract date (circ. 2024/C/50) — and komptine uses the
-acquisition date as its proxy.
+and the floor is **40 % from 200 g/km**. The order date decides — for a lease the
+day its contract was signed, for a used car the buyer's own contract date (circ.
+2024/C/50). `vehicles.order_date` records it and `Vehicle.regime_date` reads it;
+empty, the acquisition date stands in, which is right when both fall in the same
+regime and wrong for a car ordered before 1 July 2023 or 1 January 2026 and
+delivered after.
 
 **3. Plug-in hybrids are their own type.** `fuel_type` has
 `plugin_hybrid_diesel`/`plugin_hybrid_gasoline`; a `hybrid_*` is a self-charging hybrid, i.e. a
@@ -1337,12 +1340,12 @@ valeur) and every realised loss (moins-value); corporate tax follows the asset.
 - *Booked realised losses*: an entry that credits a share account (280 / 282 /
   284 / 510, contras excluded by `accounts.is_contra_account`) is a disposal; its
   net debit on a loss-on-realisation account goes to 1217. **The prefixes are
-  652 and 661**, sub-accounts included: komptine's chart names 661 « Moins-values sur
-  réalisations d'immobilisations » and 652 « Moins-values sur réalisations
-  d'actifs circulants ». Not 663: komptine's chart keeps the exceptional fines on 663
-  (0 %, already on 1203), so adding 663 would count a fine twice — and a chart
-  that books a disposal loss on 663, as the official PCMN numbers it, already
-  adds it back in full (on 1203). A non-EUR loss line takes its EUR anchor from
+  652, 661 and 663**, sub-accounts included: the legal chart's 663 « Moins-values sur
+  réalisation d'actifs immobilisés » (6631 for financial fixed assets) and 652
+  « Moins-values sur réalisations d'actifs circulants », and 661, where an earlier
+  chart booked the losses on fixed assets. They are read only in an entry that
+  disposes of shares, where a debit on any of them is the loss on those shares.
+  A non-EUR loss line takes its EUR anchor from
   the position register, as in the P&L.
 - *Read-time items* of a position held on a share account
   (`write_downs.is_share_position`): an impairment on 651 goes to 1217, a reversal

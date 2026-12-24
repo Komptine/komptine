@@ -190,6 +190,13 @@ SUPERSEDED_SEED_LABELS: dict[str, str] = {
     "6309": "Dotation amort. immobilisations en leasing",
     "6340": "Dotation réductions de valeur stocks",
     "6341": "Dotation réductions de valeur créances commerciales",
+    # The non-recurring accounts as an earlier chart numbered them: the legal chart
+    # reads 661 as write-downs on financial fixed assets, 662 as provisions and 663 as
+    # losses on disposal of fixed assets (the fines of the earlier 663 are on 6640);
+    # 761, 762 and 763 mirror them. 66, 660, 76 and 760 only changed their wording.
+    "661": "Moins-values sur réalisations d'immobilisations",
+    "662": "Autres charges exceptionnelles",
+    "663": "Pénalités et amendes exceptionnelles",
     "673": "Impôts différés",
     "680": "Transferts aux réserves immunisées",
     "689": "Transfert aux impôts différés",
@@ -200,6 +207,9 @@ SUPERSEDED_SEED_LABELS: dict[str, str] = {
     "706": "Remises ristournes et rabais accordés (-)",
     "708": "Produits accessoires",
     "715": "Variations des immobilisations produites",
+    "761": "Plus-values sur réalisations d'immobilisations",
+    "762": "Autres produits exceptionnels",
+    "763": "Produits exceptionnels divers",
     "771": "Impôts étrangers - régularisations",
     "773": "Reprises de provisions fiscales",
     "780": "Transferts des réserves immunisées",

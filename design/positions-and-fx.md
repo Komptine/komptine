@@ -162,28 +162,24 @@ A refused parse is not an error state: it is the monetary-style fallback, and fo
 symmetric asset/liability pair (a holding booked as an asset and a matching liability) every
 treatment — refuse, or parse perfectly — nets to zero through the 652/752 collapse anyway.
 
-## Realised current-asset result is presented net (752 ↔ 652)
+## Realised gains and losses on current assets show gross (752, 652)
 
 Realised plus-values (**752**) and moins-values (**652**) on disposal of current financial
-assets describe a single economic line. Showing them gross — e.g. a portfolio of listed shares that
-realises €50,000 of gains (752) and €48,000 of losses (652) in one year, a net €2,000, on
-opposite sides of the result — buries a modest net result under two large offsetting figures. `profit_and_loss()`
-therefore collapses the two onto whichever side the net falls on (`net_realized_current_asset_result()`:
-net plus-value → 752, net moins-value → 652, exact wash → neither). This is **presentation only**:
-the journal entries and the trial balance stay gross, so the audit trail and the per-account
-ledgers are untouched.
+assets each show in full in `profit_and_loss()`, and so in the annual accounts, which aggregate
+`PnlReport.rows` (`_aggregate_pnl_rows()`): rubric 75 carries the gains and rubric 65 the
+losses. Charges and income are not netted (royal decree of 29 April 2019, art. 3:2 §2), and
+that title makes no exception for this pair. The result, the tax provision and BizTax's base
+are the same either way.
 
-The collapse is **net-neutral** (`net = gain − loss`), so `result_before_tax`, `tax_provision`
-and `net_result` are unchanged — exactly like the FX (655/755) netting it sits beside in
-`profit_and_loss()`. Because the **BNB annual accounts** aggregate the `PnlReport.rows` directly
-(`_aggregate_pnl_rows()`), the net presentation cascades into rubrics 75/65 with no extra code;
-**BizTax** reads `net_result`, so its taxable base is unaffected. Note this is a
-deliberate exception to the strict non-compensation principle, chosen explicitly for the
-dashboard, BNB and BizTax: one economic line reads net, while the journal and the trial balance
-stay gross.
+**An exercise already deposited keeps its net line.** Until this rule the two were collapsed
+onto whichever side the net fell on (`net_realized_current_asset_result()`: a net gain on 752,
+a net loss on 652, an exact wash on neither), and the deposits of those years carry that one
+line. A window that lies wholly in exercises already at the BNB
+(`year_close.bnb_filed_calendar_years`) is still computed that way, by the rule for a
+computation changed after a deposit (`design/core-principles.md`).
 
-The netting keys on accounts **752/652** only (the realisation pair); held impairments (**651/7562**)
-and écarts de conversion (**655/755**) are netted separately and are not folded in.
+Écarts de conversion (**655/755**) stay netted per the CNC's opinion 152/1, which nets the
+translation differences of one currency; held impairments (**651/7562**) are separate lines.
 
 ## `PnlReport.rows` holds exactly one row per `account_code`
 

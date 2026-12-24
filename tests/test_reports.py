@@ -280,57 +280,72 @@ def _book_loss(conn, amount: str):
     )
 
 
-def test_realized_result_netted_to_gain(realized_db):
-    """Gross 752 gain + 652 loss collapse to a single net 752 line."""
+def _deposit(conn, year: int) -> None:
+    """The annual accounts of ``year`` are deposited at the BNB."""
+    conn.execute(
+        "INSERT INTO annual_filings (year, bnb_filed_at) VALUES (?, ?)", (year, f"{year + 1}-06-30")
+    )
+    conn.commit()
+
+
+def test_realised_gains_and_losses_are_shown_gross(realized_db):
+    """Charges and income are not netted (royal decree of 29 April 2019, art. 3:2 §2): the
+    gains on 752 and the losses on 652 each show in full."""
     _book_gain(realized_db, "1000")
     _book_loss(realized_db, "300")
     realized_db.commit()
 
     pnl = profit_and_loss(realized_db, "2025-01-01", "2025-12-31")
 
-    gain_rows = [r for r in pnl.rows if r.account_code == "752"]
-    loss_rows = [r for r in pnl.rows if r.account_code == "652"]
-    assert len(gain_rows) == 1
-    assert gain_rows[0].amount == Decimal("700")
-    assert loss_rows == []  # the gross loss is netted away, not shown
-
-    # Net-neutral: result is the same as the gross 1000 - 300.
+    assert [r.amount for r in pnl.rows if r.account_code == "752"] == [Decimal("1000")]
+    assert [r.amount for r in pnl.rows if r.account_code == "652"] == [Decimal("300")]
     assert pnl.result_before_tax == Decimal("700")
-    assert pnl.total_income == Decimal("700")  # only the net gain
-    assert pnl.total_expenses == pnl.tax_provision  # the 300 loss is gone
+    assert pnl.total_income == Decimal("1000")
+    assert pnl.total_expenses == Decimal("300") + pnl.tax_provision
 
 
-def test_realized_result_netted_to_loss(realized_db):
-    """When losses exceed gains the single line lands on 652."""
-    _book_gain(realized_db, "300")
-    _book_loss(realized_db, "1000")
-    realized_db.commit()
-
-    pnl = profit_and_loss(realized_db, "2025-01-01", "2025-12-31")
-
-    gain_rows = [r for r in pnl.rows if r.account_code == "752"]
-    loss_rows = [r for r in pnl.rows if r.account_code == "652"]
-    assert gain_rows == []
-    assert len(loss_rows) == 1
-    assert loss_rows[0].amount == Decimal("700")
-
-    assert pnl.result_before_tax == Decimal("-700")
-    assert pnl.tax_provision == Decimal("0")  # no tax on a loss
-    assert pnl.total_income == Decimal("0")
-    assert pnl.total_expenses == Decimal("700")
-
-
-def test_realized_result_exact_wash(realized_db):
-    """Equal gain and loss leave neither account on the income statement."""
+def test_an_exact_wash_still_shows_both_sides(realized_db):
     _book_gain(realized_db, "500")
     _book_loss(realized_db, "500")
     realized_db.commit()
 
     pnl = profit_and_loss(realized_db, "2025-01-01", "2025-12-31")
 
-    assert [r for r in pnl.rows if r.account_code in ("752", "652")] == []
+    assert sorted(r.account_code for r in pnl.rows if r.account_code in ("752", "652")) == [
+        "652",
+        "752",
+    ]
     assert pnl.result_before_tax == Decimal("0")
     assert pnl.net_result == Decimal("0")
+
+
+def test_a_deposited_year_keeps_the_net_line_it_was_deposited_with(realized_db):
+    """Until this rule the two were shown as one net line, and the deposits carry it: a
+    year already at the BNB keeps that form, on whichever side the net falls."""
+    _book_gain(realized_db, "1000")
+    _book_loss(realized_db, "300")
+    _deposit(realized_db, 2025)
+
+    pnl = profit_and_loss(realized_db, "2025-01-01", "2025-12-31")
+
+    assert [r.amount for r in pnl.rows if r.account_code == "752"] == [Decimal("700")]
+    assert [r for r in pnl.rows if r.account_code == "652"] == []
+    assert pnl.result_before_tax == Decimal("700")
+    assert pnl.total_income == Decimal("700")
+
+
+def test_a_deposited_year_with_a_net_loss_keeps_it_on_652(realized_db):
+    _book_gain(realized_db, "300")
+    _book_loss(realized_db, "1000")
+    _deposit(realized_db, 2025)
+
+    pnl = profit_and_loss(realized_db, "2025-01-01", "2025-12-31")
+
+    assert [r for r in pnl.rows if r.account_code == "752"] == []
+    assert [r.amount for r in pnl.rows if r.account_code == "652"] == [Decimal("700")]
+    assert pnl.result_before_tax == Decimal("-700")
+    assert pnl.total_income == Decimal("0")
+    assert pnl.total_expenses == Decimal("700")
 
 
 # --- balance_sheet ---

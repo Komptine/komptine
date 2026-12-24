@@ -259,6 +259,54 @@ def test_cli_seed_lists_superseded_labels(db_conn, monkeypatch):
     )
 
 
+def test_the_earlier_non_recurring_accounts_are_named_when_a_book_keeps_them(db_conn):
+    """661, 662, 663 and 761, 762, 763 changed meaning with the legal chart: 663 was the
+    fines account and is the losses on disposal of fixed assets."""
+    add_account(db_conn, "663", "Pénalités et amendes exceptionnelles", "expense")
+    add_account(db_conn, "761", "Plus-values sur réalisations d'immobilisations", "income")
+    add_account(db_conn, "660", "Amortissements et réductions de valeur exceptionnels", "expense")
+
+    seed_accounts(db_conn, BUNDLED_PCMN)
+
+    stale = {s.code: s.seeded_label for s in superseded_seed_labels(db_conn)}
+    assert stale == {
+        "663": "Moins-values sur réalisation d'actifs immobilisés",
+        "761": "Reprises de réductions de valeur sur immobilisations financières",
+    }  # 660 only changed its wording
+    assert get_account(db_conn, "6640").label == "Amendes et pénalités non récurrentes"
+    assert get_account(db_conn, "663").label == "Pénalités et amendes exceptionnelles"
+
+
+def test_cli_an_existing_override_outside_the_prefixes_can_be_changed(db_conn, monkeypatch):
+    """An override adjusts a prefix cap, so one on an uncapped account is refused; but the
+    one migration 501 leaves on the earlier 663 must be removable once the fines moved."""
+    from click.testing import CliRunner
+
+    from komptine.cli import main
+    from komptine.vat import load_income_deductibility_overrides
+
+    class _Shared:
+        def __getattr__(self, name):
+            return getattr(db_conn, name)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("komptine.cli._get_conn", lambda ctx: _Shared())
+    refused = CliRunner().invoke(main, ["accounts", "set-income-deductibility", "663", "0"])
+    assert refused.exit_code != 0 and "not capped by any DNA prefix" in refused.output
+
+    db_conn.execute(
+        "INSERT INTO account_income_deductibility (account_code, rate, note) "
+        "VALUES ('663', '0', 'fines of the earlier chart')"
+    )
+    changed = CliRunner().invoke(
+        main, ["accounts", "set-income-deductibility", "663", "1", "--note", "fines moved to 6640"]
+    )
+    assert changed.exit_code == 0, changed.output
+    assert load_income_deductibility_overrides(db_conn) == {"663": Decimal("1")}
+
+
 def _land(code: str, pcmn_map: dict, sum_map: dict) -> dict[str, Decimal]:
     """The BNB balance-sheet rubrics with one euro booked on ``code``."""
     return _aggregate_bs_rows([BalanceSheetRow(code, code, Decimal("1"))], pcmn_map, sum_map)

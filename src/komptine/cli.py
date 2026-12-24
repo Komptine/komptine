@@ -498,17 +498,20 @@ def accounts_set_income_deductibility(
     "6131" réception prefix, or bank charges under the "658" fines prefix).
     RATE is 0..1. The per-vehicle CO2 mapping stays more specific and wins.
     """
-    from komptine.vat import is_income_capped
+    from komptine.vat import is_income_capped, load_income_deductibility_overrides
 
     if not (Decimal("0") <= rate <= Decimal("1")):
         raise click.ClickException(f"rate must be between 0 and 1, got {rate}")
-    if not is_income_capped(code):
-        raise click.ClickException(
-            f"account {code} is not capped by any DNA prefix; overrides only adjust the prefix cap"
-        )
 
     conn = _get_conn(ctx)
     try:
+        # An override adjusts a prefix cap; one that already exists outside the prefixes
+        # (migration 501 keeps the fines of the earlier 663 that way) can be changed too.
+        if not is_income_capped(code) and code not in load_income_deductibility_overrides(conn):
+            raise click.ClickException(
+                f"account {code} is not capped by any DNA prefix; overrides only adjust "
+                "the prefix cap"
+            )
         conn.execute(
             "INSERT INTO account_income_deductibility (account_code, rate, note) "
             "VALUES (?, ?, ?) "

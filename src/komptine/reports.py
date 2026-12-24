@@ -216,13 +216,11 @@ VAT_OUTPUT_ACCOUNT = "451"  # TVA due (liability)
 FX_LOSS_ACCOUNT = "655"  # Écarts de conversion (expense)
 FX_GAIN_ACCOUNT = "755"  # Écarts de conversion (income)
 
-# Realised result on disposal of current financial assets.  The plus-value
-# account (752) and the moins-value account (652) describe a single economic
-# line, so the income statement presents them netted onto whichever side the
-# result falls on rather than two large offsetting gross figures.  Presentation
-# only — the journal entries and trial balance stay gross.  See
-# ``net_realized_current_asset_result`` and the netting block in
-# :func:`profit_and_loss` (→DESIGN positions-and-fx).
+# Realised result on disposal of current financial assets: the plus-value account
+# (752) and the moins-value account (652). The income statement shows both gross;
+# an exercise already deposited keeps the single net line it was deposited with
+# (``net_realized_current_asset_result`` and the block in :func:`_pretax_pnl`,
+# →DESIGN positions-and-fx).
 REALIZED_CURRENT_ASSET_GAIN = "752"  # Plus-values sur réalisation d'actifs circulants (income)
 REALIZED_CURRENT_ASSET_LOSS = "652"  # Moins-values sur réalisation d'actifs circulants (expense)
 
@@ -1082,14 +1080,13 @@ def _pretax_pnl(
         rows.append(PnlRow(FX_LOSS_ACCOUNT, fx_label, -fx_net))
         total_expenses += -fx_net
 
-    # Present the realised result on disposal of current financial assets net:
-    # 752 (plus-value) and 652 (moins-value) are a single economic line, so they
-    # are collapsed onto whichever side the net falls on rather than showing two
-    # large offsetting gross figures.  Net-neutral, so result_before_tax /
-    # tax_provision computed above are unaffected.  Presentation only — the
-    # journal entries and trial balance stay gross.  Mirrors the FX (655/755)
-    # netting above and cascades to the BNB annual accounts (which aggregate
-    # these rows) (→DESIGN positions-and-fx).
+    # The realised gains (752) and losses (652) on current financial assets show
+    # gross: charges and income are not netted (royal decree of 29 April 2019,
+    # art. 3:2 §2). They were shown as one net line until this rule, and the deposits
+    # of those years carry it: a window that lies wholly in exercises already at the
+    # BNB keeps that form, on whichever side the net falls. Net-neutral either way, so
+    # result_before_tax / tax_provision computed above are unaffected, and the journal
+    # entries and trial balance are gross in both (→DESIGN positions-and-fx).
     realized_gain_gross = Decimal("0")
     realized_loss_gross = Decimal("0")
     non_realized = []
@@ -1100,7 +1097,16 @@ def _pretax_pnl(
             realized_loss_gross += r.amount
         else:
             non_realized.append(r)
+    net_as_deposited = False
     if realized_gain_gross or realized_loss_gross:
+        filed_key = ("bnb_filed_years",)
+        if filed_key not in _cache:
+            from komptine.year_close import bnb_filed_calendar_years
+
+            _cache[filed_key] = bnb_filed_calendar_years(conn)
+        window_years = set(range(int(from_date[:4]), int(to_date[:4]) + 1))
+        net_as_deposited = window_years <= _cache[filed_key]
+    if net_as_deposited:
         rows = non_realized
         total_income -= realized_gain_gross
         total_expenses -= realized_loss_gross
@@ -3418,8 +3424,15 @@ def dna_report(
     all_prefixes = sorted(set(DNA_INCOME_DEDUCTIBILITY) | set(DNA_VAT_DEDUCTIBILITY))
     like_clauses = " OR ".join(f"jel.account_code LIKE '{p}%'" for p in all_prefixes)
 
-    # Vehicle-mapped accounts not already covered by DNA prefixes
-    extra_accts = [a for a in vehicle_overrides if not any(a.startswith(p) for p in all_prefixes)]
+    # Accounts outside the DNA prefixes that carry a cap of their own: a vehicle's
+    # mapping, or an income override below 1 (the fines a book kept on 663 under the
+    # earlier chart, migration 501).
+    capped_by_override = [code for code, rate in income_overrides.items() if rate < 1]
+    extra_accts = sorted(
+        a
+        for a in {*vehicle_overrides, *capped_by_override}
+        if not any(a.startswith(p) for p in all_prefixes)
+    )
     if extra_accts:
         extra_ph = " OR ".join("jel.account_code = ?" for _ in extra_accts)
         where_clause = f"({like_clauses}) OR ({extra_ph})"

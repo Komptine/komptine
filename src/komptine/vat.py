@@ -808,7 +808,10 @@ DNA_INCOME_DEDUCTIBILITY: dict[str, Decimal] = {
     "6503": Decimal("0"),  # interest on non-deductible tax debts (ISoc) — 0%
     # (accessoire de l'impôt, art. 198 §1 1er CIR/92)
     # 6430 is the seeded chart's fines account for ordinary operations (643-648,
-    # BNB 640/8); 663 holds the exceptional ones (BNB 66A). Since AY 2021 art.
+    # BNB 640/8); 6640 holds the non-recurring ones (664-667, BNB 66A). 663 is not a
+    # fines account: the legal chart reads it as losses on disposal of fixed assets,
+    # which are deductible. A book that kept its fines on 663 under the earlier chart
+    # holds an override that says so (migration 501). Since AY 2021 art.
     # 53, 6° names administrative fines expressly, "même lorsque leur montant
     # est calculé sur la base d'un impôt déductible" (a VAT fine), and the
     # majorations of social contributions. A contractual penalty or a
@@ -818,7 +821,7 @@ DNA_INCOME_DEDUCTIBILITY: dict[str, Decimal] = {
     # account_income_deductibility override.
     "6430": Decimal("0"),  # amendes et pénalités — 0% (art. 53, 6° CIR/92 via art. 183)
     "658": Decimal("0"),  # fines/penalties — 0% (art. 53, 6° CIR/92 via art. 183)
-    "663": Decimal("0"),  # exceptional penalties/fines — 0% (art. 53, 6° CIR/92 via art. 183)
+    "6640": Decimal("0"),  # non-recurring fines — 0% (art. 53, 6° CIR/92 via art. 183)
     "670": Decimal("0"),  # ISoc provision — 0% (art. 198 §1 1er CIR/92)
     # Suppléments d'impôts (the tax write-off overlay) are the
     # same art. 198 §1 1er tax as 670 — without this row the greedy matcher
