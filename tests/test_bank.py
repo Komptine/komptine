@@ -2232,3 +2232,39 @@ def test_pleo_xlsx_without_header_rejected(db_conn, _pleo_account):
     wb.save(path)
     with pytest.raises(ValidationError, match="no sheet with a Pleo export header"):
         import_bank_csv(db_conn, path, _pleo_account, fmt="pleo")
+
+
+def test_the_import_binds_its_values_and_splits_a_long_file(db_conn):
+    """A bank file is outside input: nothing of it is written into the SQL text, a quote
+    or a NUL included, and a long file goes in several statements under SQLite's limit."""
+    from komptine.bank import _INSERT_CHUNK, _INSERT_COLUMNS, _insert_statements
+
+    rows = [
+        {
+            "bank_account": "BE00",
+            "tx_date": "2025-01-02",
+            "booking_date": "2025-01-02",
+            "amount": Decimal("-1.50"),
+            "currency": "EUR",
+            "counterparty_name": "O'Brien'); DROP TABLE bank_transactions; --",
+            "free_comm": "a\x00b",
+            "bank_ref": f"ref-{i}",
+            "import_batch": "t",
+        }
+        for i in range(_INSERT_CHUNK * 2 + 1)
+    ]
+    statements = _insert_statements(rows)
+    assert len(statements) == 3
+    for sql, values in statements:
+        assert "O'Brien" not in sql and "\x00" not in sql
+        assert len(values) <= 999 and len(values) % len(_INSERT_COLUMNS) == 0
+        db_conn.execute(sql, values)
+    stored = db_conn.execute(
+        "SELECT counterparty_name, free_comm, amount, structured_comm FROM bank_transactions "
+        "WHERE bank_ref = 'ref-0'"
+    ).fetchone()
+    assert stored["counterparty_name"].startswith("O'Brien'); DROP TABLE")
+    assert stored["free_comm"] == "a\x00b"
+    assert stored["amount"] == "-1.50" and stored["structured_comm"] is None
+    count = db_conn.execute("SELECT COUNT(*) AS n FROM bank_transactions").fetchone()["n"]
+    assert count == len(rows)
