@@ -706,6 +706,16 @@ def test_ci_runs_the_guard_as_the_merge_base_has_it():
     assert "python .github/scripts/" not in run  # never the pull request's own copy
 
 
+def test_ci_reads_the_pull_requests_own_commits_not_githubs_test_merge():
+    """GitHub tests a pull request on a merge commit it makes itself (noreply@github.com), which
+    no `identity:` line names: the jobs that walk the commits check out the head instead."""
+    for name in ("guard", "credentials"):
+        checkout = _jobs("privacy.yml")[name]["steps"][0]
+        assert checkout["uses"].startswith("actions/checkout@")
+        assert checkout["with"]["ref"] == "${{ github.event.pull_request.head.sha }}"
+        assert checkout["with"]["fetch-depth"] == 0
+
+
 def _bash() -> str | None:
     """A POSIX bash: the one on PATH, or Git's on Windows (never WSL's launcher)."""
     found = shutil.which("bash")
