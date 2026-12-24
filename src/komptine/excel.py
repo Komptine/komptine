@@ -100,11 +100,18 @@ def write_trial_balance_xlsx(rows: list, output_path: Path) -> None:
     # Totals row
     total_row = len(rows) + 2
     ws.cell(row=total_row, column=1, value="TOTAL").font = Font(bold=True)
-    for col_idx in range(3, 9):
-        total = sum(float(ws.cell(row=r, column=col_idx).value or 0) for r in range(2, total_row))
-        cell = ws.cell(row=total_row, column=col_idx, value=total)
-        cell.number_format = "#,##0.00"
-        cell.font = Font(bold=True)
+    # Summed as Decimals, like every figure: adding the cells' floats can be a cent off.
+    columns = (
+        "opening_debit",
+        "opening_credit",
+        "period_debit",
+        "period_credit",
+        "closing_debit",
+        "closing_credit",
+    )
+    for col_idx, name in enumerate(columns, 3):
+        _write_money(ws, total_row, col_idx, sum((getattr(r, name) for r in rows), Decimal("0")))
+        ws.cell(row=total_row, column=col_idx).font = Font(bold=True)
 
     _save_workbook(wb, output_path)
 

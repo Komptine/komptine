@@ -30,6 +30,7 @@ from komptine.db import (
     sql_money_sum,
 )
 from komptine.i18n import N_
+from komptine.utils import export_file, export_response
 
 if TYPE_CHECKING:
     from komptine.accounts import DocExemptInfo
@@ -1832,10 +1833,8 @@ def dashboard_biztax_pdf(request: Request):
     rate while tax is due).
     """
     import re
-    import tempfile
 
     from fastapi import HTTPException
-    from fastapi.responses import FileResponse
 
     from komptine.auth import get_authenticated_user, is_superuser
     from komptine.biztax import exercise_for_year
@@ -1856,14 +1855,14 @@ def dashboard_biztax_pdf(request: Request):
         exercise = exercise_for_year(conn, year)
         if exercise[-1] != year:
             return RedirectResponse(f"/dashboard/biztax.pdf?year={exercise[-1]}", status_code=303)
-        tmp = Path(tempfile.mktemp(suffix=".pdf"))
+        tmp = export_file(".pdf")
         try:
             write_biztax_pdf_file(conn, tmp, year)
         except ValidationError as exc:
             return PlainTextResponse(str(exc), status_code=409)
         company = company_275f_info(conn)
         slug = re.sub(r"[^A-Za-z0-9]+", "-", company["name"]).strip("-") or "societe"
-        return FileResponse(
+        return export_response(
             tmp,
             media_type="application/pdf",
             filename=f"{slug}_ISoc_{year}_Detail-calcul.pdf",
@@ -3221,9 +3220,6 @@ def dashboard_vat_grid_detail(request: Request):
 @router.get("/vat/grid-detail.xlsx")
 def dashboard_vat_grid_detail_export(request: Request):
     """Export the VAT grid-detail items for a period to Excel."""
-    import tempfile
-
-    from fastapi.responses import FileResponse
 
     from komptine.excel import write_vat_grid_detail_xlsx
     from komptine.vat import vat_grid_detail
@@ -3234,10 +3230,10 @@ def dashboard_vat_grid_detail_export(request: Request):
 
         items = vat_grid_detail(conn, year, period, grid, period_type)
 
-        tmp = Path(tempfile.mktemp(suffix=".xlsx"))
+        tmp = export_file(".xlsx")
         write_vat_grid_detail_xlsx(items, grid, tmp)
         period_label = f"{period_type[0].upper()}{period}"
-        return FileResponse(
+        return export_response(
             tmp,
             media_type=("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
             filename=f"vat_grid_{grid}_{year}_{period_label}.xlsx",
@@ -4080,9 +4076,6 @@ def dashboard_bank_export(request: Request):
     whole year. Reuses the same query, enrichment, and filter helpers as the
     bank page so the export and the view never drift.
     """
-    import tempfile
-
-    from fastapi.responses import FileResponse
 
     from komptine.excel import write_bank_xlsx
 
@@ -4118,10 +4111,10 @@ def dashboard_bank_export(request: Request):
         enriched = _enrich_bank_txs(tx_rows, iban_to_bank, exempt)
         enriched = _apply_bank_filters(enriched, filter_params)
 
-        tmp = Path(tempfile.mktemp(suffix=".xlsx"))
+        tmp = export_file(".xlsx")
         write_bank_xlsx(enriched, tmp)
         label = year if year != "all" else "all"
-        return FileResponse(
+        return export_response(
             tmp,
             media_type=("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
             filename=f"bank_view_{label}.xlsx",
@@ -4947,9 +4940,6 @@ def dashboard_coverage_export(request: Request):
 
     Superuser/user only, like the page.
     """
-    import tempfile
-
-    from fastapi.responses import FileResponse
 
     from komptine.excel import write_coverage_xlsx
 
@@ -4960,11 +4950,11 @@ def dashboard_coverage_export(request: Request):
         if year == "all":
             year = _kept_year(conn)
         data = _coverage_data(conn, int(year))
-        tmp = Path(tempfile.mktemp(suffix=".xlsx"))
+        tmp = export_file(".xlsx")
         write_coverage_xlsx(
             data["tx_gaps"], data["doc_gaps"], data["na_txs"], data["exempt_accounts"], tmp
         )
-        return FileResponse(
+        return export_response(
             tmp,
             media_type=("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
             filename=f"document_coverage_{year}.xlsx",
@@ -5009,9 +4999,6 @@ def dashboard_form_275f_export(request: Request):
 
     Superuser/user only, like the page.
     """
-    import tempfile
-
-    from fastapi.responses import FileResponse
 
     from komptine.excel import write_form275f_xlsx
     from komptine.form275f import compute_275f
@@ -5023,9 +5010,9 @@ def dashboard_form_275f_export(request: Request):
         if year == "all":
             year = _kept_year(conn)
         result = compute_275f(conn, int(year))
-        tmp = Path(tempfile.mktemp(suffix=".xlsx"))
+        tmp = export_file(".xlsx")
         write_form275f_xlsx(result, tmp)
-        return FileResponse(
+        return export_response(
             tmp,
             media_type=("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
             filename=f"form_275f_{year}.xlsx",
@@ -5092,9 +5079,6 @@ def dashboard_form_275u_export(request: Request):
 
     Superuser/user only, like the page.
     """
-    import tempfile
-
-    from fastapi.responses import FileResponse
 
     from komptine.excel import write_form275u_xlsx
     from komptine.form275f import company_275f_info
@@ -5107,11 +5091,11 @@ def dashboard_form_275u_export(request: Request):
         if year == "all":
             year = _kept_year(conn)
         result = compute_275u(conn, int(year))
-        tmp = Path(tempfile.mktemp(suffix=".xlsx"))
+        tmp = export_file(".xlsx")
         write_form275u_xlsx(
             result, tmp, company=company_275f_info(conn), base_url=str(request.base_url)
         )
-        return FileResponse(
+        return export_response(
             tmp,
             media_type=("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
             filename=f"form_275u_EI{result.assessment_year}.xlsx",
@@ -5134,9 +5118,6 @@ def dashboard_form_275u_pdf(request: Request):
     reserves printed on its face, for an adviser, never for a deposit.
     """
     import re
-    import tempfile
-
-    from fastapi.responses import FileResponse
 
     from komptine.exceptions import ValidationError
     from komptine.form275f import company_275f_info
@@ -5151,7 +5132,7 @@ def dashboard_form_275u_pdf(request: Request):
         year = int(year)
         force = str(request.query_params.get("force", "")).strip() in ("1", "true", "on", "yes")
         company = company_275f_info(conn)
-        tmp = Path(tempfile.mktemp(suffix=".pdf"))
+        tmp = export_file(".pdf")
         try:
             result = write_form275u_pdf_file(
                 conn, tmp, year, base_url=str(request.base_url), force=force
@@ -5164,7 +5145,7 @@ def dashboard_form_275u_pdf(request: Request):
             return PlainTextResponse(str(exc), status_code=409)
         slug = re.sub(r"[^A-Za-z0-9]+", "-", company["name"]).strip("-") or "societe"
         draft = "-PROJET" if result.blockers else ""
-        return FileResponse(
+        return export_response(
             tmp,
             media_type="application/pdf",
             filename=f"{slug}_275U_EI{result.assessment_year}{draft}.pdf",
@@ -5182,9 +5163,6 @@ def dashboard_form_275f_pdf(request: Request):
     missing its (mandatory) address.
     """
     import re
-    import tempfile
-
-    from fastapi.responses import FileResponse
 
     from komptine.exceptions import ValidationError
     from komptine.form275f import (
@@ -5204,13 +5182,13 @@ def dashboard_form_275f_pdf(request: Request):
         result = compute_275f(conn, year)
         filing_data = load_all_275f_filing_data(conn, year)
         company = company_275f_info(conn)
-        tmp = Path(tempfile.mktemp(suffix=".pdf"))
+        tmp = export_file(".pdf")
         try:
             write_form275f_pdf(result, filing_data, tmp, company=company, year=year)
         except ValidationError as exc:
             return PlainTextResponse(str(exc), status_code=409)
         slug = re.sub(r"[^A-Za-z0-9]+", "-", company["name"]).strip("-") or "societe"
-        return FileResponse(
+        return export_response(
             tmp,
             media_type="application/pdf",
             filename=f"{slug}_275F_{year}_Releve.pdf",
@@ -7192,9 +7170,6 @@ async def dashboard_clear_prior_xbrl(request: Request):
 @router.get("/export/annual-accounts.xbrl")
 def dashboard_export_xbrl(request: Request):
     """Download the XBRL instance document."""
-    import tempfile
-
-    from fastapi.responses import FileResponse
 
     from komptine.bnb import compute_annual_accounts, write_xbrl
     from komptine.exceptions import ValidationError
@@ -7245,7 +7220,7 @@ def dashboard_export_xbrl(request: Request):
         if lang not in ("nl", "fr"):
             lang = "nl"
 
-        tmp = Path(tempfile.mktemp(suffix=".xbrl"))
+        tmp = export_file(".xbrl")
         try:
             write_xbrl(
                 data,
@@ -7258,7 +7233,7 @@ def dashboard_export_xbrl(request: Request):
         except ValidationError as exc:
             return PlainTextResponse(str(exc), status_code=409)
 
-        return FileResponse(
+        return export_response(
             tmp,
             media_type="application/xml",
             filename=f"{year}-{ent_num}-data.xbrl",
@@ -7270,11 +7245,9 @@ def dashboard_export_xbrl(request: Request):
 @router.get("/export/annual-accounts.html")
 def dashboard_export_ixbrl(request: Request):
     """Download the iXBRL (Inline XBRL) document — human-readable HTML."""
-    import tempfile
-
-    from fastapi.responses import FileResponse
 
     from komptine.bnb import compute_annual_accounts, write_ixbrl
+    from komptine.exceptions import ValidationError
 
     conn = _conn(request)
     try:
@@ -7321,17 +7294,20 @@ def dashboard_export_ixbrl(request: Request):
         if lang not in ("nl", "fr"):
             lang = "nl"
 
-        tmp = Path(tempfile.mktemp(suffix=".html"))
-        write_ixbrl(
-            data,
-            tmp,
-            enterprise_number,
-            language=lang,
-            schema=schema,
-            legal_form=legal_form,
-        )
+        tmp = export_file(".html")
+        try:
+            write_ixbrl(
+                data,
+                tmp,
+                enterprise_number,
+                language=lang,
+                schema=schema,
+                legal_form=legal_form,
+            )
+        except ValidationError as exc:
+            return PlainTextResponse(str(exc), status_code=409)
 
-        return FileResponse(
+        return export_response(
             tmp,
             media_type="text/html",
             filename=f"{year}-{ent_num}-annual-accounts.html",

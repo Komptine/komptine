@@ -3,15 +3,15 @@ system."""
 
 from __future__ import annotations
 
-import contextvars
 import logging
 import os
 import sys
 import tempfile
 import time
 import traceback
+import uuid
 import zipfile
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from decimal import Decimal
@@ -21,7 +21,7 @@ from typing import Any
 from fastapi import Body, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel, field_validator
 from starlette.concurrency import run_in_threadpool
 
@@ -40,11 +40,62 @@ from komptine.db import (
     sql_money_sum,
 )
 from komptine.exceptions import KomptineError
+from komptine.utils import export_file, export_response
 
 logger = logging.getLogger("komptine.api")
 
-# Per-request DB path, set by the company-resolution middleware.
-_current_db_path: contextvars.ContextVar[str] = contextvars.ContextVar("db_path")
+
+class AttemptLimiter:
+    """Failed attempts per key over a sliding window, in this process's memory.
+
+    A key that has no recent attempt is dropped, and the number of keys is bounded: the
+    login key holds the username as typed, so a caller that invents names cannot fill the
+    memory. Each worker counts for itself, and a restart forgets: a brake on guessing, not
+    an account lock.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_attempts: int,
+        window: float,
+        max_keys: int = 10_000,
+        now: Callable[[], float] = time.time,
+    ) -> None:
+        self._max_attempts = max_attempts
+        self._window = window
+        self._max_keys = max_keys
+        self._now = now
+        self._attempts: dict[str, list[float]] = {}
+
+    def __len__(self) -> int:
+        return len(self._attempts)
+
+    def _recent(self, key: str) -> list[float]:
+        cutoff = self._now() - self._window
+        recent = [t for t in self._attempts.get(key, ()) if t > cutoff]
+        if recent:
+            self._attempts[key] = recent
+        else:
+            self._attempts.pop(key, None)
+        return recent
+
+    def limited(self, key: str) -> bool:
+        return len(self._recent(key)) >= self._max_attempts
+
+    def record(self, key: str) -> None:
+        self._attempts[key] = [*self._recent(key), self._now()]
+        if len(self._attempts) > self._max_keys:
+            for other in list(self._attempts):
+                self._recent(other)
+            # Still too many, all recent: the keys whose last attempt is oldest go first.
+            oldest = sorted(self._attempts, key=lambda k: self._attempts[k][-1])
+            for other in oldest[: len(self._attempts) - self._max_keys]:
+                del self._attempts[other]
+
+    def reset(self, key: str) -> None:
+        self._attempts.pop(key, None)
+
 
 # ---------------------------------------------------------------------------
 # Pydantic models for request/response bodies
@@ -1083,14 +1134,23 @@ def create_app() -> FastAPI:
 
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(request: Request, exc: Exception):
+        # The log gets everything, under a reference the answer carries. The answer gets
+        # the exception's text only for a ValueError, which the engines raise with a
+        # sentence written for the reader; any other text (a path, an SQL message) stays
+        # in the log.
+        error_id = uuid.uuid4().hex[:12]
         tb = traceback.format_exc()
-        msg = f"Unhandled {type(exc).__name__} on {request.method} {request.url.path}: {exc}\n{tb}"
+        msg = (
+            f"Unhandled {type(exc).__name__} on {request.method} {request.url.path}"
+            f" [error {error_id}]: {exc}\n{tb}"
+        )
         print(f"[komptine ERROR pid={os.getpid()}] {msg}", file=sys.stderr, flush=True)
         logger.error(msg)
-        return JSONResponse(
-            status_code=500,
-            content={"detail": f"Internal server error: {type(exc).__name__}: {exc}"},
-        )
+        if isinstance(exc, ValueError):
+            detail = f"Internal server error: {type(exc).__name__}: {exc} (reference {error_id})"
+        else:
+            detail = f"Internal server error (reference {error_id}): see the server's log."
+        return JSONResponse(status_code=500, content={"detail": detail, "error_id": error_id})
 
     @app.exception_handler(404)
     async def not_found_handler(request: Request, exc):
@@ -1200,7 +1260,6 @@ def create_app() -> FastAPI:
                         content={"detail": f"Forbidden for the '{get_user_role(user)}' role."},
                     )
 
-        _current_db_path.set("turso")
         return await call_next(request)
 
     # -- Security headers --
@@ -1214,8 +1273,12 @@ def create_app() -> FastAPI:
         and nothing but the static files is cached by the browser -- the books
         and the pièces would otherwise remain on a shared computer after logout.
         The CSP goes on HTML pages only: on a PDF it could stop the browser's
-        viewer.  It restricts framing, <base>, plugins and form targets; scripts
-        stay inline-allowed, which the templates need.
+        viewer.  A page loads from this site alone and sends to this site alone
+        (``default-src 'self'``); it restricts framing, <base>, plugins and form
+        targets.  Scripts and styles stay inline-allowed, which the templates need:
+        an injected script could still act on this site, but can neither load code
+        from elsewhere nor send the books elsewhere.  The interactive API pages of
+        FastAPI load their viewer from a CDN and keep the narrower policy.
         """
         response = await call_next(request)
         headers = response.headers
@@ -1223,9 +1286,16 @@ def create_app() -> FastAPI:
         headers.setdefault("X-Frame-Options", "DENY")
         headers.setdefault("Referrer-Policy", "same-origin")
         if headers.get("content-type", "").startswith("text/html"):
+            framing = (
+                "frame-ancestors 'none'; base-uri 'self'; object-src 'none'; form-action 'self'"
+            )
+            own_site = (
+                "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+            )
+            api_pages = request.url.path in ("/docs", "/redoc")
             headers.setdefault(
-                "Content-Security-Policy",
-                "frame-ancestors 'none'; base-uri 'self'; object-src 'none'; form-action 'self'",
+                "Content-Security-Policy", framing if api_pages else own_site + framing
             )
         if not request.url.path.startswith("/static/"):
             headers.setdefault("Cache-Control", "no-store")
@@ -1263,19 +1333,7 @@ def create_app() -> FastAPI:
         """A login page's message, in the language of the page (:mod:`komptine.i18n`)."""
         return i18n.translate(i18n.request_language(request), message)
 
-    _login_attempts: dict[str, list[float]] = {}
-    _rate_limit_max = 5
-    _rate_limit_window = 15 * 60
-
-    def _is_rate_limited(key: str) -> bool:
-        now = time.time()
-        attempts = _login_attempts.get(key, [])
-        attempts = [t for t in attempts if now - t < _rate_limit_window]
-        _login_attempts[key] = attempts
-        return len(attempts) >= _rate_limit_max
-
-    def _record_failed_attempt(key: str) -> None:
-        _login_attempts.setdefault(key, []).append(time.time())
+    _login_limiter = AttemptLimiter(max_attempts=5, window=15 * 60)
 
     @app.get("/", include_in_schema=False)
     def root_redirect(request: Request):
@@ -1340,7 +1398,7 @@ def create_app() -> FastAPI:
         client_ip = request.client.host if request.client else "unknown"
         rate_key = f"{client_ip}:{username}"
 
-        if _is_rate_limited(rate_key):
+        if _login_limiter.limited(rate_key):
             return _login_templates.TemplateResponse(
                 request,
                 "login.html",
@@ -1351,7 +1409,7 @@ def create_app() -> FastAPI:
         # A correct password for a role komptine does not know opens no session:
         # the middleware would refuse every request it made anyway.
         if authenticate_user(username, password) and has_known_role(username):
-            _login_attempts.pop(rate_key, None)
+            _login_limiter.reset(rate_key)
             conn = get_connection()
             try:
                 token = create_session(
@@ -1363,7 +1421,7 @@ def create_app() -> FastAPI:
             finally:
                 conn.close()
             return _signed_in(token)
-        _record_failed_attempt(rate_key)
+        _login_limiter.record(rate_key)
         return _login_templates.TemplateResponse(
             request,
             "login.html",
@@ -1372,6 +1430,11 @@ def create_app() -> FastAPI:
         )
 
     @app.get("/logout", include_in_schema=False)
+    def logout_by_link():
+        """Logging out is a POST: a link, an image or a page elsewhere cannot do it."""
+        return RedirectResponse(url="/dashboard/", status_code=302)
+
+    @app.post("/logout", include_in_schema=False)
     def logout(request: Request):
         # Revoke the server-side session row, not just the cookie -- otherwise
         # a copied token would outlive the logout. Best-effort: a revocation
@@ -3815,8 +3878,9 @@ def create_app() -> FastAPI:
                     "The dashboard's sign-in, all public: GET /login — the login form; "
                     "POST /login (form fields username, password) opens a session cookie "
                     "and redirects to /dashboard/ (401 on a wrong password or an unknown "
-                    "role, 429 after 5 failures within 15 minutes); GET /logout revokes the "
-                    "session and clears its cookie; GET /login/link/{token} signs in with a "
+                    "role, 429 after 5 failures within 15 minutes); POST /logout revokes the "
+                    "session and clears its cookie (GET /logout changes nothing and "
+                    "redirects to /dashboard/); GET /login/link/{token} signs in with a "
                     "one-time link from `komptine auth login-link` (401 once used, revoked "
                     "or expired). An API client sends a Bearer token instead "
                     "(conventions.authentication)."
@@ -10025,9 +10089,9 @@ def create_app() -> FastAPI:
         conn = _conn()
         try:
             rows = trial_balance(conn, from_date=from_date, to_date=to_date)
-            tmp = Path(tempfile.mktemp(suffix=".xlsx"))
+            tmp = export_file(".xlsx")
             write_trial_balance_xlsx(rows, tmp)
-            return FileResponse(
+            return export_response(
                 tmp,
                 media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 filename="trial_balance.xlsx",
@@ -10047,9 +10111,9 @@ def create_app() -> FastAPI:
 
         conn = _conn()
         try:
-            tmp = Path(tempfile.mktemp(suffix=".xml"))
+            tmp = export_file(".xml")
             write_saft_xml(conn, tmp, year)
-            return FileResponse(
+            return export_response(
                 tmp,
                 media_type="application/xml",
                 filename=f"saft_{year}.xml",
@@ -10079,9 +10143,9 @@ def create_app() -> FastAPI:
         conn = RenderCacheConnection(_conn())
         try:
             pnl = profit_and_loss(conn, from_date, to_date)
-            tmp = Path(tempfile.mktemp(suffix=".xlsx"))
+            tmp = export_file(".xlsx")
             write_pnl_xlsx(pnl, tmp)
-            return FileResponse(
+            return export_response(
                 tmp,
                 media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 filename="pnl.xlsx",
@@ -10112,9 +10176,9 @@ def create_app() -> FastAPI:
         try:
             # The balance sheet as filed (reports.filed_balance_sheet).
             bs = filed_balance_sheet(conn, date)
-            tmp = Path(tempfile.mktemp(suffix=".xlsx"))
+            tmp = export_file(".xlsx")
             write_balance_sheet_xlsx(bs, tmp)
-            return FileResponse(
+            return export_response(
                 tmp,
                 media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 filename="balance_sheet.xlsx",
@@ -10146,9 +10210,9 @@ def create_app() -> FastAPI:
             recon = ledger_position_reconciliation(
                 conn, account_code, to_date or _dt.date.today().isoformat()
             )
-            tmp = Path(tempfile.mktemp(suffix=".xlsx"))
+            tmp = export_file(".xlsx")
             write_ledger_xlsx(rows, account_code, tmp, reconciliation=recon)
-            return FileResponse(
+            return export_response(
                 tmp,
                 media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 filename=f"ledger_{account_code}.xlsx",
@@ -10247,9 +10311,9 @@ def create_app() -> FastAPI:
                 if not rows and recon is None:
                     continue
                 blocks.append((ar["code"], ar["label"], rows, recon))
-            tmp = Path(tempfile.mktemp(suffix=".xlsx"))
+            tmp = export_file(".xlsx")
             write_general_ledger_xlsx(blocks, tmp)
-            return FileResponse(
+            return export_response(
                 tmp,
                 media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 filename=f"general_ledger_{year}.xlsx",
@@ -10277,9 +10341,9 @@ def create_app() -> FastAPI:
                 f"{year}-12-31",
                 code.upper() if code and code.upper() != "ALL" else None,
             )
-            tmp = Path(tempfile.mktemp(suffix=".xlsx"))
+            tmp = export_file(".xlsx")
             write_journal_xlsx(rows, tmp)
-            return FileResponse(
+            return export_response(
                 tmp,
                 media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 filename=f"journal_{year}.xlsx",
@@ -10313,9 +10377,9 @@ def create_app() -> FastAPI:
             enriched = _enrich_bank_txs(
                 tx_rows, _bank_account_names(conn), get_doc_exempt_info(conn)
             )
-            tmp = Path(tempfile.mktemp(suffix=".xlsx"))
+            tmp = export_file(".xlsx")
             write_bank_xlsx(enriched, tmp)
-            return FileResponse(
+            return export_response(
                 tmp,
                 media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 filename=f"bank_{year}.xlsx",
@@ -10334,9 +10398,9 @@ def create_app() -> FastAPI:
 
             enriched = list_with_counts(conn)
 
-            tmp = Path(tempfile.mktemp(suffix=".xlsx"))
+            tmp = export_file(".xlsx")
             write_entities_xlsx(enriched, tmp)
-            return FileResponse(
+            return export_response(
                 tmp,
                 media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 filename="entities.xlsx",
@@ -10351,9 +10415,9 @@ def create_app() -> FastAPI:
 
         conn = _conn()
         try:
-            tmp = Path(tempfile.mktemp(suffix=".xlsx"))
+            tmp = export_file(".xlsx")
             write_workbook_xlsx(conn, tmp, year, company_name=_get_company_name())
-            return FileResponse(
+            return export_response(
                 tmp,
                 media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 filename=f"workbook-{year}.xlsx",
@@ -10372,15 +10436,19 @@ def create_app() -> FastAPI:
 
         conn = _conn()
         try:
-            xlsx = Path(tempfile.mktemp(suffix=".xlsx"))
-            saft = Path(tempfile.mktemp(suffix=".xml"))
-            write_workbook_xlsx(conn, xlsx, year, company_name=_get_company_name())
-            write_saft_xml(conn, saft, year)
-            bundle = Path(tempfile.mktemp(suffix=".zip"))
-            with zipfile.ZipFile(bundle, "w", zipfile.ZIP_DEFLATED) as zf:
-                zf.write(xlsx, f"workbook-{year}.xlsx")
-                zf.write(saft, f"saft-{year}.xml")
-            return FileResponse(
+            xlsx = export_file(".xlsx")
+            saft = export_file(".xml")
+            try:
+                write_workbook_xlsx(conn, xlsx, year, company_name=_get_company_name())
+                write_saft_xml(conn, saft, year)
+                bundle = export_file(".zip")
+                with zipfile.ZipFile(bundle, "w", zipfile.ZIP_DEFLATED) as zf:
+                    zf.write(xlsx, f"workbook-{year}.xlsx")
+                    zf.write(saft, f"saft-{year}.xml")
+            finally:  # the two parts are in the bundle, or the export failed
+                xlsx.unlink(missing_ok=True)
+                saft.unlink(missing_ok=True)
+            return export_response(
                 bundle, media_type="application/zip", filename=f"workbook-{year}.zip"
             )
         finally:
@@ -10471,12 +10539,12 @@ def create_app() -> FastAPI:
             if issues:
                 raise HTTPException(409, {"issues": issues})
 
-            tmp = Path(tempfile.mktemp(suffix=".xml"))
+            tmp = export_file(".xml")
             try:
                 write_belcotax_xml(result, filing_data, tmp, filer=filer)
             except ValidationError as exc:
                 raise HTTPException(409, {"issues": [str(exc)]}) from exc
-            return FileResponse(
+            return export_response(
                 tmp,
                 media_type="application/xml",
                 filename=f"{_company_filename_slug()}_281.50_{year}_Belcotax.xml",
@@ -10504,9 +10572,9 @@ def create_app() -> FastAPI:
             issues = _fiches_unresolved_issues(result)
             if issues:
                 raise HTTPException(409, {"issues": issues})
-            tmp = Path(tempfile.mktemp(suffix=".xlsx"))
+            tmp = export_file(".xlsx")
             write_releve_325_50_xlsx(result, tmp)
-            return FileResponse(
+            return export_response(
                 tmp,
                 media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 filename=f"{_company_filename_slug()}_releve_325.50_{year}.xlsx",

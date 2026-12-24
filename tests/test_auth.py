@@ -476,7 +476,11 @@ class TestAccountPage:
     def test_logout_revokes_server_side(self, client, account_app):
         _app, fake = account_app
         token = self._login(client)
-        client.get("/logout", follow_redirects=False)
+        # A link cannot log out: only the form's POST does.
+        linked = client.get("/logout", follow_redirects=False)
+        assert linked.status_code == 302 and linked.headers["location"] == "/dashboard/"
+        assert client.get("/dashboard/account", follow_redirects=False).status_code == 200
+        client.post("/logout", follow_redirects=False)
         # replaying the stolen/copied token must fail: the row is revoked
         client.cookies.set("komptine_session", token)
         r = client.get("/dashboard/account", follow_redirects=False)
@@ -598,3 +602,28 @@ class TestAccountPage:
             assert "error=" in r.headers["location"]
             # boss session still alive
             assert boss_c.get("/dashboard/account").status_code == 200
+
+
+def test_the_users_file_is_replaced_whole_and_private(tmp_path, monkeypatch):
+    """A failed write leaves the old file, never half a file; the file is its owner's alone."""
+    import json
+    import os
+
+    from komptine import auth
+
+    path = tmp_path / "users.json"
+    auth.save_users({"anna": {"password": "h1", "role": "user"}}, path)
+    assert auth.load_users(path) == {"anna": {"password": "h1", "role": "user"}}
+    if os.name == "posix":
+        assert path.stat().st_mode & 0o077 == 0
+
+    def broken(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(json, "dump", broken)
+    with pytest.raises(OSError, match="disk full"):
+        auth.save_users({"bob": {"password": "h2", "role": "user"}}, path)
+    monkeypatch.undo()
+
+    assert auth.load_users(path) == {"anna": {"password": "h1", "role": "user"}}
+    assert [p.name for p in tmp_path.iterdir()] == ["users.json"]  # no temporary file left

@@ -2,17 +2,53 @@
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import re
+import shutil
+import tempfile
+import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 
 # Types a browser displays without running anything of the file's own: only
 # these open inline on komptine's origin; every other stored file is an attachment.
 _INLINE_FILE_TYPES = frozenset(
     {"application/pdf", "image/png", "image/jpeg", "image/gif", "image/webp"}
 )
+
+
+_export_dir: Path | None = None
+
+
+def export_file(suffix: str) -> Path:
+    """Where one export is written before it is sent: a new name, no file yet.
+
+    The folder belongs to this process and only its user can read it (``mkdtemp``), so the
+    books never sit under a guessable name in the shared temporary folder.
+    :func:`export_response` deletes the file once it is sent; the folder goes with the
+    process, and with it whatever a failed export left there.
+    """
+    global _export_dir
+    if _export_dir is None or not _export_dir.is_dir():
+        _export_dir = Path(tempfile.mkdtemp(prefix="komptine-export-"))
+        atexit.register(shutil.rmtree, _export_dir, ignore_errors=True)
+    return _export_dir / f"{uuid.uuid4().hex}{suffix}"
+
+
+def export_response(path: Path, *, media_type: str, filename: str):
+    """``path`` (an :func:`export_file`) as a download, deleted once it is sent."""
+    from starlette.background import BackgroundTask
+    from starlette.responses import FileResponse
+
+    return FileResponse(
+        path,
+        media_type=media_type,
+        filename=filename,
+        background=BackgroundTask(path.unlink, missing_ok=True),
+    )
 
 
 def stored_file_headers(filename: str, content_type: str | None) -> dict[str, str]:
