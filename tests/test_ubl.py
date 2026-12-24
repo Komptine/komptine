@@ -949,6 +949,105 @@ def test_a_supplier_s_invoice_is_a_purchase_whoever_the_company_is():
         assert res.parsed["vat_lines"][0]["vat_grid_code"] == "82"
 
 
+NL_SUPPLIER = ("Gamma BV", NL_VAT, "NL")
+#: What a reverse-charged line states: its base, no VAT, 0 %.
+_NO_VAT = ("500.00", "0.00", "0")
+
+
+def _purchase(category: str, seller=SUPPLIER, **overrides) -> bytes:
+    """A supplier's e-invoice of 500.00 without VAT, its one line of the tax category given."""
+    fields = {"payable": "500.00", "subtotals": ((*_NO_VAT, category),), "seller": seller}
+    return _bis3(**{**fields, **overrides})
+
+
+def test_a_reverse_charged_purchase_from_a_belgian_supplier_sits_on_grid_87():
+    """Category AE is the reverse charge within Belgium (SPF Finances note of 25 February
+    2026): the company owes the VAT, so the line names grid 87 and the return declares
+    the VAT due in 56. Its nature (81, 82, 83) comes from the booking, not from the batch."""
+    res = parse_ubl_invoice(_purchase("AE"), default_purchase_grid="83")
+    assert res.ok, res.review_reasons
+    assert res.parsed["document_type"] == "purchase_invoice"
+    assert res.parsed["vat_lines"] == [
+        {"vat_rate": "0", "base_amount": "500.00", "vat_amount": "0.00", "vat_grid_code": "87"}
+    ]
+    validate_vat_lines(res.parsed["vat_lines"], document_type="purchase_invoice")
+    assert any("grid 87" in f for f in res.flags)
+    assert not any("defaulted" in f for f in res.flags)  # no line took the default grid
+
+
+def test_a_reverse_charged_line_beside_a_taxed_one():
+    """One invoice, two lines: the taxed one keeps the default grid, flagged as before."""
+    res = parse_ubl_invoice(
+        _purchase(
+            "AE", payable="621.00", subtotals=(("100.00", "21.00", "21", "S"), (*_NO_VAT, "ae"))
+        )
+    )
+    assert res.ok, res.review_reasons
+    assert [(vl["vat_grid_code"], vl["vat_rate"]) for vl in res.parsed["vat_lines"]] == [
+        ("82", "0.21"),
+        ("87", "0"),
+    ]
+    assert any("defaulted to 82" in f for f in res.flags)
+
+
+def test_a_credit_note_on_a_reverse_charged_purchase_keeps_grid_87():
+    res = parse_ubl_invoice(_purchase("AE", root="CreditNote", doc_id="CN-7"))
+    assert res.ok, res.review_reasons
+    assert res.parsed["document_type"] == "credit_note_purchase_reversal"
+    assert [vl["vat_grid_code"] for vl in res.parsed["vat_lines"]] == ["87"]
+
+
+@pytest.mark.parametrize(
+    ("category", "seller", "subtotal", "said"),
+    [
+        ("AE", NL_SUPPLIER, _NO_VAT, ("87", "88")),
+        ("AE", ("Delta Inc", None, "US"), _NO_VAT, ("87", "88")),
+        ("AE", ("EXEMPLE CONSEIL SRL", None, "BE"), _NO_VAT, ("87", "88")),
+        ("K", NL_SUPPLIER, _NO_VAT, ("86", "88")),
+        ("K", SUPPLIER, _NO_VAT, ("86", "88")),
+        ("AE", SUPPLIER, ("500.00", "105.00", "21"), ("charges none",)),
+        ("K", NL_SUPPLIER, ("500.00", "105.00", "21"), ("charges none",)),
+    ],
+    ids=[
+        "AE-eu",
+        "AE-non-eu",
+        "AE-no-vat-number",
+        "K-eu",
+        "K-belgian",
+        "AE-with-vat",
+        "K-with-vat",
+    ],
+)
+def test_a_reverse_charged_purchase_that_names_no_single_grid_stays_in_review(
+    category, seller, subtotal, said
+):
+    """Whose VAT the company owes is known, on which grid is not: 88 for a service from
+    another member state, 86 for goods acquired there, 87 for the rest. A grid guessed
+    here would declare the base, and the VAT due, in the wrong box of the return."""
+    payable = str(Decimal(subtotal[0]) + Decimal(subtotal[1]))
+    res = parse_ubl_invoice(
+        _purchase(category, seller=seller, payable=payable, subtotals=((*subtotal, category),))
+    )
+    assert res.status == "review" and res.parsed is None
+    assert res.document_type == "purchase_invoice"
+    reason = " ".join(res.review_reasons)
+    assert f"category {category}" in reason
+    assert all(word in reason for word in said), res.review_reasons
+    assert "doc record" in reason
+
+
+@pytest.mark.parametrize("category", ["E", "Z", "O", "G", None])
+def test_a_purchase_without_vat_and_without_reverse_charge_keeps_the_default_grid(category):
+    """Exempt, zero-rated, out of scope, or no category at all: the file states no
+    reverse charge, so the line is declared by its nature alone, as before."""
+    res = parse_ubl_invoice(_purchase(category))
+    assert res.ok, res.review_reasons
+    assert res.parsed["vat_lines"] == [
+        {"vat_rate": "0", "base_amount": "500.00", "vat_amount": "0.00", "vat_grid_code": "82"}
+    ]
+    assert any("defaulted to 82" in f for f in res.flags)
+
+
 def _documents(factory) -> list[tuple]:
     c = factory()
     try:
@@ -1041,3 +1140,50 @@ def test_the_vat_return_places_what_the_batch_read(batch_env):
         "64": "21.00",
         "71": "189.00",
     }
+
+
+def test_the_vat_return_declares_the_vat_due_on_a_reverse_charged_purchase(batch_env):
+    """Work billed without VAT by a Belgian supplier (category AE), 500.00, booked as a
+    service: the base in 82 and 87, the VAT the company owes in 56 (21 %: 105.00) and the
+    same amount deducted in 59 (SPF notice n° 149 and 162). A K line stays for a human."""
+    from komptine.accounts import add_account
+    from komptine.matching import add_rule
+    from komptine.vat_filing import enable_vat_filing, prepare_return
+
+    factory, store = batch_env
+    _the_company(factory, vat=f"BE{OWN_KBO}")
+    c = factory()
+    c.execute("INSERT OR REPLACE INTO company_info (key, value) VALUES ('vat_regime', 'quarterly')")
+    enable_vat_filing(c, start="2026-Q3", basis="test company", username="tester")
+    add_account(c, "6100", "Services et biens divers", "expense")
+    c.commit()
+    c.close()
+    _register(factory, store, "a" * 32, _purchase("AE", doc_id="INV-AE"), "ae.xml")
+    _register(factory, store, "b" * 32, _purchase("K", NL_SUPPLIER, doc_id="INV-K"), "k.xml")
+
+    plan = import_ubl_batch(factory, dry_run=True)
+    assert (plan.created, plan.review, plan.sales) == (1, 1, 0)
+    done = import_ubl_batch(factory, dry_run=False)
+    assert (done.created, done.review, done.to_company) == (1, 1, 1)
+    [waiting] = [o for o in done.outcomes if o.status == "review"]
+    assert waiting.document_number == "INV-K" and "category K" in " ".join(waiting.review_reasons)
+    assert [row[:2] + row[6:] for row in _documents(factory)] == [
+        ("INV-AE", "purchase_invoice", "87")
+    ]
+
+    c = factory()
+    try:
+        supplier = c.execute("SELECT entity_id FROM documents").fetchone()["entity_id"]
+        add_rule(c, entity_id=supplier, account_code="6100")
+        c.commit()
+        result = prepare_return(c, 2026, 3)
+    finally:
+        c.close()
+    assert not result.blockers, result.blockers
+    assert {grid: str(value) for grid, value in result.grids.items() if value} == {
+        "82": "500.00",
+        "87": "500.00",
+        "56": "105.00",
+        "59": "105.00",
+    }
+    assert [w.code for w in result.warnings] == ["reverse_charge_rate"]

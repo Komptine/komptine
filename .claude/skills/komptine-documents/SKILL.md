@@ -21,13 +21,14 @@ Never in the komptine checkout: `uv run` runs there, and git would see the files
    their largest, far above the usual cost. Then `uv run compta <slug> doc ingest
    <folder>`, with `--merge <group>` for the pages of one scan.
 2. E-invoices (UBL XML) cost nothing: `uv run compta <slug> import ubl-batch --dry-run`, then
-   `--apply`. The importer reads the suppliers' invoices and credit notes, and the company's
-   own sales (its own name or VAT number as the seller) whose lines each name their VAT grid:
-   Belgian VAT at 6, 12 or 21 %, the 0 % rate, reverse charge to a Belgian customer, an export.
-   Any other sale stays on its review list with the reason (a customer in another member
-   state: goods or a service?): record that one as a `sale_invoice` or a
-   `credit_note_sale_reversal` (step 4). Never `--apply` a plan that creates a purchase whose
-   supplier is the company itself.
+   `--apply`. The importer reads the suppliers' invoices and credit notes (a line under the
+   reverse charge within Belgium on grid 87), and the company's own sales (its own name or VAT
+   number as the seller) whose lines each name their VAT grid: Belgian VAT at 6, 12 or 21 %,
+   the 0 % rate, reverse charge to a Belgian customer, an export. Any other sale stays on its
+   review list with the reason (a customer in another member state: goods or a service?):
+   record that one as a `sale_invoice` or a `credit_note_sale_reversal` (step 4). So does a
+   purchase under reverse charge from abroad: record it at 0 % on 86, 87 or 88. Never `--apply`
+   a plan that creates a purchase whose supplier is the company itself.
 3. Read the rest, from the cheapest way to the dearest:
    - **The text first.** A file the report marks `text` carries its text:
      `uv run compta <slug> doc ingest <folder> --text` writes it in batches of about 25
