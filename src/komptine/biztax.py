@@ -921,10 +921,21 @@ ENHANCED_DEDUCTION_RATES: dict[int, dict[str, Decimal]] = {
     2024: {"energy": Decimal("15.5"), "patent": Decimal("15.5"), "digital": Decimal("15.5")},
     # Régime from 01.01.2025: the enhanced tracks become the déduction
     # thématique (40 % for a small company, on an asset appearing on the royal
-    # decree's list) and the déduction technologique (13,5 %). Both require an
-    # attestation, so both are gated below.
+    # decree's list, against an attestation: gated below) and the déduction
+    # technologique (13,5 %; a patent needs no attestation). The 20 % of a
+    # digital asset is the small company's basic deduction, raised.
     2025: {"energy": Decimal("40"), "patent": Decimal("13.5"), "digital": Decimal("20")},
     2026: {"energy": Decimal("40"), "patent": Decimal("13.5"), "digital": Decimal("20")},
+}
+
+#: The same, for a company that is NOT small (art. 201 CIR92), from the regime of
+#: 01.01.2025. No basic deduction, so no digital rate either (loi du 18.12.2025, art. 32:
+#: the 20 % is for a small company's digital assets). Thematic deduction 30 % up to
+#: assessment year 2026 and 40 % from 2027, when the same law repeals the 30 % rule.
+#: Technology deduction as for everyone. A year absent here keeps the table above.
+ENHANCED_DEDUCTION_RATES_NOT_SMALL: dict[int, dict[str, Decimal]] = {
+    2025: {"energy": Decimal("30"), "patent": Decimal("13.5")},
+    2026: {"energy": Decimal("40"), "patent": Decimal("13.5")},
 }
 
 #: Categories whose enhanced rate is available only against a REGIONAL
@@ -932,7 +943,10 @@ ENHANCED_DEDUCTION_RATES: dict[int, dict[str, Decimal]] = {
 #: exercise of acquisition (art. 69 CIR92; for assets acquired 01.01.2025 →
 #: 30.06.2026 a derogatory delay ran, capped at 30.06.2026). Without it the
 #: asset is **not excluded** — it falls back to the ordinary column.
-#: ``patent`` and ``digital`` require no such attestation.
+#: ``patent`` and ``digital`` require no such attestation (a patent's contract and the
+#: proof that it was never used in Belgium are kept, art. 47bis AR/CIR92). The
+#: environment-friendly R&D of the technology deduction would need one, and has no
+#: category here.
 ATTESTATION_REQUIRED = frozenset({"energy"})
 
 
@@ -955,9 +969,14 @@ def _ordinary_rate(year: int, acquisition_date: str) -> Decimal:
     return base
 
 
-def _enhanced_rate(year: int, category: str) -> Decimal | None:
-    """Rate of the enhanced column for ``category``, or None when there is none."""
+def _enhanced_rate(year: int, category: str, small_company: bool | None = None) -> Decimal | None:
+    """Rate of the enhanced column for ``category``, or None when there is none.
+
+    A company recorded as not small reads its own table from the 2025 regime on.
+    """
     year_rates = _rates_for_year(ENHANCED_DEDUCTION_RATES, year, "enhanced")
+    if small_company is False and year in ENHANCED_DEDUCTION_RATES_NOT_SMALL:
+        year_rates = ENHANCED_DEDUCTION_RATES_NOT_SMALL[year]
     return year_rates.get(category)
 
 
@@ -976,7 +995,9 @@ def resolve_deduction_rate(
 
     * the **ordinary** column is reserved to a *petite société* at art. 1:24
       CSA (art. 201 §1 1°; § 1 2° sets 0 % for any other company), so an
-      explicit ``small_company=False`` closes it;
+      explicit ``small_company=False`` closes it — and with it, from 2025, the
+      digital rate, which is that column raised; the thematic rate of such a
+      company is its own (:data:`ENHANCED_DEDUCTION_RATES_NOT_SMALL`);
     * an **enhanced** column gated on a regional attestation is closed when the
       register holds none.
 
@@ -988,7 +1009,7 @@ def resolve_deduction_rate(
     from; ``deduction_category`` keeps describing what the asset *is*.
     """
     ordinary = ZERO if small_company is False else _ordinary_rate(year, acquisition_date)
-    enhanced = _enhanced_rate(year, category)
+    enhanced = _enhanced_rate(year, category, small_company)
     if enhanced is None:
         return ordinary, "ordinaire"
     if category in ATTESTATION_REQUIRED and not (attestation or "").strip():
