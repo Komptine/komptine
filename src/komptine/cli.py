@@ -885,12 +885,13 @@ def import_ubl_batch(
     invoice or credit note with the stdlib XML parser (**no LLM, zero Anthropic
     cost**), composite-pre-dedups against existing documents, and — unless
     --dry-run — creates the komptine document: a supplier's invoice or credit
-    note as a purchase, an e-invoice the company issued itself (its number or
-    name as the seller) as a sale, each line on the sales grid its tax category
-    names (01, 02, 03 by rate, 00, 45 for a Belgian customer, 47 for an export).
-    Stubs, structurally unusable pièces and sales with a line whose grid the
-    file does not say route to a review list; nothing is silently discarded,
-    and no grid is guessed. Entity resolution is exact VAT/alias by default;
+    note as a purchase (a line under the reverse charge within Belgium on grid
+    87), an e-invoice the company issued itself (its number or name as the
+    seller) as a sale, each line on the sales grid its tax category names (01,
+    02, 03 by rate, 00, 45 for a Belgian customer, 47 for an export). Stubs,
+    structurally unusable pièces and documents with a line whose grid the file
+    does not say (a sale's, a reverse-charged purchase's from abroad) route to
+    a review list; nothing is silently discarded, and no grid is guessed. Entity resolution is exact VAT/alias by default;
     --entity-llm adds a fuzzy match to existing entities, with the model
     KOMPTINE_ENTITY_LLM names.
     """

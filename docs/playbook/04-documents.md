@@ -74,14 +74,19 @@ itself, for free: `uv run compta <slug> import ubl-batch --dry-run`, then `--app
 
 - A supplier's invoice or credit note becomes a purchase or a purchase credit note. The grid of
   its base is 82 unless `--grid` says 81 or 83, and each one is flagged: set the grid of a
-  purchase of goods, of an investment or under reverse charge on the document.
+  purchase of goods or of an investment on the document. A line billed without VAT under the
+  reverse charge within Belgium (tax category `AE`, a supplier with a Belgian VAT number:
+  construction work, mostly) goes on grid 87 at 0 %, and the VAT return declares the VAT the
+  company owes on it.
 - An e-invoice the company issued itself (its own VAT number or name as the seller: its Peppol
   sales) becomes a sales invoice or a sales credit note, with its customer, when each of its
   lines names its grid: Belgian VAT at 6, 12 or 21 % (01, 02, 03), the 0 % rate (00), reverse
   charge to a customer with a Belgian VAT number (45), an export outside the EU (47).
 - Everything else goes to the review list with its reason, never guessed: a sale to a business
   in another member state (goods, grid 46, or a service, grid 44: the file does not say which),
-  an exempt sale, a credit note with negative amounts, a stub. Read each of those yourself
+  an exempt sale, a purchase under reverse charge from a supplier abroad or of tax category `K`
+  (grid 86 for goods from another member state, 88 for a service from one, 87 for the rest), a
+  credit note with negative amounts, a stub. Read each of those yourself
   (path A, the XML is text) and record it with `doc record`, under the `file_id` the ingest
   report gives.
 

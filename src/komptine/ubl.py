@@ -21,7 +21,9 @@ with ``use_llm_fallback=False`` (no LLM, exact VAT/alias entity match only).
 
 Four document types come out of it. A supplier's invoice is a ``purchase_invoice`` and
 its credit note (root ``CreditNote``, what it credits stated as positive amounts) a
-``credit_note_purchase_reversal``. An e-invoice the company issued itself — its own VAT
+``credit_note_purchase_reversal``; a line billed without VAT under the reverse charge
+within Belgium sits on grid 87, and one whose reverse charge names no single grid sends
+the document to the review list (:func:`_reverse_charge_grid`). An e-invoice the company issued itself — its own VAT
 or enterprise number, or its own name, as the seller, as on its Peppol sales — is a
 ``sale_invoice`` or a ``credit_note_sale_reversal`` with its customer as the other
 party, each line on the sales grid its tax category names (:func:`_sale_grid`). A sale
@@ -110,6 +112,20 @@ _NO_SINGLE_GRID = {
     "e-invoice does not say which",
     "O": "outside the scope of VAT (category O): grid 47 for an operation located abroad, "
     "no grid for an amount outside the turnover — the e-invoice does not say which",
+}
+
+# A purchase line whose VAT the company owes itself, by the same note. AE on the invoice of
+# a supplier with a Belgian VAT number is the reverse charge within Belgium (construction
+# work, art. 20 of royal decree n° 1; the cases of art. 51 §2 of the VAT code): grid 87,
+# and the return declares the VAT due in 56. From any other supplier, and for K, two grids
+# are possible and the file does not say which: the document goes to the review list.
+_LOCAL_REVERSE_CHARGE_GRID = "87"
+_NO_SINGLE_PURCHASE_GRID = {
+    "AE": "reverse charge (category AE) from a supplier without a Belgian VAT number: grid 88 "
+    "for a service from another member state, 87 for any other operation whose VAT the "
+    "company owes — the e-invoice does not say which",
+    "K": "an intra-Community supply (category K): grid 86 for goods acquired from another "
+    "member state, 88 for a service — the e-invoice does not say which",
 }
 
 
@@ -369,21 +385,39 @@ def _inferred_rate(base: Decimal, vat: Decimal) -> Decimal | None:
     return matches[0] if len(matches) == 1 else None
 
 
+def _reverse_charge_grid(
+    category: str, vat: Decimal, belgian_supplier: bool
+) -> tuple[str | None, str | None]:
+    """(grid, None) of a purchase line of category AE or K, or (None, why it names none)."""
+    if vat != 0:
+        return None, f"VAT of {vat} on a line of category {category}, which charges none"
+    if category == "AE" and belgian_supplier:
+        return _LOCAL_REVERSE_CHARGE_GRID, None
+    return None, _NO_SINGLE_PURCHASE_GRID[category]
+
+
 def _build_vat_lines(
     root: ET.Element,
     *,
     default_grid: str,
-) -> tuple[list[dict], list[str]]:
+    belgian_supplier: bool,
+) -> tuple[list[dict], list[str], list[str]]:
     """Derive komptine VAT lines from the UBL TaxSubtotals.
 
-    Returns ``(vat_lines, flags)``. Each line is
+    Returns ``(vat_lines, flags, reasons)``. Each line is
     ``{vat_rate, base_amount, vat_amount, vat_grid_code}`` with a fractional
     rate string ("0.21"/"0.12"/"0.06"/"0"). Non-Belgian rates are zeroed and
     folded into the base (foreign-VAT rule); the goods/services grid nature is
     defaulted (flagged). Zero VAT + zero base lines are dropped.
+
+    A line of category AE or K is one whose VAT the company owes itself: it takes the
+    grid of its reverse charge at 0 % (:func:`_reverse_charge_grid`), its nature left to
+    the booking. ``reasons`` holds one entry per such line that names no single grid;
+    the lines are the document's only when there is none.
     """
     lines: list[dict] = []
     flags: list[str] = []
+    reasons: list[str] = []
     grid_defaulted = False
     subtotals = root.findall(".//cac:TaxSubtotal", _NS)
     for sub in subtotals:
@@ -396,6 +430,28 @@ def _build_vat_lines(
             vat = Decimal("0")
         if base == 0 and vat == 0:
             continue  # empty line, nothing to classify
+
+        category = (_text(sub.find("cac:TaxCategory/cbc:ID", _NS)) or "").upper()
+        if category in _NO_SINGLE_PURCHASE_GRID:
+            grid, why = _reverse_charge_grid(category, vat, belgian_supplier)
+            if why is None:
+                lines.append(
+                    {
+                        "vat_rate": "0",
+                        "base_amount": str(base),
+                        "vat_amount": str(vat),
+                        "vat_grid_code": grid,
+                    }
+                )
+                flag = (
+                    f"reverse charge within Belgium (category {category}): grid {grid}, "
+                    "the VAT return declares the VAT due at 21 %"
+                )
+                if flag not in flags:
+                    flags.append(flag)
+            elif why not in reasons:
+                reasons.append(why)
+            continue
 
         rate: Decimal | None = None
         if pct is not None:
@@ -440,7 +496,7 @@ def _build_vat_lines(
         flags.append(
             f"purchase VAT grid defaulted to {default_grid} (goods/services nature not in UBL)"
         )
-    return lines, flags
+    return lines, flags, reasons
 
 
 def _sale_grid(
@@ -638,14 +694,22 @@ def parse_ubl_invoice(
         )
 
     party_vat, party_country, party_flags = _party_vat(party, role)
+    # The other party has a Belgian VAT number: its tax scheme's, else its enterprise number.
+    belgian = party_vat is not None and (party.tax_vat or "BE").startswith("BE")
     if is_sale:
-        belgian = party_vat is not None and (party.tax_vat or "BE").startswith("BE")
         vat_lines, no_grid = _build_sale_vat_lines(root, belgian_customer=belgian)
-        reasons.extend(no_grid)
     else:
-        no_grid = []
-        vat_lines, vat_flags = _build_vat_lines(root, default_grid=default_purchase_grid)
+        vat_lines, vat_flags, no_grid = _build_vat_lines(
+            root, default_grid=default_purchase_grid, belgian_supplier=belgian
+        )
         flags.extend(vat_flags)
+        if no_grid:
+            no_grid.append(
+                "a purchase under reverse charge the batch could not place: read it "
+                "yourself and record it with `komptine doc record`, the reverse-charged "
+                "line at 0 % on grid 86, 87 or 88 (playbook 04)"
+            )
+    reasons.extend(no_grid)
     if not vat_lines and not no_grid:
         reasons.append("no usable VAT breakdown (no TaxSubtotal lines)")
 
