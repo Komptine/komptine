@@ -613,6 +613,7 @@ _BELFIUS_STMT_DATE_RE = re.compile(r"DATE :\s*(\d{2})-(\d{2})-(\d{4})")
 # IBAN with digit-only groups (BE and most EU): avoids greedily swallowing a
 # trailing counterparty name written as 4-letter words after the number.
 _BELFIUS_IBAN_RE = re.compile(r"\b([A-Z]{2}\d{2}(?:\s?\d{4})+)\b")
+# Page furniture of the bank's own PDF: its name, address and its own account in the footer.
 _BELFIUS_NOISE_RE = re.compile(
     r"Belfius Ban|Place Charles|IBAN: BE23 0529|RPM Brux|Agent d'assur"
     r"|Belfius (?:Contact|Connect)|^[0-9a-f]{40}$|PAGE :|DATE :|/[A-Z]{3}/\d"
@@ -668,8 +669,8 @@ def _parse_belfius_pdf(
     an opening ``SOLDE AU`` to a closing ``SOLDE AU``; transaction lines in
     between are ``NNNN  DD-MM-YYYY  (VAL. DD-MM-YYYY)  ±amount`` followed by
     indented description lines. Correctness is self-checking: opening balance +
-    Σ(amounts) must equal the closing balance (verified in tests against real
-    statements).
+    Σ(amounts) must equal the closing balance (the tests check it on statements written
+    for them).
 
     ``bank_ref`` = ``BLF-<statement issue date>-<line sequence>``, unique per
     account (statement numbers alone repeat across years).
@@ -1178,25 +1179,28 @@ _INSERT_COLUMNS = (
 _INSERT_PREFIX = f"INSERT OR IGNORE INTO bank_transactions ({', '.join(_INSERT_COLUMNS)}) VALUES "
 
 
-def _sql_literal(value) -> str:
-    """Encode a Python value as a safe SQL literal."""
-    if value is None:
-        return "NULL"
-    s = str(value).replace("'", "''")
-    return f"'{s}'"
+#: Rows per INSERT statement: with 13 columns each, under SQLite's oldest limit of 999
+#: bound values.
+_INSERT_CHUNK = 60
 
 
-def _build_multi_insert(rows: list[dict]) -> str:
-    """Build a single INSERT with multiple VALUE tuples.
+def _insert_statements(rows: list[dict]) -> list[tuple[str, list[str | None]]]:
+    """``(sql, values)`` that insert ``rows``: a few multi-row statements for a whole file.
 
-    One SQL statement = one HTTP round-trip to Turso, which is orders of
-    magnitude faster than executemany (which sends one round-trip per row).
+    One statement is one round trip to Turso, where ``executemany`` makes one per row. The
+    values are bound, never written into the SQL text: a bank file is outside input.
     """
-    tuples = []
-    for row in rows:
-        vals = ", ".join(_sql_literal(row.get(col)) for col in _INSERT_COLUMNS)
-        tuples.append(f"({vals})")
-    return _INSERT_PREFIX + ", ".join(tuples)
+    marks = "(" + ", ".join("?" * len(_INSERT_COLUMNS)) + ")"
+    statements = []
+    for start in range(0, len(rows), _INSERT_CHUNK):
+        chunk = rows[start : start + _INSERT_CHUNK]
+        values = [
+            None if (value := row.get(col)) is None else str(value)
+            for row in chunk
+            for col in _INSERT_COLUMNS
+        ]
+        statements.append((_INSERT_PREFIX + ", ".join([marks] * len(chunk)), values))
+    return statements
 
 
 _BANK_FEE_NAMES = {"Unicredit", "BNP Paribas Fortis", "KBC", "Pleo"}
@@ -1695,9 +1699,13 @@ def import_bank_csv(
             conn.execute(
                 f"DELETE FROM bank_transactions WHERE id IN ({marks})", [r["id"] for r in removed]
             )
-        if parsed_rows:
-            cursor = conn.execute(_build_multi_insert(parsed_rows))
-            inserted = cursor.rowcount if cursor.rowcount >= 0 else total
+        counted = True
+        for sql, values in _insert_statements(parsed_rows):
+            cursor = conn.execute(sql, values)
+            counted = counted and cursor.rowcount >= 0
+            inserted += max(cursor.rowcount, 0)
+        if not counted:
+            inserted = total
         if plan is not None:
             record_statements(
                 conn,
