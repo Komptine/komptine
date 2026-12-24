@@ -3175,8 +3175,9 @@ def export_fiches(
 ) -> None:
     """Export the 281.50 fee-fiches / 325.50 relevé (Belcotax XML).
 
-    Cash-paid basis from komptine's own bank data (art. 57 CIR92), payment-date
-    FX, EEA+invoice dispense, EUR 250 de-minimis. With --reconcile-only the
+    Cash-paid basis from komptine's own bank data (art. 57 CIR92), excluding VAT,
+    payment-date FX, the exemption of a payment linked to an EEA payee's invoice,
+    EUR 250 de-minimis. With --reconcile-only the
     full candidate report (declarable / dispensed / below-threshold /
     unresolved) is printed and nothing is written. The Belcotax XML carries
     beneficiary PII — the API twins (GET /export/fiches.xml and
@@ -6048,7 +6049,8 @@ def company_show(ctx: click.Context) -> None:
     "fiche_fee_accounts",
     default=None,
     help="Account codes, comma-separated, whose payments are fees for the 281.50 slips "
-    "besides 603x and 618x: a chart that books fees elsewhere. Replaces the recorded list.",
+    "besides 603x, 615x and 618x: a chart that books fees elsewhere. Replaces the recorded "
+    "list.",
 )
 @click.option(
     "--no-fiche-fee-accounts", is_flag=True, help="Remove the recorded 281.50 fee accounts."
@@ -6057,8 +6059,9 @@ def company_show(ctx: click.Context) -> None:
     "--fiche-non-fee-accounts",
     "fiche_non_fee_accounts",
     default=None,
-    help="Account codes under 603 or 618, comma-separated, that hold no fees for the 281.50 "
-    "slips: a director's remuneration, which goes on a 281.20. Replaces the recorded list.",
+    help="Account codes under 603, 615 or 618, comma-separated, that hold no fees for the "
+    "281.50 slips: a director's remuneration booked elsewhere than 6185, which goes on a "
+    "281.20. Replaces the recorded list.",
 )
 @click.option(
     "--no-fiche-non-fee-accounts",

@@ -66,8 +66,8 @@ SETTINGS: tuple[Setting, ...] = (
     Setting("ticket_document_prefix", "Prefix of the ticket documents' numbers (payout import)"),
     Setting("ticket_item_natures", "Ticket items' words and VAT natures, besides {name}'s"),
     Setting("place_names", "Place names stripped from counterparties, besides {name}'s"),
-    Setting("fiche_fee_accounts", "281.50: fee accounts besides 603 and 618"),
-    Setting("fiche_non_fee_accounts", "281.50: accounts under 603 or 618 holding no fees"),
+    Setting("fiche_fee_accounts", "281.50: fee accounts besides 603, 615 and 618"),
+    Setting("fiche_non_fee_accounts", "281.50: accounts under 603, 615 or 618 holding no fees"),
 )
 SETTING_KEYS = tuple(s.key for s in SETTINGS)
 #: The settings that may be removed: the VAT number (the company has none), the

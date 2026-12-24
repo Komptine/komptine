@@ -19,22 +19,43 @@ entry the fee-leg portion is used and a warning emitted. Per-beneficiary
 totals are floored at €0 — a fiche amount is never negative.
 
 **Which accounts are fees.** komptine's rule is the PCMN's
-603 « sous-traitances générales » and 618, where komptine's chart books the fees
-(`data/pcmn_accounts.csv`: 6180 comptables, 6181 avocats, 6182 consultants,
-6183 notaire). It is not 613: komptine's chart and its deductibility tables read
+603 « sous-traitances générales », the chart's 615 « sous-traitants » and 618, where
+komptine's chart books the fees (`data/pcmn_accounts.csv`: 6180 comptables, 6181
+avocats, 6182 consultants, 6183 notaire), without 6185: the directors' remuneration
+goes on a 281.20 (art. 57, 2° CIR92), never on a 281.50. It is not 613: komptine's chart and its deductibility tables read
 613x as frais de représentation (6131 réception, 6135 hôtels), so a 6131/6135
 rule would turn every reception and hotel bill into a fee candidate. A chart
 departs from this two ways, and the company records each, exact account codes
 (`fiches.FeeAccounts`, read by `fee_accounts(conn)`):
 
-- `fiche_fee_accounts` — accounts outside 603 and 618 that hold fees (a chart
-  that books them under 613, say): `komptine company set --fiche-fee-accounts`;
-- `fiche_non_fee_accounts` — accounts under 603 or 618 that hold none, the
-  director's remuneration above all (`6185` in komptine's chart), which goes on a
-  281.20, not a 281.50: `komptine company set --fiche-non-fee-accounts 6185`.
+- `fiche_fee_accounts` — accounts the rule does not read as fees and that hold some
+  (a chart that books them under 613, say): `komptine company set --fiche-fee-accounts`;
+- `fiche_non_fee_accounts` — accounts under 603, 615 or 618 that hold none, such as a
+  director's remuneration booked elsewhere than 6185:
+  `komptine company set --fiche-non-fee-accounts <code>`.
 
-Each code must change the rule (a fee account under 603/618, or a non-fee one
-outside them, is refused).
+A fee account the rule already reads as one, or a non-fee one outside those prefixes,
+is refused. 6185 stays accepted as a non-fee: books recorded it when the rule still
+read it as a fee.
+
+**Excluding VAT.** Cadre 3 of the slip takes amounts excluding VAT (the
+administration's « avis aux débiteurs »). Entries are stored gross, so the VAT comes
+from the invoices: `_invoice_coverage` reads each payment's allocations and takes out
+each invoice's own share of VAT. A payment linked to no invoice shows no VAT and
+stands whole. `Fiche.native_totals` keeps what left the bank.
+
+**The exemption is per supply.** Art. 57 al. 3 CIR92 (law of 21 January 2022, for
+sums attributed from 2021) exempts the supplies of a taxable person established in
+the EEA « pour lesquelles une facture a été délivrée ». So a payment allocated to an
+invoice is exempt and the same payee's other payments are not: one invoice no longer
+exempts the payee. `Fiche.amount_eur` is what is left, `Fiche.covered_eur` the exempt
+part; a payee whose rest is under €250 is listed as dispensed, with the rest named.
+An invoice of the year that is linked to no payment exempts nothing, and a warning
+says how many there are: the matching (step 05) must be finished before the slips.
+`dispense_override` still decides for the whole payee, either way. A payee exempt
+from VAT under art. 44 CTVA issues no invoice in principle, so nothing is linked and
+its payments are reported; whether an invoice it issues anyway qualifies is not
+settled, and the override is there for that call.
 
 Alternatives rejected: P&L-based amounts (accrual, wrong basis for art. 57);
 `pnl_by_entity` (excludes non-EUR lines entirely).

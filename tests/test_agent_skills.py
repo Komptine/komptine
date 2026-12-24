@@ -612,15 +612,16 @@ def test_playbook_07_gives_every_decision_writer_whole():
     assert ("fa", "set-art75") in shown
 
 
-def test_year_end_skill_records_the_director_pay_as_no_fee():
-    """The 281.50 counts every 618x as a fee, 6185 the director's too, unless recorded."""
+def test_year_end_skill_says_what_the_fee_slips_read():
+    """The director's 6185 is no fee, so the skill has no step to record it; it says that a
+    payment is exempt only with its invoice, and that amounts are excluding VAT."""
     from komptine.fiches import FeeAccounts, is_fee_account
 
-    if not is_fee_account("6185", FeeAccounts()):
-        pytest.skip("the 281.50 computation no longer reads 6185 as a fee: drop the step")
+    assert not is_fee_account("6185", FeeAccounts())
     item = _item(_skill("komptine-year-end"), "export fiches")
-    assert "`6185`" in item and "--fiche-non-fee-accounts 6185" in item
-    assert "618000" not in item
+    assert "--fiche-non-fee-accounts" not in item
+    assert "`6185`" in item and "281.20" in item
+    assert "linked to the invoice" in item and "excluding VAT" in item
 
 
 def test_vat_quarter_skill_stops_where_playbook_10_stops():

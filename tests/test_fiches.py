@@ -161,13 +161,24 @@ def _identity(conn, entity_id: int, **kw) -> None:
     )
 
 
-def _invoice(conn, entity_id: int, date: str, doc_id: str) -> None:
+def _invoice(
+    conn, entity_id: int, date: str, doc_id: str, *, excl: str = "100", vat: str = "0"
+) -> None:
     conn.execute(
         "INSERT INTO documents (id, composite_hash, document_type, supplier_or_customer, "
         "document_number, document_date, amount_excl_vat, vat_amount, amount_incl_vat, "
         "source_file, entity_id) "
-        "VALUES (?, ?, 'purchase_invoice', 'x', 'INV-1', ?, '100', '0', '100', 'f.pdf', ?)",
-        (doc_id, doc_id, date, entity_id),
+        "VALUES (?, ?, 'purchase_invoice', 'x', 'INV-1', ?, ?, ?, ?, 'f.pdf', ?)",
+        (doc_id, doc_id, date, excl, vat, str(Decimal(excl) + Decimal(vat)), entity_id),
+    )
+
+
+def _allocate(conn, tx_id: int, doc_id: str, amount: str) -> None:
+    """Link a payment to the invoice it pays, as matching does."""
+    conn.execute(
+        "INSERT INTO allocations (bank_transaction_id, document_id, allocated_amount) "
+        "VALUES (?, ?, ?)",
+        (tx_id, doc_id, amount),
     )
 
 
@@ -187,6 +198,11 @@ def test_fee_account_gate():
     assert is_fee_account("6182", generic)  # komptine's chart: honoraires consultants
     assert is_fee_account("618200", generic)
     assert is_fee_account("618000", generic)  # no company exception recorded
+    assert is_fee_account("615000", generic)  # the chart's « sous-traitants »
+    # Directors' remuneration goes on a 281.20, never on a 281.50.
+    assert not is_fee_account("6185", generic)
+    assert not is_fee_account("618500", generic)
+    assert is_fee_account("618500", FeeAccounts(fee=frozenset({"618500"})))  # said otherwise
     assert not is_fee_account("613910", generic)  # 613 is « frais de représentation »
     assert not is_fee_account("6131", generic)
     assert not is_fee_account("616000", generic)  # insurance
@@ -344,10 +360,12 @@ def test_dispense_eea_invoice_matrix(fdb):
             "INSERT INTO entity_vat_numbers (entity_id, vat_number, country_code) VALUES (?, ?, ?)",
             (eid, f"VAT{eid}", cc),
         )
-    _invoice(fdb, 1, f"{YEAR}-02-01", "doc1")
-    _invoice(fdb, 3, f"{YEAR}-02-01", "doc3")
+    _invoice(fdb, 1, f"{YEAR}-02-01", "doc1", excl="1000")
+    _invoice(fdb, 3, f"{YEAR}-02-01", "doc3", excl="1000")
     for eid in (1, 2, 3, 4):
-        _tx(fdb, f"{YEAR}-02-01", "-1000", eid, "613910")
+        tx = _tx(fdb, f"{YEAR}-02-01", "-1000", eid, "613910")
+        if eid in (1, 3):
+            _allocate(fdb, tx, f"doc{eid}", "1000")
     fdb.commit()
 
     res = compute_fiches(fdb, YEAR)
@@ -359,6 +377,87 @@ def test_dispense_eea_invoice_matrix(fdb):
         "Offshore Invoiced Ltd",
         "Unknown Country Ltd",
     }
+
+
+def _nl_payee(conn, eid: int, name: str) -> None:
+    _entity(conn, eid, name)
+    conn.execute(
+        "INSERT INTO entity_vat_numbers (entity_id, vat_number, country_code) VALUES (?, ?, 'NL')",
+        (eid, f"VAT{eid}"),
+    )
+
+
+def test_the_exemption_is_per_payment_not_per_payee(fdb):
+    """Art. 57 al. 3 CIR92 exempts the supplies an invoice was issued for. One invoice
+    used to exempt every payment to the same payee; the uncovered ones stay reportable."""
+    _nl_payee(fdb, 1, "Half Invoiced BV")
+    _invoice(fdb, 1, f"{YEAR}-02-01", "doc1", excl="1000")
+    paid = _tx(fdb, f"{YEAR}-02-01", "-1000", 1, "613910")
+    _allocate(fdb, paid, "doc1", "1000")
+    _tx(fdb, f"{YEAR}-03-01", "-600", 1, "613910")  # no invoice for this one
+    fdb.commit()
+
+    res = compute_fiches(fdb, YEAR)
+    assert res.dispensed == []
+    (fiche,) = res.unresolved
+    assert fiche.name == "Half Invoiced BV"
+    assert fiche.amount_eur == Decimal("600.00")
+    assert fiche.covered_eur == Decimal("1000.00")
+    assert res.total_eur == Decimal("600.00")
+
+
+def test_an_invoice_on_file_that_pays_nothing_exempts_nothing(fdb):
+    """The invoice must be the payment's: one that is linked to no payment proves nothing
+    about this one, and the result says so."""
+    _nl_payee(fdb, 1, "Unlinked BV")
+    _invoice(fdb, 1, f"{YEAR}-02-01", "doc1", excl="1000")
+    _tx(fdb, f"{YEAR}-02-01", "-1000", 1, "613910")
+    fdb.commit()
+
+    res = compute_fiches(fdb, YEAR)
+    assert res.dispensed == []
+    assert [f.amount_eur for f in res.unresolved] == [Decimal("1000.00")]
+    assert any("Unlinked BV" in w and "linked to no payment" in w for w in res.warnings)
+
+
+def test_a_small_uncovered_rest_stays_under_the_threshold(fdb):
+    _nl_payee(fdb, 1, "Mostly Invoiced BV")
+    _invoice(fdb, 1, f"{YEAR}-02-01", "doc1", excl="1000")
+    paid = _tx(fdb, f"{YEAR}-02-01", "-1000", 1, "613910")
+    _allocate(fdb, paid, "doc1", "1000")
+    _tx(fdb, f"{YEAR}-03-01", "-120", 1, "613910")
+    fdb.commit()
+
+    res = compute_fiches(fdb, YEAR)
+    assert res.unresolved == [] and res.fiches == []
+    (kept_out,) = res.dispensed
+    assert kept_out.amount_eur == Decimal("1120.00")
+    assert "120.00" in kept_out.reason and "250" in kept_out.reason
+
+
+def test_the_amounts_are_excluding_vat(fdb):
+    """Cadre 3 of the slip takes amounts excluding VAT: the VAT of the invoice a payment
+    settles is taken out; a payment with no invoice has none to take out."""
+    _entity(fdb, 1, "Forced Fiche SRL")
+    _identity(
+        fdb,
+        1,
+        last_name="Forced Fiche SRL",
+        address="a",
+        city="c",
+        nis_country_code=ISO_TO_NIS["BE"],
+        dispense_override=0,
+    )
+    _invoice(fdb, 1, f"{YEAR}-02-01", "doc1", excl="1000", vat="210")
+    paid = _tx(fdb, f"{YEAR}-02-01", "-1210", 1, "613910")
+    _allocate(fdb, paid, "doc1", "1210")
+    _tx(fdb, f"{YEAR}-03-01", "-500", 1, "613910")
+    fdb.commit()
+
+    res = compute_fiches(fdb, YEAR)
+    (fiche,) = res.fiches
+    assert fiche.amount_eur == Decimal("1500.00")  # 1.000 excluding VAT + 500
+    assert fiche.native_totals == {"EUR": Decimal("1710")}  # what left the bank
 
 
 def test_dispense_override_and_country_from_identity(fdb):
@@ -963,3 +1062,18 @@ def test_write_fiches_xml_refuses_filed_year(xml_db, tmp_path):
     res = write_fiches_xml(xml_db, tmp_path / "corrective.xml", YEAR, allow_filed=True)
     assert (tmp_path / "corrective.xml").exists()
     assert len(res.fiches) == 3
+
+
+def test_the_settings_accept_what_changes_the_rule():
+    from komptine.exceptions import ValidationError
+    from komptine.fiches import parse_fee_accounts
+
+    # The director's 6185 is no fee by default: a chart that books fees there says so,
+    # and books that recorded it as a non-fee keep doing so.
+    assert parse_fee_accounts("fiche_fee_accounts", "618500") == {"618500"}
+    assert parse_fee_accounts("fiche_non_fee_accounts", "6185") == {"6185"}
+    assert parse_fee_accounts("fiche_non_fee_accounts", "615000") == {"615000"}
+    with pytest.raises(ValidationError, match="fee account already"):
+        parse_fee_accounts("fiche_fee_accounts", "618200")
+    with pytest.raises(ValidationError, match="fee account already"):
+        parse_fee_accounts("fiche_fee_accounts", "615000")

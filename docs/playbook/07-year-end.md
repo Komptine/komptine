@@ -102,12 +102,17 @@ uv run compta <slug> export saft --year <year> --output saft-<year>.xml
 uv run compta <slug> export workbook --year <year> --output books-<year>.xlsx
 ```
 
-- **Which accounts are fees:** the 281.50 computation counts every `603x` and `618x` account as
-  fees, so director remuneration booked on `6185` shows up as a fee there. When the director's
-  281.20 covers it (the pay slips or the social secretariat's reports show it), record it once,
-  and run the reconciliation again:
-  `uv run compta <slug> company set --fiche-non-fee-accounts 6185 --username agent`. A chart
+- **Which accounts are fees:** the 281.50 computation reads the `603x`, `615x` and `618x`
+  accounts as fees, without `6185`: the director's remuneration goes on a 281.20. A chart that
+  books a director elsewhere under those accounts says so
+  (`uv run compta <slug> company set --fiche-non-fee-accounts <code> --username agent`), and one
   that books fees on other accounts names them with `--fiche-fee-accounts` the same way.
+- **Which payments are exempt:** the ones linked to an invoice of a payee established in the
+  EEA (art. 57 al. 3 CIR92), payment by payment. An invoice on file that is matched to no
+  payment exempts nothing, and the reconciliation says so: finish step 05 before reading it.
+  A payee outside the EEA gets a slip, invoice or not.
+- **Which amount:** excluding VAT. The VAT of the invoice a payment settles is taken out; a
+  payment without an invoice stands whole. No slip under €250 a year for one payee.
 - The 281.20 (directors) and 281.10 (employees) slips come from the social secretariat; check that
   their totals match the books.
 
