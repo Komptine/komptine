@@ -878,15 +878,19 @@ def import_ubl_batch(
     show: str,
     entity_llm: bool,
 ) -> None:
-    """Deterministically ingest UBL 2.0 XML pièces (e.g. an accountant's export).
+    """Deterministically ingest UBL XML e-invoices (Peppol, or an accountant's export).
 
     Enumerates the current company's unparsed XML files (application/xml or
     text/xml, or named .xml; no documents row, skip_parse=0), parses each UBL
-    invoice with the stdlib XML parser (**no LLM, zero Anthropic cost**),
-    composite-pre-dedups against existing documents, and — unless --dry-run —
-    creates the komptine document.
-    Stubs and structurally unusable pièces route to a review list; nothing is
-    silently discarded. Entity resolution is exact VAT/alias by default;
+    invoice or credit note with the stdlib XML parser (**no LLM, zero Anthropic
+    cost**), composite-pre-dedups against existing documents, and — unless
+    --dry-run — creates the komptine document: a supplier's invoice or credit
+    note as a purchase, an e-invoice the company issued itself (its number or
+    name as the seller) as a sale, each line on the sales grid its tax category
+    names (01, 02, 03 by rate, 00, 45 for a Belgian customer, 47 for an export).
+    Stubs, structurally unusable pièces and sales with a line whose grid the
+    file does not say route to a review list; nothing is silently discarded,
+    and no grid is guessed. Entity resolution is exact VAT/alias by default;
     --entity-llm adds a fuzzy match to existing entities, with the model
     KOMPTINE_ENTITY_LLM names.
     """
@@ -919,6 +923,7 @@ def import_ubl_batch(
     click.echo(
         f"  {verb:14} {result.created} ({result.to_company} addressed to the company, "
         f"{result.created - result.to_company} left for their addressee)\n"
+        f"  {'of which':14} {result.sales} sale(s), {result.credit_notes} credit note(s)\n"
         f"  duplicate      {result.duplicates}\n"
         f"  review-list    {result.review}\n"
         f"  error          {result.errors}"
@@ -933,6 +938,11 @@ def import_ubl_batch(
             return o.status in ("created", "planned")
         return o.status == show
 
+    kinds = {
+        "sale_invoice": " (sale)",
+        "credit_note_purchase_reversal": " (credit note)",
+        "credit_note_sale_reversal": " (sales credit note)",
+    }
     printed = [o for o in result.outcomes if _match(o)]
     if printed:
         click.echo(f"\n--- {show} ({len(printed)}) ---")
@@ -940,6 +950,7 @@ def import_ubl_batch(
         head = (
             f"  [{o.status:9}] {o.document_date or '????-??-??'} "
             f"{o.currency} {o.amount or '?':>10} {(o.supplier or '?')[:34]:34}"
+            f"{kinds.get(o.document_type, '')}"
         )
         if o.status in ("created", "planned"):
             ent = o.entity_name or "?"

@@ -554,11 +554,11 @@ def test_git_ignores_in_the_checkout_every_file_an_agent_writes():
     assert sorted(set(run.stdout.split())) == names
 
 
-def test_documents_skill_keeps_e_invoices_to_purchases():
-    """`import ubl-batch` reads every e-invoice as a purchase: the company's own are sales."""
+def test_documents_skill_says_what_the_e_invoice_importer_reads():
+    """`import ubl-batch` reads purchases and the company's own sales; the rest is the agent's."""
     item = _item(_skill("komptine-documents"), "import ubl-batch")
-    assert "purchases only" in item
-    assert "sale_invoice" in item
+    assert "own sales" in item and "credit notes" in item
+    assert "review list" in item and "sale_invoice" in item
     assert "Never `--apply`" in item
 
 
