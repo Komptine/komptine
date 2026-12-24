@@ -168,7 +168,7 @@ Long form — the rules, guards and lessons inside each — in [`design/modules.
 | `ai_review.py` | AI random review of document↔entry bookings (Sanity tab); never mutates the ledger |
 | `bank.py` | Bank import (aion/bnp/kbc CSV; pleo + ibanfirst CSV **and** XLSX; belfius PDF; CODA and the statement file via `statements.py`), transaction CRUD |
 | `statements.py` | CODA (Febelfin v2, every Belgian bank) and komptine's statement file (JSON the agent writes from any bank's PDF). Nothing imports unless every statement foots and chains, within the file and with the statements held (`bank_statements`) |
-| `ubl.py` | Deterministic UBL 2.0 e-invoice parser + batch importer (**LLM-free**); unparseable cases and the company's own e-invoices go to a review list, never discarded |
+| `ubl.py` | Deterministic UBL e-invoice parser + batch importer (**LLM-free**): purchases, credit notes, the company's own sales by tax category. ⛔ A sale line that names no single grid goes to the review list, never guessed |
 | `accountant_journal.py` | Deterministic, LLM-free parser for an accountant's purchase-journal PDFs. Writes `accountant_journal_bookings` **and nothing else** |
 | `stripe_payouts.py` | Payment-processor settlements through `499 Compte d'attente` (a net payout can never carry its gross sales). ⛔ Buyer identity is never recorded |
 | `pleo_pack.py` | Pleo pack importer (`komptine import pleo-pack`); skips + reports, never guesses |

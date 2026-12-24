@@ -16,6 +16,7 @@ import pytest
 from komptine.db import init_db
 from komptine.documents import validate_vat_lines
 from komptine.ubl import (
+    OwnCompany,
     import_ubl_batch,
     is_belgian_enterprise_number,
     looks_like_person_name,
@@ -533,9 +534,9 @@ def _own_sale(**overrides) -> bytes:
     return _ubl(**arguments)
 
 
-def test_batch_never_reads_the_companys_own_e_invoice_as_a_purchase(batch_env):
-    """A Peppol sales invoice, the company as its seller: review list, never a purchase
-    whose output VAT would be deducted (grid 82, VAT on 59)."""
+def test_an_own_e_invoice_the_batch_cannot_place_is_never_a_purchase(batch_env):
+    """The company as its seller and no customer on it: the review list with what to do,
+    never a purchase whose output VAT would be deducted (grid 82, VAT on 59)."""
     factory, store = batch_env
     _the_company(factory, vat=f"BE{OWN_KBO}")
     _register(factory, store, "a" * 32, _own_sale(kbo=OWN_KBO), "F2026-0042.xml")
@@ -548,6 +549,7 @@ def test_batch_never_reads_the_companys_own_e_invoice_as_a_purchase(batch_env):
         assert "issued by the company itself" in own.review_reasons[0]
         assert f"the seller is {OWN_KBO}" in own.review_reasons[0]
         assert "komptine doc record" in own.review_reasons[0]
+        assert any("customer" in reason for reason in own.review_reasons[1:])
     c = factory()
     documents = [r["supplier_or_customer"] for r in c.execute("SELECT * FROM documents")]
     c.close()
@@ -592,6 +594,22 @@ def test_ubl_batch_dry_run_says_an_own_invoice_is_not_read(batch_env, monkeypatc
     out = CliRunner().invoke(main, ["import", "ubl-batch", "--dry-run"]).output
     assert "would create   0" in out and "review-list    1" in out
     assert "issued by the company itself" in out
+
+
+def test_ubl_batch_dry_run_counts_the_sales_and_names_each_kind(batch_env, monkeypatch):
+    from click.testing import CliRunner
+
+    from komptine.cli import main
+
+    factory, store = batch_env
+    _the_company(factory, vat=f"BE{OWN_KBO}")
+    _register(factory, store, "d" * 32, _sale(), "F2026-0042.xml")
+    _register(factory, store, "e" * 32, _bis3(root="CreditNote", doc_id="CN-9"), "cn.xml")
+    monkeypatch.setattr("komptine.cli.get_connection", factory)
+    out = CliRunner().invoke(main, ["import", "ubl-batch", "--dry-run", "--show", "all"]).output
+    assert "would create   2" in out
+    assert "1 sale(s), 1 credit note(s)" in out
+    assert "(sale)" in out and "(credit note)" in out
 
 
 # --- Peppol: the seller's VAT on its tax scheme, the buyer -----
@@ -698,3 +716,328 @@ def test_the_batch_refuses_a_company_it_cannot_recognise(batch_env):
     _register(factory, store, "a" * 32, _ubl(), "inv.xml")
     with pytest.raises(ValidationError, match="Record the company first"):
         import_ubl_batch(factory, dry_run=True)
+
+
+# --- Peppol BIS Billing 3: credit notes, and the company's own sales -----
+
+#: A customer's enterprise number, and the parties as (name, VAT number, country).
+CUSTOMER_KBO = valid_vat(8)[2:]
+SUPPLIER = ("EXEMPLE CONSEIL SRL", f"BE{KBO}", "BE")
+ALPHA = ("Alpha NV", f"BE{OWN_KBO}", "BE")
+BETA = ("Beta SRL", f"BE{CUSTOMER_KBO}", "BE")
+NL_CUSTOMER = ("Gamma BV", NL_VAT, "NL")
+US_CUSTOMER = ("Delta Inc", None, "US")
+
+_TYPE_CODE = {"Invoice": ("InvoiceTypeCode", "380"), "CreditNote": ("CreditNoteTypeCode", "381")}
+
+
+def _bis3_party(role: str, party: tuple | None) -> str:
+    if party is None:
+        return ""
+    name, vat, country = party
+    return (
+        f"<cac:Accounting{role}Party><cac:Party>"
+        f"<cac:PartyName><cbc:Name>{name}</cbc:Name></cac:PartyName>"
+        f"<cac:PostalAddress><cac:Country><cbc:IdentificationCode>{country}"
+        "</cbc:IdentificationCode></cac:Country></cac:PostalAddress>"
+        f"{_tax_scheme(vat) if vat else ''}"
+        f"</cac:Party></cac:Accounting{role}Party>"
+    )
+
+
+def _bis3(
+    *,
+    root="Invoice",
+    type_code=None,
+    doc_id="F2026-0042",
+    date="2026-08-15",
+    seller=SUPPLIER,
+    buyer=ALPHA,
+    payable="121.00",
+    subtotals=(("100.00", "21.00", "21", "S"),),
+) -> bytes:
+    """A Peppol BIS Billing 3 invoice or credit note; a subtotal is (base, VAT, percent,
+    tax category)."""
+    code_tag, code = _TYPE_CODE[root]
+    lines = "".join(
+        "<cac:TaxSubtotal>"
+        f'<cbc:TaxableAmount currencyID="EUR">{base}</cbc:TaxableAmount>'
+        f'<cbc:TaxAmount currencyID="EUR">{vat}</cbc:TaxAmount>'
+        "<cac:TaxCategory>"
+        + (f"<cbc:ID>{category}</cbc:ID>" if category else "")
+        + (f"<cbc:Percent>{percent}</cbc:Percent>" if percent is not None else "")
+        + "<cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme>"
+        "</cac:TaxCategory></cac:TaxSubtotal>"
+        for base, vat, percent, category in subtotals
+    )
+    return (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        f'<{root} xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:'
+        'CommonBasicComponents-2" xmlns:cac="urn:oasis:names:specification:ubl:'
+        'schema:xsd:CommonAggregateComponents-2" '
+        f'xmlns="urn:oasis:names:specification:ubl:schema:xsd:{root}-2">'
+        f"<cbc:ID>{doc_id}</cbc:ID><cbc:IssueDate>{date}</cbc:IssueDate>"
+        f"<cbc:{code_tag}>{type_code or code}</cbc:{code_tag}>"
+        + _bis3_party("Supplier", seller)
+        + _bis3_party("Customer", buyer)
+        + f"<cac:TaxTotal>{lines}</cac:TaxTotal>"
+        "<cac:LegalMonetaryTotal>"
+        f'<cbc:PayableAmount currencyID="EUR">{payable}</cbc:PayableAmount>'
+        f"</cac:LegalMonetaryTotal></{root}>"
+    ).encode("utf-8")
+
+
+def test_a_credit_note_received_is_a_purchase_credit_note():
+    """Peppol's CreditNote states what it credits as positive amounts: read like the
+    invoice, as the type the VAT return places in grids 85 and 63."""
+    res = parse_ubl_invoice(_bis3(root="CreditNote", doc_id="CN-9"))
+    assert res.ok, res.review_reasons
+    assert res.parsed["document_type"] == "credit_note_purchase_reversal"
+    assert res.parsed["supplier_or_customer"] == "EXEMPLE CONSEIL SRL"
+    assert res.parsed["amount_incl_vat"] == "121.00"
+    assert res.parsed["vat_lines"] == [
+        {"vat_rate": "0.21", "base_amount": "100.00", "vat_amount": "21.00", "vat_grid_code": "82"}
+    ]
+    validate_vat_lines(res.parsed["vat_lines"], document_type=res.parsed["document_type"])
+
+
+@pytest.mark.parametrize(
+    ("payable", "subtotals"),
+    [
+        ("-121.00", (("-100.00", "-21.00", "21", "S"),)),
+        ("79.00", (("100.00", "21.00", "21", "S"), ("-42.00", "0.00", "0", "Z"))),
+    ],
+    ids=["all-negative", "mixed-signs"],
+)
+def test_a_credit_note_with_a_negative_amount_stays_in_review(payable, subtotals):
+    """Which way the money goes is no longer what the document type says: a human reads it."""
+    res = parse_ubl_invoice(_bis3(root="CreditNote", payable=payable, subtotals=subtotals))
+    assert res.status == "review"
+    assert any("credit note" in r and "negative" in r for r in res.review_reasons)
+
+
+def test_a_credit_note_of_another_type_stays_in_review():
+    """A self-billed credit note (261) is issued by the buyer: not the plain 381."""
+    res = parse_ubl_invoice(_bis3(root="CreditNote", type_code="261"))
+    assert res.status == "review"
+    assert any("261" in r for r in res.review_reasons)
+
+
+def _alpha() -> OwnCompany:
+    """The company as the batch knows it: its number and its name."""
+    from komptine.utils import VatNumber
+
+    return OwnCompany(
+        numbers=frozenset({VatNumber.parse(f"BE{OWN_KBO}").core}), names=frozenset({"alpha nv"})
+    )
+
+
+def _sale(**overrides) -> bytes:
+    """An e-invoice the company issued: Alpha NV sells to Beta SRL."""
+    arguments = {"seller": ALPHA, "buyer": BETA}
+    arguments.update(overrides)
+    return _bis3(**arguments)
+
+
+def test_the_company_s_own_invoice_is_a_sale_on_the_grid_of_its_rate():
+    res = parse_ubl_invoice(
+        _sale(
+            payable="174.00",
+            subtotals=(("100.00", "21.00", "21", "S"), ("50.00", "3.00", "6", "S")),
+        ),
+        own_company=_alpha(),
+    )
+    assert res.ok, res.review_reasons
+    parsed = res.parsed
+    assert parsed["document_type"] == "sale_invoice"
+    assert parsed["supplier_or_customer"] == "Beta SRL"  # the other party: the customer
+    assert parsed["supplier_vat"] == f"BE{CUSTOMER_KBO}"
+    assert parsed["supplier_country_code"] == "BE"
+    assert [(x["vat_rate"], x["vat_grid_code"]) for x in parsed["vat_lines"]] == [
+        ("0.21", "03"),
+        ("0.06", "01"),
+    ]
+    assert not any("grid defaulted" in flag for flag in res.flags)
+    validate_vat_lines(
+        parsed["vat_lines"], document_type="sale_invoice", keep_zero_rate_sale_grid=True
+    )
+
+
+def test_the_company_s_own_credit_note_is_a_sales_credit_note():
+    res = parse_ubl_invoice(_sale(root="CreditNote", doc_id="NC-3"), own_company=_alpha())
+    assert res.ok, res.review_reasons
+    assert res.parsed["document_type"] == "credit_note_sale_reversal"
+    assert res.parsed["amount_incl_vat"] == "121.00"
+    assert [x["vat_grid_code"] for x in res.parsed["vat_lines"]] == ["03"]
+
+
+@pytest.mark.parametrize(
+    ("category", "percent", "buyer", "grid"),
+    [
+        ("S", "12", BETA, "02"),
+        (None, "21", BETA, "03"),  # no category named: the VAT charged at 21 % says it
+        ("Z", "0", BETA, "00"),  # the statutory 0 % rate
+        ("AE", "0", BETA, "45"),  # reverse charge within Belgium: the customer owes the VAT
+        ("G", "0", US_CUSTOMER, "47"),  # export outside the EU
+    ],
+)
+def test_a_sale_line_takes_the_grid_its_tax_category_names(category, percent, buyer, grid):
+    vat = {"12": "12.00", "21": "21.00"}.get(percent, "0.00")
+    payable = str(Decimal("100.00") + Decimal(vat))
+    res = parse_ubl_invoice(
+        _sale(buyer=buyer, payable=payable, subtotals=(("100.00", vat, percent, category),)),
+        own_company=_alpha(),
+    )
+    assert res.ok, res.review_reasons
+    assert [x["vat_grid_code"] for x in res.parsed["vat_lines"]] == [grid]
+    checked = validate_vat_lines(
+        res.parsed["vat_lines"], document_type="sale_invoice", keep_zero_rate_sale_grid=True
+    )
+    assert [x["vat_grid_code"] for x in checked] == [grid]  # the creation keeps it
+
+
+@pytest.mark.parametrize(
+    ("category", "percent", "vat", "buyer", "said"),
+    [
+        ("K", "0", "0.00", NL_CUSTOMER, "46"),  # goods (46) or a service (44): not in the file
+        ("AE", "0", "0.00", NL_CUSTOMER, "44"),  # a customer abroad: 44, 46 or 47
+        ("AE", "0", "0.00", US_CUSTOMER, "Belgian VAT number"),
+        ("E", "0", "0.00", BETA, "category E"),  # an exemption, or the margin scheme
+        ("O", "0", "0.00", US_CUSTOMER, "category O"),
+        (None, "0", "0.00", BETA, "no tax category"),
+        ("S", "20", "20.00", BETA, "20 %"),  # another state's rate: no grid of the return
+        ("S", "0", "0.00", BETA, "0 %"),
+        ("AE", "21", "21.00", BETA, "category AE"),  # reverse charge and VAT charged
+        ("L", "7", "7.00", BETA, "category L"),
+    ],
+)
+def test_a_sale_line_that_names_no_single_grid_stays_in_review(category, percent, vat, buyer, said):
+    payable = str(Decimal("100.00") + Decimal(vat))
+    res = parse_ubl_invoice(
+        _sale(buyer=buyer, payable=payable, subtotals=(("100.00", vat, percent, category),)),
+        own_company=_alpha(),
+    )
+    assert res.status == "review" and res.parsed is None
+    assert "issued by the company itself" in res.review_reasons[0]
+    assert "komptine doc record" in res.review_reasons[0]
+    assert any(said in reason for reason in res.review_reasons[1:]), res.review_reasons
+
+
+def test_a_sale_without_its_customer_stays_in_review():
+    res = parse_ubl_invoice(_sale(buyer=None), own_company=_alpha())
+    assert res.status == "review"
+    assert any("customer" in reason for reason in res.review_reasons[1:])
+
+
+def test_a_sale_to_the_company_itself_stays_in_review():
+    res = parse_ubl_invoice(_sale(buyer=ALPHA), own_company=_alpha())
+    assert res.status == "review"
+    assert any("both" in reason for reason in res.review_reasons[1:])
+
+
+def test_a_sale_under_another_state_s_vat_number_stays_in_review():
+    """The company's registration abroad, known by its name: 21 % there is not grid 03."""
+    res = parse_ubl_invoice(_sale(seller=("Alpha NV", NL_VAT, "NL")), own_company=_alpha())
+    assert res.status == "review"
+    assert any(NL_VAT in reason and "Belgian" in reason for reason in res.review_reasons[1:])
+
+
+def test_a_supplier_s_invoice_is_a_purchase_whoever_the_company_is():
+    for own in (None, _alpha()):
+        res = parse_ubl_invoice(_bis3(), own_company=own)
+        assert res.ok and res.parsed["document_type"] == "purchase_invoice"
+        assert res.parsed["vat_lines"][0]["vat_grid_code"] == "82"
+
+
+def _documents(factory) -> list[tuple]:
+    c = factory()
+    try:
+        rows = c.execute(
+            "SELECT d.document_number, d.document_type, d.supplier_or_customer, d.supplier_vat,"
+            " e.entity_type, d.duplicate_of,"
+            " (SELECT group_concat(vat_grid_code) FROM document_vat_lines"
+            "  WHERE document_id = d.id) AS grids"
+            " FROM documents d JOIN entities e ON e.id = d.entity_id ORDER BY d.document_number"
+        ).fetchall()
+        return [tuple(r) for r in rows]
+    finally:
+        c.close()
+
+
+def test_the_batch_reads_the_company_s_own_e_invoices_as_sales(batch_env):
+    """A Peppol sales invoice and its credit note, the company as their seller: sale
+    documents on the sales grids, their customer as the entity, addressed to the company."""
+    factory, store = batch_env
+    _the_company(factory, vat=f"BE{OWN_KBO}")
+    credit = _sale(
+        root="CreditNote", doc_id="NC-3", payable="12.10", subtotals=(("10.00", "2.10", "21", "S"),)
+    )
+    _register(factory, store, "a" * 32, _sale(), "F2026-0042.xml")
+    _register(factory, store, "b" * 32, credit, "NC-3.xml")
+    _register(factory, store, "c" * 32, _bis3(doc_id="INV-9"), "purchase.xml")
+
+    plan = import_ubl_batch(factory, dry_run=True)
+    assert (plan.created, plan.sales, plan.credit_notes, plan.to_company) == (3, 2, 1, 3)
+    assert _documents(factory) == []
+    done = import_ubl_batch(factory, dry_run=False)
+    assert (done.created, done.sales, done.credit_notes, done.review) == (3, 2, 1, 0)
+    beta, supplier = normalize_vat_number(f"BE{CUSTOMER_KBO}"), normalize_vat_number(f"BE{KBO}")
+    assert _documents(factory) == [
+        ("F2026-0042", "sale_invoice", "Beta SRL", beta, "customer", None, "03"),
+        ("INV-9", "purchase_invoice", "EXEMPLE CONSEIL SRL", supplier, "supplier", None, "82"),
+        ("NC-3", "credit_note_sale_reversal", "Beta SRL", beta, "customer", None, "03"),
+    ]
+    assert _addressees(factory) == [True, True, True]
+    assert import_ubl_batch(factory, dry_run=False).total == 0  # each file read once
+
+
+def test_the_batch_creates_a_received_credit_note_beside_its_invoice(batch_env):
+    """Same supplier, date and amount: a credit note is never its invoice's duplicate."""
+    factory, store = batch_env
+    _the_company(factory, vat=f"BE{OWN_KBO}")
+    _register(factory, store, "a" * 32, _bis3(doc_id="INV-9"), "inv.xml")
+    _register(factory, store, "b" * 32, _bis3(root="CreditNote", doc_id="CN-9"), "cn.xml")
+    done = import_ubl_batch(factory, dry_run=False)
+    assert (done.created, done.credit_notes, done.sales, done.to_company) == (2, 1, 0, 2)
+    assert [row[:2] + row[5:] for row in _documents(factory)] == [
+        ("CN-9", "credit_note_purchase_reversal", None, "82"),
+        ("INV-9", "purchase_invoice", None, "82"),
+    ]
+
+
+def test_the_vat_return_places_what_the_batch_read(batch_env):
+    """A sale, a reverse-charged sale and a credit note issued, through the return of a
+    company whose VAT komptine files (SPF notice n° 98: a credit note issued goes to 49
+    and 64, never off 01-03)."""
+    from komptine.vat_filing import enable_vat_filing, prepare_return
+
+    factory, store = batch_env
+    _the_company(factory, vat=f"BE{OWN_KBO}")
+    c = factory()
+    c.execute("INSERT OR REPLACE INTO company_info (key, value) VALUES ('vat_regime', 'quarterly')")
+    enable_vat_filing(c, start="2026-Q3", basis="test company", username="tester")
+    c.commit()
+    c.close()
+    files = {
+        "F2026-0042": _sale(payable="1210.00", subtotals=(("1000.00", "210.00", "21", "S"),)),
+        "F2026-0043": _sale(payable="500.00", subtotals=(("500.00", "0.00", "0", "AE"),)),
+        "NC-3": _sale(root="CreditNote"),
+    }
+    for n, (number, data) in enumerate(files.items()):
+        _register(factory, store, f"{n}" * 32, data.replace(b"F2026-0042", number.encode()), number)
+    assert import_ubl_batch(factory, dry_run=False).created == 3
+
+    c = factory()
+    try:
+        result = prepare_return(c, 2026, 3)
+    finally:
+        c.close()
+    assert not result.blockers, result.blockers
+    assert {grid: str(value) for grid, value in result.grids.items() if value} == {
+        "03": "1000.00",
+        "45": "500.00",
+        "54": "210.00",
+        "49": "100.00",
+        "64": "21.00",
+        "71": "189.00",
+    }

@@ -127,7 +127,7 @@ What works today and what is still being built. Each 🚧 item says how to work 
 | Bank import: AION, BNP Paribas Fortis, KBC (CSV), Belfius (PDF), Pleo, IbanFirst, Stripe payouts | ✅ |
 | Bank import: CODA (all Belgian banks), and any bank's PDF statements through the statement file | ✅ |
 | Bank import: CAMT.053 (ISO 20022 XML) | 🚧 later (CODA covers the same banks) |
-| Invoice reading: by the agent itself up to 500 documents (`doc record`), through the Anthropic API beyond within a cost cap (`doc ingest --read --max-usd`); UBL e-invoices | ✅ |
+| Invoice reading: by the agent itself up to 500 documents (`doc record`), through the Anthropic API beyond within a cost cap (`doc ingest --read --max-usd`); UBL e-invoices (purchases, credit notes, the company's own sales) read by komptine itself | ✅ |
 | Matching, rules, automatic and manual booking | ✅ |
 | Audit checks, coverage, VAT computation and reconciliation | ✅ |
 | Fixed-asset register, depreciation, vehicles, accruals | ✅ |

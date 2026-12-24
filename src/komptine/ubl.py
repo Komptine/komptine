@@ -19,13 +19,17 @@ parses each, composite-pre-dedups against existing documents, and — unless
 ``dry_run`` — creates the komptine document via ``create_document_from_parsed``
 with ``use_llm_fallback=False`` (no LLM, exact VAT/alias entity match only).
 
-Purchases only: every document it creates is a ``purchase_invoice``. An e-invoice the
-company issued itself — its own VAT or enterprise number, or its own name, as the
-seller, as on its Peppol sales — goes to the review list with that reason, in a dry
-run as with ``--apply``: read as a purchase, its output VAT would be deducted. So the
-batch refuses to run while the company has neither a name nor a number recorded. A
-purchase whose buyer is the company is addressed to the company's own entity; the
-seller's VAT number is read from its tax scheme first (Peppol's seller VAT).
+Four document types come out of it. A supplier's invoice is a ``purchase_invoice`` and
+its credit note (root ``CreditNote``, what it credits stated as positive amounts) a
+``credit_note_purchase_reversal``. An e-invoice the company issued itself — its own VAT
+or enterprise number, or its own name, as the seller, as on its Peppol sales — is a
+``sale_invoice`` or a ``credit_note_sale_reversal`` with its customer as the other
+party, each line on the sales grid its tax category names (:func:`_sale_grid`). A sale
+with a line whose grid the file does not say goes to the review list with that reason,
+never in as a purchase, whose output VAT would be deducted. So the batch refuses to run
+while the company has neither a name nor a number recorded. A document that names the
+company as its buyer or its seller is addressed to the company's own entity; a party's
+VAT number is read from its tax scheme first (Peppol's seller and buyer VAT).
 
 Design notes: see ``design/documents-and-files.md``.
 """
@@ -79,6 +83,34 @@ _PLACEHOLDER_SUPPLIERS = frozenset(
 
 # Reconciliation tolerance between Σ(base + vat) and the payable total.
 _RECON_TOL = Decimal("0.02")
+
+# (the company is the seller, the root is CreditNote) -> the document type.
+_DOCUMENT_TYPES = {
+    (False, False): "purchase_invoice",
+    (False, True): "credit_note_purchase_reversal",
+    (True, False): "sale_invoice",
+    (True, True): "credit_note_sale_reversal",
+}
+SALE_TYPES = frozenset(t for (sale, _), t in _DOCUMENT_TYPES.items() if sale)
+CREDIT_NOTE_TYPES = frozenset(t for (_, credit), t in _DOCUMENT_TYPES.items() if credit)
+
+# A sale line's grid, from its tax category (UNCL5305, the subset EN 16931 allows) as the
+# SPF Finances note « Special VAT regimes and Tax Category Codes in Belgium » (25 February
+# 2026) reads each one. S is Belgian VAT at 6, 12 or 21 %: the grid of its rate. Z is the
+# statutory 0 % rate (grid 00) and G an export outside the EU (grid 47). AE is the reverse
+# charge within Belgium: grid 45 when the customer has a Belgian VAT number.
+_SALE_RATE_GRIDS = {Decimal("6"): "01", Decimal("12"): "02", Decimal("21"): "03"}
+_SALE_CATEGORY_GRIDS = {"Z": "00", "G": "47"}
+# The categories that name no single grid: the document goes to the review list.
+_NO_SINGLE_GRID = {
+    "K": "an intra-Community supply (category K): grid 46 for goods, 44 for a service — "
+    "the e-invoice does not say which",
+    "E": "exempt (category E): grid 00 for an exemption without deduction or a special "
+    "regime, 00 and 01–03 for the margin scheme, no grid for an amount passed on — the "
+    "e-invoice does not say which",
+    "O": "outside the scope of VAT (category O): grid 47 for an operation located abroad, "
+    "no grid for an amount outside the turnover — the e-invoice does not say which",
+}
 
 
 # --- small helpers --------------------------------------------------------
@@ -167,8 +199,12 @@ class UblResult:
     document_date: str | None = None
     amount_incl_vat: str | None = None
     currency: str = "EUR"
+    #: The other party's VAT number, as ``documents.supplier_vat`` holds it: the customer's
+    #: on a sale, else the supplier's.
     supplier_vat: str | None = None
     document_type: str = "purchase_invoice"
+    #: The other party's name: the customer of a sale, else the supplier.
+    party_name: str | None = None
     #: Every identifier the supplier party carries (Peppol endpoint, party id, legal
     #: entity's and tax scheme's company id), as written: the batch reads in them
     #: whether the company itself issued the invoice.
@@ -182,25 +218,17 @@ class UblResult:
     def ok(self) -> bool:
         return self.status == "ok"
 
+    @property
+    def is_sale(self) -> bool:
+        """The company issued it: a sales invoice or a sales credit note."""
+        return self.document_type in SALE_TYPES
+
 
 def _party_name(party: ET.Element) -> str | None:
     """A party's trading name, else its registered legal name (Peppol's mandatory one)."""
     return _text(party.find(".//cac:PartyName/cbc:Name", _NS)) or _text(
         party.find(".//cac:PartyLegalEntity/cbc:RegistrationName", _NS)
     )
-
-
-def _extract_supplier(root: ET.Element) -> tuple[str | None, str | None, str | None]:
-    """Return (name, raw KBO/company id, country code) for the supplier party."""
-    party = root.find(".//cac:AccountingSupplierParty", _NS)
-    if party is None:
-        return None, None, None
-    name = _party_name(party)
-    kbo = _text(party.find(".//cac:PartyIdentification/cbc:ID", _NS))
-    if kbo is None:
-        kbo = _text(party.find(".//cac:PartyLegalEntity/cbc:CompanyID", _NS))
-    country = _text(party.find(".//cac:PostalAddress/cac:Country/cbc:IdentificationCode", _NS))
-    return name, kbo, country
 
 
 _PARTY_ID_PATHS = (
@@ -211,19 +239,37 @@ _PARTY_ID_PATHS = (
 )
 
 
-def _party_ids(root: ET.Element, role: str) -> list[str]:
-    """Every identifier of the *role* party (``AccountingSupplierParty`` or
-    ``AccountingCustomerParty``), in document order of the paths above."""
+@dataclass(frozen=True)
+class _Party:
+    """One party of the document: ``AccountingSupplierParty`` or ``AccountingCustomerParty``."""
+
+    name: str | None = None
+    #: Every identifier it carries, as written, in document order of the paths above.
+    ids: tuple[str, ...] = ()
+    #: Its party id, else its legal entity's company id: where an accountant's export
+    #: puts the enterprise number.
+    company_id: str | None = None
+    country: str | None = None  # of its postal address
+    tax_vat: str | None = None  # the VAT number of its tax scheme, checked
+    tax_raw: str | None = None  # the first id its tax scheme gives, as written
+
+
+def _read_party(root: ET.Element, role: str) -> _Party:
+    """The *role* party of the document, empty when the document has none."""
     party = root.find(f".//cac:{role}", _NS)
     if party is None:
-        return []
+        return _Party()
     found = (_text(el) for path in _PARTY_ID_PATHS for el in party.findall(path, _NS))
-    return [value for value in found if value]
-
-
-def _supplier_ids(root: ET.Element) -> list[str]:
-    """Every identifier of the supplier party."""
-    return _party_ids(root, "AccountingSupplierParty")
+    tax_vat, tax_raw = _tax_scheme_vat(party)
+    return _Party(
+        name=_party_name(party),
+        ids=tuple(value for value in found if value),
+        company_id=_text(party.find(".//cac:PartyIdentification/cbc:ID", _NS))
+        or _text(party.find(".//cac:PartyLegalEntity/cbc:CompanyID", _NS)),
+        country=_text(party.find(".//cac:PostalAddress/cac:Country/cbc:IdentificationCode", _NS)),
+        tax_vat=tax_vat,
+        tax_raw=tax_raw,
+    )
 
 
 def _checked_vat(raw: str | None) -> str | None:
@@ -244,15 +290,12 @@ def _checked_vat(raw: str | None) -> str | None:
     return number.normalized
 
 
-def _supplier_tax_vat(root: ET.Element) -> tuple[str | None, str | None]:
-    """(the VAT number, the raw id) of the supplier's tax scheme (Peppol's seller VAT).
+def _tax_scheme_vat(party: ET.Element) -> tuple[str | None, str | None]:
+    """(the VAT number, the raw id) of a party's tax scheme (Peppol's seller or buyer VAT).
 
     The first ``PartyTaxScheme`` whose scheme is VAT (or says none) and whose company id
     is a VAT number; (None, the first raw id) when none is.
     """
-    party = root.find(".//cac:AccountingSupplierParty", _NS)
-    if party is None:
-        return None, None
     first_raw = None
     for scheme in party.findall(".//cac:PartyTaxScheme", _NS):
         raw = _text(scheme.find("cbc:CompanyID", _NS))
@@ -264,6 +307,53 @@ def _supplier_tax_vat(root: ET.Element) -> tuple[str | None, str | None]:
         if vat is not None:
             return vat, raw
     return None, first_raw
+
+
+def _party_vat(party: _Party, role: str) -> tuple[str | None, str | None, list[str]]:
+    """(VAT number, country, flags) of the document's other party, named *role* in the flags.
+
+    Peppol puts a party's VAT number, with its state's prefix, on its tax scheme: it
+    comes first. Without one, a checksum-valid Belgian enterprise number of a party
+    whose address is Belgian or absent; anything else resolves by name.
+    """
+    flags: list[str] = []
+    vat, country = None, party.country
+    if party.tax_vat is not None:
+        vat = party.tax_vat  # create_document_from_parsed stores its digits, learns its state
+        country = party.country or {"EL": "GR"}.get(vat[:2], vat[:2])
+    elif (
+        party.company_id
+        and is_belgian_enterprise_number(party.company_id)
+        and party.country in (None, "BE")
+    ):
+        vat = normalize_vat_number(party.company_id)
+        country = "BE"
+    elif party.company_id:
+        flags.append(f"{role} id {party.company_id!r} not a valid Belgian VAT — resolved by name")
+    elif not party.tax_raw:
+        flags.append(f"no {role} VAT id — resolved by name")
+    if party.tax_vat is None and party.tax_raw:
+        by_name = "" if vat else " — resolved by name"
+        flags.append(f"{role} tax-scheme id {party.tax_raw!r} is not a VAT number{by_name}")
+    return vat, country, flags
+
+
+@dataclass(frozen=True)
+class OwnCompany:
+    """How an e-invoice names the company itself as one of its parties."""
+
+    numbers: frozenset[str]  # VatNumber cores of its VAT and enterprise numbers
+    names: frozenset[str]  # lowercased: its recorded name, its own entity's name and aliases
+
+
+def _names_the_company(ids, name: str | None, own: OwnCompany) -> str | None:
+    """The identifier, else the name, by which a party is the company itself, or None."""
+    from komptine.utils import VatNumber
+
+    found = next((raw for raw in ids if VatNumber.parse(raw).core in own.numbers), None)
+    if found is None and (name or "").strip().lower() in own.names:
+        found = name
+    return found
 
 
 def _inferred_rate(base: Decimal, vat: Decimal) -> Decimal | None:
@@ -353,16 +443,120 @@ def _build_vat_lines(
     return lines, flags
 
 
+def _sale_grid(
+    category: str | None, pct: Decimal | None, base: Decimal, vat: Decimal, belgian_customer: bool
+) -> tuple[str | None, Decimal, str | None]:
+    """(grid, rate in percent, None) of one subtotal of a sale, or (None, 0, why it has none).
+
+    A grid comes out only when the tax category names it on its own; the amounts and the
+    customer never stand in for a category that does not.
+    """
+    zero = Decimal("0")
+    if category in (None, "S"):
+        rate = pct
+        if rate is None and vat != 0:
+            rate = _inferred_rate(base, vat) if base != 0 else None
+            if rate is None:
+                why = f"VAT rate not stated and no unique Belgian rate for VAT {vat} on {base}"
+                return None, zero, why
+        if rate in _SALE_RATE_GRIDS:
+            return _SALE_RATE_GRIDS[rate], rate, None
+        if not rate:
+            line = "a standard-rated line (category S) at 0 %" if category else "a 0 % line"
+            named = "" if category else " that names no tax category"
+            return (
+                None,
+                zero,
+                f"{line}{named}: why no VAT is charged decides the grid (00, 44, 45, 46 or 47)",
+            )
+        return (
+            None,
+            zero,
+            f"a sale at {rate.normalize():f} %: not a Belgian rate, so no grid of the return "
+            "(01, 02 and 03 take 6, 12 and 21 %)",
+        )
+    if category not in ("AE", *_SALE_CATEGORY_GRIDS, *_NO_SINGLE_GRID):
+        return None, zero, f"tax category {category}: no grid of the Belgian return"
+    if vat != 0:
+        return None, zero, f"VAT of {vat} on a line of category {category}, which charges none"
+    if category in _NO_SINGLE_GRID:
+        return None, zero, _NO_SINGLE_GRID[category]
+    if category == "AE" and not belgian_customer:
+        return (
+            None,
+            zero,
+            "reverse charge (category AE) to a customer without a Belgian VAT number: grid 44 "
+            "for a service to a business in another member state, 46 or 47 otherwise — the "
+            "e-invoice does not say which",
+        )
+    return "45" if category == "AE" else _SALE_CATEGORY_GRIDS[category], zero, None
+
+
+def _build_sale_vat_lines(
+    root: ET.Element, *, belgian_customer: bool
+) -> tuple[list[dict], list[str]]:
+    """The VAT lines of a sale, each on the grid its tax category names.
+
+    Returns ``(vat_lines, reasons)``: one reason per line that names no single grid
+    (:func:`_sale_grid`), and the lines are the document's only when there is none.
+    Nothing is folded or defaulted: a sale's grids go to the return as they are.
+    """
+    lines: list[dict] = []
+    reasons: list[str] = []
+    for sub in root.findall(".//cac:TaxSubtotal", _NS):
+        base = _dec(_text(sub.find("cbc:TaxableAmount", _NS))) or Decimal("0")
+        vat = _dec(_text(sub.find("cbc:TaxAmount", _NS))) or Decimal("0")
+        if base == 0 and vat == 0:
+            continue  # empty line, nothing to classify
+        category = _text(sub.find("cac:TaxCategory/cbc:ID", _NS))
+        grid, rate, why = _sale_grid(
+            category.upper() if category else None,
+            _dec(_text(sub.find(".//cbc:Percent", _NS))),
+            base,
+            vat,
+            belgian_customer,
+        )
+        if why is not None:
+            if why not in reasons:
+                reasons.append(why)
+            continue
+        lines.append(
+            {
+                "vat_rate": str((rate / 100).normalize()) if rate != 0 else "0",
+                "base_amount": str(base),
+                "vat_amount": str(vat),
+                "vat_grid_code": grid,
+            }
+        )
+    return lines, reasons
+
+
+def _has_negative_amount(root: ET.Element, payable: Decimal | None) -> bool:
+    """The total, or a subtotal's base or VAT, is below zero."""
+    amounts = [payable] + [
+        _dec(_text(sub.find(f"cbc:{name}", _NS)))
+        for sub in root.findall(".//cac:TaxSubtotal", _NS)
+        for name in ("TaxableAmount", "TaxAmount")
+    ]
+    return any(amount is not None and amount < 0 for amount in amounts)
+
+
 def parse_ubl_invoice(
     data: bytes,
     *,
     default_purchase_grid: str = DEFAULT_PURCHASE_GRID,
+    own_company: OwnCompany | None = None,
 ) -> UblResult:
-    """Parse one UBL 2.0 invoice/credit-note into a :class:`UblResult`.
+    """Parse one UBL invoice or credit note into a :class:`UblResult`.
 
     Pure function — no I/O. Routes to the review list (``status="review"``)
     rather than creating a document when the pièce is a stub or structurally
     unusable; otherwise returns a docparse-compatible ``parsed`` dict.
+
+    ``own_company`` is how a document names the company itself: one whose seller it is
+    is the company's own sale, read with its customer as the other party and its lines
+    on the sales grids. Without it every document reads as a purchase, so the batch
+    always gives it.
     """
     try:
         root = ET.fromstring(data)
@@ -378,7 +572,16 @@ def parse_ubl_invoice(
     )
     doc_number = _text(root.find("cbc:ID", _NS))
     doc_date = _text(root.find("cbc:IssueDate", _NS))
-    supplier_name, kbo_raw, country = _extract_supplier(root)
+    seller = _read_party(root, "AccountingSupplierParty")
+    buyer = _read_party(root, "AccountingCustomerParty")
+    own_seller = (
+        None if own_company is None else _names_the_company(seller.ids, seller.name, own_company)
+    )
+    is_sale = own_seller is not None
+    is_credit = tag == "CreditNote"
+    doc_type = _DOCUMENT_TYPES[is_sale, is_credit]
+    # The other party: the customer of the company's own sale, else the supplier.
+    party, role = (buyer, "customer") if is_sale else (seller, "supplier")
 
     payable = root.find(".//cac:LegalMonetaryTotal/cbc:PayableAmount", _NS)
     tax_incl = root.find(".//cac:LegalMonetaryTotal/cbc:TaxInclusiveAmount", _NS)
@@ -396,115 +599,105 @@ def parse_ubl_invoice(
     flags: list[str] = []
 
     # --- review gating -----------------------------------------------------
-    if type_code == "381" or tag == "CreditNote":
-        # A 381 in an accountant's export can be a net-positive "credit note"
-        # with mixed +/- lines. Direction/sign needs a human — never guess.
+    if tag == "Invoice" and type_code == "381":
+        # A 381 under an Invoice root is an accountant's export: it can be a
+        # net-positive "credit note" with mixed +/- lines. Direction/sign needs a
+        # human — never guess.
         reasons.append("source-marked credit note (type 381) — verify sign/direction")
+    if is_credit and type_code not in (None, "381"):
+        # 261 (self-billed), 396 (factored)…: who issued it, or who is paid, differs.
+        reasons.append(f"credit note of type {type_code}: only the plain credit note (381) is read")
     if not doc_date:
         reasons.append("IssueDate missing")
     if payable_amount is None:
         reasons.append("no monetary total")
     elif payable_amount <= 0:
         reasons.append(f"payable amount {payable_amount} ≤ 0")
+    if is_credit and _has_negative_amount(root, payable_amount):
+        # Peppol's CreditNote states what it credits as positive amounts. A negative one
+        # is a credit of a credit, or a sender that negates twice: a human reads it.
+        reasons.append(
+            "credit note with a negative amount: a credit note states what it credits as "
+            "positive amounts — verify sign/direction"
+        )
     if looks_like_person_name(doc_number):
         reasons.append(
             f"document number {doc_number!r} looks like a person (likely expense-claim stub)"
         )
-    if not supplier_name or supplier_name.strip().lower() in _PLACEHOLDER_SUPPLIERS:
+    if not party.name or party.name.strip().lower() in _PLACEHOLDER_SUPPLIERS:
         reasons.append(
-            f"unidentifiable supplier ({supplier_name!r})"
-            if supplier_name
-            else "supplier name missing"
+            f"unidentifiable {role} ({party.name!r})" if party.name else f"{role} name missing"
+        )
+    if is_sale and _names_the_company(buyer.ids, buyer.name, own_company) is not None:
+        reasons.append("the company is both the seller and the buyer")
+    if is_sale and seller.tax_vat is not None and not seller.tax_vat.startswith("BE"):
+        # The company's registration in another state: that state's VAT, whatever the rate.
+        reasons.append(
+            f"issued under the VAT number {seller.tax_vat}, not a Belgian one: its VAT is "
+            "another state's, so no grid of the Belgian return"
         )
 
-    vat_lines, vat_flags = _build_vat_lines(root, default_grid=default_purchase_grid)
-    flags.extend(vat_flags)
-    if not vat_lines:
+    party_vat, party_country, party_flags = _party_vat(party, role)
+    if is_sale:
+        belgian = party_vat is not None and (party.tax_vat or "BE").startswith("BE")
+        vat_lines, no_grid = _build_sale_vat_lines(root, belgian_customer=belgian)
+        reasons.extend(no_grid)
+    else:
+        no_grid = []
+        vat_lines, vat_flags = _build_vat_lines(root, default_grid=default_purchase_grid)
+        flags.extend(vat_flags)
+    if not vat_lines and not no_grid:
         reasons.append("no usable VAT breakdown (no TaxSubtotal lines)")
 
     # --- reconciliation ----------------------------------------------------
-    if vat_lines and payable_amount is not None:
+    if vat_lines and not no_grid and payable_amount is not None:
         line_total = sum(Decimal(vl["base_amount"]) + Decimal(vl["vat_amount"]) for vl in vat_lines)
         if abs(line_total - payable_amount) > _RECON_TOL:
             reasons.append(
                 f"totals do not reconcile (Σlines {line_total} vs payable {payable_amount})"
             )
 
-    # --- supplier VAT ------------------------------------------------------
-    # Peppol puts the seller's VAT number, with its state's prefix, on its tax scheme: it
-    # comes first. Without one, a checksum-valid Belgian enterprise number of a party
-    # whose address is Belgian or absent; anything else resolves by name.
-    supplier_vat = None
-    supplier_country = country
-    tax_vat, tax_raw = _supplier_tax_vat(root)
-    if tax_vat is not None:
-        supplier_vat = tax_vat  # create_document_from_parsed stores its digits, learns its state
-        supplier_country = country or {"EL": "GR"}.get(tax_vat[:2], tax_vat[:2])
-    elif kbo_raw and is_belgian_enterprise_number(kbo_raw) and country in (None, "BE"):
-        supplier_vat = normalize_vat_number(kbo_raw)
-        supplier_country = "BE"
-    elif kbo_raw:
-        flags.append(f"supplier id {kbo_raw!r} not a valid Belgian VAT — resolved by name")
-    elif not tax_raw:
-        flags.append("no supplier VAT id — resolved by name")
-    if tax_vat is None and tax_raw:
-        by_name = "" if supplier_vat else " — resolved by name"
-        flags.append(f"supplier tax-scheme id {tax_raw!r} is not a VAT number{by_name}")
-
+    flags.extend(party_flags)
     if currency != "EUR":
         flags.append(f"foreign currency {currency}")
 
-    doc_type = "purchase_invoice"
-    supplier_ids = _supplier_ids(root)
-    buyer = root.find(".//cac:AccountingCustomerParty", _NS)
-    buyer_name = _party_name(buyer) if buyer is not None else None
-    buyer_ids = _party_ids(root, "AccountingCustomerParty")
-
-    if reasons:
-        return UblResult(
-            status="review",
-            review_reasons=reasons,
-            flags=flags,
-            supplier_name=supplier_name,
-            document_number=doc_number,
-            document_date=doc_date,
-            amount_incl_vat=str(payable_amount) if payable_amount is not None else None,
-            currency=currency,
-            supplier_vat=supplier_vat,
-            document_type=doc_type,
-            supplier_ids=supplier_ids,
-            buyer_name=buyer_name,
-            buyer_ids=buyer_ids,
+    if reasons and is_sale:
+        reasons.insert(
+            0,
+            f"issued by the company itself (the seller is {own_seller}): a sale the batch "
+            "could not read, and never reads as a purchase — read it yourself and record it "
+            "with `komptine doc record` (playbook 04)",
         )
-
-    parsed = {
-        "document_type": doc_type,
-        "supplier_or_customer": supplier_name,
-        "document_number": doc_number,
-        "document_date": doc_date,
-        "amount_incl_vat": str(payable_amount),
-        "currency": currency,
-        "supplier_vat": supplier_vat,
-        "supplier_country_code": supplier_country,
-        "vat_lines": vat_lines,
-        "description": _text(root.find("cbc:Note", _NS)),
-    }
-    return UblResult(
-        status="ok",
-        review_reasons=[],
+    result = UblResult(
+        status="review" if reasons else "ok",
+        review_reasons=reasons,
         flags=flags,
-        parsed=parsed,
-        supplier_name=supplier_name,
+        supplier_name=seller.name,
         document_number=doc_number,
         document_date=doc_date,
-        amount_incl_vat=str(payable_amount),
+        amount_incl_vat=str(payable_amount) if payable_amount is not None else None,
         currency=currency,
-        supplier_vat=supplier_vat,
+        supplier_vat=party_vat,
         document_type=doc_type,
-        supplier_ids=supplier_ids,
-        buyer_name=buyer_name,
-        buyer_ids=buyer_ids,
+        party_name=party.name,
+        supplier_ids=list(seller.ids),
+        buyer_name=buyer.name,
+        buyer_ids=list(buyer.ids),
     )
+    if not reasons:
+        result.parsed = {
+            "document_type": doc_type,
+            "supplier_or_customer": party.name,
+            "document_number": doc_number,
+            "document_date": doc_date,
+            "amount_incl_vat": str(payable_amount),
+            "currency": currency,
+            "supplier_vat": party_vat,
+            "supplier_country_code": party_country,
+            "vat_lines": vat_lines,
+            "description": _text(root.find("cbc:Note", _NS)),
+        }
+    return result
 
 
 # --- batch importer -------------------------------------------------------
@@ -517,7 +710,9 @@ class UblFileOutcome:
     file_id: str
     filename: str
     status: str  # created | planned | duplicate | review | error
+    #: The other party: the customer of the company's own sale, else the supplier.
     supplier: str | None = None
+    document_type: str = "purchase_invoice"
     document_number: str | None = None
     document_date: str | None = None
     amount: str | None = None
@@ -550,6 +745,24 @@ class UblBatchResult:
             for o in self.outcomes
             if o.status in ("created", "planned") and o.addressed_to_company
         )
+
+    def _made(self, types: frozenset[str]) -> int:
+        """Created (or planned) documents of one of *types*."""
+        return sum(
+            1
+            for o in self.outcomes
+            if o.status in ("created", "planned") and o.document_type in types
+        )
+
+    @property
+    def sales(self) -> int:
+        """Created (or planned) sales invoices and sales credit notes."""
+        return self._made(SALE_TYPES)
+
+    @property
+    def credit_notes(self) -> int:
+        """Created (or planned) credit notes, received or issued."""
+        return self._made(CREDIT_NOTE_TYPES)
 
     def count(self, status: str) -> int:
         return sum(1 for o in self.outcomes if o.status == status)
@@ -644,15 +857,7 @@ def _resolve_entity_readonly(
     return supplier, True  # would create a new entity by name
 
 
-@dataclass(frozen=True)
-class _OwnCompany:
-    """How an e-invoice names the company itself as its seller."""
-
-    numbers: frozenset[str]  # VatNumber cores of its VAT and enterprise numbers
-    names: frozenset[str]  # lowercased: its recorded name, its own entity's name and aliases
-
-
-def _own_company(conn) -> _OwnCompany:
+def _own_company(conn) -> OwnCompany:
     """The company's numbers and names: company_info, and its own entity's VAT numbers,
     name and aliases."""
     from komptine.company import enterprise_number_of, load_company
@@ -676,32 +881,9 @@ def _own_company(conn) -> _OwnCompany:
             )
         ]
     parsed = (VatNumber.parse(raw) for raw in raw_numbers)
-    return _OwnCompany(
+    return OwnCompany(
         numbers=frozenset(number.core for number in parsed if number is not None),
         names=frozenset(name.strip().lower() for name in names if name and name.strip()),
-    )
-
-
-def _names_the_company(ids: list[str], name: str | None, own: _OwnCompany) -> str | None:
-    """The identifier, else the name, by which a party is the company itself, or None."""
-    from komptine.utils import VatNumber
-
-    found = next((raw for raw in ids if VatNumber.parse(raw).core in own.numbers), None)
-    if found is None and (name or "").strip().lower() in own.names:
-        found = name
-    return found
-
-
-def _issued_by_company(res: UblResult, own: _OwnCompany) -> str | None:
-    """Why the company itself issued this e-invoice — its own number or name as the seller —
-    or None. Such an invoice is a sale: read as a purchase, its output VAT is deducted."""
-    seller = _names_the_company(res.supplier_ids, res.supplier_name, own)
-    if seller is None:
-        return None
-    return (
-        f"issued by the company itself (the seller is {seller}): a sale, which this batch never"
-        " reads as a purchase — read it as a sale_invoice and record it with `komptine doc"
-        " record` (playbook 04)"
     )
 
 
@@ -728,10 +910,11 @@ def import_ubl_batch(
     :func:`komptine.entities._resolve_entity_llm_backend`) — matching variant-named
     suppliers to existing entities instead of creating duplicates. Nothing is
     ever silently discarded: review-list items and per-doc flags are all returned.
-    An e-invoice the company issued (:func:`_issued_by_company`) is a sale: it goes
-    to the review list, never in as a purchase. One whose buyer is the company (its
-    number or name, as for the seller) is addressed to the company's own entity, so it
-    never waits on the pending-addressee queue; any other buyer leaves it there.
+    An e-invoice the company issued (its number or name as the seller) is a sale: a
+    sale document with its customer as the entity when every line names its grid, the
+    review list otherwise — never a purchase. A document that names the company as its
+    seller or its buyer is addressed to the company's own entity, so it never waits on
+    the pending-addressee queue; a purchase for any other buyer is left there.
 
     Raises:
         ValidationError: The company has neither a name nor a number recorded: the
@@ -770,12 +953,13 @@ def import_ubl_batch(
             outcomes.append(UblFileOutcome(file_id, filename, "error", error=f"download: {exc}"))
             continue
 
-        res = parse_ubl_invoice(data, default_purchase_grid=default_purchase_grid)
+        res = parse_ubl_invoice(data, default_purchase_grid=default_purchase_grid, own_company=own)
         base = UblFileOutcome(
             file_id=file_id,
             filename=filename,
             status=res.status,
-            supplier=res.supplier_name,
+            supplier=res.party_name,
+            document_type=res.document_type,
             document_number=res.document_number,
             document_date=res.document_date,
             amount=res.amount_incl_vat,
@@ -783,10 +967,6 @@ def import_ubl_batch(
             review_reasons=res.review_reasons,
             flags=res.flags,
         )
-        own_sale = _issued_by_company(res, own)
-        if own_sale is not None:  # never created as a purchase, in a dry run as in --apply
-            base.status = "review"
-            base.review_reasons = [own_sale, *res.review_reasons]
         if base.status == "review":
             outcomes.append(base)
             continue
@@ -807,8 +987,9 @@ def import_ubl_batch(
             outcomes.append(base)
             continue
         seen_composites.add(composite)
+        # The company is a party: the seller of its own sale, or the buyer named.
         to_company = own_entity is not None and (
-            _names_the_company(res.buyer_ids, res.buyer_name, own) is not None
+            res.is_sale or _names_the_company(res.buyer_ids, res.buyer_name, own) is not None
         )
         base.addressed_to_company = to_company
 
