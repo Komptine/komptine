@@ -299,8 +299,15 @@ list. `CadreVI.art75_excluded_amount` totals what was given up.
 - `ENHANCED_DEDUCTION_RATES` — énergie / brevets / actifs numériques, **indexed
   per assessment year**, which is why they move 13,5 → 20,5 → 15,5 over the
   2022/2023/2024 income years while the flat 8 % never moves.
-- `resolve_deduction_rate(year, category, *, acquisition_date, attestation)`
-  returns `(rate, column)`.
+- `ENHANCED_DEDUCTION_RATES_NOT_SMALL` — the same columns for a company recorded as
+  **not small**, from the regime of 01.01.2025: no basic deduction, so no 20 % for
+  digital assets either (loi du 18.12.2025, art. 32: that rate is the small company's
+  basic deduction, raised); thematic deduction 30 % up to assessment year 2026 and
+  40 % from 2027, when the same law repeals the 30 % rule; technology deduction
+  13,5 % like everyone. `small_company=None` (never assessed) keeps the small
+  company's rates, and the 275U refuses to be emitted over the assumption.
+- `resolve_deduction_rate(year, category, *, acquisition_date, attestation,
+  small_company, size_rates)` returns `(rate, column)`.
 
 **The two columns are alternatives, not a hierarchy.** An energy-saving asset
 that also qualifies as an ordinary investment may be declared in either, so the
@@ -368,9 +375,25 @@ block » below) and recorded by hand with the `basis` read off the assessment.
 
 **Decision.** The synthetic 670 P&L charge and derived 450 liability are
 computed by `biztax.compute_fiscal_tax` — pre-tax result + non-tax DNA −
-Cadre VI investment deduction − FISCAL loss carryforward (art. 206
-basketing) at the SME/standard rates — not by applying a rate to
-the accounting result.
+Cadre VI investment deduction − FISCAL loss carryforward (art. 206, within
+the limit of art. 207 al. 5) at the SME/standard rates — not by applying a
+rate to the accounting result.
+
+**The loss limit follows its period.** Prior losses offset EUR 1,000,000 of
+profit plus a share of the rest: 70 %, and 40 % for a taxable period that
+started in 2023 (programme law of 26 December 2022, arts. 122 and 124;
+`reports.loss_limit_rate`). Al. 6 keeps the limit off the losses of a small
+company in its first four taxable periods: `biztax._loss_limit_lifted` reads
+the year's art. 1:24 decision and the period counted from the recorded
+constitution date, only when the limit would bite. Either fact missing, the
+limit stands, `FiscalTax.losses_held_back` says how much it kept for later
+years, and the return warns and names what to record.
+
+**A return filed before these rules keeps its figures.**
+`biztax.FISCAL_RULES_SINCE` dates the loss limit by period, its start-up
+exception and the rates of a company that is not small:
+`fiscal_rules_apply(conn, year)` is false for an exercise whose ISoc return
+was filed before that day (`year_close.biztax_filed_calendar_years`).
 Belgian statutory accounts have no deferred-tax layer: rubrique 450 is
 *dettes fiscales estimées* and the 67 charge must be the best estimate of the
 tax that will actually be enrolled (CNC avis 128/6 line). A rate applied to the
@@ -1275,12 +1298,14 @@ and « à valider avec votre comptable ou conseiller fiscal »; `publish_advice`
 it as text, one per year. Republishing replaces it and the audit log keeps the
 earlier text.
 
-The art. 219quinquies separate contribution is deliberately not computed. Its rate
-and the exemption of a small company's first four taxable periods need decisions
-komptine does not record per period, so the facts give the inputs (remuneration,
-threshold, shortfall, `constitution_date`, the `small_company` decision) and the
-playbook tells the agent what to check. The return's own warning names the article
-and what to check, and quotes no rate.
+A remuneration under the minimum costs the reduced rate and nothing else. The
+separate assessment that art. 219quinquies once planned for it was withdrawn by the
+law of 13 April 2019 (art. 5) before it ever applied, and that article number now
+holds an unrelated assessment: nothing names it here. The facts give the inputs of
+the test (remuneration, minimum, shortfall, `applies`, `period_index`), with its two
+limits: account 6185 adds every director while the law wants one alone at the
+minimum, and the test starts with the fifth taxable period since the constitution
+(`check_sme_remuneration`).
 
 The page renders the Markdown with markdown-it-py, with `html` disabled. The advice
 may quote names taken from documents, so any HTML in it is shown as text, never run.

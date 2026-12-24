@@ -303,7 +303,7 @@ surface later as unexplained drift in a filed year.
 **A dated rule** keeps its old form only for the exercises deposited **before** the day it was introduced: an exercise deposited after that day was deposited with the rule and keeps it, and guarding every deposit whatever its date would make that year's own snapshot drift. The day is a constant beside the rule:
 
 - `vat.VAT_LINE_RULES_SINCE` (`bnb_filed_calendar_years(conn, filed_before=…)`), for the VAT line rules of the payment-linked engine: two identical VAT lines of a document count twice, a sale line on a non-VAT grid stays out of the return, and once a payroll entity is set the VAT of a payment with no entity is kept in the trial balance. The guard sits in each resolver: `compute_vat_return`, `vat_grid_detail`, `compute_vat_accrual_comparison` and `journal.vat_expansion_atoms` (`tests/test_vat_rules_filed_years.py`).
-- `write_downs.RULE_SINCE` and `vehicles.INACTIVE_CAR_RULE_SINCE` (an inactive car keeps the years it was held), on the ISoc return (`biztax_filed_calendar_years(conn, filed_before=…)`).
+- `write_downs.RULE_SINCE`, `vehicles.INACTIVE_CAR_RULE_SINCE` (an inactive car keeps the years it was held) and `biztax.FISCAL_RULES_SINCE` (the loss limit by period, its start-up exception, the investment-deduction rates of a company that is not small), on the ISoc return (`biztax_filed_calendar_years(conn, filed_before=…)`).
 
 **When not to guard:** a change that brings the display back to what *was* deposited needs no guard.
 

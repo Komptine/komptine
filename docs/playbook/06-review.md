@@ -70,9 +70,10 @@ rates below are those in force in 2025: check each for the year you keep.
   remuneration to one director of at least the year's minimum (€45,000 up to assessment year
   2026, €51,000 for 2027, indexed after), or at least equal to the taxable income; from
   assessment year 2027 the flat-rate benefits in kind may not exceed 20 % of the directors'
-  total remuneration (art. 215 al. 3, 4° and 5° CIR92); when that test fails, a separate assessment may be due on the shortfall
-  (art. 219quinquies CIR92). Withholding tax applies to the remuneration (art. 270 CIR92), which is
-  reported on a 281.20 slip.
+  total remuneration (art. 215 al. 3, 4° and 5° CIR92). The remuneration test wants one director
+  alone at the minimum, and applies from the fifth taxable period since the constitution.
+  Withholding tax applies to the remuneration (art. 270 CIR92), which is reported on a 281.20
+  slip.
 - **Do:** book the remuneration on `6185`; compute the total for the year (net pay, withholding
   tax, social contributions, benefits); record the reduced-rate decision in step 07.
 
@@ -91,7 +92,8 @@ rates below are those in force in 2025: check each for the year you keep.
 
 - **Look for:** dividend payments, withholding tax payments (`précompte mobilier`), the
   appropriation of last year's result.
-- **Rule:** withholding tax of 30 % (art. 269 §1 CIR92) or a reduced VVPRbis rate (art. 269 §2);
+- **Rule:** withholding tax of 30 % (art. 269 §1 CIR92) or a reduced VVPRbis rate (art. 269 §2:
+  15 %, 18 % for a dividend attributed from 1 July 2026);
   in an SRL a distribution needs the net-asset and liquidity tests (art. 5:142–5:143 CSA). A
   dividend decided but unpaid at year end is a debt (`471`).
 - **Do:** check each distribution's decision, withholding tax and payment.

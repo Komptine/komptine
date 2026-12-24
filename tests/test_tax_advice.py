@@ -118,6 +118,8 @@ def test_tax_facts_gathers_the_figures_of_the_exercise(books):
         "minimum_confirmed": True,
         "shortfall": "15000.00",
         "condition_met": False,
+        "applies": True,
+        "period_index": None,
     }
     restaurant = next(r for r in facts["non_deductible_expenses"]["rows"] if r["account"] == "6130")
     assert (restaurant["expense"], restaurant["non_deductible"]) == ("1000.00", "310.00")

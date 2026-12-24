@@ -233,27 +233,41 @@ _STANDARD_RATE = Decimal("0.25")
 _SME_RATE_REDUCED = Decimal("0.20")
 _SME_THRESHOLD = Decimal("100000")
 
-# Belgian loss carryforward basketing (art. 206 §1 CIR/92):
-# 100% of first EUR 1M profit, only 70% of profit above EUR 1M.
+# The limit on the deduction of prior losses (the « corbeille », art. 207 al. 5 CIR92):
+# EUR 1,000,000 plus a share of the profit above it. The share is 70 %, and was 40 % for
+# a taxable period that started in 2023 (programme law of 26 December 2022, arts. 122 and
+# 124: from 1 January 2023, back to 70 % for a period starting from 1 January 2024). The
+# losses themselves are those of art. 206.
 _BASKET_THRESHOLD = Decimal("1000000")
 _BASKET_RATE_ABOVE = Decimal("0.70")
+_BASKET_RATE_ABOVE_2023 = Decimal("0.40")
+
+
+def loss_limit_rate(exercise_start_year: int) -> Decimal:
+    """The share of the profit above EUR 1,000,000 that prior losses may offset."""
+    return _BASKET_RATE_ABOVE_2023 if exercise_start_year == 2023 else _BASKET_RATE_ABOVE
 
 
 def _apply_loss_carryforward(
     profit: Decimal,
     carried_losses: Decimal,
+    *,
+    rate_above: Decimal = _BASKET_RATE_ABOVE,
+    limited: bool = True,
 ) -> tuple[Decimal, Decimal]:
-    """Apply Belgian loss carryforward with basketing (art. 206 §1 CIR/92).
+    """Deduct prior losses within the limit of art. 207 al. 5 CIR92.
 
-    Returns (taxable_profit, losses_consumed).
+    ``rate_above`` is the period's share (:func:`loss_limit_rate`). ``limited=False`` lifts
+    the limit: al. 6 keeps it off the losses of a small company in its first four taxable
+    periods. Returns (taxable_profit, losses_consumed).
     """
     if profit <= Decimal("0") or carried_losses <= Decimal("0"):
         return (max(profit, Decimal("0")), Decimal("0"))
 
-    if profit <= _BASKET_THRESHOLD:
+    if not limited or profit <= _BASKET_THRESHOLD:
         max_offset = profit
     else:
-        max_offset = _BASKET_THRESHOLD + (profit - _BASKET_THRESHOLD) * _BASKET_RATE_ABOVE
+        max_offset = _BASKET_THRESHOLD + (profit - _BASKET_THRESHOLD) * rate_above
 
     consumed = min(max_offset, carried_losses)
     return ((profit - consumed).quantize(Decimal("0.01")), consumed.quantize(Decimal("0.01")))
@@ -267,7 +281,7 @@ def compute_tax_provision(
     """Compute Belgian corporate income tax provision.
 
     Standard rate: 25% flat. SME rate: 20% on first EUR 100k + 25% above.
-    Loss carryforward (art. 206 §1 CIR/92): 100% of first EUR 1M, 70% above.
+    Prior losses within the limit of art. 207 al. 5 CIR92: EUR 1M plus 70 % above it.
     """
     if pre_tax_result <= Decimal("0"):
         return Decimal("0")

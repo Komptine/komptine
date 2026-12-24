@@ -82,6 +82,8 @@ DEFAULT_THRESHOLD = Decimal("100000")
 #:
 #: This is a starting seed, NOT a completeness guarantee. Keep it explicit so
 #: a human can confirm/extend it against the official lists at filing time.
+#: The third basis of art. 307 §1/2, the States the OECD Global Forum rates as not
+#: exchanging information on request, is not seeded: check it at filing time too.
 LISTED_JURISDICTIONS: dict[str, str] = {
     # --- AR/CIR92 art. 179: no or low (< 10 %) nominal corporate tax ---------
     "AE": M_("United Arab Emirates (no/low CIT — AR/CIR92 art. 179)"),
@@ -99,17 +101,35 @@ LISTED_JURISDICTIONS: dict[str, str] = {
     "AI": M_("Anguilla (no CIT — AR/CIR92 art. 179 + EU Annex I)"),
     "VU": M_("Vanuatu (no CIT — AR/CIR92 art. 179)"),
     "WF": M_("Wallis and Futuna (no CIT — AR/CIR92 art. 179)"),
+    "FM": M_("Micronesia (AR/CIR92 art. 179)"),
+    "ME": M_("Montenegro (AR/CIR92 art. 179)"),
+    "NR": M_("Nauru (AR/CIR92 art. 179)"),
+    "UZ": M_("Uzbekistan (AR/CIR92 art. 179)"),
+    "PN": M_("Pitcairn Islands (AR/CIR92 art. 179)"),
+    "BL": M_("Saint Barthélemy (AR/CIR92 art. 179)"),
+    "SO": M_("Somalia (AR/CIR92 art. 179)"),
+    "TM": M_("Turkmenistan (AR/CIR92 art. 179)"),
+    "PW": M_("Palau (AR/CIR92 art. 179 + EU Annex I)"),
     # --- EU list of non-cooperative jurisdictions (Annex I) ------------------
     "AS": M_("American Samoa (EU Annex I)"),
     "FJ": M_("Fiji (EU Annex I)"),
     "GU": M_("Guam (EU Annex I)"),
-    "PW": M_("Palau (EU Annex I)"),
     "PA": M_("Panama (EU Annex I)"),
     "RU": M_("Russia (EU Annex I)"),
     "WS": M_("Samoa (EU Annex I)"),
     "TT": M_("Trinidad and Tobago (EU Annex I)"),
     "VI": M_("US Virgin Islands (EU Annex I)"),
 }
+
+#: The art. 179 AR/CIR92 list as the royal decree of 1 March 2016 left it: thirty
+#: jurisdictions, seven of them emirates of the United Arab Emirates (Abu Dhabi, Ajman,
+#: Dubai, Fujairah, Ras al Khaimah, Sharjah, Umm al Quwain), so twenty-four codes.
+ART_179_JURISDICTIONS: frozenset[str] = frozenset(
+    {
+        "AE", "AI", "BS", "BH", "BM", "VG", "KY", "GG", "JE", "IM", "MH", "FM",
+        "MC", "ME", "NR", "UZ", "PW", "PN", "BL", "SO", "TM", "TC", "VU", "WF",
+    }
+)  # fmt: skip
 
 #: Short official FR country name (as printed in the État column of the paper
 #: Relevé 275 F) for each LISTED_JURISDICTIONS ISO-2 code. The verbose
@@ -132,6 +152,14 @@ OFFICIAL_JURISDICTION_NAMES_FR: dict[str, str] = {
     "AI": "Anguilla",
     "VU": "Vanuatu",
     "WF": "Wallis-et-Futuna",
+    "FM": "Micronésie",
+    "ME": "Monténégro",
+    "NR": "Nauru",
+    "UZ": "Ouzbékistan",
+    "PN": "Îles Pitcairn",
+    "BL": "Saint-Barthélemy",
+    "SO": "Somalie",
+    "TM": "Turkménistan",
     "AS": "Samoa américaines",
     "FJ": "Fidji",
     "GU": "Guam",

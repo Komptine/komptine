@@ -110,6 +110,19 @@ def test_a_listed_jurisdiction_is_recognised():
     assert not is_listed_jurisdiction("")
 
 
+def test_every_state_of_the_royal_decrees_list_is_seeded():
+    """Art. 179 AR/CIR92 names thirty jurisdictions (royal decree of 1 March 2016), seven of
+    them emirates of one State: twenty-four codes, each with the name the form prints."""
+    from komptine.form275f import ART_179_JURISDICTIONS, OFFICIAL_JURISDICTION_NAMES_FR
+
+    assert len(ART_179_JURISDICTIONS) == 24
+    assert set(LISTED_JURISDICTIONS) >= ART_179_JURISDICTIONS
+    assert {"FM", "ME", "NR", "UZ", "PN", "BL", "SO", "TM"} <= ART_179_JURISDICTIONS
+    assert set(OFFICIAL_JURISDICTION_NAMES_FR) == set(LISTED_JURISDICTIONS)
+    for code in ART_179_JURISDICTIONS:
+        assert "art. 179" in str(LISTED_JURISDICTIONS[code]), code
+
+
 def test_listed_entity_in_scope_unlisted_and_unset_out(fdb):
     _entity(fdb, 501, "Delta Services Ltd")
     _entity(fdb, 200, "Beta Conseil SARL")

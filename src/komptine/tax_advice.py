@@ -271,6 +271,8 @@ def tax_facts(conn: Connection, year: int, *, linked_conn: Connection | None) ->
             "minimum_confirmed": remuneration.minimum_confirmed,
             "shortfall": _money(remuneration.shortfall),
             "condition_met": remuneration.condition_met,
+            "applies": remuneration.applies,
+            "period_index": remuneration.period_index,
         },
         "advance_payments": None
         if va is None

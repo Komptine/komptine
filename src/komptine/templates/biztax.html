@@ -538,8 +538,11 @@
               {% set r = tax_return.sme_remuneration %}
               <div class="bt-provision-note">
                 {{ _("Director remuneration (6185) {paid} / threshold {threshold}", paid=r.director_remuneration | euros, threshold=r.threshold | euros) }} &mdash;
-                {% if r.condition_met %}
+                {% if not r.applies %}
+                <span style="font-weight:600">{{ _("not required yet: taxable period {n} since the constitution, and the test applies from the fifth", n=r.period_index) }}</span>
+                {% elif r.condition_met %}
                 <span style="color:var(--green,#1a7431);font-weight:600">{{ _("condition art. 215 al. 3, 4° met") }}</span>
+                {{ _("(on the total of account 6185: with several directors, one of them alone must reach it)") }}
                 {% else %}
                 <span style="color:var(--bad);font-weight:600">{{ _("not met, short by {amount}", amount=r.shortfall | euros) }}</span>
                 {% endif %}

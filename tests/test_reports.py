@@ -1449,6 +1449,24 @@ def test_apply_loss_carryforward_basketing():
     assert taxable == Decimal("300000")
 
 
+def test_the_loss_limit_takes_the_rate_of_its_period():
+    """40 % above EUR 1M for a period started in 2023 (art. 207 al. 5 CIR92)."""
+    taxable, consumed = _apply_loss_carryforward(
+        Decimal("2000000"), Decimal("5000000"), rate_above=Decimal("0.40")
+    )
+    assert consumed == Decimal("1400000")
+    assert taxable == Decimal("600000")
+
+
+def test_no_loss_limit_once_it_is_lifted():
+    """A small company's first four periods (art. 207 al. 6): the whole profit is offset."""
+    taxable, consumed = _apply_loss_carryforward(
+        Decimal("2000000"), Decimal("5000000"), limited=False
+    )
+    assert consumed == Decimal("2000000")
+    assert taxable == Decimal("0")
+
+
 def test_apply_loss_carryforward_basketing_limited_by_available():
     """Basketing allows 1.7M offset but only 1.2M losses available."""
     taxable, consumed = _apply_loss_carryforward(Decimal("2000000"), Decimal("1200000"))
