@@ -347,3 +347,29 @@ def test_r2_clients_use_separate_prefixes(monkeypatch):
         ]
     finally:
         storage._client = None
+
+
+def test_another_companys_settings_get_another_client(monkeypatch):
+    """One process, two companies in turn: the first one's client never serves the second."""
+    import komptine.storage as storage
+
+    built = []
+
+    def fake(prefix):
+        built.append(object())
+        return built[-1]
+
+    monkeypatch.setattr(storage, "_new_r2_client", fake)
+    monkeypatch.setattr(storage, "_client", None)
+    monkeypatch.setattr(storage, "_built", None)
+    for name in ("ACCESS_KEY_ID", "SECRET_ACCESS_KEY"):
+        monkeypatch.setenv(f"R2_{name}", "x")
+
+    monkeypatch.setenv("R2_ENDPOINT_URL", "https://alpha.r2.example")
+    first = storage._get_client()
+    assert storage._get_client() is first  # the same settings: the same client
+
+    monkeypatch.setenv("R2_ENDPOINT_URL", "https://beta.r2.example")
+    second = storage._get_client()
+    assert second is not first
+    assert len(built) == 2

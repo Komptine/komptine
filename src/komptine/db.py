@@ -305,7 +305,8 @@ class _LibsqlRow:
         return len(self._values)
 
     def __iter__(self):
-        return iter(self._values)
+        # Unpacking a row gives what indexing it gives.
+        return (self._coerce(value) for value in self._values)
 
     def keys(self):
         return self._keys
@@ -573,6 +574,25 @@ class _LibsqlConnectionWrapper:
             log.warning("SQLITE_BUSY on commit attempt %d, retrying in %.1fs", attempt + 1, delay)
             time.sleep(delay)
 
+    def rollback(self):
+        """Drop the open transaction, as ``sqlite3.Connection.rollback`` does.
+
+        A lost stream took the transaction with it, so the rollback's purpose is met:
+        the connection is rebuilt and marked uncertain (the pool never lends it again)
+        and nothing is raised, which leaves the caller's own error to surface.
+        """
+        with self._lock:
+            try:
+                return self._conn.rollback()
+            except BaseException as exc:
+                if not _is_protocol_error(exc):
+                    raise
+                logging.getLogger(__name__).warning(
+                    "Turso protocol error on rollback (%s); reconnecting", exc
+                )
+                self._uncertain = True
+                self._reconnect()
+
     def close(self):
         # No-op: the cached connection is closed by close_cached_connection(),
         # a request's pooled one when its pool takes it back.
@@ -710,12 +730,17 @@ class RenderCacheConnection:
     def commit(self):
         return self._conn.commit()
 
+    def rollback(self):
+        self._cache.clear()  # what was read inside the transaction is gone with it
+        return self._conn.rollback()
+
     def close(self) -> None:
         # A no-op on the shared Turso wrapper; a real close on a local SQLite
         # connection, which is opened per request.
         self._conn.close()
 
     def cursor(self):
+        self._cache.clear()  # a cursor writes past this cache
         return self._conn.cursor()
 
     @property
