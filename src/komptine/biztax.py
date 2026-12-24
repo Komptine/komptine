@@ -475,6 +475,13 @@ class FiscalTax:
     loss_deduction_blocked: bool = False
     loss_block_basis: str | None = None
     loss_block_reference: str | None = None
+    # Art. 207 al. 5-6 CIR92 — the limit on the deduction of prior losses above
+    # EUR 1,000,000 of profit: the period's share (70 %, 40 % for a period started
+    # in 2023), whether al. 6 lifted it (a small company's first four periods, read
+    # only when the limit would bite), and the losses it kept for later years.
+    loss_limit_rate: Decimal = Decimal("0.70")
+    loss_limit_lifted: bool = False
+    losses_held_back: Decimal = ZERO
     # Art. 218 CIR92 majoration for absent/insufficient versements anticipés
     # .  Deliberately OUTSIDE ``computed_total``: that field is
     # the art. 215–217 tax Cadre VIII DECLARES, and the majoration is declared
@@ -551,6 +558,12 @@ class SmeRemunerationCheck:
     minimum: Decimal
     #: False when the year's indexed amount is not known yet and an earlier year's stands in.
     minimum_confirmed: bool
+    #: False in the first four taxable periods since the constitution: the 4° applies
+    #: « à partir de la cinquième période imposable ». The figures above are still given.
+    applies: bool = True
+    #: The taxable period counted from the constitution, when the date is recorded and
+    #: falls in the books; None otherwise, and the test then applies.
+    period_index: int | None = None
 
 
 @dataclass(frozen=True)
@@ -893,6 +906,22 @@ def compute_cadre_iii(conn: Connection, year: int, *, _cache: dict | None = None
 # ``_DEFAULT_RATES`` fallback silently attached a plausible-looking percentage
 # to a year nobody had checked, and that percentage goes on a filed form.
 
+#: The day the following rules took effect here: the investment-deduction rates of a
+#: company that is not small (from the 2025 regime), the share of the loss limit by
+#: period and its exception for a small company's first four periods (art. 207 al. 5-6).
+#: An exercise whose ISoc return was filed before it (``annual_filings.biztax_filed_at``)
+#: was filed without them and keeps its figures; one filed from that day, or not filed,
+#: gets them.
+FISCAL_RULES_SINCE = "2026-12-24"
+
+
+def fiscal_rules_apply(conn: Connection, year: int) -> bool:
+    """Whether the rules of :data:`FISCAL_RULES_SINCE` reach the exercise of ``year``."""
+    from komptine.year_close import biztax_filed_calendar_years
+
+    return year not in biztax_filed_calendar_years(conn, filed_before=FISCAL_RULES_SINCE)
+
+
 #: Acquisition-date window of the temporary boost of the ordinary deduction.
 CORONA_BOOST_FROM = "2020-03-12"
 CORONA_BOOST_UNTIL = "2022-12-31"
@@ -987,6 +1016,7 @@ def resolve_deduction_rate(
     acquisition_date: str,
     attestation: str | None = None,
     small_company: bool | None = None,
+    size_rates: bool = True,
 ) -> tuple[Decimal, str]:
     """``(rate, 275U column)`` for one asset.
 
@@ -1005,11 +1035,15 @@ def resolve_deduction_rate(
     no figure moves — while the 275U writer refuses to emit over the
     assumption.
 
+    ``size_rates=False`` reads the enhanced column as it was read before the rates of
+    a company that is not small were told apart: a return filed before
+    :data:`FISCAL_RULES_SINCE` keeps the figures it was filed with.
+
     Returns the column so the 275U can declare the asset where the rate came
     from; ``deduction_category`` keeps describing what the asset *is*.
     """
     ordinary = ZERO if small_company is False else _ordinary_rate(year, acquisition_date)
-    enhanced = _enhanced_rate(year, category, small_company)
+    enhanced = _enhanced_rate(year, category, small_company if size_rates else None)
     if enhanced is None:
         return ordinary, "ordinaire"
     if category in ATTESTATION_REQUIRED and not (attestation or "").strip():
@@ -1445,6 +1479,7 @@ def _cadre_vi_assets(
     # Art. 1:24 CSA gates the ordinary column (art. 201 §1 1°/2°). None = never
     # assessed = column open, exactly as before the decision existed.
     small_company = load_small_company(conn, year)
+    size_rates = fiscal_rules_apply(conn, year)
     vi_assets: list[CadreVIAsset] = []
     excluded_assets: list[CadreVIAsset] = []
 
@@ -1481,6 +1516,7 @@ def _cadre_vi_assets(
             acquisition_date=asset.acquisition_date,
             attestation=asset.deduction_attestation,
             small_company=small_company,
+            size_rates=size_rates,
         )
         gross = (asset.net_acquisition_cost * rate / Decimal("100")).quantize(_Q)
         # Art. 75, 3°: only the share whose use is NOT ceded opens the deduction.
@@ -1855,6 +1891,18 @@ def save_constitution_date(conn: Connection, date: str, *, basis: str, username:
     )
 
 
+def _loss_limit_lifted(conn: Connection, year: int) -> bool:
+    """Art. 207 al. 6 CIR92: a small company in one of its first four taxable periods.
+
+    Both facts are recorded ones: the year's art. 1:24 CSA decision and the constitution
+    date. Either missing, the limit stands, and the return says what to record.
+    """
+    if load_small_company(conn, year) is not True:
+        return False
+    window = art218_exemption_window(conn, year)
+    return window.period_index is not None and window.period_index <= 4
+
+
 def art218_exemption_window(conn: Connection, year: int) -> Art218Window:
     """Is the exercise ending in ``year`` one of the first three accounting periods?
 
@@ -2155,12 +2203,15 @@ def compute_fiscal_tax(
         return _cache[cache_key]
 
     from komptine.reports import (
+        _BASKET_RATE_ABOVE,
+        _BASKET_THRESHOLD,
         _apply_loss_carryforward,
         _is_sme,
         _ouv_141_balance,
         _pretax_pnl,
         compute_tax_provision,
         dna_report,
+        loss_limit_rate,
     )
     from komptine.write_downs import exercise_taxed_write_downs
 
@@ -2254,8 +2305,23 @@ def compute_fiscal_tax(
     # sterilised result is taxed.  The block bars *deduction*, never loss
     # *creation* — a negative fiscal result still feeds the pool below.
     fiscal_result = (base_after_liberalites - investment_deduction).quantize(_Q)
+    # Art. 207 al. 5-6: the period's share of the profit above EUR 1,000,000, and the
+    # small company's first four periods, read only when the limit would bite.
+    rules = fiscal_rules_apply(conn, year)
+    limit_rate = loss_limit_rate(exercise_years[0]) if rules else _BASKET_RATE_ABOVE
+    limit_lifted = (
+        rules
+        and not blocked
+        and fiscal_result > _BASKET_THRESHOLD
+        and opening_losses > ZERO
+        and _loss_limit_lifted(conn, year)
+    )
+    losses_held_back = ZERO
     if fiscal_result > ZERO and not blocked:
-        taxable_base, losses_consumed = _apply_loss_carryforward(fiscal_result, opening_losses)
+        taxable_base, losses_consumed = _apply_loss_carryforward(
+            fiscal_result, opening_losses, rate_above=limit_rate, limited=not limit_lifted
+        )
+        losses_held_back = (min(fiscal_result, opening_losses) - losses_consumed).quantize(_Q)
     elif fiscal_result > ZERO:
         taxable_base, losses_consumed = fiscal_result, ZERO
     else:
@@ -2287,6 +2353,9 @@ def compute_fiscal_tax(
         loss_deduction_blocked=blocked,
         loss_block_basis=block.basis if blocked else None,
         loss_block_reference=(block.reference or None) if blocked else None,
+        loss_limit_rate=limit_rate,
+        loss_limit_lifted=limit_lifted,
+        losses_held_back=losses_held_back,
         liberalites_amount=liberalites_amount,
         liberalites_deduction=liberalites_deduction,
         liberalites_basis=liberalites.basis if liberalites else None,
@@ -2392,6 +2461,13 @@ def check_sme_remuneration(
     from account 6185 ("Rémunérations des dirigeants d'entreprise") — NOT the
     surrounding 6180-6184 honoraires accounts, which are third-party fees.
 
+    Two limits of the reading. The account adds every director's remuneration, while
+    the law wants ONE director alone at the minimum: with several directors a total
+    that passes proves nothing, and the page says so. And the 4° applies only from the
+    fifth taxable period since the constitution: ``applies`` is False in the first
+    four, counted like art. 218's window (:func:`art218_exemption_window`) from the
+    recorded constitution date; unknown, the test applies.
+
     ``from_date`` / ``to_date`` override the default calendar-year window: art.
     215 §3 refers to the *taxable period*, so for a long first exercise
     (``pnl_year_groups``) the caller passes the whole exercise span and the
@@ -2421,6 +2497,11 @@ def check_sme_remuneration(
     condition_met = director_remuneration >= threshold
     shortfall = max(ZERO, (threshold - director_remuneration).quantize(_Q))
 
+    try:
+        period_index = art218_exemption_window(conn, year).period_index
+    except ValueError:  # not the end year of an exercise, or books without an entry
+        period_index = None
+
     return SmeRemunerationCheck(
         director_remuneration=director_remuneration,
         threshold=threshold,
@@ -2428,6 +2509,8 @@ def check_sme_remuneration(
         shortfall=shortfall,
         minimum=minimum,
         minimum_confirmed=minimum_confirmed,
+        applies=period_index is None or period_index > 4,
+        period_index=period_index,
     )
 
 
@@ -2489,6 +2572,18 @@ def compute_tax_return(conn: Connection, year: int) -> TaxReturn:
     # the 670 provision, so the return and the published accounts cannot
     # diverge. Cadres VII/VIII are views over it.
     fiscal = compute_fiscal_tax(conn, year, _cache=pnl_cache)
+    if fiscal.losses_held_back > ZERO:
+        warnings.append(
+            M_(
+                "Prior losses are deductible up to EUR 1,000,000 plus {rate} % of the profit"
+                " above it (art. 207 al. 5 CIR92): {amount} stays for later years. A small"
+                " company has no such limit in its first four taxable periods (al. 6): record"
+                " the constitution date and the year's small-company decision if that is the"
+                " case.",
+                rate=f"{fiscal.loss_limit_rate * 100:.0f}",
+                amount=fiscal.losses_held_back,
+            )
+        )
 
     # The rate the tax was actually computed at — the engine resolves the
     # per-year ``sme_rate`` decision and only falls back to the company-wide
@@ -2610,14 +2705,14 @@ def compute_tax_return(conn: Connection, year: int) -> TaxReturn:
             from_date=f"{exercise[0]}-01-01",
             to_date=f"{year}-12-31",
         )
-        if not sme_check.condition_met:
+        if sme_check.applies and not sme_check.condition_met:
             warnings.append(
                 M_(
                     "SME reduced rate condition not met: director remuneration ({remuneration})"
-                    " below threshold ({threshold}). Shortfall of {shortfall} may trigger the"
-                    " art. 219quinquies cotisation distincte (Cadre IX — check the rate in force"
-                    " and the exemption of a small company's first four taxable periods) and"
-                    " disqualify the 20% reduced rate on the first 100k (art. 215 al. 3, 4°).",
+                    " below threshold ({threshold}), short by {shortfall}. The 20% reduced rate"
+                    " on the first 100k is lost (art. 215 al. 3, 4°). The test applies from the"
+                    " fifth taxable period since the constitution: record the constitution date"
+                    " if the company is younger.",
                     remuneration=sme_check.director_remuneration,
                     threshold=sme_check.threshold,
                     shortfall=sme_check.shortfall,

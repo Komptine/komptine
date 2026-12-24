@@ -199,6 +199,80 @@ def test_fiscal_loss_basketing_above_threshold(db_conn):
     assert fiscal.remaining_fiscal_losses == Decimal("650000.00")
 
 
+def test_the_loss_limit_is_40_per_cent_for_an_exercise_started_in_2023(db_conn):
+    """Programme law of 26 December 2022: 40 % for a period starting from 1 January 2023,
+    70 % again for one starting from 1 January 2024."""
+    _base_accounts(db_conn)
+    _opening(db_conn, "2022-01-01", cash="100000", loss_141="2000000")
+    _sale(db_conn, "2023-02-01", "1500000")
+    _sale(db_conn, "2024-02-01", "1500000")
+    db_conn.commit()
+
+    fiscal = compute_fiscal_tax(db_conn, 2023)
+    # Offsettable: 1M + 40 % of the 500k above = 1.2M.
+    assert fiscal.losses_consumed == Decimal("1200000.00")
+    assert fiscal.taxable_base == Decimal("300000.00")
+    assert fiscal.remaining_fiscal_losses == Decimal("800000.00")
+    assert fiscal.loss_limit_rate == Decimal("0.40")
+    assert fiscal.losses_held_back == Decimal("300000.00")
+
+    later = compute_fiscal_tax(db_conn, 2024)
+    # 800k left: under the limit of 1M + 70 % of 500k, so all of it is used.
+    assert later.losses_consumed == Decimal("800000.00")
+    assert later.loss_limit_rate == Decimal("0.70")
+    assert later.losses_held_back == Decimal("0.00")
+
+
+def test_a_small_company_in_its_first_four_periods_has_no_loss_limit(db_conn):
+    """Art. 207 al. 6 CIR92: the limit does not reach the art. 206 losses of a small company
+    in its first four taxable periods. Both facts are recorded, never guessed."""
+    from komptine.biztax import save_constitution_date, save_small_company
+
+    _base_accounts(db_conn)
+    _opening(db_conn, "2024-01-01", cash="100000", loss_141="2000000")
+    _sale(db_conn, "2025-02-01", "1500000")
+    db_conn.commit()
+
+    limited = compute_fiscal_tax(db_conn, 2025)
+    assert limited.losses_consumed == Decimal("1350000.00")  # nothing recorded: the limit
+    assert limited.loss_limit_lifted is False
+    assert limited.losses_held_back == Decimal("150000.00")
+    said = [str(w) for w in compute_tax_return(db_conn, 2025).warnings]
+    assert any("art. 207 al. 5" in w and "150000.00" in w and "70 %" in w for w in said)
+
+    save_constitution_date(db_conn, "2024-03-01", basis="acte constitutif", username="tester")
+    save_small_company(db_conn, 2025, applies=True, basis="1 ETP, CA 1,5 M, bilan 0,2 M")
+    db_conn.commit()
+
+    lifted = compute_fiscal_tax(db_conn, 2025)
+    assert lifted.loss_limit_lifted is True
+    assert lifted.losses_consumed == Decimal("1500000.00")
+    assert lifted.taxable_base == Decimal("0.00")
+    assert lifted.remaining_fiscal_losses == Decimal("500000.00")
+    assert lifted.losses_held_back == Decimal("0.00")
+    said = [str(w) for w in compute_tax_return(db_conn, 2025).warnings]
+    assert not any("art. 207 al. 5" in w for w in said)
+
+
+def test_a_return_filed_before_these_rules_keeps_the_limit_it_was_filed_with(db_conn):
+    """An exercise started in 2023 whose return was filed with 70 % stays at 70 %."""
+    from komptine.biztax import FISCAL_RULES_SINCE
+
+    _base_accounts(db_conn)
+    _opening(db_conn, "2022-01-01", cash="100000", loss_141="2000000")
+    _sale(db_conn, "2023-02-01", "1500000")
+    db_conn.execute(
+        "INSERT INTO annual_filings (year, bnb_filed_at, biztax_filed_at) VALUES (?, ?, ?)",
+        (2023, "2024-06-30", "2024-09-30 10:00:00"),
+    )
+    db_conn.commit()
+    assert FISCAL_RULES_SINCE > "2024-09-30"
+
+    fiscal = compute_fiscal_tax(db_conn, 2023)
+    assert fiscal.loss_limit_rate == Decimal("0.70")
+    assert fiscal.losses_consumed == Decimal("1350000.00")
+
+
 # ---------------------------------------------------------------------------
 # The injected provision is the tax alone — no sanction is modelled.
 # ---------------------------------------------------------------------------

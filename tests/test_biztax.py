@@ -960,6 +960,42 @@ def test_sme_remuneration_check_not_met(biztax_db):
     assert result.shortfall == Decimal("25000.00")
 
 
+def test_the_remuneration_test_starts_with_the_fifth_taxable_period(biztax_db):
+    """Art. 215 al. 3, 4° applies « à partir de la cinquième période imposable depuis leur
+    constitution »: in the first four, a low remuneration costs nothing and warns of nothing."""
+    from komptine.biztax import save_constitution_date, save_sme_rate
+
+    add_account(biztax_db, "6185", "Rémunérations des dirigeants", "expense")
+    save_sme_rate(biztax_db, 2025, applies=True, basis="petite société, conditions réunies")
+    biztax_db.commit()
+
+    before = check_sme_remuneration(biztax_db, 2025, Decimal("100000"))
+    assert (before.applies, before.period_index) == (True, None)  # constitution unknown
+    assert any("art. 215 al. 3, 4°" in str(w) for w in compute_tax_return(biztax_db, 2025).warnings)
+
+    save_constitution_date(biztax_db, "2025-02-01", basis="acte constitutif", username="tester")
+    biztax_db.commit()
+
+    check = check_sme_remuneration(biztax_db, 2025, Decimal("100000"))
+    assert (check.applies, check.period_index) == (False, 1)
+    assert check.condition_met is False  # the figures are still shown
+    warnings = [str(w) for w in compute_tax_return(biztax_db, 2025).warnings]
+    assert not any("art. 215 al. 3, 4°" in w for w in warnings)
+
+
+def test_no_warning_names_the_withdrawn_separate_assessment(biztax_db):
+    """Art. 219quinquies, the assessment on a remuneration shortfall, was withdrawn by the
+    law of 13 April 2019 before it ever applied; the number now holds something else."""
+    from komptine.biztax import save_sme_rate
+
+    add_account(biztax_db, "6185", "Rémunérations des dirigeants", "expense")
+    save_sme_rate(biztax_db, 2025, applies=True, basis="petite société, conditions réunies")
+    biztax_db.commit()
+    warnings = [str(w) for w in compute_tax_return(biztax_db, 2025).warnings]
+    assert any("reduced rate" in w and "art. 215 al. 3, 4°" in w for w in warnings)
+    assert not any("219quinquies" in w or "cotisation distincte" in w for w in warnings)
+
+
 def test_sme_remuneration_threshold_capped_by_taxable_base(biztax_db):
     """Threshold = min(45k, taxable_base) when taxable_base < 45k."""
     add_account(biztax_db, "6185", "Rémunérations des dirigeants", "expense")
