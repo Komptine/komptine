@@ -45,6 +45,10 @@ you a link to your books, on your own computer. komptine's own code is written b
   or your VAT waits for your yes.
 - **Replace an accountant.** It comes with no warranty, and its authors accept no liability for its
   figures. Check them before anything is filed.
+- **Keep entries irreversible while a year is open.** A wrong entry of an open year can be
+  corrected or deleted. komptine keeps a copy of every deleted entry (who, when, why) and logs
+  every change, but its journal no longer shows the original, as art. III.88 of the Code de droit
+  économique asks. A closed year changes only by reopening it, with a recorded reason.
 - **Connect to your bank, run your payroll, or prepare personal income tax.** Monthly VAT returns
   aren't supported yet either.
 - **Keep your documents from the AI.** The books stay on your computer, but the AI service your
@@ -148,6 +152,11 @@ komptine prepares books and filings; it does not file anything on your behalf, a
 a starting point, not a substitute for a qualified accountant or tax adviser. You remain
 responsible for what is filed with the authorities.
 
+komptine is made for a company that keeps its own books. Keeping the books of other companies as
+a self-employed activity is reserved in Belgium to registered professionals, and giving tax advice
+to others as a business requires a registration (law of 17 March 2019 on the professions of
+accountant and tax adviser, art. 3, 5 and 6): running komptine for others replaces neither.
+
 komptine is free software, provided « as is », without warranty of any kind: its authors accept
 no liability for its use or for the figures it produces (sections 15 and 16 of the licence).
 
@@ -156,3 +165,13 @@ no liability for its use or for the figures it produces (sections 15 and 16 of t
 Copyright (C) 2025-2026 the Komptine authors.
 
 [GNU Affero General Public License v3.0 or later](LICENSE).
+
+Three things in the repository are not komptine's own work:
+
+- The fonts in `src/komptine/static/fonts/` (Inter, JetBrains Mono, Source Serif 4) are under the
+  SIL Open Font License 1.1; each licence sits beside its files.
+- The schemas in `src/komptine/schemas/intervat/` are the official ones of the SPF Finances,
+  unchanged; [`SOURCES.md`](src/komptine/schemas/intervat/SOURCES.md) gives the origin and the
+  hash of each.
+- The chart of accounts in `data/pcmn_accounts.csv` follows the minimum standard chart annexed to
+  the royal decree of 21 October 2018, an official text.

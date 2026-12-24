@@ -448,8 +448,8 @@ d'office on a presumed base included.
 
 *(b) The accounts.* Statutory accounts must carry the tax arising from the
 exercise's **actual result**. A taxation d'office established on a forfait
-base (art. 342 §4 CIR92) is evidence about the *administration's claim*, not
-about that obligation. Recognising it as the year's tax charge would restate the
+base (art. 342 §4 CIR92) is evidence of *what the administration assessed*, not
+of that obligation. Recognising it as the year's tax charge would restate the
 exercise to a number its own books never produced.
 
 **What crosses over, and how.** Only money **definitively borne**, and only
@@ -602,8 +602,8 @@ carryforward, investment-deduction carryforward, DCR".** That is the contents
 of the art. **207 §5 corbeille** — the €1 M + 70 % basket limitation, a
 different rule which *does* operate on carried-forward items.
 
-In practice the administration applies the carve-out to every
-late-filed return. Its constitutionality — and the administration's discretion to
+The carve-out applies wherever an accroissement of 10 % or more is effectively
+applied, which a late-filed return can bring. Its constitutionality — and the administration's discretion to
 waive the accroissement on a first good-faith offence, which lifts the block
 with it — was upheld by the Cour constitutionnelle, arrêt n° 90/2025 of
 19.06.2025.
@@ -1183,8 +1183,8 @@ acquisition date as its proxy.
 fossil car. A PHEV bought from 2023 has its **fossil fuel capped at 50 %** (art.
 66 §1 al. 5) while its other costs follow the schedule above, so
 `compute_vehicle_deductibility(…, fuel=True)` and the fuel accounts
-(`FUEL_ACCOUNT_PREFIXES`, 6140) carry their own rate. ⛔ The 2025 « Arizona »
-relief (75 % until 2027, electricity 100 %) was enacted by the loi du 18.12.2025
+(`FUEL_ACCOUNT_PREFIXES`, 6140) carry their own rate. ⛔ The plug-in hybrid
+relief of the loi du 18.12.2025 (75 % until 2027, electricity 100 %) was enacted
 **for individuals only**: art. 198bis keeps companies out of it — do not apply
 it here.
 

@@ -9,6 +9,8 @@
 
 # Creds
 *.env
+.env.*
+!.env.example
 
 # CSV data files
 *.csv

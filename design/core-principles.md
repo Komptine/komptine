@@ -36,6 +36,8 @@ Cross-cutting design decisions about data integrity, error handling, deployment,
 
 **Why:** Soft-delete with phantom OD mirror entries pollutes the journal and complicates queries — every aggregation would need to filter out voided entries. Hard-delete keeps the live journal clean. The audit trail in `entry_deletions` preserves the history for compliance without affecting live queries.
 
+**Known limit:** this is not the irreversible journal of the Code de droit économique. Art. III.87 §2 asks for books that guarantee the irreversibility of entries, and art. III.88 that the original stays readable when an entry is rectified (for a computerised system: royal decree of 21 October 2018, art. 4 §2; CNC opinions 174/1 and 2016/22). In an open year komptine deletes or rewrites an entry (`delete_journal_entry`, `update_journal_entry`). `entry_deletions` keeps the deleted entry and `audit_log` the edits, but no journal page or export shows them, and entry numbers are not a continuous series per journal. A closed year is locked. Meeting the Code would take corrections by counter-entry, numbering per journal and the deleted entries shown in the journal: not built, and the README says so.
+
 ## Year-close snapshots are historized, not overwritten
 
 **Context:** Closing a fiscal year writes a frozen snapshot of the BS/P&L/TB/VAT to `year_snapshots`; the integrity check later diffs live data against it to detect drift. With one row per year, deleted on reopen, a single (mis)click on "Reopen" would irreversibly destroy the published reference, a reclose would silently overwrite it, and successive closes could not be compared.

@@ -8,6 +8,12 @@ To keep one company's books on your own computer, you do not need any
 of this: `komptine setup` creates a local workspace (a SQLite file and a
 documents folder) — see the Quick install in [`README.md`](README.md).
 
+A server is for a company's own books, shared between its people and its
+accountant. Keeping the books of other companies as a self-employed
+activity is reserved in Belgium to registered professionals (law of
+17 March 2019 on the professions of accountant and tax adviser, art. 3
+and 5): hosting komptine for others does not replace that registration.
+
 ## Prerequisites
 
 - A Linux server (Ubuntu recommended) with a public IP
@@ -65,7 +71,7 @@ document entry still functions.
 
 | Variable | Provider | Description |
 |---|---|---|
-| `R2_ENDPOINT_URL` | Cloudflare | R2 S3-compatible endpoint (e.g. `https://abc123.r2.cloudflarestorage.com`) |
+| `R2_ENDPOINT_URL` | Cloudflare | R2 S3-compatible endpoint (e.g. `https://<account-id>.r2.cloudflarestorage.com`) |
 | `R2_ACCESS_KEY_ID` | Cloudflare | Access key for R2 |
 | `R2_SECRET_ACCESS_KEY` | Cloudflare | Secret key for R2 |
 | `R2_BUCKET_NAME` | Cloudflare | Bucket name |
@@ -257,7 +263,7 @@ handle TLS. Example with [Caddy](https://caddyserver.com/):
 
 ```
 # /etc/caddy/Caddyfile
-yourdomain.com {
+komptine.example.com {
     reverse_proxy localhost:8000
 }
 ```
@@ -273,7 +279,7 @@ Set `KOMPTINE_ALLOWED_ORIGINS` to your domain so that CORS headers
 are correct:
 
 ```bash
-export KOMPTINE_ALLOWED_ORIGINS="https://yourdomain.com"
+export KOMPTINE_ALLOWED_ORIGINS="https://komptine.example.com"
 ```
 
 ## Running in production
@@ -489,18 +495,18 @@ The `--reload` flag enables auto-reload on code changes.
 
 ```bash
 # Health check (no auth required)
-curl https://yourdomain.com/health
+curl https://komptine.example.com/health
 # Expected: {"status":"ok","db":"turso"}
 
 # API with a Bearer token (`komptine token issue admin check` prints one)
-curl -H "Authorization: Bearer <token>" "https://yourdomain.com/bank/transactions?limit=1"
+curl -H "Authorization: Bearer <token>" "https://komptine.example.com/bank/transactions?limit=1"
 
 # The security headers are there
-curl -s -o /dev/null -D - https://yourdomain.com/login | grep -i -E "x-frame-options|cache-control"
+curl -s -o /dev/null -D - https://komptine.example.com/login | grep -i -E "x-frame-options|cache-control"
 # Expected: x-frame-options: DENY and cache-control: no-store
 
 # Dashboard
-# Open https://yourdomain.com/dashboard/ in a browser
+# Open https://komptine.example.com/dashboard/ in a browser
 ```
 
 ## CLI reference

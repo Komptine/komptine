@@ -93,8 +93,8 @@ _ELECTRIC_FLOOR = Decimal("0.675")  # 2031+
 # * Ordered from 01.01.2026 (not zero-emission): 0 %.
 # * A plug-in hybrid bought from 01.01.2023: fossil fuel at most 50 % (art. 66
 #   §1 al. 5), every other cost at the rate above.
-# The 2025 « Arizona » relief for plug-in hybrids (loi du 18.12.2025) was
-# enacted for individuals only — art. 198bis keeps companies out of it.
+# The relief for plug-in hybrids of the loi du 18.12.2025 was enacted for
+# individuals only — art. 198bis keeps companies out of it.
 _PHASE_OUT_ORDERED_FROM = "2023-07-01"
 _PHASE_OUT_ORDERED_THROUGH = "2025-12-31"
 _PHASE_OUT_CAPS: dict[int, Decimal] = {
