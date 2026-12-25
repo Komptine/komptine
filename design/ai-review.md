@@ -44,7 +44,9 @@ because it does not trust the stored fields — it reads the source and compares
   fresh random seed so repeated runs cover different pairs.
 - **Re-read the document, not the parsed fields.** Sending the file is what makes the
   check able to catch parse errors. The document already goes to the Anthropic API at
-  import (`docparse.py`), so this crosses no new data boundary. Non-PDF/JPEG/PNG files, a
+  import (`docparse.py`); its booking does not, and the review sends it too (the entry, and
+  the bank line's counterparty, amount and communications), which the README states under
+  « What leaves your computer ». Non-PDF/JPEG/PNG files, a
   missing `file_key`, or an object missing in R2 degrade to `unverifiable` (with a reason)
   rather than failing the run.
 - **Synchronous, bounded.** The launch runs the model calls concurrently (bounded by

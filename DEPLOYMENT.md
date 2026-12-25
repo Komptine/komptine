@@ -50,9 +50,12 @@ Optional. With `ANTHROPIC_API_KEY` set, komptine sends documents to
 the [Anthropic API](https://docs.anthropic.com/) to read their
 invoice data: « Parse with AI » on the upload page, « Re-parse with
 AI » on a document's page, the Sanity tab's AI review, and
-`komptine doc ingest --read` (within its `--max-usd`). The entity
-fuzzy match uses it too, only when `KOMPTINE_ENTITY_LLM` says so (off
-by default). Without the key those buttons do not work, but manual
+`komptine doc ingest --read` (within its `--max-usd`). The AI review
+also sends the booking beside each document: its entry, and the
+payment's counterparty, amount and communication. The entity fuzzy
+match uses the API too, only when `KOMPTINE_ENTITY_LLM` says so (off
+by default): it sends the counterparties' names, aliases and VAT
+numbers. Without the key those buttons do not work, but manual
 document entry still functions.
 
 ---
