@@ -109,10 +109,11 @@ komptine sends nothing anywhere unless it is configured to:
 
 - **Anthropic**, only when `ANTHROPIC_API_KEY` is set: no key, no call. With a key,
   `komptine doc ingest --read` reads documents within the `--max-usd` you agree to; on the
-  dashboard, « Parse with AI » (upload page), « Re-parse with AI » (a document's page) and the
-  Sanity tab's AI review send documents when a user clicks them; and the entity fuzzy match sends
-  your counterparties' names and VAT numbers only when `KOMPTINE_ENTITY_LLM` names a model (off
-  by default).
+  dashboard, « Parse with AI » (upload page) and « Re-parse with AI » (a document's page) send
+  documents when a user clicks them, and the Sanity tab's AI review sends each document it draws
+  with its booking (the entry, and the payment's counterparty, amount and communication); and
+  the entity fuzzy match sends your counterparties' names, aliases and VAT numbers only when
+  `KOMPTINE_ENTITY_LLM` names a model (off by default).
 - **Turso** (the database) and **Cloudflare R2** or another S3 store (the documents), only when
   configured (`TURSO_*`, `R2_*`), as on a shared server; a local workspace uses neither.
 - **GitHub**, only from the feedback page, when `GITHUB_ISSUES_TOKEN` and `KOMPTINE_ISSUES_REPO`
@@ -166,7 +167,7 @@ Copyright (C) 2025-2026 the Komptine authors.
 
 [GNU Affero General Public License v3.0 or later](LICENSE).
 
-Three things in the repository are not komptine's own work:
+Some things in the repository are not komptine's own work:
 
 - The fonts in `src/komptine/static/fonts/` (Inter, JetBrains Mono, Source Serif 4) are under the
   SIL Open Font License 1.1; each licence sits beside its files.
@@ -175,3 +176,11 @@ Three things in the repository are not komptine's own work:
   hash of each.
 - The chart of accounts in `data/pcmn_accounts.csv` follows the minimum standard chart annexed to
   the royal decree of 21 October 2018, an official text.
+- The MD5 function of the bulk-upload page (`src/komptine/templates/bulk_upload.html`) follows
+  blueimp's JavaScript MD5 (MIT licence), itself based on Paul Johnston's implementation (BSD
+  licence); both notices sit above the function.
+- The year-end EUR/USD rates in `src/komptine/fx.py` are the euro foreign exchange reference
+  rates of the European Central Bank, unmodified. Source: ECB statistics.
+- The concept, dimension and rubric codes in `src/komptine/bnb.py`, and the cell coordinates in
+  `tests/bs11_taxonomy_example.py`, come from the taxonomy the Central Balance Sheet Office
+  publishes for the software that prepares annual accounts. Source: National Bank of Belgium.

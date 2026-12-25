@@ -9,7 +9,9 @@ human's reply you can work alone. Adapt the language (French, Dutch, English) to
   or so you can explain the workaround.
 - If the human already gave some information, do not ask for it again. Whatever the public
   registry shows (legal form, address, directors, VAT registration — `kbopub.economie.fgov.be`),
-  look it up instead of asking.
+  look it up instead of asking: one search, for this company. The registry lets anyone consult
+  one entity at a time, and forbids reusing or systematically downloading what its Public Search
+  shows: never script it, and never run the company's counterparties through it.
 
 ## How to ask
 
