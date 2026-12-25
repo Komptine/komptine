@@ -41,6 +41,8 @@ human's reply you can work alone. Adapt the language (French, Dutch, English) to
 | | Used privately? | no, the director has another private vehicle · yes · no vehicle |
 | | Private expenses paid by the company? | never · yes, always repaid · sometimes not repaid |
 | | Cash payments or withdrawals? | none · a few · regularly |
+| Year end | Stock at the end of the year (goods, materials, work in progress)? | none · yes, counted and valued · yes, not counted yet |
+| | A dispute, a guarantee given, or a customer unlikely to pay? | none · yes · not sure |
 | Tax and expectations | Tax losses or investment deductions carried forward? | yes · no · don't know |
 | | Shares issued under the VVPRbis regime? | yes · no · don't know |
 | | What do you expect? (multi-select) | books · VAT check · annual accounts · tax return figures · tax advice |
@@ -58,6 +60,10 @@ exemption; for a quarterly filer whose accountant files, whether komptine takes 
 from which quarter (the one after the last return filed). The answers give `komptine setup` its
 `--vat-regime` (`quarterly`, `monthly`, `mixed`, `franchise` or `exempt`), `--vat-start` and
 `--no-vat-filing` (step 01). komptine prepares quarterly returns only.
+For the year end: with stock, the count at the closing date, valued at cost; with a dispute, a
+guarantee or a customer unlikely to pay, what happened and the amount at stake. Nothing in the
+bank statements or the invoices shows either, and komptine has no stock module: step 07 books
+them from these answers.
 
 ### The documents (plain message)
 
@@ -81,6 +87,9 @@ from which quarter (the one after the last return filed). The answers give `komp
 7. **Contracts**: loans and leases (with repayment tables), vehicle purchase invoices and
    registration certificates, rental contracts, insurance.
 8. **Legal**: statutes or last amendment, minutes of the general meeting.
+9. **Year end**, where the answers call for it: the stock count at the closing date, valued at
+   cost; the papers of a dispute, a guarantee or an unpaid customer (a lawyer's letter, a formal
+   notice, a judgment, an insolvency notice).
 
 Template (French — adapt as needed):
 
@@ -91,7 +100,9 @@ Template (French — adapt as needed):
 > tickets ; toutes les factures de vente ; les comptes annuels de <ANNÉE-1> (fichier XBRL de la
 > Banque nationale + PDF) et, si possible, la balance de clôture et le tableau d'amortissement de
 > votre comptable ; la dernière déclaration ISoc et l'avertissement-extrait de rôle ; les
-> déclarations TVA déjà déposées ; les contrats de prêt et de leasing.
+> déclarations TVA déjà déposées ; les contrats de prêt et de leasing ; s'il y a du stock, son
+> inventaire valorisé au 31 décembre <ANNÉE> ; les pièces d'un litige ou d'un client qui ne
+> paiera pas.
 >
 > Ensuite je m'occupe de tout et je reviens vers vous avec un lien vers votre comptabilité.
 

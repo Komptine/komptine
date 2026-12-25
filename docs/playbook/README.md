@@ -131,6 +131,8 @@ What works today and what is still being built. Each 🚧 item says how to work 
 | Matching, rules, automatic and manual booking | ✅ |
 | Audit checks, coverage, VAT computation and reconciliation | ✅ |
 | Fixed-asset register, depreciation, vehicles, accruals | ✅ |
+| Stock: no module. The human gives the year-end count and the agent books its change | 🚧 by hand (step 07) |
+| Provisions and write-downs on customers: booked from the human's papers; the fill sheet leaves their tax treatment to decide | 🚧 by hand (step 07) |
 | BNB annual accounts (XBRL/iXBRL, micro and abridged, NV/SA and SRL/BV) | ✅ (download from the dashboard) |
 | ISoc computation, BizTax fill sheet, 281.50, 275U, 275F, SAF-T | ✅ |
 | Local mode: SQLite + documents folder, `komptine setup`, one-time login link | ✅ |
@@ -148,4 +150,6 @@ What works today and what is still being built. Each 🚧 item says how to work 
 **Known model limit:** komptine's books follow payments — an invoice counts once it is linked to a
 booked bank payment or to a journal entry. Invoices still unpaid at year end must be listed and
 handled explicitly (step 07). The VAT return of a company whose VAT komptine files is the exception:
-it is on the invoice basis, paid or not (step 10).
+it is on the invoice basis, paid or not (step 10). The payments say nothing of stock, of a
+provision or of a customer who will not pay either: the intake asks (step 00) and step 07 books
+them.

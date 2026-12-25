@@ -45,6 +45,10 @@ you a link to your books, on your own computer. komptine's own code is written b
   or your VAT waits for your yes.
 - **Replace an accountant.** It comes with no warranty, and its authors accept no liability for its
   figures. Check them before anything is filed.
+- **Complete the year end on its own.** Its books follow the payments. Invoices still unpaid at
+  31 December, costs not yet invoiced, stock, provisions and doubtful customers are entries the
+  agent makes from what you tell it. komptine has no stock module, and it cannot know of a
+  provision or a doubtful customer you did not mention.
 - **Keep entries irreversible while a year is open.** A wrong entry of an open year can be
   corrected or deleted. komptine keeps a copy of every deleted entry (who, when, why) and logs
   every change, but its journal no longer shows the original, as art. III.88 of the Code de droit

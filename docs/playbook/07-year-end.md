@@ -14,6 +14,30 @@ accountant files.
 - **Costs of the year paid next year** — social contributions for the last quarter, withholding
   tax, utilities, the accountant's fee: accrue them (`POST /journal/entries`, `45x`/`444`).
 - **Prepaid or accrued items** spanning two years: `POST /accruals` (deferral accounts 490–493).
+- **Stock at 31 December** (goods, materials, work in progress), where the intake says there is
+  some. komptine has no stock module, and nothing in the payments shows a stock: the human gives
+  the count, valued at acquisition cost, or at the market value at the closing date where that
+  is lower (art. 3:47 of the royal decree of 29 April 2019 implementing the CSA; the yearly
+  inventory of art. 3:1 CSA). Book the change since last year's closing stock (class 3 of the
+  opening balance): materials and goods against `609` (stock up: debit `340`, credit `609`;
+  stock down: the reverse), work in progress, finished goods and orders in progress against
+  `71`. Add an account the chart lacks first (`komptine accounts add`). Without a count, never
+  estimate one: the accounts are not complete, so tell the human and list it in the handover.
+- **Provisions**, where the intake names a dispute, a guarantee given or a large repair to come.
+  A provision covers a loss or a cost clearly identified, probable or certain at the closing
+  date, whose amount is not yet known (art. 3:28 and 3:32 of the same decree). Book it only from
+  a paper that supports the amount, `63x ↔ 16x` by its kind: `635`/`160` pensions, `636`/`162`
+  major repairs, `637`/`163` environmental obligations, `638`/`164` other risks and charges
+  (add the `63x` account first). The ISoc fill sheet then holds a blocker on class 16: a
+  provision is exempt from tax only under art. 48 and 194 CIR92 and art. 22 to 27 AR/CIR92, with
+  the statement to attach to the return (form 204.3); otherwise it is taxed. The human or their
+  accountant decides that: report the blocker, and record their answer, never your own.
+- **A customer unlikely to pay.** A receivable is written down when its payment at maturity is
+  uncertain or compromised, in whole or in part (art. 3:46 of the same decree). Move it to `407`
+  and book `6340 ↔ 409` for the part the human judges lost, with the reason and the paper behind
+  it. The fill sheet holds a blocker here too: the write-down is exempt only receivable by
+  receivable, on circumstances of the year particular to that customer (art. 48 CIR92, art. 22
+  AR/CIR92). The human's decision as well.
 - **Depreciation** is computed from the asset register; check it with
   `uv run compta <slug> fa list` and `fa show <asset_id>`.
 - **Payroll:** `uv run compta <slug> wage status`. When it shows class 62 activity that is not
@@ -120,6 +144,8 @@ uv run compta <slug> export workbook --year <year> --output books-<year>.xlsx
 
 - `uv run compta <slug> audit` without errors: doctor holds the next step on any of them.
 - The balance sheet foots; the bank accounts equal the statements at 31 December.
+- Where the intake named stock, a dispute, a guarantee or a customer unlikely to pay: its entry
+  is booked, or the handover says why it is not.
 - The ISoc fill sheet has no unresolved blocker.
 - The year-end entries changed the books the review (step 06) was marked on: look at what they
   added and mark 06 again (`doctor` shows it as to do). The tax decisions alone leave it done.
