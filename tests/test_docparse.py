@@ -650,3 +650,24 @@ def test_a_resend_waits_as_long_as_the_api_asks():
     assert _resend_delay(limited("900"), 1) == 60.0
     assert _resend_delay(limited("soon"), 1) == 2.0
     assert _resend_delay(RuntimeError("down"), 1) == 2.0
+
+
+def test_an_answer_that_cannot_be_read_stays_out_of_the_log(caplog):
+    """The model's answer is the document's content: the log says how long it was, not what."""
+    from types import SimpleNamespace
+
+    from komptine.docparse import parse_message_response
+
+    answer = "Facture de Jean Exemple, rue de l'Exemple 1 {not json"
+    response = SimpleNamespace(
+        content=[SimpleNamespace(type="text", text=answer)], stop_reason="end_turn"
+    )
+    with (
+        caplog.at_level("ERROR", logger="komptine.docparse"),
+        pytest.raises(DocParseError, match="JSON"),
+    ):
+        parse_message_response(response, filename="scan.pdf")
+
+    assert "scan.pdf" in caplog.text
+    assert f"{len(answer)} characters" in caplog.text
+    assert "Jean Exemple" not in caplog.text

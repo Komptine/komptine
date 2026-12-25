@@ -613,10 +613,12 @@ def parse_message_response(
     try:
         parsed = json.loads(raw_text)
     except json.JSONDecodeError as exc:
+        # The answer is the document's content: the log says how long it was, never what.
         logger.error(
-            "parse_document: invalid JSON for %s. Raw response (first 500 chars): %s",
+            "parse_document: invalid JSON for %s (%d characters): %s",
             filename,
-            raw_text[:500],
+            len(raw_text),
+            exc,
         )
         msg = f"Failed to parse Claude response as JSON: {exc}"
         raise DocParseError(msg) from exc

@@ -7043,10 +7043,10 @@ def create_app() -> FastAPI:
         content = await file.read()
         filename = file.filename or "unknown"
         logger.info(
-            "Bank import: file=%s size=%d bank_account=%s fmt=%s currency=%s",
+            "Bank import: file=%s size=%d bank_account=…%s fmt=%s currency=%s",
             filename,
             len(content),
-            bank_account,
+            bank_account[-4:],
             fmt,
             currency,
         )
