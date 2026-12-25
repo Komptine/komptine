@@ -677,6 +677,20 @@ def test_aion_comma_in_field(db_conn):
     assert tx.amount == Decimal("1350")
 
 
+def test_the_import_log_names_the_account_by_its_last_four_characters(db_conn, caplog):
+    line = (
+        f"2023-02-07T10:42:15Z,ALPHA,{OWN_ENTERPRISE_NUMBER},{AION_IBAN},"
+        f"Alpha NV,{fake_iban(5)},Alpha NV,,"
+        "Geldoverschrijving,c0ffee00-0000-4000-8000-000000000002,"
+        "1350,EUR,0,EUR,0,4108.37"
+    )
+    with caplog.at_level("INFO", logger="komptine.bank"):
+        import_bank_csv(db_conn, _write_aion_csv([line]), AION_IBAN, fmt="aion")
+
+    assert f"iban=…{AION_IBAN[-4:]} " in caplog.text
+    assert AION_IBAN not in caplog.text
+
+
 def test_aion_unquoted_comma_in_communication(db_conn):
     """Unquoted comma in communication field (col 8) must not shift columns."""
     line = (
@@ -1865,7 +1879,7 @@ def test_pleo_generic_fx_note(db_conn, _pleo_account):
                 "04.02.2025",
                 "2500019",
                 "276.29",
-                "ALCHEMY INSIGHTS",
+                "ACME HOSTING",
                 orig_amount="276.59",
                 orig_cur="USD",
             ),
@@ -1967,7 +1981,7 @@ def test_pleo_xlsx_refs_match_csv(db_conn, _pleo_account):
     rows = [
         _pleo_generic_row("02.02.2025", "2500017", "207.00", "GOOGLE"),
         _pleo_generic_row(
-            "04.02.2025", "2500019", "276.29", "ALCHEMY", orig_amount="276.59", orig_cur="USD"
+            "04.02.2025", "2500019", "276.29", "ACME", orig_amount="276.59", orig_cur="USD"
         ),
         _pleo_generic_row("04.02.2025", "2500000", "-2000.00", "Wallet load"),
     ]
@@ -2015,7 +2029,7 @@ def _write_styled_pleo_xlsx() -> Path:
     a 7-char ``tabColor`` (invalid aRGB — crashes openpyxl's style parser),
     dates stored as Excel serial numbers, text in sharedStrings.
 
-    Content = GOOGLE 207.00 on 02.02.2025 (serial 45690.317...), matching
+    Content = GOOGLE 207.00 on 02.02.2025 (serial 45690.4375), matching
     ``_pleo_generic_row("02.02.2025", "2500017", "207.00", "GOOGLE*GSUITE")``.
     """
     import zipfile
@@ -2039,7 +2053,7 @@ def _write_styled_pleo_xlsx() -> Path:
     ss = "".join(f"<si><t>{s}</t></si>" for s in shared)
     header = "".join(f'<c r="{chr(65 + i)}1" t="s"><v>{i}</v></c>' for i in range(9))
     data = (
-        '<c r="A2" s="8"><v>45690.3172800926</v></c>'  # 02.02.2025 (serial)
+        '<c r="A2" s="8"><v>45690.4375</v></c>'  # 02.02.2025 10:30 (serial)
         '<c r="B2" t="s"><v>9</v></c>'
         '<c r="C2" t="s"><v>10</v></c>'
         '<c r="D2"><v>207</v></c>'
@@ -2047,7 +2061,7 @@ def _write_styled_pleo_xlsx() -> Path:
         '<c r="F2"><v>207</v></c>'
         '<c r="G2" t="s"><v>11</v></c>'
         '<c r="H2" t="s"><v>10</v></c>'
-        '<c r="I2"><v>735.1899999999999</v></c>'
+        '<c r="I2"><v>480.5699999999999</v></c>'
     )
     sheet1 = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
@@ -2115,7 +2129,7 @@ def test_pleo_xlsx_raw_xml_fallback(db_conn, _pleo_account):
         [
             {
                 **_pleo_generic_row("02.02.2025", "2500017", "207.00", "GOOGLE*GSUITE"),
-                "Current balance": "735.19",
+                "Current balance": "480.57",
             },
         ]
     )

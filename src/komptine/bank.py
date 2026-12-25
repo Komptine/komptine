@@ -1612,8 +1612,8 @@ def import_bank_csv(
     """
 
     logger.info(
-        "import_bank_csv: iban=%s fmt=%s currency=%s file=%s",
-        bank_account,
+        "import_bank_csv: iban=…%s fmt=%s currency=%s file=%s",
+        bank_account[-4:],
         fmt,
         currency,
         csv_path.name,
@@ -1724,11 +1724,12 @@ def import_bank_csv(
         raise
     skipped = total - inserted
     logger.info(
-        "import_bank_csv done: inserted=%d skipped=%d replaced=%d batch=%s",
+        "import_bank_csv done: inserted=%d skipped=%d replaced=%d file=%s iban=…%s",
         inserted,
         skipped,
         len(removed),
-        import_batch,
+        csv_path.name,
+        bank_account[-4:],
     )
 
     _ensure_bank_fee_entities(conn, import_batch)
