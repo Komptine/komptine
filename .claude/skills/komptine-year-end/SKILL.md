@@ -19,6 +19,9 @@ komptine checkout: `uv run` runs there, and git would see the files.
      `POST /journal/entries`, then `POST /journal/entries/{id}/link-document`, through the API
      (`docs/playbook/README.md`, « Using the API »).
    - Costs of the year paid next year are accrued, and deferrals go through `POST /accruals`.
+   - Stock, a provision, a customer unlikely to pay, where the intake says there is one:
+     `docs/playbook/07-year-end.md` gives each entry. Stock without a count: never estimate it,
+     ask.
    - Check the depreciation (`uv run compta <slug> fa list`) and the payroll
      (`uv run compta <slug> wage status`).
 2. **Record each corporate-tax decision komptine cannot derive**, with its legal basis, through its
