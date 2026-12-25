@@ -13,7 +13,7 @@ import secrets
 import sqlite3
 import tempfile
 from collections.abc import Iterable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from fastapi import Request
@@ -225,10 +225,8 @@ def verify_session(conn: sqlite3.Connection, plaintext: str) -> str | None:
     stale = row["last_seen_at"] is None
     if not stale:
         try:
-            seen = datetime.strptime(row["last_seen_at"], "%Y-%m-%d %H:%M:%S").replace(
-                tzinfo=timezone.utc
-            )
-            stale = (datetime.now(timezone.utc) - seen).total_seconds() > _LAST_SEEN_REFRESH_SECONDS
+            seen = datetime.strptime(row["last_seen_at"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=UTC)
+            stale = (datetime.now(UTC) - seen).total_seconds() > _LAST_SEEN_REFRESH_SECONDS
         except ValueError:
             stale = True
     if stale:
@@ -678,7 +676,7 @@ def issue_token(conn: sqlite3.Connection, username: str, label: str) -> tuple[di
         "id": cursor.lastrowid,
         "username": username,
         "label": label.strip(),
-        "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+        "created_at": datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S"),
         "last_used_at": None,
         "revoked_at": None,
     }, plaintext

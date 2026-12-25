@@ -48,7 +48,7 @@ Route docstrings also publish this guidance at `/openapi.json` and `/docs`.
 
 ## Tech Stack
 
-Python >=3.10 · libsql/Turso · Click · FastAPI + uvicorn + python-multipart · Jinja2 (`src/komptine/templates/`) · markdown-it-py · xmlschema (Intervat XML checked offline) · openpyxl · boto3 · anthropic · pytest + ruff.
+Python >=3.11 · libsql/Turso · Click · FastAPI + uvicorn + python-multipart · Jinja2 (`src/komptine/templates/`) · markdown-it-py · xmlschema (Intervat XML checked offline) · openpyxl · boto3 · anthropic · pytest + ruff.
 
 ## Database Schema — index
 

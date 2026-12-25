@@ -79,7 +79,7 @@ coming (monthly VAT returns, CAMT.053 bank files) is in the
 
 ## Quick install
 
-You need Python 3.10 or later and git.
+You need Python 3.11 or later and git.
 
 ```bash
 # 1. Get komptine and install it in a virtual environment

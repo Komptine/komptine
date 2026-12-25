@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from komptine.db import Connection
 from komptine.entities import _normalize_iban
@@ -128,7 +128,7 @@ def _make_envelope(conn: Connection, entities: list[dict]) -> dict:
     company = row["value"] if row else None
     return {
         "komptine_entity_export": EXPORT_VERSION,
-        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "exported_at": datetime.now(UTC).isoformat(),
         "source_company": company,
         "entities": entities,
     }

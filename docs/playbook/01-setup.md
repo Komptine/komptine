@@ -14,7 +14,7 @@ uv sync
 uv run komptine --help
 ```
 
-Without uv: with Python 3.10 or later, `python -m venv .venv` in the checkout, activate it, then
+Without uv: with Python 3.11 or later, `python -m venv .venv` in the checkout, activate it, then
 `pip install -e .`. Each `uv run …` command of the playbook is then the same command without
 `uv run`, in that activated environment.
 
