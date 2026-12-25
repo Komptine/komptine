@@ -23,8 +23,9 @@ Four document types come out of it. A supplier's invoice is a ``purchase_invoice
 its credit note (root ``CreditNote``, what it credits stated as positive amounts) a
 ``credit_note_purchase_reversal``; a line billed without VAT under the reverse charge
 within Belgium sits on grid 87, and one whose reverse charge names no single grid sends
-the document to the review list (:func:`_reverse_charge_grid`). An e-invoice the company issued itself — its own VAT
-or enterprise number, or its own name, as the seller, as on its Peppol sales — is a
+the document to the review list (:func:`_reverse_charge_grid`). An e-invoice the company
+issued itself — its own VAT or enterprise number, or its own name, as the seller, as on
+its Peppol sales — is a
 ``sale_invoice`` or a ``credit_note_sale_reversal`` with its customer as the other
 party, each line on the sales grid its tax category names (:func:`_sale_grid`). A sale
 with a line whose grid the file does not say goes to the review list with that reason,
