@@ -891,9 +891,10 @@ def import_ubl_batch(
     02, 03 by rate, 00, 45 for a Belgian customer, 47 for an export). Stubs,
     structurally unusable pièces and documents with a line whose grid the file
     does not say (a sale's, a reverse-charged purchase's from abroad) route to
-    a review list; nothing is silently discarded, and no grid is guessed. Entity resolution is exact VAT/alias by default;
-    --entity-llm adds a fuzzy match to existing entities, with the model
-    KOMPTINE_ENTITY_LLM names.
+    a review list; nothing is silently discarded, and no grid is guessed.
+    Entity resolution is exact VAT/alias by default; --entity-llm adds a
+    fuzzy match to existing entities, with the model KOMPTINE_ENTITY_LLM
+    names.
     """
     from komptine.entities import _resolve_entity_llm_backend
     from komptine.ubl import DEFAULT_PURCHASE_GRID
