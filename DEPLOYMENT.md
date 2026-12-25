@@ -17,7 +17,7 @@ and 5): hosting komptine for others does not replace that registration.
 ## Prerequisites
 
 - A Linux server (Ubuntu recommended) with a public IP
-- Python 3.10 or later
+- Python 3.11 or later
 - A reverse proxy that handles TLS (Caddy, nginx, etc.)
 - DNS A record pointing to your server
 - Ports 80 and 443 open

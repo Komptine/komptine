@@ -19,7 +19,7 @@ classifiers = [
 ]
 license = "AGPL-3.0-or-later"
 license-files = ["LICENSE"]
-requires-python = ">=3.10"
+requires-python = ">=3.11"  # Pillow 13 needs it (see the Pillow floor below)
 dependencies = [
     "click>=8.0",
     "openpyxl>=3.0",
@@ -38,9 +38,8 @@ dependencies = [
     "markdown-it-py>=3.0",  # the tax advice page; HTML inside it is shown as text
     "xmlschema>=3",  # Intervat files checked against the official XSDs, offline
     # an image's size for the reading estimate, the pages of a merged scan; the floor drops
-    # the advisories on Pillow 12, the last release for Python 3.10
-    "pillow>=13; python_version >= '3.11'",
-    "pillow>=10; python_version < '3.11'",
+    # the advisories on Pillow 12, the last release for Python 3.10: hence Python 3.11
+    "pillow>=13",
 ]
 
 [project.scripts]
@@ -66,7 +65,7 @@ testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py310"
+target-version = "py311"
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "N", "UP", "B", "A", "SIM"]

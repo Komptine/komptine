@@ -97,6 +97,14 @@
   (pytest is not one of komptine's dependencies: `--with` adds it beside the locked environment
   without changing it). They use stand-in exception classes of both clients, and the installed
   client's own classes where it is present.
+- **The libraries that open outside files have floors, and Python follows.** pypdf and Pillow
+  open what a supplier or a scanner produced. Their floors in `pyproject.toml` (pypdf 7.2.0,
+  Pillow 13) are the first releases without the known advisories on crafted files, and `uv.lock`
+  keeps every floor (`tests/test_python_floor.py`). Pillow 13 needs Python 3.11, and the
+  advisories on Pillow 12, the last release for Python 3.10, are corrected in Pillow 13 alone: so
+  komptine asks for Python 3.11. The test job installs without the lock file and takes the
+  newest releases: a change of `uv.lock` is checked by building its environment (`uv sync
+  --frozen`) and running the suite there.
 - **The bound of a call is honest, priced from the published list.** Sources: Anthropic's PDF
   and vision documentation, its pricing and prompt-caching pages.
   - The document: a PDF page counts as 3,000 text tokens (the top of the published 1,500–3,000

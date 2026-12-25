@@ -190,7 +190,7 @@ def close_year(
         vat = compute_vat_return(conn, year, quarter, "quarter", _cache=vat_cache)
         vat_snapshots.append(_serialize_dataclass(vat))
 
-    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    now = datetime.datetime.now(datetime.UTC).isoformat()
 
     conn.execute(
         "INSERT INTO year_snapshots "
@@ -483,7 +483,7 @@ def reopen_year(
             f"closing. Withdraw those filings first."
         )
 
-    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    now = datetime.datetime.now(datetime.UTC).isoformat()
     for row in rows:
         conn.execute(
             "UPDATE year_snapshots SET superseded_at = ?, superseded_by = ? WHERE id = ?",
@@ -677,7 +677,7 @@ def mark_bnb_filed(
     if is_bnb_filed(conn, year):
         raise KomptineError(f"Year {year} BNB annual accounts are already filed")
 
-    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    now = datetime.datetime.now(datetime.UTC).isoformat()
     conn.execute(
         "INSERT INTO annual_filings "
         "(year, bnb_filed_at, bnb_filed_by, bnb_reference, notes) "
@@ -714,7 +714,7 @@ def mark_biztax_filed(
     if is_biztax_filed(conn, year):
         raise KomptineError(f"Year {year} ISoc return is already filed")
 
-    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    now = datetime.datetime.now(datetime.UTC).isoformat()
     if notes is not None:
         conn.execute(
             "UPDATE annual_filings SET biztax_filed_at = ?, biztax_filed_by = ?, "
