@@ -441,7 +441,7 @@ class TestCascade:
             "Void test",
             [
                 JournalEntryLine("6110", Decimal("121"), Decimal("0")),
-                JournalEntryLine("440", Decimal("0"), Decimal("121")),
+                JournalEntryLine("550", Decimal("0"), Decimal("121")),
             ],
         )
         _link_document(edl_db, entry_id, "doc_void", Decimal("121"), "2025-03-15")
@@ -453,6 +453,39 @@ class TestCascade:
             ("doc_void",),
         ).fetchone()
         assert row["cnt"] == 0
+
+    def test_void_document_waits_for_the_entry_that_books_it_unpaid(self, edl_db):
+        """An entry that holds the invoice on its trade account is deleted first: the
+        void would otherwise leave a payable, and its cost, without their invoice."""
+        from komptine.documents import void_document
+        from komptine.exceptions import ValidationError
+
+        _insert_document(
+            edl_db,
+            "doc_open",
+            "Supplier J",
+            "purchase_invoice",
+            Decimal("100"),
+            Decimal("21"),
+            Decimal("121"),
+        )
+        entry_id = create_journal_entry(
+            edl_db,
+            "2025-03-15",
+            "OD",
+            "Invoice to pay",
+            [
+                JournalEntryLine("6110", Decimal("121"), Decimal("0")),
+                JournalEntryLine("440", Decimal("0"), Decimal("121")),
+            ],
+        )
+        _link_document(edl_db, entry_id, "doc_open", Decimal("121"), "2025-03-15")
+
+        with pytest.raises(ValidationError, match=f"closing entry {entry_id}"):
+            void_document(edl_db, "doc_open", reason="test void", username="test-user")
+
+        delete_journal_entry(edl_db, entry_id, "invoice cancelled")
+        assert void_document(edl_db, "doc_open", reason="test void", username="test-user")
 
 
 class TestMatchReport:

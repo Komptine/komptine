@@ -30,7 +30,9 @@ accountant files.
   `journal auto-book-bank-to-account` does it when the movement names the invoice (structured
   communication, invoice number) or is the only one of that amount, and lists the others for
   `year-end settle <tx_id> <document_id> --username agent`. `year-end open-items` shows what is
-  still open, with its age.
+  still open, with its age. An invoice booked unpaid is neither voided nor marked as no invoice
+  while that entry holds it: the refusal lists what to undo first (its write-down, its
+  settlements, then the entry).
 - **Costs of the year paid next year** — social contributions for the last quarter, withholding
   tax, utilities, the accountant's fee: accrue them (`POST /journal/entries`, `45x`/`444`).
 - **Prepaid or accrued items** spanning two years: `POST /accruals` (deferral accounts 490–493).
@@ -72,6 +74,29 @@ accountant files.
   taxed, and komptine adds it to the base (return code 1009). The human or their accountant
   decides that: record their answer and its reason, never your own. A provision for taxes (`161`)
   or a deferred tax (`168`) stays an entry by hand, and keeps the fill sheet's blocker.
+
+  Books that already carry a provision when the exercise starts (in the opening balance, or
+  booked by hand in an earlier year) need one more answer with the first list, and `doctor` says
+  so: how much of that provision was taxed when it was booked. Ask the human for the last
+  corporate-tax return filed and read its code 1009, or its form 204.3 when the provision was
+  exempt; never assume either.
+
+  ```bash
+  uv run compta <slug> year-end set-provisions --year <year> --file provisions.json \
+      --opening-taxed <amount> --opening-basis "<the return or form it is read from>" \
+      --basis "<who was asked, when>" --username agent
+  ```
+
+  Without it komptine would add to the base a provision already taxed, and refuses the answer.
+- **Correcting an answer of an earlier year.** Each of these entries is the difference between
+  the answer and the books. Once the next year's answer is recorded, the earlier one no longer
+  changes: withdraw the later one first, correct the earlier year, then record the later one
+  again. Nothing changes under a later closed year.
+
+  ```bash
+  uv run compta <slug> year-end clear --year <later year> --provisions \
+      --reason "<why>" --username agent        # or --stock, or --write-down <document_id>
+  ```
 - **A customer unlikely to pay.** A receivable is written down when its payment at maturity is
   uncertain or compromised, in whole or in part (art. 3:46 of the same decree). `doctor` puts to
   the human every customer invoice still open at the closing date more than 90 days after it

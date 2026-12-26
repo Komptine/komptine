@@ -771,24 +771,25 @@ def _provisions_explained(
 ) -> bool:
     """Whether the recorded provisions account for the whole class 16 balance.
 
-    They do when the provisions standing in the records at both ends of the
-    period are the balances the books carry: each one then has its tax treatment
-    on record, the taxed ones in 1009. Otherwise the balance keeps its blocker.
+    They do when the provisions on record at both ends of the period are the
+    balances the books carry: each one then has its tax treatment on record, the
+    taxed ones in 1009. The start of the first answered exercise is what that
+    answer states the books opened with. Otherwise the balance keeps its blocker.
     """
     from komptine import year_end
 
     if not (start or end):
         return False
-    before = year_end.provisions_standing(conn, prior_end)
-    after = year_end.provisions_standing(conn, to_date)
-    if (
-        sum((p.amount for p in before), ZERO) != start
-        or sum((p.amount for p in after), ZERO) != end
-    ):
+    before = year_end.provisions_at(conn, prior_end) or (ZERO, ZERO)
+    after = year_end.provisions_at(conn, to_date) or (ZERO, ZERO)
+    if before[0] != start or after[0] != end:
         return False
-    exempt_start = sum((p.amount for p in before if p.tax == "exempt"), ZERO)
-    exempt = [p for p in after if p.tax == "exempt" and p.amount]
-    if exempt_start or exempt:
+    exempt_start = before[0] - before[1]
+    exempt_end = after[0] - after[1]
+    exempt = [
+        p for p in year_end.provisions_standing(conn, to_date) if p.tax == "exempt" and p.amount
+    ]
+    if exempt_start or exempt_end:
         notes.append(
             M_(
                 "Provisions recorded as exempt: start {start}, end {end} ({detail}). They stay"
@@ -801,7 +802,7 @@ def _provisions_explained(
                 " 204.3 : l'exonération suppose toutes les conditions de l'art. 48 CIR92 et des"
                 " art. 24 à 27 AR/CIR92.",
                 start=biztax_amount(exempt_start),
-                end=biztax_amount(sum((p.amount for p in exempt), ZERO)),
+                end=biztax_amount(exempt_end),
                 detail=" ; ".join(f"{p.label} {biztax_amount(p.amount)}" for p in exempt) or "—",
             )
         )
@@ -816,15 +817,17 @@ def _recorded_write_down_notes(conn, year_end, prior_end: str, to_date: str, not
     exempt = [w for w in after if w.tax_treatment == "exempt" and w.amount]
     if not (start or exempt):
         return
-    numbers = {
-        r["id"]: r["document_number"]
-        for r in conn.execute(
-            "SELECT id, document_number FROM documents WHERE id IN ("
-            + ",".join("?" * len(exempt))
-            + ")",
-            [w.document_id for w in exempt],
-        ).fetchall()
-    }
+    numbers = {}
+    if exempt:  # a write-down reversed in full leaves none to name
+        numbers = {
+            r["id"]: r["document_number"]
+            for r in conn.execute(
+                "SELECT id, document_number FROM documents WHERE id IN ("
+                + ",".join("?" * len(exempt))
+                + ")",
+                [w.document_id for w in exempt],
+            ).fetchall()
+        }
     notes.append(
         M_(
             "Write-downs on customer invoices recorded as exempt: exempt reserve 1101, start"

@@ -1387,16 +1387,26 @@ def _year_end_answers(conn: Connection, year: int) -> list[Finding]:
             )
         )
     if year_end.get_answer(conn, year, "provisions") is None:
-        found.append(
-            Finding(
-                "todo",
-                f"the provisions on 31 December {year} are not recorded: ask the human which"
-                " risks and charges call for one (a dispute, a warranty, a major repair), or"
-                " that none does",
-                f"komptine year-end set-provisions --year {year} --none --basis <text>"
-                " --username <you>",
-            )
+        asked = (
+            f"the provisions on 31 December {year} are not recorded: ask the human which"
+            " risks and charges call for one (a dispute, a warranty, a major repair), or"
+            " that none does"
         )
+        command = f"komptine year-end set-provisions --year {year} --none --basis <text>"
+        opening = year_end.provisions_opening(conn, year)
+        if opening is not None:
+            # A provision taxed when it was booked must not be taxed again: the first
+            # answer says where the taxed reserve starts.
+            asked += (
+                f". The books open the exercise with provisions of {opening}: ask too how much"
+                " of them was taxed when booked (the code 1009 of the last return filed; 0"
+                " when they were exempt, form 204.3)"
+            )
+            command = (
+                f"komptine year-end set-provisions --year {year} --file <provisions.json>"
+                " --opening-taxed <amount> --opening-basis <text> --basis <text>"
+            )
+        found.append(Finding("todo", asked, command + " --username <you>"))
     doubtful = year_end.receivables_to_review(conn, year)
     if doubtful:
         found.append(

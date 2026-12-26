@@ -14,7 +14,9 @@ import pytest
 
 from komptine import open_items
 from komptine.accounts import add_account
+from komptine.documents import dedup_void, set_not_invoice_or_assimilated, void_document
 from komptine.exceptions import KomptineError, ValidationError
+from komptine.journal import delete_journal_entry
 from komptine.matching import (
     _remaining_bank_amount,
     add_rule,
@@ -568,3 +570,194 @@ def test_a_settlement_whose_payment_left_the_trade_account_is_reported(books):
     (finding,) = open_items.inconsistencies(books)
 
     assert f"movement {tx} settles" in finding[1] and "booked on 703" in finding[1]
+
+
+# ---------------------------------------------------------------------------
+# What a settlement, a shared payment and a void may not leave behind
+# ---------------------------------------------------------------------------
+
+
+def test_settling_without_payment_needs_a_real_date_in_an_open_year(books):
+    _doc(books, "s1", "sale_invoice", CUSTOMER, "2025-12-10", "1000.00")
+    open_items.book_unpaid(books, YEAR, username=WHO)
+
+    for day in ("soon", "2026-02-30", "2025-12-30"):  # no date, no such day, before it was booked
+        with pytest.raises(ValidationError):
+            open_items.settle_without_payment(
+                books, "s1", settled_on=day, reason="set off against a credit note", username=WHO
+            )
+    _close(books, 2026)
+    with pytest.raises(KomptineError, match="2026"):
+        open_items.settle_without_payment(
+            books, "s1", settled_on="2026-02-01", reason="set off", username=WHO
+        )
+
+    assert open_items.list_settlements(books) == []
+
+
+def test_a_later_payment_shared_with_an_invoice_left_aside_is_left_too(books):
+    _doc(books, "s1", "sale_invoice", CUSTOMER, "2025-12-05", "1000.00")
+    _doc(books, "s2", "sale_invoice", CUSTOMER, "2025-12-06", "500.00")
+    tx = _tx(books, "2026-01-10", "1500.00", CUSTOMER)
+    manual_match(books, tx, "s1", username=WHO)
+    manual_match(books, tx, "s2", username=WHO)
+    books.commit()
+
+    alone = open_items.book_unpaid(books, YEAR, username=WHO, documents=["s1"])
+
+    assert alone.booked == [] and alone.settled == []
+    assert [d.document_id for d in alone.left] == ["s1"]
+    assert f"movement {tx}" in alone.left[0].blocker and "also pays" in alone.left[0].blocker
+    assert books.execute("SELECT COUNT(*) FROM allocations").fetchone()[0] == 2
+    preview = open_items.book_unpaid(books, YEAR, username=WHO, documents=["s1"], dry_run=True)
+    assert preview.booked == [] and [d.document_id for d in preview.left] == ["s1"]
+
+    # Booked together, the one payment settles both.
+    both = open_items.book_unpaid(books, YEAR, username=WHO)
+
+    assert sorted(doc.document_id for doc, _entry in both.booked) == ["s1", "s2"]
+    assert both.settled == [(tx, "s1", Decimal("1000.00")), (tx, "s2", Decimal("500.00"))]
+    assert open_items.open_items(books) == []
+    assert open_items.inconsistencies(books) == []
+
+
+def test_a_later_payment_for_a_receivable_and_a_payable_is_left_to_the_human(books):
+    # One receipt nets a customer's invoice against a credit note owed to us as a supplier's.
+    _doc(books, "s1", "sale_invoice", CUSTOMER, "2025-12-05", "600.00")
+    _doc(books, "c1", "credit_note_purchase_reversal", CUSTOMER, "2025-12-06", "400.00")
+    tx = _tx(books, "2026-01-10", "1000.00", CUSTOMER)
+    manual_match(books, tx, "s1", username=WHO)
+    manual_match(books, tx, "c1", username=WHO)
+    books.commit()
+
+    result = open_items.book_unpaid(books, YEAR, username=WHO)
+
+    assert result.booked == [] and result.settled == []
+    assert sorted(d.document_id for d in result.left) == ["c1", "s1"]
+    assert all("400 and 440" in d.blocker for d in result.left)
+    assert books.execute("SELECT COUNT(*) FROM allocations").fetchone()[0] == 2
+
+
+def test_an_invoice_booked_unpaid_is_not_voided_or_excluded_until_undone(books):
+    _doc(books, "s1", "sale_invoice", CUSTOMER, "2025-12-10", "1000.00")
+    open_items.book_unpaid(books, YEAR, username=WHO)
+    tx = _tx(books, "2026-01-10", "400.00", CUSTOMER)
+    open_items.settle(books, tx, "s1", username=WHO)
+
+    with pytest.raises(ValidationError, match="booked unpaid"):
+        void_document(books, "s1", reason="sent twice", username=WHO)
+    books.rollback()
+    with pytest.raises(ValidationError, match="booked unpaid"):
+        set_not_invoice_or_assimilated(
+            books, "s1", value=True, username=WHO, reason="a reminder, not an invoice"
+        )
+    books.rollback()
+
+    flags = books.execute(
+        "SELECT is_void, not_invoice_or_assimilated FROM documents WHERE id = 's1'"
+    ).fetchone()
+    assert tuple(flags) == (0, 0)
+    (item,) = open_items.open_items(books)
+    assert item.open == Decimal("600.00")
+
+    # Undone in order — the settlement, then the closing entry — the invoice can go.
+    (settlement,) = open_items.list_settlements(books, "s1")
+    open_items.unsettle(books, settlement["id"], username=WHO, reason="invoice sent twice")
+    delete_journal_entry(books, item.entry_ids[0], "invoice sent twice", deleted_by=WHO)
+    books.commit()
+    assert void_document(books, "s1", reason="sent twice", username=WHO)
+
+
+def test_a_voided_or_excluded_invoice_is_no_open_item(books):
+    _doc(books, "s1", "sale_invoice", CUSTOMER, "2025-12-10", "1000.00")
+    _doc(books, "s2", "sale_invoice", CUSTOMER, "2025-12-11", "700.00")
+    open_items.book_unpaid(books, YEAR, username=WHO)
+    tx = _tx(books, "2026-01-10", "400.00", CUSTOMER, text="S1")
+    open_items.settle(books, tx, "s1", username=WHO)
+    # Books written before the guard, or by another hand.
+    books.execute("UPDATE documents SET is_void = 1 WHERE id = 's1'")
+    books.execute("UPDATE documents SET not_invoice_or_assimilated = 1 WHERE id = 's2'")
+    books.commit()
+
+    assert open_items.open_items(books, include_settled=True) == []
+    (finding,) = open_items.inconsistencies(books)
+    assert "document s1" in finding[1] and finding[2] == "error"
+
+
+def test_a_movement_that_settles_on_one_account_is_not_moved_to_another(books):
+    _doc(books, "s1", "sale_invoice", CUSTOMER, "2025-12-05", "600.00")
+    _doc(books, "c1", "credit_note_purchase_reversal", SUPPLIER, "2025-12-06", "400.00")
+    open_items.book_unpaid(books, YEAR, username=WHO)
+    assert {i.document_id: i.account_code for i in open_items.open_items(books)} == {
+        "s1": "400",
+        "c1": "440",
+    }
+    tx = _tx(books, "2026-01-10", "1000.00", CUSTOMER)
+    open_items.settle(books, tx, "s1", username=WHO)
+
+    with pytest.raises(ValidationError, match="already settles"):
+        open_items.settle(books, tx, "c1", username=WHO)
+    books.rollback()
+
+    assert _lines(books, tx_id=tx)[1][1] == "400"
+    assert [s["document_id"] for s in open_items.list_settlements(books)] == ["s1"]
+    assert open_items.inconsistencies(books) == []
+
+
+def test_a_movement_in_another_currency_is_put_to_the_human_dry_run_or_not(books):
+    _doc(books, "s1", "sale_invoice", CUSTOMER, "2025-12-10", "1000.00")
+    open_items.book_unpaid(books, YEAR, username=WHO)
+    tx = _tx(books, "2026-01-10", "1000.00", CUSTOMER)
+    books.execute("UPDATE bank_transactions SET currency = 'USD' WHERE id = ?", (tx,))
+    books.commit()
+    rows = books.execute(
+        "SELECT id, amount, entity_id, structured_comm, free_comm FROM bank_transactions"
+    ).fetchall()
+
+    plan = open_items.settlement_plan(books, rows)
+
+    assert [i.document_id for i in plan[tx]] == ["s1"]  # candidates, never a settlement
+
+
+def test_a_settlement_refused_for_a_closed_year_does_not_stop_the_run(books, monkeypatch):
+    from komptine.exceptions import YearClosedError
+
+    _doc(books, "s1", "sale_invoice", CUSTOMER, "2025-12-10", "1000.00")
+    open_items.book_unpaid(books, YEAR, username=WHO)
+    tx = _tx(books, "2026-01-10", "1000.00", CUSTOMER)
+
+    def closed(*_args, **_kwargs):
+        raise YearClosedError(2026)
+
+    monkeypatch.setattr(open_items, "settle", closed)
+
+    result = auto_book_bank_to_account(books, username=WHO)
+
+    assert result.settled == []
+    (left,) = result.open_item_candidates
+    assert left.bank_tx_id == tx and "2026" in left.reason
+    assert _lines(books, tx_id=tx) == []
+
+
+def test_an_appropriation_account_never_takes_an_unpaid_invoice(books):
+    add_account(books, "793", "Loss to be carried forward", "income")
+    _doc(books, "s1", "sale_invoice", CUSTOMER, "2025-12-10", "1000.00")
+
+    (doc,) = open_items.unpaid_at_closing(books, YEAR, accounts={"s1": "793"})
+
+    assert "appropriat" in doc.blocker
+    assert open_items.book_unpaid(books, YEAR, username=WHO, accounts={"s1": "793"}).booked == []
+
+
+def test_a_copy_booked_unpaid_is_not_voided_with_the_duplicates(books):
+    _doc(books, "s1", "sale_invoice", CUSTOMER, "2025-12-10", "1000.00")
+    _doc(books, "s2", "sale_invoice", CUSTOMER, "2025-12-10", "1000.00", number="S1")
+    open_items.book_unpaid(books, YEAR, username=WHO, documents=["s2"])
+
+    result = dedup_void(books, username=WHO)
+    books.commit()
+
+    assert result.voided == 0
+    (skipped,) = result.skipped
+    assert skipped["id"] == "s2" and "booked unpaid" in skipped["reason"]
+    assert [i.document_id for i in open_items.open_items(books)] == ["s2"]

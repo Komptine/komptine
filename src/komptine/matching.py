@@ -19,7 +19,7 @@ from komptine.db import (
     sql_cents,
     sql_money_sum,
 )
-from komptine.exceptions import ValidationError
+from komptine.exceptions import KomptineError, ValidationError
 from komptine.journal import (
     JournalEntryLine,
     create_journal_entry,
@@ -3686,7 +3686,7 @@ def auto_book_bank_to_account(
                 _open_items.settle(
                     conn, row["id"], hit.document_id, username=username or "auto-book"
                 )
-            except ValidationError as exc:
+            except KomptineError as exc:  # a refusal, a closed year: left to the human
                 conn.rollback()
                 refused = str(exc)
         if isinstance(hit, tuple) or refused:

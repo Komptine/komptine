@@ -838,6 +838,16 @@ def _describe_links(n_alloc: int, n_edl: int) -> str:
     return " and ".join(parts)
 
 
+def _refuse_while_booked_unpaid(conn: Connection, doc_id: str) -> None:
+    """An invoice booked unpaid keeps its closing entry, settlements and write-down:
+    it is neither voided nor marked as no invoice until those are undone."""
+    from komptine.open_items import booked_unpaid_hold
+
+    hold = booked_unpaid_hold(conn, doc_id)
+    if hold:
+        raise ValidationError(hold)
+
+
 def set_not_invoice_or_assimilated(
     conn: Connection,
     doc_id: str,
@@ -888,7 +898,8 @@ def set_not_invoice_or_assimilated(
 
     Raises:
         ValidationError: If the document is unknown, it is attached to a payment
-            while carrying real VAT grids, or username/reason are empty.
+            while carrying real VAT grids, it is booked unpaid on a trade account
+            (``open_items.booked_unpaid_hold``), or username/reason are empty.
     """
     from komptine.audit import log_audit, require_audit_identity
 
@@ -910,6 +921,7 @@ def set_not_invoice_or_assimilated(
     # Clearing the flag stays allowed whatever the links are, so a wrong
     # exclusion can always be undone.
     if new_val:
+        _refuse_while_booked_unpaid(conn, doc_id)
         n_alloc, n_edl = _payment_links(conn, doc_id)
         if n_alloc or n_edl:
             from komptine.vat import document_is_vat_neutral
@@ -1956,6 +1968,10 @@ def void_document(conn: Connection, doc_id: str, *, reason: str, username: str) 
     Unlike the flag setters, this commits: the cascade spans several tables and
     bulk callers void document-by-document inside a try/except, so each void has
     to stand on its own (see design/documents-and-files.md).
+
+    An invoice booked unpaid at a closing date is refused until its write-down,
+    settlements and closing entry are undone (``open_items.booked_unpaid_hold``):
+    the cascade would leave each of them without its invoice.
     """
     logger.info("void_document: doc=%s reason=%s by=%s", doc_id, reason, username)
     from komptine.audit import require_audit_identity
@@ -1977,6 +1993,7 @@ def void_document(conn: Connection, doc_id: str, *, reason: str, username: str) 
         from komptine.year_close import check_year_closed_for_date
 
         check_year_closed_for_date(conn, row["document_date"])
+    _refuse_while_booked_unpaid(conn, doc_id)
 
     conn.execute("UPDATE documents SET is_void = 1 WHERE id = ?", (doc_id,))
 
@@ -2102,7 +2119,8 @@ class DedupVoidResult:
     """Result of deduplicating documents by voiding newer duplicates.
 
     ``skipped`` lists the copies left alone because their year is closed or
-    BNB-filed, each with its ``reason``.
+    BNB-filed, or because they are booked unpaid on a trade account, each with
+    its ``reason``.
     """
 
     voided: int
@@ -2117,7 +2135,8 @@ def dedup_void(conn: Connection, *, dry_run: bool = False, username: str) -> Ded
     and polarity: a credit note is never voided as a copy of the invoice it
     reverses (the rule of :func:`detect_duplicates`). Within each
     group the document with the lowest rowid (earliest insertion) is kept; all
-    others are voided, except a copy dated in a closed or BNB-filed year, which
+    others are voided, except a copy dated in a closed or BNB-filed year or
+    booked unpaid at a closing date (``open_items.booked_unpaid_hold``), which
     is listed in ``skipped`` (:func:`void_document` refuses it too).
 
     When *dry_run* is True, no changes are written — the result reports what
@@ -2126,6 +2145,7 @@ def dedup_void(conn: Connection, *, dry_run: bool = False, username: str) -> Ded
     """
     from komptine.audit import log_audit
     from komptine.journal import delete_journal_entry
+    from komptine.open_items import booked_unpaid_hold
     from komptine.year_close import year_lock
 
     if not username:
@@ -2164,6 +2184,17 @@ def dedup_void(conn: Connection, *, dry_run: bool = False, username: str) -> Ded
                         "date": doc["document_date"],
                         "kept": docs[0]["id"],
                         "reason": f"year {doc['document_date'][:4]} is {lock}",
+                    }
+                )
+                continue
+            hold = booked_unpaid_hold(conn, doc["id"])
+            if hold is not None:
+                skipped.append(
+                    {
+                        "id": doc["id"],
+                        "date": doc["document_date"],
+                        "kept": docs[0]["id"],
+                        "reason": hold,
                     }
                 )
                 continue

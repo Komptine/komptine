@@ -23,6 +23,13 @@ AR/CIR92). komptine does not judge the conditions: the human does, and states wh
 **Zero rows = unchanged.** Books with no row in ``year_end_answers`` and
 ``receivable_write_downs`` compute exactly as before.
 
+**An answer is computed from the books as they stand.** Its entry is the difference
+between what the human states and what the accounts carry, so an answer a later year
+rests on never changes under it: the later answer is withdrawn first, and nothing
+changes under a later closed year. The first provisions answer of books that already
+carry a provision says how much of it was among the taxed reserves at the start
+(:func:`set_provisions`), or what an earlier year taxed would be taxed again.
+
 See ``design/year-end.md``.
 """
 
@@ -89,33 +96,89 @@ def _who_and_basis(operation: str, username: str, basis: str) -> tuple[str, str]
 
 
 def _open_exercise(conn: Connection, year: int) -> str:
-    """The closing date of ``year``, refused when the year is closed."""
+    """The closing date of ``year``, refused when the year or a later one is closed.
+
+    An answer books an entry on the closing date: the balances it leaves are the ones
+    every later year starts from, so it never moves under a later closed year.
+    """
     from komptine.open_items import closing_span
-    from komptine.year_close import check_year_closed
+    from komptine.year_close import check_year_closed, year_lock
 
     _start, closing = closing_span(conn, year)
     check_year_closed(conn, year)
+    later = conn.execute(
+        "SELECT year FROM year_snapshots WHERE year > ? AND superseded_at IS NULL ORDER BY year",
+        (year,),
+    ).fetchall()
+    for row in later:
+        lock = year_lock(conn, row["year"])
+        if lock:
+            raise ValidationError(
+                f"{row['year']} is {lock} and starts from the balances {year} closes with:"
+                f" nothing of the closing of {year} changes until {row['year']} is reopened"
+            )
     return closing
 
 
-def _balance(conn: Connection, prefixes: tuple[str, ...], through: str, *, credit: bool) -> Decimal:
-    """The balance of the accounts under ``prefixes`` on ``through``, write-down
-    contras (30 9 … 34 9) left out. ``credit`` gives a liability its natural sign."""
+def _no_later_answer(conn: Connection, year: int, question: str) -> None:
+    """Refuse to change or withdraw an answer a later year's answer was computed from."""
+    row = conn.execute(
+        "SELECT MIN(year) AS year FROM year_end_answers WHERE question = ? AND year > ?",
+        (question, year),
+    ).fetchone()
+    if row is not None and row["year"] is not None:
+        later = row["year"]
+        raise ValidationError(
+            f"The {question} answer of {later} is on record, and its entry is the difference"
+            f" with the books as {year} left them: withdraw it first (komptine year-end clear"
+            f" --year {later} --{question}), change {year}, then record {later} again"
+        )
+
+
+def _no_later_decision(conn: Connection, document_id: str, year: int) -> None:
+    """The same for one invoice's write-down: a later year's decision rests on this one."""
+    row = conn.execute(
+        "SELECT MIN(year) AS year FROM receivable_write_downs WHERE document_id = ? AND year > ?",
+        (document_id, year),
+    ).fetchone()
+    if row is not None and row["year"] is not None:
+        later = row["year"]
+        raise ValidationError(
+            f"The write-down of {later} on {document_id} is on record, and its entry is the"
+            f" change since {year}: withdraw that decision first (komptine year-end clear --year"
+            f" {later} --write-down {document_id}), change {year}, then record {later} again"
+        )
+
+
+def _balance(
+    conn: Connection,
+    prefixes: tuple[str, ...],
+    through: str,
+    *,
+    credit: bool,
+    without: int | None = None,
+) -> Decimal:
+    """The balance of the accounts under ``prefixes`` on ``through``. ``credit`` gives
+    a liability its natural sign; ``without`` leaves one entry out (the one a new
+    answer replaces)."""
     plus, minus = ("jel.credit", "jel.debit") if credit else ("jel.debit", "jel.credit")
     like = " OR ".join("jel.account_code LIKE ?" for _ in prefixes)
     row = conn.execute(
         f"SELECT COALESCE({sql_money_sum(plus, minus=minus)}, 0) AS balance "
         "FROM journal_entry_lines jel JOIN journal_entries je ON je.id = jel.entry_id "
-        f"WHERE ({like}) AND je.entry_date <= ?",
-        (*(f"{p}%" for p in prefixes), through),
+        f"WHERE ({like}) AND je.entry_date <= ? AND je.id IS NOT ?",
+        (*(f"{p}%" for p in prefixes), through, without),
     ).fetchone()
     return Decimal(str(row["balance"])).quantize(_CENT)
 
 
-def _stock_balance(conn: Connection, account: str, through: str) -> Decimal:
+def _stock_balance(
+    conn: Connection, account: str, through: str, *, without: int | None = None
+) -> Decimal:
+    """The stock of one family on ``through``, its write-down contra (30 9 … 34 9) left out."""
     family = account[:2]
-    return _balance(conn, (family,), through, credit=False) - _balance(
-        conn, (family + "9",), through, credit=False
+    return _balance(conn, (family,), through, credit=False, without=without) - _balance(
+        conn, (family + "9",), through, credit=False, without=without
     )
 
 
@@ -235,6 +298,7 @@ def clear_answer(conn: Connection, year: int, question: str, *, username: str, r
 
     who, why = require_audit_identity("clear_year_end_answer", username=username, reason=reason)
     _open_exercise(conn, year)
+    _no_later_answer(conn, year, question)
     previous = get_answer(conn, year, question)
     if previous is None:
         raise ValidationError(f"No {question} answer is recorded for {year}")
@@ -301,14 +365,16 @@ def set_stock(
     way). A new answer for the same year replaces the previous one and its entry.
 
     Raises:
-        ValidationError: no username or basis, an unknown kind, or a stock standing
+        ValidationError: no username or basis, an unknown kind, a stock standing
             in the books that the answer does not mention (give it a count, 0
-            included: komptine never empties a stock account unasked).
+            included: komptine never empties a stock account unasked), or a later
+            year whose stock is on record or whose books are closed.
     """
     from komptine.journal import JournalEntryLine
 
     who, why = _who_and_basis("recording the stock", username, basis)
     closing = _open_exercise(conn, year)
+    _no_later_answer(conn, year, "stock")
     counted = {}
     for kind, value in (counts or {}).items():
         if kind not in STOCK_KINDS:
@@ -316,23 +382,24 @@ def set_stock(
                 f"Unknown kind of stock {kind!r}: one of {', '.join(STOCK_KINDS)}"
             )
         counted[kind] = _money(value, f"stock of {kind}")
+    previous = get_answer(conn, year, "stock")
+    replaced = previous.entry_id if previous else None
+    for kind, (account, _variation) in STOCK_KINDS.items():
+        booked = _stock_balance(conn, account, closing, without=replaced)
+        if kind not in counted and booked != _ZERO:
+            raise ValidationError(
+                f"The books carry {booked} of {kind} (class {account[:2]}) on {closing}:"
+                f" give its count, 0 if nothing is left"
+            )
+    # Only an answer that will be recorded adds its accounts to the chart.
     _ensure_accounts(conn, {a for kind in counted for a in STOCK_KINDS[kind]})
     try:
-        previous = get_answer(conn, year, "stock")
-        _drop_entry(
-            conn, previous.entry_id if previous else None, who, f"stock of {year} recorded again"
-        )
+        _drop_entry(conn, replaced, who, f"stock of {year} recorded again")
         lines = []
         for kind, (account, variation) in STOCK_KINDS.items():
-            booked = _stock_balance(conn, account, closing)
             if kind not in counted:
-                if booked != _ZERO:
-                    raise ValidationError(
-                        f"The books carry {booked} of {kind} (class {account[:2]}) on {closing}:"
-                        f" give its count, 0 if nothing is left"
-                    )
                 continue
-            change = counted[kind] - booked
+            change = counted[kind] - _stock_balance(conn, account, closing)
             label = f"Stock {closing}: {kind.replace('_', ' ')}"
             if change > _ZERO:
                 lines += [
@@ -396,6 +463,80 @@ def provisions_of(answer: Answer | None) -> tuple[Provision, ...]:
     return tuple(_provision(item) for item in answer.answer.get("items", ()))
 
 
+def provisions_opening(conn: Connection, year: int) -> Decimal | None:
+    """The provisions the first answer must account for: what the books carried the
+    day before the exercise ending in ``year`` began, when no earlier answer covers
+    them. None when an earlier answer exists or the books opened with none.
+
+    The opening entry counts whatever its date, as in the return's own opening
+    balances (``biztax._booked_balance``).
+    """
+    from komptine.biztax import _booked_balance
+    from komptine.open_items import closing_span
+
+    if _earlier_provisions(conn, year) is not None:
+        return None
+    start, _closing = closing_span(conn, year)
+    eve = f"{int(start[:4]) - 1}-12-31"
+    balance = sum(
+        (
+            _booked_balance(conn, prefix, eve)
+            for _account, prefixes, _charge, _reversal in PROVISION_KINDS.values()
+            for prefix in prefixes
+        ),
+        _ZERO,
+    ).quantize(_CENT)
+    return balance if balance != _ZERO else None
+
+
+def _earlier_provisions(conn: Connection, year: int) -> int | None:
+    """The latest year before ``year`` whose provisions are on record."""
+    row = conn.execute(
+        "SELECT MAX(year) AS year FROM year_end_answers WHERE question = 'provisions' AND year < ?",
+        (year,),
+    ).fetchone()
+    return row["year"] if row is not None else None
+
+
+def _opening_statement(conn: Connection, year: int, taxed, basis: str | None) -> dict | None:
+    """What the answer of ``year`` records about the provisions the books opened with."""
+    why = (basis or "").strip()
+    given = taxed is not None or bool(why)
+    earlier = _earlier_provisions(conn, year)
+    if earlier is not None and given:
+        raise ValidationError(
+            f"The provisions answer of {earlier} is on record: the exercise ending in {year}"
+            " starts from it and takes no opening statement"
+        )
+    balance = provisions_opening(conn, year)
+    if balance is None:
+        if given:
+            raise ValidationError(
+                f"The books open the exercise ending in {year} with no provision: there is"
+                " nothing to state about its opening"
+            )
+        return None
+    if taxed is None:
+        raise ValidationError(
+            f"The books open the exercise ending in {year} with provisions of {balance} that"
+            " no earlier answer covers: say how much of them stood among the taxed reserves"
+            " on that day (--opening-taxed: the code 1009 of the last return filed; 0 when"
+            " they were exempt, form 204.3) and what that rests on (--opening-basis)."
+            " Without it, a provision taxed the year it was booked would be taxed again"
+        )
+    amount = _money(taxed, "the taxed part of the opening provisions")
+    if not why:
+        raise ValidationError(
+            "The taxed part of the opening provisions needs its basis (--opening-basis): the"
+            " return or the form 204.3 it is read from"
+        )
+    if amount > balance:
+        raise ValidationError(
+            f"The taxed part ({amount}) exceeds the provisions the books open with ({balance})"
+        )
+    return {"balance": str(balance), "taxed": str(amount), "basis": why}
+
+
 def set_provisions(
     conn: Connection,
     year: int,
@@ -403,6 +544,8 @@ def set_provisions(
     items: list[dict] | None,
     basis: str,
     username: str,
+    opening_taxed: Decimal | None = None,
+    opening_basis: str | None = None,
 ) -> Answer:
     """Record the provisions standing on the closing date of ``year`` and book them.
 
@@ -413,15 +556,26 @@ def set_provisions(
     / 6380, a use or reversal through 6351 / 6361 / 6371 / 6381. A new answer for
     the same year replaces the previous one and its entry.
 
+    **Books that already carry a provision.** The first answer of books that open
+    the exercise with a provision (:func:`provisions_opening`) states how much of it
+    stood among the taxed reserves that day (``opening_taxed``, 0 when it was
+    exempt) and what that rests on (``opening_basis``). It is where the taxed
+    reserve starts: without it a provision taxed the year it was booked would enter
+    the base again, and its reversal would never give that tax back.
+
     Raises:
         ValidationError: no username or basis, an item without label, amount, tax
-            treatment or tax basis, or a provision standing in the books that the
-            answer does not mention (give that kind an amount, 0 to reverse it).
+            treatment or tax basis, a provision standing in the books that the
+            answer does not mention (give that kind an amount, 0 to reverse it), an
+            opening statement missing, beyond the opening balance or given where
+            none is due, or a later year whose provisions are on record or whose
+            books are closed.
     """
     from komptine.journal import JournalEntryLine
 
     who, why = _who_and_basis("recording the provisions", username, basis)
     closing = _open_exercise(conn, year)
+    _no_later_answer(conn, year, "provisions")
     listed = [_provision(item) for item in (items or [])]
     totals: dict[str, Decimal] = {}
     for item in listed:
@@ -430,26 +584,25 @@ def set_provisions(
     for kind in totals:
         account, _prefixes, charge, reversal = PROVISION_KINDS[kind]
         needed |= {account, charge, reversal}
+    previous = get_answer(conn, year, "provisions")
+    replaced = previous.entry_id if previous else None
+    for kind, (account, prefixes, _charge, _reversal) in PROVISION_KINDS.items():
+        booked = _balance(conn, prefixes, closing, credit=True, without=replaced)
+        if kind not in totals and booked != _ZERO:
+            raise ValidationError(
+                f"The books carry a provision of {booked} for {kind} ({account}) on"
+                f" {closing}: list it with its amount, 0 if it is no longer needed"
+            )
+    opening = _opening_statement(conn, year, opening_taxed, opening_basis)
+    # Only an answer that will be recorded adds its accounts to the chart.
     _ensure_accounts(conn, needed)
     try:
-        previous = get_answer(conn, year, "provisions")
-        _drop_entry(
-            conn,
-            previous.entry_id if previous else None,
-            who,
-            f"provisions of {year} recorded again",
-        )
+        _drop_entry(conn, replaced, who, f"provisions of {year} recorded again")
         lines = []
         for kind, (account, prefixes, charge, reversal) in PROVISION_KINDS.items():
-            booked = _balance(conn, prefixes, closing, credit=True)
             if kind not in totals:
-                if booked != _ZERO:
-                    raise ValidationError(
-                        f"The books carry a provision of {booked} for {kind} ({account}) on"
-                        f" {closing}: list it with its amount, 0 if it is no longer needed"
-                    )
                 continue
-            change = totals[kind] - booked
+            change = totals[kind] - _balance(conn, prefixes, closing, credit=True)
             label = f"Provisions {closing}: {kind.replace('_', ' ')}"
             if change > _ZERO:
                 lines += [
@@ -477,6 +630,8 @@ def set_provisions(
             if listed
             else {"none": True}
         )
+        if opening is not None:
+            answer["opening"] = opening
         return _record(
             conn, year, "provisions", answer, why, who, closing, lines, f"Provisions {closing}"
         )
@@ -495,6 +650,37 @@ def provisions_standing(conn: Connection, as_of: str) -> tuple[Provision, ...]:
     if row is None or row["year"] is None:
         return ()
     return provisions_of(get_answer(conn, row["year"], "provisions"))
+
+
+def provisions_at(conn: Connection, as_of: str) -> tuple[Decimal, Decimal] | None:
+    """(total, taxed part) of the provisions on record on ``as_of``; None without a record.
+
+    From the latest answer whose closing date is on or before that day. Before the
+    first answer, from what that answer states the books opened with: no record says
+    how the provisions moved earlier, so every earlier day reads those figures and no
+    earlier year's tax base moves when the first answer is recorded.
+    """
+    if not _has_rows(conn, "year_end_answers"):
+        return None
+    standing = provisions_standing(conn, as_of)
+    covered = conn.execute(
+        "SELECT 1 FROM year_end_answers WHERE question = 'provisions' AND year <= ? LIMIT 1",
+        (_closed_through(as_of),),
+    ).fetchone()
+    if covered is not None:
+        return (
+            sum((p.amount for p in standing), _ZERO).quantize(_CENT),
+            sum((p.amount for p in standing if p.tax == "taxed"), _ZERO).quantize(_CENT),
+        )
+    first = conn.execute(
+        "SELECT MIN(year) AS year FROM year_end_answers WHERE question = 'provisions'"
+    ).fetchone()
+    if first is None or first["year"] is None:
+        return None
+    opening = get_answer(conn, first["year"], "provisions").answer.get("opening")
+    if opening is None:
+        return None
+    return Decimal(opening["balance"]), Decimal(opening["taxed"])
 
 
 def _closed_through(as_of: str) -> int:
@@ -572,7 +758,8 @@ def set_write_down(
     Raises:
         ValidationError: no username or reason, the invoice is not a customer
             invoice booked unpaid, the amount exceeds what was open at the closing
-            date, or a positive amount comes without tax treatment and basis.
+            date, a positive amount comes without tax treatment and basis, or a
+            later year holds a decision on this invoice or is closed.
     """
     from komptine.audit import log_audit
     from komptine.journal import JournalEntryLine, create_journal_entry
@@ -580,6 +767,7 @@ def set_write_down(
 
     who, why = _who_and_basis("recording a write-down", username, reason)
     closing = _open_exercise(conn, year)
+    _no_later_decision(conn, document_id, year)
     standing = _money(amount, "write-down")
     item = next(
         (
@@ -705,6 +893,7 @@ def clear_write_down(
 
     who, why = require_audit_identity("clear_write_down", username=username, reason=reason)
     _open_exercise(conn, year)
+    _no_later_decision(conn, document_id, year)
     row = conn.execute(
         f"SELECT {_WRITE_DOWN_COLUMNS} FROM receivable_write_downs "
         "WHERE document_id = ? AND year = ?",
@@ -781,10 +970,8 @@ def _has_rows(conn: Connection, table: str) -> bool:
 
 def taxed_provisions(conn: Connection, as_of: str) -> Decimal:
     """Return code 1009 on ``as_of``: the provisions recorded as taxed, standing then."""
-    if not _has_rows(conn, "year_end_answers"):
-        return _ZERO.quantize(_CENT)
-    standing = provisions_standing(conn, as_of)
-    return sum((p.amount for p in standing if p.tax == "taxed"), _ZERO).quantize(_CENT)
+    recorded = provisions_at(conn, as_of)
+    return (recorded[1] if recorded else _ZERO).quantize(_CENT)
 
 
 def taxed_receivable_write_downs(conn: Connection, as_of: str) -> Decimal:

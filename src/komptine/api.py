@@ -3368,7 +3368,10 @@ def create_app() -> FastAPI:
                     "write-down recorded per customer invoice and a provision recorded "
                     "at the closing date (komptine year-end write-down / set-provisions) "
                     "carry the treatment the human stated: taxed ones join that reserve "
-                    "(write-downs 1020, provisions 1009), exempt ones are a note. None of "
+                    "(write-downs 1020, provisions 1009), exempt ones are a note. Books "
+                    "that carry a provision before the first recorded answer state with "
+                    "it how much was already taxed (--opening-taxed, --opening-basis): "
+                    "the reserve starts there, so nothing is taxed twice. None of "
                     "it reaches an exercise whose ISoc return was filed before "
                     "the date these rules took effect (write_downs.RULE_SINCE)."
                 ),
@@ -3482,7 +3485,10 @@ def create_app() -> FastAPI:
                     "unallocated. If this document was the canonical in a "
                     "duplicate group, its duplicates are promoted (duplicate_of "
                     "cleared). Voided documents are hidden from list queries but "
-                    "remain in the database for audit."
+                    "remain in the database for audit. Refused for an invoice an entry "
+                    "holds unpaid on its trade account 400 / 440 (komptine year-end "
+                    "book-unpaid, or an entry by hand linked to it) until its write-down, "
+                    "settlements and that entry are undone: the answer lists them."
                 ),
                 "unvoid_document": (
                     "POST /documents/{doc_id}/unvoid — restore a voided document "
@@ -5891,6 +5897,10 @@ def create_app() -> FastAPI:
         linked journal entries with audit snapshots, and leaves bank transactions
         unallocated. Voiding a canonical duplicate promotes its copies (clears
         duplicate_of). Voids remain in the database for audit, hidden from lists.
+
+        Refused for an invoice an entry holds unpaid on its trade account (400 /
+        440), booked at a closing date or by hand: the answer lists what to undo
+        first (its write-down, its settlements, that entry).
         """
         from komptine.auth import require_authenticated_user
         from komptine.documents import void_document

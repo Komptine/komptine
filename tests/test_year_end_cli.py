@@ -168,6 +168,59 @@ def test_the_three_answers_from_the_command_line(cli_conn, tmp_path):
     assert "stock: not recorded" in _run("year-end", "show", "--year", "2025").output
 
 
+def test_the_first_answer_of_books_that_carry_a_provision_states_its_opening(cli_conn, tmp_path):
+    from komptine.cli import get_connection
+    from komptine.journal import JournalEntryLine, create_journal_entry
+
+    conn = get_connection()
+    for code, label, kind in (
+        ("140", "Profit carried forward", "equity"),
+        ("164", "Provisions for other risks", "liability"),
+    ):
+        add_account(conn, code, label, kind)
+    create_journal_entry(
+        conn,
+        "2025-01-01",
+        "OUV",
+        "opening",
+        [
+            JournalEntryLine("140", Decimal("5000"), Decimal("0")),
+            JournalEntryLine("164", Decimal("0"), Decimal("5000")),
+        ],
+    )
+    conn.commit()
+    conn.close()
+    listing = tmp_path / "provisions.json"
+    listing.write_text(
+        json.dumps(
+            [
+                {
+                    "kind": "other",
+                    "label": "claim of a former supplier",
+                    "amount": "5000",
+                    "tax": "taxed",
+                    "tax_basis": "general risk",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    command = ("year-end", "set-provisions", "--year", "2025", "--file", str(listing),
+               "--basis", "reviewed with the manager", *WHO)  # fmt: skip
+
+    refused = _run(*command, ok=False)
+    assert refused.exit_code == 1 and "--opening-taxed" in refused.output
+    not_an_amount = _run(*command, "--opening-taxed", "all", "--opening-basis", "x", ok=False)
+    assert not_an_amount.exit_code == 1 and "not an amount" in not_an_amount.output
+
+    done = _run(
+        *command, "--opening-taxed", "5000", "--opening-basis", "code 1009 of the last return"
+    ).output
+    assert "at the start of the exercise: 5000.00 in the books, of which 5000.00 taxed" in done
+    assert "no entry needed" in done
+    assert '"opening"' in _run("year-end", "show", "--year", "2025").output
+
+
 # ---------------------------------------------------------------------------
 # The doctor and the audit
 # ---------------------------------------------------------------------------
@@ -256,3 +309,26 @@ def test_the_mark_of_books_without_an_answer_is_unchanged(books, monkeypatch):
     monkeypatch.undo()
     year_end.set_provisions(books, 2025, items=None, basis="nothing pending", username="agent")
     assert doctor.books_fingerprint(books, 2025, "09") != with_tables
+
+
+def test_the_doctor_asks_how_an_opening_provision_was_taxed(books):
+    from komptine.journal import JournalEntryLine, create_journal_entry
+
+    add_account(books, "140", "Profit carried forward", "equity")
+    add_account(books, "164", "Provisions for other risks", "liability")
+    create_journal_entry(
+        books,
+        "2025-01-01",
+        "OUV",
+        "opening",
+        [
+            JournalEntryLine("140", Decimal("5000"), Decimal("0")),
+            JournalEntryLine("164", Decimal("0"), Decimal("5000")),
+        ],
+    )
+    books.commit()
+
+    (asked,) = [f for f in doctor._year_end_answers(books, 2025) if "provisions" in f.message]
+
+    assert "provisions of 5000.00" in asked.message and "1009" in asked.message
+    assert "--opening-taxed <amount> --opening-basis <text>" in asked.command

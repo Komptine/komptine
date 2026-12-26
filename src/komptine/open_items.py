@@ -21,7 +21,8 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import date
 from decimal import Decimal
 
 from komptine.db import Connection
@@ -46,7 +47,7 @@ DOCUMENT_TYPES = tuple(_SIDES)
 #: An entry that is not a bank movement, linked to a document, with a line on the trade
 #: account of that document's side (409, the write-down contra, is not one): the entry
 #: that booked the invoice while it was unpaid.
-_ACCRUAL_SQL = (
+_ACCRUAL_FROM = (
     "SELECT edl.document_id, edl.entry_id, edl.allocated_amount, je.entry_date, "
     "jel.account_code "
     "FROM entry_document_links edl "
@@ -59,6 +60,11 @@ _ACCRUAL_SQL = (
     "    OR (d.document_type IN ('purchase_invoice', 'credit_note_purchase_reversal') "
     "     AND t.account_code LIKE '44%')))"
 )
+
+#: The open items are those of the documents that count: a voided one, or one marked
+#: as no invoice, is none (:func:`booked_unpaid_hold` keeps a booked one from
+#: becoming either).
+_ACCRUAL_SQL = _ACCRUAL_FROM + " WHERE d.is_void = 0 AND d.not_invoice_or_assimilated = 0"
 
 _LIVE = "d.is_void = 0 AND d.not_invoice_or_assimilated = 0 AND d.duplicate_of IS NULL"
 
@@ -162,6 +168,53 @@ def open_item(conn: Connection, document_id: str) -> OpenItem | None:
         if item.document_id == document_id:
             return item
     return None
+
+
+def booked_unpaid_hold(conn: Connection, document_id: str) -> str | None:
+    """Why ``document_id`` cannot be voided or marked as no invoice now, if it cannot.
+
+    A closing entry holds it on a trade account, payments settle it, a write-down
+    rests on it: taking the document away would leave each of them without its
+    invoice. The message lists what to undo first, in order.
+    """
+    entries = sorted(
+        {
+            r["entry_id"]
+            for r in conn.execute(
+                _ACCRUAL_FROM + " WHERE edl.document_id = ?", (document_id,)
+            ).fetchall()
+        }
+    )
+    settlements = [
+        r["id"]
+        for r in conn.execute(
+            "SELECT id FROM open_item_settlements WHERE document_id = ? ORDER BY id",
+            (document_id,),
+        ).fetchall()
+    ]
+    decided = [
+        r["year"]
+        for r in conn.execute(
+            "SELECT year FROM receivable_write_downs WHERE document_id = ? ORDER BY year DESC",
+            (document_id,),
+        ).fetchall()
+    ]
+    if not (entries or settlements or decided):
+        return None
+    steps = []
+    if decided:
+        years = ", ".join(str(y) for y in decided)
+        steps.append(
+            f"withdraw its write-down decision of {years} (komptine year-end clear --year"
+            f" <year> --write-down {document_id}, the latest year first)"
+        )
+    if settlements:
+        ids = ", ".join(str(s) for s in settlements)
+        steps.append(f"remove its settlement {ids} (komptine year-end unsettle <id>)")
+    if entries:
+        ids = ", ".join(str(e) for e in entries)
+        steps.append(f"delete its closing entry {ids} (komptine journal delete <entry>)")
+    return f"Document {document_id} is booked unpaid. First " + "; then ".join(steps)
 
 
 # ---------------------------------------------------------------------------
@@ -281,6 +334,7 @@ def unpaid_at_closing(
     ``accounts`` maps a document id to the account its closing entry takes, where
     komptine finds none itself or the caller knows better.
     """
+    from komptine.accounts import is_appropriation_account
     from komptine.matching import _sign_compatible, get_rule_for_entity
 
     accounts = accounts or {}
@@ -370,6 +424,11 @@ def unpaid_at_closing(
                 f"account {account} is not a result account (class 6 or 7): an unpaid invoice"
                 " for a fixed asset or a balance-sheet account is booked by hand"
             )
+        elif is_appropriation_account(account):
+            blocker = (
+                f"account {account} appropriates the result (classes 69 and 79): no invoice"
+                " is booked there, give the charge or income account it is for"
+            )
         else:
             for payment in payments:
                 blocker = _payment_blocker(conn, payment.bank_transaction_id, convertible)
@@ -413,6 +472,59 @@ class BookUnpaidResult:
     booked: list[tuple[UnpaidDocument, int]] = field(default_factory=list)
     settled: list[tuple[int, str, Decimal]] = field(default_factory=list)
     left: list[UnpaidDocument] = field(default_factory=list)
+
+
+def _with_their_payments_whole(
+    conn: Connection, ready: list[UnpaidDocument], left: list[UnpaidDocument]
+) -> list[UnpaidDocument]:
+    """The invoices of ``ready`` whose later payments pay nothing outside this run.
+
+    A payment turned into a settlement leaves every match it has: one that also pays
+    an invoice left aside (not named, or blocked) cannot be converted for the other
+    alone. And its entry sits on one trade account: one that pays a receivable and a
+    payable cannot settle both. Such an invoice moves to ``left`` with the reason —
+    and so do the ones it was to be booked with, until the set is closed.
+    """
+    while True:
+        booked_now = {doc.document_id for doc in ready}
+        sides: dict[int, set[str]] = defaultdict(set)
+        for doc in ready:
+            for payment in doc.later_payments:
+                sides[payment.bank_transaction_id].add(doc.trade_account)
+        stuck: dict[str, str] = {}
+        for doc in ready:
+            for payment in doc.later_payments:
+                others = [
+                    r["document_id"]
+                    for r in conn.execute(
+                        "SELECT document_id FROM allocations WHERE bank_transaction_id = ?",
+                        (payment.bank_transaction_id,),
+                    ).fetchall()
+                    if r["document_id"] not in booked_now
+                ]
+                if others:
+                    stuck[doc.document_id] = (
+                        f"its payment (movement {payment.bank_transaction_id}) also pays"
+                        f" {len(others)} invoice(s) not booked in this run: book them"
+                        " together, or this one by hand"
+                    )
+                    break
+                if len(sides[payment.bank_transaction_id]) > 1:
+                    accounts = " and ".join(sorted(sides[payment.bank_transaction_id]))
+                    stuck[doc.document_id] = (
+                        f"its payment (movement {payment.bank_transaction_id}) pays invoices"
+                        f" on {accounts}, and a movement is booked on one account: book these"
+                        " by hand"
+                    )
+                    break
+        if not stuck:
+            return ready
+        left.extend(
+            replace(doc, blocker=stuck[doc.document_id])
+            for doc in ready
+            if doc.document_id in stuck
+        )
+        ready = [doc for doc in ready if doc.document_id not in stuck]
 
 
 def _closing_lines(document_type: str, account: str, amount: Decimal, name: str):
@@ -472,6 +584,7 @@ def book_unpaid(
             continue
         looks_paid = doc.possible_payment is not None and documents is None
         (result.left if doc.blocker or looks_paid else ready).append(doc)
+    ready = _with_their_payments_whole(conn, ready, result.left)
     if dry_run or not ready:
         result.booked = [(doc, 0) for doc in ready] if dry_run else []
         return result
@@ -636,6 +749,14 @@ def settle(
         "SELECT id FROM journal_entries WHERE bank_transaction_id = ? LIMIT 1", (bank_tx_id,)
     ).fetchone()
     if entry is not None and _booked_account(conn, bank_tx_id) != item.account_code:
+        if _settled_by(conn, bank_tx_id) >= _CENT:
+            # Moving the entry would take the settlements it already carries off their account.
+            raise ValidationError(
+                f"Bank transaction {bank_tx_id} already settles an open item on"
+                f" {_booked_account(conn, bank_tx_id)}: a movement is booked on one account,"
+                f" it cannot also settle {item.document_number} on {item.account_code}."
+                " Book that part by hand"
+            )
         if tx["account_locked"]:
             raise ValidationError(f"Bank transaction {bank_tx_id} is locked — unlock it first")
         protected = _entry_protected_reason(conn, bank_tx_id)
@@ -699,13 +820,30 @@ def settle_without_payment(
     For an invoice set off against a credit note, paid in cash, or lost for good: the
     entry that takes it off the trade account is the caller's, this records that the
     item is no longer open and why. Audited; committed here.
+
+    Raises:
+        ValidationError: no username or reason, the document is not an open item, the
+            amount does not fit, ``settled_on`` is no date or falls before the
+            invoice was booked unpaid.
+        YearClosedError: ``settled_on`` falls in a closed year.
     """
     from komptine.audit import log_audit, require_audit_identity
+    from komptine.year_close import check_year_closed_for_date
 
     who, why = require_audit_identity("settle_without_payment", username=username, reason=reason)
     item = open_item(conn, document_id)
     if item is None:
         raise ValidationError(f"Document {document_id} is not an open item")
+    try:
+        settled_on = date.fromisoformat(str(settled_on).strip()).isoformat()
+    except ValueError as exc:
+        raise ValidationError(f"{settled_on!r} is not a date (YYYY-MM-DD)") from exc
+    if settled_on < item.booked_on:
+        raise ValidationError(
+            f"{item.document_number} was booked unpaid on {item.booked_on}: it cannot be"
+            f" settled on {settled_on}, before that"
+        )
+    check_year_closed_for_date(conn, settled_on)
     settled = item.open if amount is None else Decimal(str(amount))
     if settled < _CENT or settled > item.open:
         raise ValidationError(f"Amount {settled} does not fit: the invoice has {item.open} open")
@@ -824,8 +962,10 @@ def settlement_plan(conn: Connection, rows) -> dict[int, OpenItem | tuple[OpenIt
     communication names it (one item, not paid beyond what is open), or failing any
     reference when exactly one item has that amount open. Otherwise it maps to the
     candidates: such a movement is never booked from a rule, which would put on the
-    result what a closing entry already put there. A movement matched to a document,
-    or of a counterparty with nothing open, is absent.
+    result what a closing entry already put there. So does a movement in another
+    currency, which :func:`settle` refuses: a preview never announces a settlement
+    the run would not make. A movement matched to a document, or of a counterparty
+    with nothing open, is absent.
     """
     from komptine.matching import _sign_compatible
 
@@ -845,6 +985,12 @@ def settlement_plan(conn: Connection, rows) -> dict[int, OpenItem | tuple[OpenIt
             "UNION SELECT offset_transaction_id FROM bank_transaction_offsets"
         ).fetchall()
     }
+    foreign = {
+        r["id"]
+        for r in conn.execute(
+            "SELECT id FROM bank_transactions WHERE COALESCE(currency, 'EUR') != 'EUR'"
+        ).fetchall()
+    }
     left = {i.document_id: i.open for items in by_entity.values() for i in items}
     plan: dict[int, OpenItem | tuple[OpenItem, ...]] = {}
     for row in rows:
@@ -858,7 +1004,7 @@ def settlement_plan(conn: Connection, rows) -> dict[int, OpenItem | tuple[OpenIt
         ]
         if not candidates:
             continue
-        item = _identified(row, candidates, left)
+        item = None if row["id"] in foreign else _identified(row, candidates, left)
         if item is None:
             plan[row["id"]] = tuple(candidates)
             continue
@@ -875,9 +1021,10 @@ def settlement_plan(conn: Connection, rows) -> dict[int, OpenItem | tuple[OpenIt
 def inconsistencies(conn: Connection) -> list[tuple[str, str, str]]:
     """What is wrong with the open items: (the date it concerns, what it is, severity).
 
-    A settlement whose invoice no closing entry holds any more, an invoice settled
-    beyond what was booked, a payment that settles an open item while its entry sits
-    on another account (errors) — and a movement booked on the result that looks like
+    A settlement or a write-down whose invoice is no open item any more (its closing
+    entry is gone, or the document was voided or marked as no invoice), an invoice
+    settled beyond what was booked, a payment that settles an open item while its
+    entry sits on another account (errors) — and a movement booked on the result that looks like
     the payment of an invoice still open: same counterparty, same amount, dated from
     the invoice on, matched to no document (a warning).
     """
@@ -891,8 +1038,9 @@ def inconsistencies(conn: Connection) -> list[tuple[str, str, str]]:
             found.append(
                 (
                     s["settled_on"],
-                    f"settlement #{s['id']} of document {s['document_id']}: no closing entry"
-                    " books that invoice on a trade account any more",
+                    f"settlement #{s['id']} of document {s['document_id']}: that invoice is"
+                    " no open item any more (no closing entry books it on a trade account, or"
+                    " it was voided or marked as no invoice)",
                     "error",
                 )
             )
@@ -907,6 +1055,23 @@ def inconsistencies(conn: Connection) -> list[tuple[str, str, str]]:
                     f"movement {s['bank_transaction_id']} settles {item.document_number}"
                     f" ({item.counterparty}) but is booked on {booked or 'nothing'}, not on"
                     f" {item.account_code}",
+                    "error",
+                )
+            )
+    for w in conn.execute(
+        "SELECT w.document_id, w.year, w.amount, d.document_number "
+        "FROM receivable_write_downs w LEFT JOIN documents d ON d.id = w.document_id "
+        "WHERE w.year = (SELECT MAX(l.year) FROM receivable_write_downs l "
+        "                WHERE l.document_id = w.document_id) "
+        "ORDER BY w.document_id"
+    ).fetchall():
+        if w["document_id"] not in items and _money(w["amount"]) >= _CENT:
+            found.append(
+                (
+                    f"{w['year']}-12-31",
+                    f"write-down of {w['amount']} on {w['document_number'] or w['document_id']}"
+                    f" (decision of {w['year']}): that invoice is no open item any more, yet"
+                    " its write-down stands in the books and in the return",
                     "error",
                 )
             )

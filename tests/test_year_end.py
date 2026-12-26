@@ -17,7 +17,7 @@ from komptine.accounts import add_account
 from komptine.biztax import compute_tax_return
 from komptine.biztax_fillsheet import compute_fill_sheet
 from komptine.exceptions import KomptineError, ValidationError
-from komptine.journal import JournalEntryLine, create_journal_entry
+from komptine.journal import JournalEntryLine, create_journal_entry, delete_journal_entry
 from komptine.matching import add_rule
 from komptine.write_downs import exercise_taxed_reserve_parts
 
@@ -324,6 +324,164 @@ def test_a_provision_booked_by_hand_keeps_its_blocker(books):
 
 
 # ---------------------------------------------------------------------------
+# Provisions the books open with
+# ---------------------------------------------------------------------------
+
+RETURN_2023 = "code 1009 of the return of assessment year 2024"
+
+
+@pytest.fixture
+def carried(books):
+    """The books open on 1 January 2024 with a provision of 5.000 from earlier years."""
+    add_account(books, "164", "Provisions for other risks", "liability")
+    _je(books, "2024-01-01", "OUV", ("140", "5000", "0"), ("164", "0", "5000"))
+    return books
+
+
+def _class_16_blockers(conn, year):
+    return [b for b in compute_fill_sheet(conn, year).blockers if "(16)" in str(b)]
+
+
+def test_a_provision_the_books_open_with_is_not_taxed_a_second_time(carried):
+    with pytest.raises(ValidationError, match="--opening-taxed"):
+        year_end.set_provisions(carried, 2024, items=[LAWSUIT], basis="reviewed", username=WHO)
+    assert year_end.get_answer(carried, 2024, "provisions") is None
+
+    answer = year_end.set_provisions(
+        carried,
+        2024,
+        items=[LAWSUIT],
+        basis="reviewed",
+        username=WHO,
+        opening_taxed=Decimal("5000"),
+        opening_basis=RETURN_2023,
+    )
+
+    assert answer.entry_id is None  # the books carry it already
+    assert answer.answer["opening"] == {
+        "balance": "5000.00",
+        "taxed": "5000.00",
+        "basis": RETURN_2023,
+    }
+    fiscal = compute_tax_return(carried, 2024).fiscal_tax
+    assert (fiscal.taxed_write_downs_start, fiscal.taxed_write_downs_end) == (
+        Decimal("5000.00"),
+        Decimal("5000.00"),
+    )
+    assert fiscal.taxable_base == fiscal.pretax_result == Decimal("20000.00")
+    line = compute_fill_sheet(carried, 2024).line("1009")
+    assert (line.start, line.amount) == (Decimal("5000.00"), Decimal("5000.00"))
+    assert _class_16_blockers(carried, 2024) == []
+
+
+def test_an_opening_provision_reversed_gives_back_what_was_taxed(carried):
+    answer = year_end.set_provisions(
+        carried,
+        2024,
+        items=[{**LAWSUIT, "amount": "0"}],
+        basis="case won",
+        username=WHO,
+        opening_taxed=Decimal("5000"),
+        opening_basis=RETURN_2023,
+    )
+
+    assert _entry(carried, answer.entry_id) == [
+        ("164", Decimal("5000.00"), ZERO),
+        ("6381", ZERO, Decimal("5000.00")),
+    ]
+    fiscal = compute_tax_return(carried, 2024).fiscal_tax
+    assert fiscal.pretax_result == Decimal("25000.00")
+    assert fiscal.taxed_write_downs_change == Decimal("-5000.00")
+    assert fiscal.taxable_base == Decimal("20000.00")  # the reversal was taxed in its day
+    assert _class_16_blockers(carried, 2024) == []
+
+
+def test_an_opening_provision_that_was_exempt_is_named_with_its_form(carried):
+    exempt = {**LAWSUIT, "tax": "exempt", "tax_basis": "claim lodged in court in 2023"}
+    year_end.set_provisions(
+        carried,
+        2024,
+        items=[exempt],
+        basis="reviewed",
+        username=WHO,
+        opening_taxed=Decimal("0"),
+        opening_basis="form 204.3 attached to the return of assessment year 2024",
+    )
+
+    fiscal = compute_tax_return(carried, 2024).fiscal_tax
+    assert (fiscal.taxed_write_downs_start, fiscal.taxed_write_downs_end) == (ZERO, ZERO)
+    sheet = compute_fill_sheet(carried, 2024)
+    (note,) = [n for n in sheet.notes if "204.3" in str(n)]
+    assert "début 5000,00, fin 5000,00" in str(note)
+    assert _class_16_blockers(carried, 2024) == []
+
+
+def test_the_opening_statement_fits_what_the_books_open_with(carried):
+    listed = {"items": [LAWSUIT], "basis": "reviewed", "username": WHO}
+    with pytest.raises(ValidationError, match="basis"):
+        year_end.set_provisions(carried, 2024, **listed, opening_taxed=Decimal("5000"))
+    with pytest.raises(ValidationError, match="5000.00"):
+        year_end.set_provisions(
+            carried, 2024, **listed, opening_taxed=Decimal("5000.01"), opening_basis=RETURN_2023
+        )
+    assert year_end.get_answer(carried, 2024, "provisions") is None
+
+    year_end.set_provisions(
+        carried, 2024, **listed, opening_taxed=Decimal("5000"), opening_basis=RETURN_2023
+    )
+    # The year after starts from the answer of 2024: it takes no second statement.
+    with pytest.raises(ValidationError, match="2024"):
+        year_end.set_provisions(
+            carried, 2025, **listed, opening_taxed=Decimal("5000"), opening_basis=RETURN_2023
+        )
+    year_end.set_provisions(carried, 2025, **listed)
+    assert compute_tax_return(carried, 2025).fiscal_tax.taxed_write_downs_change == ZERO
+
+
+def test_books_that_open_without_a_provision_take_no_opening_statement(books):
+    with pytest.raises(ValidationError, match="no provision"):
+        year_end.set_provisions(
+            books,
+            2025,
+            items=[LAWSUIT],
+            basis="reviewed",
+            username=WHO,
+            opening_taxed=Decimal("100"),
+            opening_basis=RETURN_2023,
+        )
+    assert year_end.get_answer(books, 2025, "provisions") is None
+
+
+def test_a_provision_booked_in_an_earlier_year_is_an_opening_too(books):
+    add_account(books, "164", "Provisions for other risks", "liability")
+    add_account(books, "6380", "Provisions for other risks - additions", "expense")
+    _je(books, "2024-12-31", "OD", ("6380", "700", "0"), ("164", "0", "700"))
+    kept = {**LAWSUIT, "amount": "700"}
+    with pytest.raises(ValidationError, match="--opening-taxed"):
+        year_end.set_provisions(books, 2025, items=[kept], basis="reviewed", username=WHO)
+
+    year_end.set_provisions(
+        books,
+        2025,
+        items=[kept],
+        basis="reviewed",
+        username=WHO,
+        opening_taxed=Decimal("700"),
+        opening_basis="code 1009 of the return of assessment year 2025",
+    )
+
+    fiscal = compute_tax_return(books, 2025).fiscal_tax
+    assert (fiscal.taxed_write_downs_start, fiscal.taxed_write_downs_end) == (
+        Decimal("700.00"),
+        Decimal("700.00"),
+    )
+    assert fiscal.taxable_base == fiscal.pretax_result
+    assert _class_16_blockers(books, 2025) == []
+    # The earlier year keeps its figures: no record says how the provision moved in it.
+    assert compute_tax_return(books, 2024).fiscal_tax.taxed_write_downs_change == ZERO
+
+
+# ---------------------------------------------------------------------------
 # Doubtful customers
 # ---------------------------------------------------------------------------
 
@@ -474,6 +632,125 @@ def test_a_write_down_booked_by_hand_keeps_its_blocker_beside_a_recorded_one(lat
     (blocker,) = compute_fill_sheet(late, 2025).blockers
 
     assert "409 : dotations 250,00" in str(blocker)
+
+
+# ---------------------------------------------------------------------------
+# An answer a later year rests on
+# ---------------------------------------------------------------------------
+
+
+def test_an_answer_a_later_year_was_computed_from_is_not_changed_or_withdrawn(books):
+    for year, count in ((2025, "5000"), (2026, "3000")):
+        year_end.set_stock(books, year, counts={"goods": Decimal(count)}, basis=BASIS, username=WHO)
+        year_end.set_provisions(books, year, items=[LAWSUIT], basis="reviewed", username=WHO)
+
+    with pytest.raises(ValidationError, match="2026"):
+        year_end.set_stock(
+            books, 2025, counts={"goods": Decimal("4000")}, basis=BASIS, username=WHO
+        )
+    with pytest.raises(ValidationError, match="2026"):
+        year_end.clear_answer(books, 2025, "stock", username=WHO, reason="counted again")
+    with pytest.raises(ValidationError, match="2026"):
+        year_end.set_provisions(
+            books, 2025, items=[{**LAWSUIT, "amount": "1"}], basis="reviewed", username=WHO
+        )
+    with pytest.raises(ValidationError, match="2026"):
+        year_end.clear_answer(books, 2025, "provisions", username=WHO, reason="reviewed again")
+    assert year_end.get_answer(books, 2025, "stock").answer == {"counts": {"goods": "5000.00"}}
+
+    # The later answer withdrawn, the earlier one changes; the later one is given again.
+    year_end.clear_answer(books, 2026, "stock", username=WHO, reason="2025 counted again")
+    year_end.set_stock(books, 2025, counts={"goods": Decimal("4000")}, basis=BASIS, username=WHO)
+    again = year_end.set_stock(
+        books, 2026, counts={"goods": Decimal("3000")}, basis=BASIS, username=WHO
+    )
+    assert _entry(books, again.entry_id) == [
+        ("609", Decimal("1000.00"), ZERO),
+        ("340", ZERO, Decimal("1000.00")),
+    ]
+
+
+def test_an_answer_is_not_changed_under_a_later_closed_year(books):
+    year_end.set_stock(books, 2025, counts={"goods": Decimal("5000")}, basis=BASIS, username=WHO)
+    _close(books, 2026)
+
+    with pytest.raises(KomptineError, match="2026"):
+        year_end.set_stock(
+            books, 2025, counts={"goods": Decimal("4000")}, basis=BASIS, username=WHO
+        )
+    with pytest.raises(KomptineError, match="2026"):
+        year_end.clear_answer(books, 2025, "stock", username=WHO, reason="counted again")
+    with pytest.raises(KomptineError, match="2026"):
+        year_end.set_provisions(books, 2025, items=None, basis="reviewed", username=WHO)
+    assert year_end.get_answer(books, 2025, "stock").answer == {"counts": {"goods": "5000.00"}}
+
+
+def _decide(conn, year, amount, **more):
+    return year_end.set_write_down(
+        conn, "inv1", year, amount=Decimal(amount), reason="reviewed", username=WHO, **more
+    )
+
+
+TAXED = {"tax_treatment": "taxed", "tax_basis": "no event particular to this receivable"}
+EXEMPT = {"tax_treatment": "exempt", "tax_basis": "bankruptcy opened in the year, claim filed"}
+
+
+def test_a_write_down_a_later_year_was_computed_from_is_not_changed_or_withdrawn(late):
+    _decide(late, 2025, "1000", **TAXED)
+    _decide(late, 2026, "0")
+
+    with pytest.raises(ValidationError, match="2026"):
+        _decide(late, 2025, "500", **TAXED)
+    with pytest.raises(ValidationError, match="2026"):
+        year_end.clear_write_down(late, "inv1", 2025, username=WHO, reason="reviewed again")
+
+    year_end.clear_write_down(late, "inv1", 2026, username=WHO, reason="2025 reviewed again")
+    assert _decide(late, 2025, "500", **TAXED).amount == Decimal("500.00")
+    _close(late, 2026)
+    with pytest.raises(KomptineError, match="2026"):
+        _decide(late, 2025, "400", **TAXED)
+    with pytest.raises(KomptineError, match="2026"):
+        year_end.clear_write_down(late, "inv1", 2025, username=WHO, reason="reviewed again")
+
+
+def test_an_exempt_write_down_reversed_keeps_its_note(late):
+    _decide(late, 2025, "1000", **EXEMPT)
+    _decide(late, 2026, "0")
+
+    (note,) = [n for n in compute_fill_sheet(late, 2026).notes if "204.3" in str(n)]
+
+    assert "début 1000,00, fin 0,00" in str(note)
+
+
+def test_a_write_down_whose_invoice_is_no_longer_booked_unpaid_is_reported(late):
+    _decide(late, 2025, "1000", **TAXED)
+    (item,) = open_items.open_items(late)
+    delete_journal_entry(late, item.entry_ids[0], "booked twice", deleted_by=WHO)
+    late.commit()
+
+    (finding,) = open_items.inconsistencies(late)
+
+    assert "write-down" in finding[1] and "INV1" in finding[1] and finding[2] == "error"
+
+
+def test_a_refused_answer_adds_no_account_to_the_chart(books):
+    add_account(books, "300", "Raw materials", "asset")
+    add_account(books, "164", "Provisions for other risks", "liability")
+    add_account(books, "6380", "Provisions for other risks - additions", "expense")
+    _je(books, "2025-06-30", "OD", ("300", "800", "0"), ("604", "0", "800"))
+    _je(books, "2025-12-31", "OD", ("6380", "700", "0"), ("164", "0", "700"))
+
+    with pytest.raises(ValidationError, match="carry 800.00 of raw_materials"):
+        year_end.set_stock(
+            books, 2025, counts={"goods": Decimal("5000")}, basis=BASIS, username=WHO
+        )
+    with pytest.raises(ValidationError, match="carry a provision of 700.00"):
+        year_end.set_provisions(books, 2025, items=[ROOF], basis="reviewed", username=WHO)
+
+    added = books.execute(
+        "SELECT code FROM accounts WHERE code IN ('340', '609', '162', '6360', '6361')"
+    ).fetchall()
+    assert added == []
 
 
 # ---------------------------------------------------------------------------

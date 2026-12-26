@@ -7454,6 +7454,17 @@ def year_end_set_stock(
     help="A JSON list of the provisions standing: kind, label, amount, tax, tax_basis.",
 )
 @click.option("--none", "no_provision", is_flag=True, help="No provision is needed.")
+@click.option(
+    "--opening-taxed",
+    default=None,
+    help="Books that open the exercise with a provision, first answer only: the part of it"
+    " that stood among the taxed reserves that day (0 when it was exempt).",
+)
+@click.option(
+    "--opening-basis",
+    default=None,
+    help="What --opening-taxed rests on: the code 1009 of the last return, or its form 204.3.",
+)
 @click.option("--basis", required=True, help="What the answer rests on (who was asked, when).")
 @click.option("--username", required=True, help="Who records it (audited).")
 @click.pass_context
@@ -7462,6 +7473,8 @@ def year_end_set_provisions(
     year: int,
     file_path: str | None,
     no_provision: bool,
+    opening_taxed: str | None,
+    opening_basis: str | None,
     basis: str,
     username: str,
 ) -> None:
@@ -7473,6 +7486,11 @@ def year_end_set_provisions(
     corporate-tax base (return code 1009); an exempt one needs every condition of art.
     48 CIR92 and art. 24 to 27 AR/CIR92, and the form 204.3. One entry on the closing
     date brings 160 / 162 / 163 / 164 to the list. Recording again replaces it.
+
+    Books that already carry a provision when the exercise starts, and have no answer
+    for an earlier year, need --opening-taxed and --opening-basis with their first
+    answer: how much of that provision was taxed when it was booked. It is where the
+    taxed reserve starts, so that nothing is taxed twice.
     """
     import json
 
@@ -7492,11 +7510,25 @@ def year_end_set_provisions(
     conn = _get_conn(ctx)
     try:
         try:
-            answer = set_provisions(conn, year, items=items, basis=basis, username=username)
+            answer = set_provisions(
+                conn,
+                year,
+                items=items,
+                basis=basis,
+                username=username,
+                opening_taxed=opening_taxed,
+                opening_basis=opening_basis,
+            )
         except KomptineError as exc:
             raise click.ClickException(str(exc)) from exc
         for item in provisions_of(answer):
             click.echo(f"  {item.kind}  {item.amount}  {item.tax or '-'}  {item.label}")
+        opening = answer.answer.get("opening")
+        if opening:
+            click.echo(
+                f"  at the start of the exercise: {opening['balance']} in the books, of which"
+                f" {opening['taxed']} taxed ({opening['basis']})"
+            )
         entry = f"entry #{answer.entry_id}" if answer.entry_id else "no entry needed"
         count = "none" if answer.none else str(len(provisions_of(answer)))
         click.echo(f"Provisions on 31 December {year}: {count} ({entry}).")
