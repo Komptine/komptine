@@ -36,6 +36,40 @@ you a link to your books, on your own computer. komptine's own code is written b
 - Gives you tax advice drawn from your figures, each recommendation with its amount, deadline and
   legal basis.
 
+## See it on an invented company
+
+One command creates Alpha Conseil SRL, a company that does not exist, and keeps its books for
+last year: twelve bank statements, 49 e-invoices, the four VAT returns, the year end, the
+corporate tax and a tax advice. It uses no AI and no network, and takes a few seconds.
+
+```bash
+git clone https://github.com/komptine/komptine komptine-app && cd komptine-app
+uv run komptine demo          # prints each command as it runs
+uv run compta demo serve      # the dashboard, on your computer
+```
+
+Without [uv](https://docs.astral.sh/uv/): the [quick install](#quick-install) first, then the
+same two commands without `uv run`. What the first one prints, shortened:
+
+```text
+03 The bank statements
+  $ compta demo bank add-account BE68539007547034 550 --label "Banque Exemple, compte courant"
+  $ compta demo import bank inbox/extraits.json --bank-account BE68539007547034 --format statement
+
+04 The invoices: e-invoices, read without any AI
+  $ compta demo doc ingest inbox/factures
+  $ compta demo import ubl-batch --apply
+  …
+05 Match the payments to the invoices, and book
+  $ compta demo match auto --year 2025 --yes
+  …
+Done: 64 commands kept the books of 2025.
+```
+
+These are the commands an agent follows in the [playbook](docs/playbook/README.md), run on the
+code that would keep your books. The statements and invoices it was given are in
+`~/komptine/demo/inbox`. The demo touches no other company: delete `~/komptine/demo` to remove it.
+
 ## What it does not do
 
 - **File anything.** You or your accountant upload the returns and the accounts.

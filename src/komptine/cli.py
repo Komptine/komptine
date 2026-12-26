@@ -5958,6 +5958,61 @@ def setup(
     click.echo(f"  (with uv, from the {display_name()} checkout: uv run compta {slug} serve)")
 
 
+@main.command("demo")
+@click.option("--slug", default="demo", show_default=True, help="Name of the demo's workspace.")
+@click.option(
+    "--year",
+    type=int,
+    default=None,
+    help="Calendar year of the demo's books (default: last year, the one being closed).",
+)
+@click.option(
+    "--workspaces",
+    default=None,
+    type=click.Path(file_okay=False),
+    help="Folder holding company workspaces (default: $KOMPTINE_WORKSPACES or ~/komptine).",
+)
+def demo_company(slug: str, year: int | None, workspaces: str | None) -> None:
+    """Create an invented company with one year of books, to look at komptine before using it.
+
+    Alpha Conseil SRL does not exist: its statements, its invoices and its figures are made
+    up. The command writes what a human would hand over (twelve bank statements, the year's
+    e-invoices), then keeps the books with the playbook's own commands, printed one by one:
+    bank import, invoices, matching, booking, the four VAT returns, the year end, the tax
+    computation and a tax advice. No AI and no network are used.
+
+    Refused when the workspace exists. To remove the demo, delete its folder.
+    """
+    from komptine import demo
+    from komptine.exceptions import KomptineError
+    from komptine.workspace import workspaces_root
+
+    try:
+        result = demo.build(
+            slug,
+            year=year,
+            root=Path(workspaces).expanduser() if workspaces else None,
+            say=click.echo,
+        )
+    except (KomptineError, demo.DemoError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    ws = result.workspace
+    accounts = result.facts["accounts"]
+    click.echo("")
+    click.echo(f"Done: {result.commands} commands kept the books of {result.year}.")
+    click.echo(
+        f"  turnover {accounts['turnover']} · result before tax {accounts['result_before_tax']}"
+        f" · corporate tax {accounts['tax']} · balance sheet {accounts['balance_sheet_total']}"
+    )
+    click.echo(f"  workspace: {ws.path.as_posix()} (delete this folder to remove the demo)")
+    click.echo("Next:")
+    if ws.path.parent.resolve() != workspaces_root().resolve():
+        click.echo(f"  set KOMPTINE_WORKSPACES={ws.path.parent.as_posix()} so that compta finds it")
+    click.echo(f"  compta {slug} serve                # the dashboard, by a one-time login link")
+    click.echo(f"  compta {slug} doctor --year {result.year}   # where the books stand")
+    click.echo(f"  (with uv, from the {display_name()} checkout: uv run compta {slug} serve)")
+
+
 # --- company settings ---
 
 

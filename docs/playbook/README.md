@@ -16,6 +16,11 @@ first for the rules that always apply.
    and, for a company whose VAT komptine files, each quarter's return to upload to Intervat
    ([`10-vat-quarterly.md`](10-vat-quarterly.md)).
 
+**A finished year to look at.** `uv run komptine demo` creates an invented company and keeps
+its books with this playbook's commands, printing each one: its workspace (`~/komptine/demo`)
+shows what steps 01 to 10 leave behind. It is an example of the sequence, never a source of
+figures or answers for a real company.
+
 **Running the commands.** The playbook writes each command as `uv run compta <slug> …`, run
 from the komptine checkout with uv. Without uv, `pip install -e .` in a virtual environment: once
 it is activated, the same command without `uv run` (`compta <slug> …`) does the same. Every
