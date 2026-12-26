@@ -32,11 +32,12 @@ matched for part of its amount only (a settlement puts the whole movement on the
 It refuses as well a payment that is the **source of another movement's implied VAT**
 (`bank_transaction_implied_vat`). Unmatched, that payment carries no document, and the movement
 that reads its VAT from it would lose that VAT in its own year: a movement of 2024 that took 21
-of VAT from a payment of January 2026 would see the return of 2024, closed, go from 21 to 0. The
-closed-year guards of `matching.delete_allocation` look at the payment's year and the
-document's, not at the years of the movements that depend on the payment, so the check is made
-here, before anything is unmatched. The match stays, and the cost or income is moved to the year
-with an accrual.
+of VAT from a payment of January 2026 would see the return of 2024, closed, go from 21 to 0.
+`matching.delete_allocation` refuses that unlink itself while the reading movement's year is
+closed or BNB-filed (`implied_vat.check_source_free`, `design/vat.md`). The conversion refuses it
+in an open year too, and before anything is unmatched: a settlement never carries a document, so
+the link would be left reading nothing. The match stays, and the cost or income is moved to the
+year with an accrual.
 
 A payment that pays two invoices unpaid at the closing date is converted for both or for
 neither: a settled movement carries no match, so it cannot stay matched to the one and settle

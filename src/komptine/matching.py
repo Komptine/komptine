@@ -821,11 +821,16 @@ def _create_allocation(
                 f"{document_id} ({doc_currency} {abs(Decimal(doc_row['amount_incl_vat']))})"
             )
 
-    # Real allocation supersedes implied VAT — clear the link if present.
-    conn.execute(
-        "DELETE FROM bank_transaction_implied_vat WHERE bank_transaction_id = ?",
-        (bank_tx_id,),
-    )
+    # Real allocation supersedes implied VAT — clear the link if present. Refused
+    # where a closed or BNB-filed year would move: this movement's own (the link it
+    # reads there), or the year of a movement that reads this one's documents.
+    from komptine.implied_vat import check_match_free
+
+    if check_match_free(conn, bank_tx_id, f"matching document {document_id} to it"):
+        conn.execute(
+            "DELETE FROM bank_transaction_implied_vat WHERE bank_transaction_id = ?",
+            (bank_tx_id,),
+        )
 
     try:
         conn.execute(
@@ -2418,7 +2423,9 @@ def delete_allocation(
     Raises:
         ValidationError: If the allocation is unknown, the bank transaction
             falls in a closed year, the document is dated in another year that
-            is closed or BNB-filed, or username/reason are missing.
+            is closed or BNB-filed, a movement of such a year reads its VAT from
+            this bank transaction (``implied_vat.check_source_free``), or
+            username/reason are missing.
     """
     from komptine.audit import log_audit, require_audit_identity
 
@@ -2463,6 +2470,10 @@ def delete_allocation(
                 else f"A superuser reopens year {doc_year} first."
             )
         )
+    # Nor the year of a movement that reads this one's VAT (an implied-VAT link).
+    from komptine.implied_vat import check_source_free
+
+    check_source_free(conn, bank_tx_id, f"unlinking document {document_id}")
 
     conn.execute("DELETE FROM allocations WHERE id = ?", (allocation_id,))
 

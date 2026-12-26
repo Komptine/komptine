@@ -659,6 +659,70 @@ def test_vat_lines_that_change_no_value_pass_in_a_closed_year_unaudited(client, 
     assert audit == []
 
 
+def _seed_a_closed_year_that_reads_the_document(fake) -> None:
+    """The document pays a movement of March 2025. A movement of June 2024, a closed
+    year, has no invoice and reads its VAT from that payment (an implied-VAT link)."""
+    _seed_document(fake, closed_year=2024)
+    conn = fake()
+    try:
+        conn.execute(
+            "INSERT INTO entities (id, name, entity_type) VALUES (901, 'Alpha NV', 'supplier')"
+        )
+        for tx_id, day in ((901, "2024-06-10"), (902, "2025-03-15")):
+            conn.execute(
+                "INSERT INTO bank_transactions (id, bank_account, tx_date, booking_date, amount, "
+                "counterparty_name, bank_ref, import_batch, entity_id) "
+                "VALUES (?, ?, ?, ?, '-1210.00', 'Alpha NV', ?, 'batch', 901)",
+                (tx_id, IBAN, day, day, f"REF-{tx_id}"),
+            )
+        conn.execute(
+            "INSERT INTO allocations (bank_transaction_id, document_id, allocated_amount) "
+            "VALUES (902, ?, '1210.00')",
+            (DOC,),
+        )
+        conn.execute(
+            "INSERT INTO bank_transaction_implied_vat "
+            "(bank_transaction_id, source_bank_transaction_id) VALUES (901, 902)"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize(("method", "path", "body"), VAT_LINE_REPLACEMENTS)
+def test_vat_lines_are_not_replaced_under_a_closed_year_that_reads_them(
+    client, fake, method, path, body
+):
+    # The document's own year, 2025, is open: the year that must not move is the
+    # one of the movement that reads its VAT.
+    _seed_a_closed_year_that_reads_the_document(fake)
+    before = _vat_state(fake)
+    response = client.request(method, path, json=body, auth=("boss", "pw"))
+    assert response.status_code == 400, response.text
+    detail = response.json()["detail"]
+    assert "source of the implied VAT of bank transaction 901" in detail
+    assert "closed year 2024" in detail and "reopens year 2024 first" in detail
+    assert _vat_state(fake) == before
+
+
+def test_a_figure_of_the_document_is_not_changed_under_a_closed_year_that_reads_it(client, fake):
+    _seed_a_closed_year_that_reads_the_document(fake)
+    refused = client.patch(f"/documents/{DOC}", json={"currency": "USD"}, auth=("boss", "pw"))
+    assert refused.status_code == 400, refused.text
+    assert "implied VAT of bank transaction 901" in refused.json()["detail"]
+    # A field no figure depends on is still corrected.
+    noted = client.patch(f"/documents/{DOC}", json={"description": "relu"}, auth=("boss", "pw"))
+    assert noted.status_code == 200, noted.text
+    conn = fake()
+    try:
+        row = conn.execute(
+            "SELECT currency, description FROM documents WHERE id = ?", (DOC,)
+        ).fetchone()
+    finally:
+        conn.close()
+    assert tuple(row) == ("EUR", "relu")
+
+
 # ---------------------------------------------------------------------------
 # The bank transaction's force override is the superuser's
 # ---------------------------------------------------------------------------

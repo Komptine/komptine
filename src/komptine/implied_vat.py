@@ -6,14 +6,155 @@ Used for recurring subscription payments where the VAT breakdown is identical.
 It feeds the payment-linked VAT engine only: a return komptine prepares never
 counts it (``vat_filing``), since a deduction needs the invoice (art. 3 §1, 1°
 AR n°3).
+
+The VAT is recognised at the reader's date, so the documents of the source reach
+the year of every movement that reads them. While such a year is closed or
+BNB-filed, the source's documents are held: a writer that would unlink one
+(:func:`check_source_free`), match another, or replace the reader's own link by
+a match (:func:`check_match_free`), void one or change its VAT lines
+(:func:`check_document_free`) asks first, and is refused.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from decimal import Decimal
 
 from komptine.db import Connection
 from komptine.exceptions import KomptineError, ValidationError
+
+
+@dataclass(frozen=True)
+class HeldSource:
+    """A movement of a closed or BNB-filed year that reads its VAT from a documented one."""
+
+    source_bank_tx_id: int
+    bank_tx_id: int
+    day: str
+    year: int
+    lock: str
+
+    def refusal(self, action: str) -> str:
+        """The sentence a writer refuses with; ``action`` is what it was about to do."""
+        return (
+            f"Bank transaction {self.source_bank_tx_id} is the source of the implied VAT of"
+            f" bank transaction {self.bank_tx_id} ({self.day}), in {self.lock} year"
+            f" {self.year}: {action} would change that year's VAT."
+            f" {_way_out(self.lock, self.year)}"
+        )
+
+
+def _way_out(lock: str, year: int) -> str:
+    if lock == "BNB-filed":
+        return "Withdraw the BNB filing first."
+    return f"A superuser reopens year {year} first."
+
+
+#: A link's reader with the date its VAT is recognised at: its entry's, or the
+#: movement's own while it is not booked.
+_READERS = (
+    "SELECT iv.bank_transaction_id AS id, iv.source_bank_transaction_id AS source, "
+    "COALESCE(je.entry_date, bt.tx_date) AS day "
+    "FROM bank_transaction_implied_vat iv "
+    "JOIN bank_transactions bt ON bt.id = iv.bank_transaction_id "
+    "LEFT JOIN journal_entries je ON je.bank_transaction_id = bt.id "
+)
+
+
+def _first_held(conn: Connection, readers) -> HeldSource | None:
+    """The first of ``readers`` (rows of :data:`_READERS`) in a closed or BNB-filed year."""
+    from komptine.year_close import year_lock
+
+    locks: dict[int, str | None] = {}
+    for reader in readers:
+        year = int(reader["day"][:4])
+        if year not in locks:
+            locks[year] = year_lock(conn, year)
+        if locks[year]:
+            return HeldSource(reader["source"], reader["id"], reader["day"], year, locks[year])
+    return None
+
+
+def held_by_dependants(conn: Connection, source_bank_tx_id: int) -> HeldSource | None:
+    """The first movement of a closed or BNB-filed year that reads its VAT from
+    ``source_bank_tx_id``, or None."""
+    readers = conn.execute(
+        _READERS + "WHERE iv.source_bank_transaction_id = ? ORDER BY day, id",
+        (source_bank_tx_id,),
+    ).fetchall()
+    return _first_held(conn, readers)
+
+
+def document_refusal(conn: Connection, document_id: str, action: str) -> str | None:
+    """Why ``action`` on ``document_id`` is refused — a closed or BNB-filed year reads
+    the VAT of a payment it is matched to — or None.
+
+    For a void (the cascade unlinks its payments) and for a change to the
+    document's VAT lines or figure fields.
+    """
+    readers = conn.execute(
+        _READERS + "WHERE iv.source_bank_transaction_id IN "
+        "(SELECT bank_transaction_id FROM allocations WHERE document_id = ?) "
+        "ORDER BY day, id",
+        (document_id,),
+    ).fetchall()
+    held = _first_held(conn, readers)
+    return held.refusal(action) if held else None
+
+
+def check_document_free(conn: Connection, document_id: str, action: str) -> None:
+    """Raise the :func:`document_refusal` of ``action``, if any.
+
+    Raises:
+        ValidationError: with the reader, its year and the way out.
+    """
+    refusal = document_refusal(conn, document_id, action)
+    if refusal:
+        raise ValidationError(refusal)
+
+
+def check_source_free(conn: Connection, source_bank_tx_id: int, action: str) -> None:
+    """Refuse ``action`` — unlinking a document from ``source_bank_tx_id`` — while a
+    closed or BNB-filed year reads that movement's VAT.
+
+    Raises:
+        ValidationError: with the reader, its year and the way out.
+    """
+    held = held_by_dependants(conn, source_bank_tx_id)
+    if held is not None:
+        raise ValidationError(held.refusal(action))
+
+
+def check_match_free(conn: Connection, bank_tx_id: int, action: str) -> bool:
+    """Refuse ``action`` — matching a document to ``bank_tx_id`` — where it would move
+    the VAT of a closed or BNB-filed year, and say whether the movement reads a link.
+
+    Two cases, one query. The movement is a source that such a year reads: the
+    reader would read the new document too. Or it reads a link itself in such a
+    year: a real match supersedes the link, whatever the document carries, and
+    the year would lose the VAT it read. Returns True when the movement reads a
+    link the caller now supersedes (an open year).
+
+    Raises:
+        ValidationError: with the movements, the year and the way out.
+    """
+    links = conn.execute(
+        _READERS + "WHERE iv.source_bank_transaction_id = ? OR iv.bank_transaction_id = ? "
+        "ORDER BY day, id",
+        (bank_tx_id, bank_tx_id),
+    ).fetchall()
+    held = _first_held(conn, [link for link in links if link["source"] == bank_tx_id])
+    if held is not None:
+        raise ValidationError(held.refusal(action))
+    own = _first_held(conn, [link for link in links if link["id"] == bank_tx_id])
+    if own is not None:
+        raise ValidationError(
+            f"Bank transaction {bank_tx_id} reads its VAT from bank transaction"
+            f" {own.source_bank_tx_id} (implied VAT), in {own.lock} year {own.year}:"
+            f" {action} would replace that link and withdraw the VAT."
+            f" {_way_out(own.lock, own.year)}"
+        )
+    return any(link["id"] == bank_tx_id for link in links)
 
 
 def set_implied_vat(

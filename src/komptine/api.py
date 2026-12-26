@@ -2108,7 +2108,8 @@ def create_app() -> FastAPI:
                         'transaction; body {"reason": "…"} is MANDATORY (400 when blank) '
                         "and is recorded in the audit trail on both the transaction and "
                         "the document; refused (400) when the document is dated in "
-                        "another year that is closed or BNB-filed",
+                        "another year that is closed or BNB-filed, or while a movement "
+                        "of such a year reads its VAT from that transaction (implied VAT)",
                     ],
                 },
                 "book_without_invoice": {
@@ -3034,7 +3035,9 @@ def create_app() -> FastAPI:
                     "PUT /documents/{doc_id}/vat-lines — replace all VAT lines on a document. "
                     "Superuser only (403 for any other role), like vat_lines on "
                     "PATCH /documents/{doc_id} and POST /documents/{doc_id}/apply-reparse; "
-                    "refused (400) when the document's year is closed, unless the lines "
+                    "refused (400) when the document's year is closed, or while a "
+                    "closed or BNB-filed year reads the VAT of a payment it is matched "
+                    "to (implied VAT), unless the lines "
                     "change nothing; audited (audit action replace_vat_lines: old and "
                     "new lines and amounts). "
                     "Body: {vat_lines: [{vat_rate, base_amount, vat_amount, vat_grid_code}]}. "
@@ -3169,7 +3172,15 @@ def create_app() -> FastAPI:
                     "PUT /bank/transactions/{tx_id}/implied-vat — set the link. "
                     "Body: {source_bank_transaction_id}. The source must have a "
                     "document with VAT lines. "
-                    "DELETE /bank/transactions/{tx_id}/implied-vat — remove the link."
+                    "DELETE /bank/transactions/{tx_id}/implied-vat — remove the link. "
+                    "The VAT is read at the linked transaction's own date. While that "
+                    "date is in a closed or BNB-filed year, the source's documents are "
+                    "held (400): DELETE /match/allocation/{id}, a second document "
+                    "matched to the source, POST /documents/{doc_id}/void, and a "
+                    "change to the document's VAT lines or figure fields are refused "
+                    "until the year is reopened, whatever the document carries. In "
+                    "such a year the linked transaction takes no match either, "
+                    "allow_closed_year included: it would replace the link."
                 ),
                 "bank_transaction_notes": (
                     "GET /bank/transactions/{tx_id}/notes — list notes (newest first). "
@@ -5100,12 +5111,15 @@ def create_app() -> FastAPI:
         the VAT lines it keeps, unless the same call replaces them. A change to a
         field that moves figures (:data:`document_figure_fields`) is refused in a
         closed year (YearClosedError, 400): the document's date, and the new date
-        when the change moves it.
+        when the change moves it. So is one on a document matched to a payment
+        whose VAT a movement of a closed or BNB-filed year reads
+        (``implied_vat.check_document_free``, 400).
         """
         import datetime as _datetime
 
         from komptine.docparse import _VALID_DOC_TYPES
         from komptine.documents import get_document_vat_lines
+        from komptine.implied_vat import check_document_free
         from komptine.vat import check_grid_document_type_compatibility
         from komptine.year_close import check_year_closed_for_date
 
@@ -5141,6 +5155,9 @@ def create_app() -> FastAPI:
             check_year_closed_for_date(conn, doc.document_date)
             if "document_date" in changed:
                 check_year_closed_for_date(conn, updates["document_date"])
+            check_document_free(
+                conn, doc.id, f"changing the {', '.join(changed)} of document {doc.id}"
+            )
 
     def _check_vat_lines_replacement(
         conn,
@@ -5163,12 +5180,16 @@ def create_app() -> FastAPI:
         and the headline amounts derived from them (the single source of
         truth).  A replacement that changes a value is refused in a closed
         year (YearClosedError, 400): the document's date, and the new date
-        when the same call moves the document.  One that changes none (the
-        same lines, perhaps written 0.21 for 21) passes, with no audit row:
-        the superuser's edit form sends the lines with every save.
+        when the same call moves the document.  So is one on a document
+        matched to a payment whose VAT a movement of a closed or BNB-filed
+        year reads (``implied_vat.check_document_free``, 400).  One that
+        changes none (the same lines, perhaps written 0.21 for 21) passes,
+        with no audit row: the superuser's edit form sends the lines with
+        every save.
         """
         from komptine.auth import get_authenticated_user, is_superuser, require_authenticated_user
         from komptine.documents import get_document_vat_lines
+        from komptine.implied_vat import check_document_free
         from komptine.year_close import check_year_closed_for_date
 
         username = require_authenticated_user(request)
@@ -5229,6 +5250,7 @@ def create_app() -> FastAPI:
             for date in (doc.document_date, new_date):
                 if date and date[:4].isdigit():
                     check_year_closed_for_date(conn, date)
+            check_document_free(conn, doc.id, f"replacing the VAT lines of document {doc.id}")
         return _VatLinesReplacement(username, lines, excl, vat, incl, changes)
 
     def _write_vat_lines_replacement(conn, doc_id: str, replacement: _VatLinesReplacement) -> None:
@@ -5905,7 +5927,9 @@ def create_app() -> FastAPI:
 
         Refused for an invoice an entry holds unpaid on its trade account (400 /
         440), booked at a closing date or by hand: the answer lists what to undo
-        first (its write-down, its settlements, that entry).
+        first (its write-down, its settlements, that entry). Refused as well
+        while a movement of a closed or BNB-filed year reads its VAT from a
+        payment the document is matched to (an implied-VAT link).
         """
         from komptine.auth import require_authenticated_user
         from komptine.documents import void_document
@@ -8953,6 +8977,11 @@ def create_app() -> FastAPI:
         Requires a non-empty ``reason`` in the body: the unlink withdraws the
         document's VAT from the computed return, and ``delete_allocation``
         records it on both the transaction and the document.
+
+        Refused (400) when the transaction's year is closed, when the document
+        is dated in another year that is closed or BNB-filed, and while a
+        movement of such a year reads its VAT from this transaction (an
+        implied-VAT link).
         """
         from komptine.auth import require_authenticated_user
         from komptine.matching import delete_allocation

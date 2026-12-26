@@ -1971,7 +1971,9 @@ def void_document(conn: Connection, doc_id: str, *, reason: str, username: str) 
 
     An invoice booked unpaid at a closing date is refused until its write-down,
     settlements and closing entry are undone (``open_items.booked_unpaid_hold``):
-    the cascade would leave each of them without its invoice.
+    the cascade would leave each of them without its invoice. So is a document
+    matched to a payment whose VAT a movement of a closed or BNB-filed year reads
+    (``implied_vat.check_document_free``).
     """
     logger.info("void_document: doc=%s reason=%s by=%s", doc_id, reason, username)
     from komptine.audit import require_audit_identity
@@ -1994,6 +1996,11 @@ def void_document(conn: Connection, doc_id: str, *, reason: str, username: str) 
 
         check_year_closed_for_date(conn, row["document_date"])
     _refuse_while_booked_unpaid(conn, doc_id)
+    # The cascade unlinks its payments: a movement of a closed year that reads the VAT
+    # of one of them (an implied-VAT link) would lose it.
+    from komptine.implied_vat import check_document_free
+
+    check_document_free(conn, doc_id, f"voiding document {doc_id}")
 
     conn.execute("UPDATE documents SET is_void = 1 WHERE id = ?", (doc_id,))
 
@@ -2135,15 +2142,18 @@ def dedup_void(conn: Connection, *, dry_run: bool = False, username: str) -> Ded
     and polarity: a credit note is never voided as a copy of the invoice it
     reverses (the rule of :func:`detect_duplicates`). Within each
     group the document with the lowest rowid (earliest insertion) is kept; all
-    others are voided, except a copy dated in a closed or BNB-filed year or
-    booked unpaid at a closing date (``open_items.booked_unpaid_hold``), which
-    is listed in ``skipped`` (:func:`void_document` refuses it too).
+    others are voided, except a copy dated in a closed or BNB-filed year, booked
+    unpaid at a closing date (``open_items.booked_unpaid_hold``) or matched to a
+    payment whose VAT a movement of such a year reads
+    (``implied_vat.document_refusal``), which is listed in ``skipped``
+    (:func:`void_document` refuses it too).
 
     When *dry_run* is True, no changes are written — the result reports what
     would happen. Each void is audit-logged; ``username`` is
     required.
     """
     from komptine.audit import log_audit
+    from komptine.implied_vat import document_refusal
     from komptine.journal import delete_journal_entry
     from komptine.open_items import booked_unpaid_hold
     from komptine.year_close import year_lock
@@ -2187,7 +2197,9 @@ def dedup_void(conn: Connection, *, dry_run: bool = False, username: str) -> Ded
                     }
                 )
                 continue
-            hold = booked_unpaid_hold(conn, doc["id"])
+            hold = booked_unpaid_hold(conn, doc["id"]) or document_refusal(
+                conn, doc["id"], f"voiding document {doc['id']}"
+            )
             if hold is not None:
                 skipped.append(
                     {

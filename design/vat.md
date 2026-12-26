@@ -253,6 +253,21 @@ The invariant is enforced by the audit check **"Ledger vs trial balance"** (`_ch
 
 **Period attribution:** VAT from an implied link is recognized in the **target transaction's period**, not the source's. This is correct because the target is the payment that occurred in that period — the source merely provides the VAT breakdown template.
 
+**A closed year that reads a source holds it:** the link is read again at every computation, so the source's documents reach the year of each target, whatever year the source and its documents are in. A payment of March 2025 matched to its invoice, read by a movement of June 2024: unlink the invoice in 2025, open, and the return of 2024, closed, goes from 21 of input VAT to 0. The guards on the payment's year and on the document's year see nothing, since both are open. So every writer that changes what a source carries asks `implied_vat` first, and is refused while a target sits in a closed or BNB-filed year (`year_close.year_lock` on the target's entry date):
+
+| Writer | Check |
+|---|---|
+| `matching.delete_allocation` (the unlink) | `check_source_free` |
+| `matching._create_allocation` (another document matched to the source) | `check_match_free` |
+| `documents.void_document`, `dedup_void` (the cascade unlinks; the sweep lists the copy in `skipped`) | `check_document_free` / `document_refusal` |
+| the API's VAT-line replacement and figure-field change (`_check_vat_lines_replacement`, `_check_document_field_changes`) | `check_document_free` |
+
+There is no exception for a document that carries no VAT. It adds none of its own, but on a target booked over several accounts it changes how the VAT of the other documents is spread (`journal.apportion_document_weights` binds a document to the lines its amount equals), and so what is deductible: a target booked 100 deductible and 142 not, reading an invoice with 21 of VAT, deducts 8.68; a notice of 100 with no VAT matched to the source takes the first line, and the target deducts 0. One rule is also easier to hold: while a closed year reads a payment, that payment's documents do not change. The way through is the one of every closed year: reopen it (a superuser, with a reason), or withdraw the BNB filing first.
+
+The target has its own case. A real match supersedes its link (`_create_allocation` deletes it), and `allow_closed_year` lets a VAT-neutral document be attached in a closed year « since it moves nothing »: on a target it would withdraw the VAT the year read. `check_match_free` refuses that match while the target's year is closed or filed.
+
+In an open year nothing is refused: a source left without any document keeps its links, which then carry nothing, and the target reads as undocumented VAT-wise until the source is matched again (the matching page replaces a match by deleting and creating it in one transaction).
+
 **Why not just duplicate the document?** Creating a synthetic document would pollute the document register with records that have no backing file. Implied VAT keeps the document register clean (one real document) while ensuring VAT coverage for the recurring payments. The link is explicit and auditable.
 
 **Trade-off:** The UNION ALL approach doubles the complexity of VAT queries. Every new VAT query path must include the implied VAT join or it will undercount. The `implied_vat.py` module centralizes the link management, but the SQL joins are spread across `journal.py` and `vat.py`.
