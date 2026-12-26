@@ -19,6 +19,11 @@ You give the agent (Claude Code, for example) your bank statements and invoices,
 round of questions. The agent keeps the books with komptine, prepares the year's filings and gives
 you a link to your books, on your own computer. komptine's own code is written by AI agents too.
 
+![The dashboard's overview page: income, expenses and net result of the year, and each step of the year marked complete](https://raw.githubusercontent.com/Komptine/.github/main/pictures/overview.jpg)
+
+*The dashboard, here on the invented company that
+[`komptine demo`](#see-it-on-an-invented-company) creates.*
+
 ## What it does
 
 - Imports the bank statements and reads the invoices and receipts. It matches them to the payments
@@ -69,6 +74,12 @@ Done: 64 commands kept the books of 2025.
 These are the commands an agent follows in the [playbook](docs/playbook/README.md), run on the
 code that would keep your books. The statements and invoices it was given are in
 `~/komptine/demo/inbox`. The demo touches no other company: delete `~/komptine/demo` to remove it.
+
+What the dashboard then shows (click a picture to enlarge it):
+
+| Income statement | VAT, filed against computed | Tax advice |
+|---|---|---|
+| ![The income statement of the demo company, account by account](https://raw.githubusercontent.com/Komptine/.github/main/pictures/income-statement.jpg) | ![The VAT page: the four quarterly returns filed, each equal to the VAT computed from the invoices](https://raw.githubusercontent.com/Komptine/.github/main/pictures/vat.jpg) | ![The tax advice page: recommendations ranked by the money at stake, each with its legal basis](https://raw.githubusercontent.com/Komptine/.github/main/pictures/tax-advice.jpg) |
 
 ## What it does not do
 
