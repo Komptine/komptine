@@ -652,8 +652,9 @@ def _setup(conn: Connection) -> list[Finding]:
         found.append(
             Finding(
                 "todo",
-                "the legal form is not recorded (kap: SA/NV, app: SRL/BV)",
-                "komptine company set --legal-form app --username <you>",
+                "the legal form is not recorded (kap: SA/NV; app: SRL/BV, SC/CV, SNC/VOF,"
+                " SComm/CommV — an SNC/VOF or SComm/CommV by its name)",
+                "komptine company set --legal-form <app|kap|SNC|SComm…> --username <you>",
             )
         )
     if not settings["vat_number"] and not settings["enterprise_number"]:
@@ -720,6 +721,8 @@ def _prior_year(conn: Connection, year: int) -> Step:
     kept = _kept(conn, prior, constituted)
     if kept in ("filed", "closed"):
         how = "closed" if kept == "closed" else "with its annual accounts filed"
+        if kept == "filed" and _no_deposit(conn, prior):
+            how = "with its annual accounts approved by the partners"
         return _step(
             "02", [Finding("info", f"the books continue from {prior}, {how} in {display_name()}")]
         )
@@ -783,8 +786,11 @@ def _prior_year(conn: Connection, year: int) -> Step:
                 "todo",
                 f"no opening entry (journal OUV) on {start}; a company constituted in {first}"
                 " has none: record its constitution date",
-                f"komptine opening draft <last year's XBRL> --output opening.csv, then komptine"
-                f" opening load opening.csv --date {start}",
+                f"komptine opening load opening.csv --date {start} (written from last year's"
+                " closing trial balance: a partnership that deposited nothing has no XBRL)"
+                if _is_partnership(conn)
+                else f"komptine opening draft <last year's XBRL> --output opening.csv, then"
+                f" komptine opening load opening.csv --date {start}",
             )
         )
     else:
@@ -826,18 +832,31 @@ def _prior_year(conn: Connection, year: int) -> Step:
                     "komptine fa add --label … --asset-account … --cost … --life …",
                 )
             )
-    if not conn.execute(
+    # The N-1 column is the deposit's: a year that owes none (art. 3:9 CSA) imports none.
+    comparatives = conn.execute(
         "SELECT 1 FROM bnb_filing_data WHERE year = ? AND section_key = 'prior_override'",
         (first,),
-    ).fetchone():
-        found.append(
-            Finding(
-                "check",
-                f"no comparatives for {prior}: import last year's filed accounts",
-                "komptine bnb import-prior <file>.xbrl --username <you> --dry-run",
-            )
-        )
+    ).fetchone()
+    if not comparatives and not _no_deposit(conn, exercise[-1]):
+        found.append(_no_comparatives(conn, prior, exercise[-1]))
     return _step("02", found)
+
+
+def _no_comparatives(conn: Connection, prior: int, end_year: int) -> Finding:
+    if _is_partnership(conn):
+        return Finding(
+            "check",
+            f"no comparatives for {prior}: an SNC/VOF or SComm/CommV that owes no deposit of its"
+            " annual accounts (art. 3:9 CSA) records that decision and needs none; one that"
+            " deposits imports last year's filed accounts",
+            f"komptine bnb set-no-deposit --year {end_year} --ground <small|natural-persons>"
+            ' --basis "…" --username <you>',
+        )
+    return Finding(
+        "check",
+        f"no comparatives for {prior}: import last year's filed accounts",
+        "komptine bnb import-prior <file>.xbrl --username <you> --dry-run",
+    )
 
 
 def _months(numbers: list[int]) -> str:
@@ -1145,6 +1164,9 @@ def _year_end(
                     f"komptine export biztax-fill-sheet --year {year}",
                 )
             )
+    approved_without_deposit = _no_deposit_year_end(conn, year)
+    if approved_without_deposit is not None:
+        return found + approved_without_deposit
     legal_form = conn.execute("SELECT value FROM company_info WHERE key = 'legal_form'").fetchone()
     try:
         status = bnb_identification_status(
@@ -1168,6 +1190,17 @@ def _year_end(
                 " directors add",
             )
         )
+        if _is_partnership(conn):
+            found.append(
+                Finding(
+                    "info",
+                    "annual accounts: those items are the deposit's. An SNC/VOF or SComm/CommV"
+                    " that owes none (art. 3:9 CSA: a small one, or one whose partners with"
+                    " unlimited liability are all natural persons) records that instead",
+                    f"komptine bnb set-no-deposit --year {year} --ground <small|natural-persons>"
+                    ' --basis "…" --username <you>',
+                )
+            )
     if len(missing) < len(status.missing):
         found.append(
             Finding(
@@ -1176,6 +1209,74 @@ def _year_end(
                 " meeting has approved them; until then the iXBRL"
                 f" (/dashboard/export/annual-accounts.html?year={year}) shows them for the"
                 " meeting, and the deposit's XBRL waits for the date",
+                f"komptine bnb identity set --year {year} --approval-date YYYY-MM-DD"
+                " --username <you>",
+            )
+        )
+    return found
+
+
+def _is_partnership(conn: Connection) -> bool:
+    from komptine.company import is_partnership
+
+    return is_partnership(conn)
+
+
+def _no_deposit(conn: Connection, year: int) -> bool:
+    """Whether ``year`` records that its annual accounts owe no deposit (art. 3:9 CSA)."""
+    from komptine.bnb import load_no_deposit
+
+    return load_no_deposit(conn, year) is not None
+
+
+def _no_deposit_year_end(conn: Connection, year: int) -> list[Finding] | None:
+    """The annual accounts' part of step 07 for a year that owes no deposit, or None.
+
+    A partnership's recorded decision (``bnb.save_no_deposit``) takes the deposit's
+    items out of the step: nothing asks for the XBRL export or its identification.
+    What is left is the partners' approval, which comes after the handover like a
+    general meeting's — information, never work of this step.
+    """
+    from komptine.bnb import load_no_deposit, no_deposit_contradiction
+    from komptine.year_close import is_bnb_filed, no_deposit_approval
+
+    decision = load_no_deposit(conn, year)
+    if decision is None:
+        return None
+    found = []
+    contradiction = no_deposit_contradiction(conn, year, decision.ground)
+    if contradiction:
+        found.append(
+            Finding(
+                "todo",
+                f"annual accounts: {contradiction} — correct one of the two decisions",
+                f"komptine bnb clear-no-deposit --year {year} --reason … --username <you>",
+            )
+        )
+    approved_on = no_deposit_approval(conn, year)["approved_on"]
+    why = f"no deposit with the National Bank is due (art. 3:9, {decision.limb} CSA)"
+    if is_bnb_filed(conn, year):
+        found.append(
+            Finding(
+                "info",
+                f"annual accounts: {why}; approved by the partners on {approved_on}, recorded",
+            )
+        )
+    elif approved_on:
+        found.append(
+            Finding(
+                "info",
+                f"annual accounts: {why}; approved by the partners on {approved_on} — once the"
+                " year is closed, the Year End page records it (stage 1, « Record the"
+                " approval »)",
+            )
+        )
+    else:
+        found.append(
+            Finding(
+                "info",
+                f"annual accounts: {why}; the partners approve them within six months of the"
+                " closing date (art. 3:1 CSA) — record the date once they have",
                 f"komptine bnb identity set --year {year} --approval-date YYYY-MM-DD"
                 " --username <you>",
             )

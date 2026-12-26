@@ -3790,6 +3790,16 @@ def create_app() -> FastAPI:
                     "POST /fiscal-periods/bnb/mark-filed — file the BNB annual "
                     "accounts of a CLOSED year (stage 1). Body: {year, reference?, "
                     "notes?}. Locks the BNB filing data and blocks reopening. "
+                    "An SNC/VOF or SComm/CommV whose year records that no deposit "
+                    "is due (art. 3:9 CSA: komptine bnb set-no-deposit --year YYYY "
+                    "--ground small|natural-persons --basis … --username …) deposits "
+                    "nothing: the same call then records the PARTNERS' APPROVAL of "
+                    "the annual accounts (400 until their approval date is recorded: "
+                    "komptine bnb identity set --year YYYY --approval-date …), answers "
+                    "status 'approved', and filing-status shows bnb.no_deposit "
+                    "{ground, limb, basis, approved_on}. GET /bnb/status names the "
+                    "decision as no_deposit; its missing[] is then what a voluntary "
+                    "deposit would need. "
                     "POST /fiscal-periods/biztax/mark-filed — file the ISoc return "
                     "(stage 2, requires BNB filed first). Body: {year, reference?, "
                     "notes?}. Locks the BizTax filing data; the BizTax stays open "
@@ -4306,6 +4316,12 @@ def create_app() -> FastAPI:
 
         Requires the year to be closed first. Locks the BNB filing data and
         blocks reopening until the BNB filing is withdrawn.
+
+        For an SNC/VOF or SComm/CommV whose year records that no deposit is due
+        (art. 3:9 CSA, `komptine bnb set-no-deposit`), the same call records that
+        the partners approved the annual accounts: it needs their approval date
+        (`komptine bnb identity set --approval-date`) and answers
+        ``status: approved``. Nothing is deposited; the year is locked the same way.
         """
         from komptine.auth import require_authenticated_user
         from komptine.year_close import mark_bnb_filed
@@ -4357,7 +4373,10 @@ def create_app() -> FastAPI:
         an unfiled SRL year, an apport still on a capital account 10x. The XBRL
         export refuses (409) exactly while ``missing`` is non-empty.
         ``warnings`` never block: an NV's class-11 balance outside its
-        sub-rubrics, a stale ``prior_override``.
+        sub-rubrics, a stale ``prior_override``. ``no_deposit`` is null, or an
+        SNC/VOF's or SComm/CommV's recorded decision that the year owes no
+        deposit (art. 3:9 CSA): ``missing`` is then what a voluntary deposit
+        would need, nothing the year end waits for.
 
         Clear a stale prior_override on the Export page, then run `komptine bnb
         prepare` to derive it again. For an SRL (legal_form = app), reclassify any

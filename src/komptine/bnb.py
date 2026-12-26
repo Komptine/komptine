@@ -1478,6 +1478,8 @@ def save_filing_data(conn: Connection, year: int, section: str, data: dict) -> N
         raise KomptineError("pnl_disclosure has a dedicated writer — use save_pnl_disclosure")
     if section == DEBT_MATURITY_SECTION:
         raise KomptineError("debt_maturity has a dedicated writer — use save_debt_maturity")
+    if section == NO_DEPOSIT_SECTION:
+        raise KomptineError("no_deposit has a dedicated writer — use save_no_deposit")
     check_bnb_not_filed(conn, year)
     conn.execute(
         "INSERT INTO bnb_filing_data (year, section_key, data, updated_at) "
@@ -1497,7 +1499,7 @@ def delete_filing_data(conn: Connection, year: int, section: str) -> dict | None
     from komptine.exceptions import KomptineError
     from komptine.year_close import check_bnb_not_filed
 
-    if section in (PNL_TURNOVER_DISCLOSURE_SECTION, DEBT_MATURITY_SECTION):
+    if section in (PNL_TURNOVER_DISCLOSURE_SECTION, DEBT_MATURITY_SECTION, NO_DEPOSIT_SECTION):
         raise KomptineError(f"{section} has a dedicated writer")
     check_bnb_not_filed(conn, year)
     previous = load_filing_data(conn, year, section)
@@ -2136,6 +2138,193 @@ def clear_debt_maturity(conn: Connection, year: int, *, username: str, reason: s
 
 
 # ---------------------------------------------------------------------------
+# No deposit due — a partnership's recorded yearly decision (art. 3:9 CSA)
+# ---------------------------------------------------------------------------
+#
+# The deposit of the annual accounts does not apply to a small company that is a
+# société en nom collectif or a société en commandite (art. 3:9, 1° CSA), nor to
+# one whose partners with unlimited liability are all natural persons (2°).  Such
+# a company still draws up its accounts every year and has them approved by its
+# partners (art. 3:1 § 1).  Neither limb can be read from the books: it is a
+# per-year RECORDED decision with a mandatory basis (the debt_maturity pattern),
+# no row = not answered.  With it, stage 1 of ``annual_filings`` records the
+# partners' approval instead of a deposit (``year_close.mark_bnb_filed``), so
+# every guard keyed on that stage protects the year as it protects a deposited
+# one.  See ``design/partnerships.md``.
+NO_DEPOSIT_SECTION = "no_deposit"
+#: Which limb of art. 3:9 CSA applies: 1° a small company, 2° every partner with
+#: unlimited liability is a natural person.
+NO_DEPOSIT_GROUNDS = ("small", "natural_persons")
+_NO_DEPOSIT_LIMB = {"small": "1°", "natural_persons": "2°"}
+
+
+@dataclass(frozen=True)
+class NoDepositDecision:
+    """The recorded « no deposit due » decision of one exercise (art. 3:9 CSA)."""
+
+    ground: str
+    basis: str
+    recorded_by: str = ""
+    recorded_at: str = ""
+
+    @property
+    def limb(self) -> str:
+        """The limb of art. 3:9 CSA the decision rests on: ``1°`` or ``2°``."""
+        return _NO_DEPOSIT_LIMB[self.ground]
+
+    def to_dict(self) -> dict:
+        return {
+            "ground": self.ground,
+            "basis": self.basis,
+            "recorded_by": self.recorded_by,
+            "recorded_at": self.recorded_at,
+        }
+
+
+def load_no_deposit(conn: Connection, year: int) -> NoDepositDecision | None:
+    """The « no deposit due » decision recorded for ``year``, or None (not answered)."""
+    data = load_filing_data(conn, year, NO_DEPOSIT_SECTION)
+    if not data:
+        return None
+    return NoDepositDecision(
+        ground=data["ground"],
+        basis=data["basis"],
+        recorded_by=data["recorded_by"],
+        recorded_at=data["recorded_at"],
+    )
+
+
+def no_deposit_contradiction(conn: Connection, year: int, ground: str) -> str | None:
+    """Why ``ground`` cannot hold for ``year`` given another recorded decision, or None.
+
+    Limb 1° rests on the company being small (art. 1:24 CSA), the size test the
+    year's ``small_company`` decision records: the two cannot disagree.
+    """
+    if ground != "small":
+        return None
+    from komptine.biztax import load_small_company
+
+    if load_small_company(conn, year) is False:
+        return (
+            f"the small-company decision of {year} (art. 1:24 CSA) says the company is not"
+            " small: art. 3:9, 1° CSA cannot be the ground"
+        )
+    return None
+
+
+def _refuse_once_stage_one(conn: Connection, year: int) -> None:
+    from komptine.exceptions import KomptineError
+    from komptine.year_close import is_bnb_filed
+
+    if is_bnb_filed(conn, year):
+        raise KomptineError(
+            f"the annual accounts of {year} are already recorded as approved or filed —"
+            " withdraw that first"
+        )
+
+
+def save_no_deposit(
+    conn: Connection, year: int, *, ground: str, basis: str, username: str
+) -> NoDepositDecision:
+    """Record that ``year``'s annual accounts owe no deposit (art. 3:9 CSA), audited.
+
+    ``ground`` names the limb (:data:`NO_DEPOSIT_GROUNDS`); ``basis`` says what it
+    rests on (the size figures, or who the partners with unlimited liability are)
+    and ``username`` who decides — all mandatory.  Refused for a company that is
+    not recorded as a partnership (``company.is_partnership``), for a stub year of
+    a longer exercise (the decision is the exercise's, on its end year), when the
+    year's small-company decision contradicts limb 1°, and once stage 1 of the
+    year is recorded.  The caller commits.
+    """
+    from komptine.audit import log_audit
+    from komptine.biztax import exercise_for_year
+    from komptine.company import is_partnership
+
+    who = str(username).strip()
+    if not who:
+        raise ValidationError("no_deposit requires a username")
+    reason = str(basis).strip()
+    if not reason:
+        raise ValidationError(
+            "no_deposit requires a basis: what shows the company is small, or that every"
+            " partner with unlimited liability is a natural person"
+        )
+    if ground not in NO_DEPOSIT_GROUNDS:
+        raise ValidationError(
+            f"no_deposit ground {ground!r}: 'small' (art. 3:9, 1° CSA) or 'natural_persons'"
+            " (art. 3:9, 2° CSA)"
+        )
+    if not is_partnership(conn):
+        raise ValidationError(
+            "art. 3:9 CSA is for an SNC/VOF or an SComm/CommV: record the company's legal"
+            " form first (komptine company set --legal-form SComm)"
+        )
+    exercise = exercise_for_year(conn, year)
+    if exercise[-1] != year:
+        raise ValidationError(
+            f"{year} is a stub year of the exercise {exercise[0]}–{exercise[-1]}: record the"
+            f" decision on {exercise[-1]}"
+        )
+    contradiction = no_deposit_contradiction(conn, year, ground)
+    if contradiction:
+        raise ValidationError(contradiction)
+    _refuse_once_stage_one(conn, year)
+
+    previous = load_filing_data(conn, year, NO_DEPOSIT_SECTION)
+    now = conn.execute("SELECT datetime('now') AS now").fetchone()["now"]
+    decision = NoDepositDecision(ground=ground, basis=reason, recorded_by=who, recorded_at=now)
+    payload = decision.to_dict()
+    conn.execute(
+        "INSERT INTO bnb_filing_data (year, section_key, data, updated_at) "
+        "VALUES (?, ?, ?, datetime('now')) "
+        "ON CONFLICT (year, section_key) DO UPDATE SET data = excluded.data, "
+        "updated_at = excluded.updated_at",
+        (year, NO_DEPOSIT_SECTION, json.dumps(payload)),
+    )
+    log_audit(
+        conn,
+        who,
+        "update" if previous else "create",
+        "bnb_filing_data",
+        f"{year}/{NO_DEPOSIT_SECTION}",
+        {"data": {"old": previous, "new": payload}},
+    )
+    return decision
+
+
+def clear_no_deposit(conn: Connection, year: int, *, username: str, reason: str) -> None:
+    """Drop ``year``'s « no deposit due » decision (back to « not answered »), audited.
+
+    Refused once stage 1 of the year is recorded: the approval rests on it.
+    """
+    from komptine.audit import log_audit
+    from komptine.exceptions import KomptineError
+
+    who = str(username).strip()
+    if not who:
+        raise ValidationError("clear_no_deposit requires a username")
+    why = str(reason).strip()
+    if not why:
+        raise ValidationError("clear_no_deposit requires a reason")
+    previous = load_filing_data(conn, year, NO_DEPOSIT_SECTION)
+    if previous is None:
+        raise KomptineError(f"no « no deposit » decision recorded for {year}")
+    _refuse_once_stage_one(conn, year)
+    conn.execute(
+        "DELETE FROM bnb_filing_data WHERE year = ? AND section_key = ?",
+        (year, NO_DEPOSIT_SECTION),
+    )
+    log_audit(
+        conn,
+        who,
+        "delete",
+        "bnb_filing_data",
+        f"{year}/{NO_DEPOSIT_SECTION}",
+        {"data": {"old": previous, "new": None}, "reason": {"old": None, "new": why}},
+    )
+
+
+# ---------------------------------------------------------------------------
 # Identification completeness + carry-forward auto-fill
 # ---------------------------------------------------------------------------
 #
@@ -2195,6 +2384,9 @@ class IdentificationStatus:
     missing: list[str]
     company_info_ok: bool
     warnings: list[str] = _dataclass_field(default_factory=list)
+    #: The year's « no deposit due » decision (art. 3:9 CSA), when one is recorded:
+    #: ``missing`` then lists what a voluntary deposit would still need.
+    no_deposit: dict | None = None
 
 
 def load_identification(conn: Connection, year: int) -> dict | None:
@@ -2498,19 +2690,23 @@ def bnb_identification_status(
             ).missing
         )
         apport_rows = apport_rows_at(conn, f"{year}-12-31")
-        if legal_form == "app":
+        if legal_form == "app" and not _is_partnership(conn):
             if legacy_apport is None:
                 legacy_apport = legacy_capital_apport(apport_rows)
             missing.extend(legacy_apport_missing(year, legacy_apport))
         warnings.extend(class_11_off_leaf_warnings(apport_rows, legal_form))
         warnings.extend(stale_prior_override_warnings(conn, year, prior_override, legal_form))
 
+    no_deposit = load_no_deposit(conn, year)
     return IdentificationStatus(
         year=year,
         is_complete=not missing,
         missing=missing,
         company_info_ok=company_info_ok,
         warnings=warnings,
+        no_deposit=(
+            None if no_deposit is None else {**no_deposit.to_dict(), "limb": no_deposit.limb}
+        ),
     )
 
 
@@ -4414,7 +4610,7 @@ def compute_annual_accounts(
         "legacy_apport": {
             code: str(balance) for code, balance in legacy_capital_apport(apport_rows).items()
         }
-        if legal_form == "app"
+        if legal_form == "app" and not _is_partnership(conn)
         else {},
         "pnl_disclose_turnover": load_pnl_disclosure(conn, year),
         "entity": {
@@ -4532,6 +4728,8 @@ class LegalForm:
     fr: str
     nl: str
     aliases: tuple[str, ...]
+    #: A société en nom collectif or en commandite: the forms art. 3:9 CSA names.
+    partnership: bool = False
 
 
 #: The legal forms komptine's annual accounts (micro and abridged, kap and app) cover —
@@ -4588,6 +4786,7 @@ LEGAL_FORMS: tuple[LegalForm, ...] = (
             "General partnership",
             "GP",
         ),
+        partnership=True,
     ),
     LegalForm(
         code="m612",
@@ -4601,6 +4800,7 @@ LEGAL_FORMS: tuple[LegalForm, ...] = (
             "LP",
             "Comm.V",
         ),
+        partnership=True,
     ),
 )
 _LEGAL_FORMS_BY_CODE: dict[str, LegalForm] = {form.code: form for form in LEGAL_FORMS}
@@ -4688,6 +4888,12 @@ def legal_form_code(value: str) -> str | None:
     if re.fullmatch(r"m\d{3}", text):
         return text
     return _LGF_CODES.get(text.lower())
+
+
+def _is_partnership(conn: Connection) -> bool:
+    from komptine.company import is_partnership
+
+    return is_partnership(conn)
 
 
 def company_model(conn: Connection) -> str:

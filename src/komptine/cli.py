@@ -3455,6 +3455,13 @@ def bnb_status(ctx: click.Context, year: int, schema: str, fy_start: str | None)
             )
         except ValueError as exc:
             raise click.ClickException(str(exc)) from exc
+        if status.no_deposit is not None:
+            click.echo(
+                f"Annual accounts {year}: no deposit due (art. 3:9,"
+                f" {status.no_deposit['limb']} CSA) — recorded by"
+                f" {status.no_deposit['recorded_by']}. What follows is what a voluntary"
+                " deposit would need."
+            )
         if status.is_complete:
             click.echo(f"BNB {year}: COMPLETE — prêt à générer l'iXBRL.")
         else:
@@ -3909,6 +3916,76 @@ def bnb_set_debt_maturity(
             f"1–5 ans = {decision.one_to_five_years}, > 5 ans = {decision.over_five_years}"
         )
     except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    finally:
+        conn.close()
+
+
+@bnb.command("set-no-deposit")
+@click.option("--year", required=True, type=int, help="Exercise (the year it ends in).")
+@click.option(
+    "--ground",
+    required=True,
+    type=click.Choice(["small", "natural-persons"]),
+    help="'small': a small company (art. 3:9, 1° CSA, the size test of art. 1:24);"
+    " 'natural-persons': every partner with unlimited liability is a natural person"
+    " (art. 3:9, 2° CSA).",
+)
+@click.option(
+    "--basis",
+    required=True,
+    help="What it rests on: the size figures, or who the partners with unlimited liability are.",
+)
+@click.option("--username", required=True, help="Who is deciding (audited).")
+@click.pass_context
+def bnb_set_no_deposit(
+    ctx: click.Context, year: int, ground: str, basis: str, username: str
+) -> None:
+    """Record that an SNC/VOF or SComm/CommV owes no deposit of the year's annual accounts.
+
+    Art. 3:9 CSA: the deposit with the National Bank does not apply to a small
+    SNC/VOF or SComm/CommV, nor to one whose partners with unlimited liability are
+    all natural persons. The accounts are still drawn up and approved by the
+    partners (art. 3:1 CSA): stage 1 of the year end then records that approval
+    instead of a deposit, and nothing asks for the XBRL export. For a company
+    recorded as an SNC/VOF or SComm/CommV only (komptine company set --legal-form).
+    """
+    from komptine.bnb import save_no_deposit
+    from komptine.exceptions import KomptineError
+
+    conn = _get_conn(ctx)
+    try:
+        decision = save_no_deposit(
+            conn, year, ground=ground.replace("-", "_"), basis=basis, username=username
+        )
+        conn.commit()
+        click.echo(
+            f"Annual accounts {year}: no deposit due (art. 3:9, {decision.limb} CSA) recorded."
+            " The partners approve them; record the date once they have: komptine bnb identity"
+            f" set --year {year} --approval-date YYYY-MM-DD --username {username}"
+        )
+    except (ValueError, KomptineError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    finally:
+        conn.close()
+
+
+@bnb.command("clear-no-deposit")
+@click.option("--year", required=True, type=int)
+@click.option("--reason", required=True)
+@click.option("--username", required=True)
+@click.pass_context
+def bnb_clear_no_deposit(ctx: click.Context, year: int, reason: str, username: str) -> None:
+    """Drop the recorded « no deposit due » decision (back to « not answered »), audited."""
+    from komptine.bnb import clear_no_deposit
+    from komptine.exceptions import KomptineError
+
+    conn = _get_conn(ctx)
+    try:
+        clear_no_deposit(conn, year, username=username, reason=reason)
+        conn.commit()
+        click.echo(f"Annual accounts {year}: « no deposit due » decision cleared.")
+    except (ValueError, KomptineError) as exc:
         raise click.ClickException(str(exc)) from exc
     finally:
         conn.close()
@@ -5862,8 +5939,9 @@ def auth_revoke_links(ctx: click.Context, holder: str | None, username: str, rea
 @click.option(
     "--legal-form",
     required=True,
-    type=click.Choice(["kap", "app"]),
-    help="'kap' = with capital (SA/NV); 'app' = without capital (SRL/BV, SC/CV).",
+    help="'kap' = with capital (SA/NV); 'app' = without capital (SRL/BV, SC/CV, SNC/VOF,"
+    " SComm/CommV). Or the form's own name (SRL, BV, SA, NV, SC, CV, SNC, VOF, SComm, CommV),"
+    " which records the form too: an SNC/VOF or an SComm/CommV is named, never just 'app'.",
 )
 @click.option("--vat-number", default=None, help="Belgian VAT number, e.g. BE0123456749.")
 @click.option(
@@ -6034,7 +6112,12 @@ def company_show(ctx: click.Context) -> None:
         conn.close()
     width = max(len(s.shown_label) for s in SETTINGS)
     for setting in SETTINGS:
-        click.echo(f"  {setting.shown_label:<{width}}  {settings[setting.key] or '—'}")
+        value = settings[setting.key]
+        if setting.key == "legal_form_code" and value:
+            from komptine.bnb import legal_form_label
+
+            value = f"{legal_form_label(value, 'fr')} / {legal_form_label(value, 'nl')} ({value})"
+        click.echo(f"  {setting.shown_label:<{width}}  {value or '—'}")
     missing = missing_for_exports(settings)
     for export, keys in missing.items():
         click.echo(f"  ! {export} still needs: {', '.join(keys)}")
@@ -6042,7 +6125,12 @@ def company_show(ctx: click.Context) -> None:
 
 @company.command("set")
 @click.option("--name", default=None, help="Exact registered name.")
-@click.option("--legal-form", type=click.Choice(["kap", "app"]), default=None)
+@click.option(
+    "--legal-form",
+    default=None,
+    help="'kap' (with capital: SA/NV), 'app' (without capital: SRL/BV, SC/CV, SNC/VOF,"
+    " SComm/CommV), or the form's own name (SRL, SComm, VOF…), which records the form too.",
+)
 @click.option("--vat-number", default=None, help="Belgian VAT number (BE0123456749).")
 @click.option(
     "--vat-regime",

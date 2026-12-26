@@ -117,6 +117,35 @@ uv run compta <slug> bnb set-turnover-disclosure --year <year> --no-disclose
 - The general meeting's decisions (approval date, appropriation of the result, dividends) are the
   human's: ask for them in the handover message if they are not yet known.
 
+### An SNC/VOF or SComm/CommV that owes no deposit
+
+**Indicative: no real partnership's year has been run through this path yet.** A small SNC/VOF
+or SComm/CommV, and one whose partners with unlimited liability are all individuals, deposits
+nothing with the National Bank (art. 3:9 CSA). It still draws up its annual accounts, and its
+partners approve them within six months of the closing date (art. 3:1 CSA). Record the
+decision, with the limb that applies and what shows it:
+
+```bash
+uv run compta <slug> bnb set-no-deposit --year <year> --ground natural-persons \
+    --basis "<who the partners with unlimited liability are, from which document>" --username agent
+```
+
+- `--ground small` when the partnership is small (art. 3:9, 1°): the year's small-company
+  decision above must then say the same. `--ground natural-persons` for limb 2°.
+- It lowers no tax, but it decides that nothing is deposited: mark it provisional in
+  `decisions.md` until the human's yes, like the decisions above.
+- None of the commands of this section is needed then, except `bnb set-debt-maturity`: `doctor`
+  no longer asks for the identification, the directors or last year's comparatives.
+- komptine shows the balance sheet and the income statement (the dashboard,
+  `export workbook`); it writes no annex and no document in the legal layout. The accounts the
+  partners sign are drawn up from those figures by the human or their accountant.
+- Once the partners have approved them, record the date
+  (`bnb identity set --year <year> --approval-date YYYY-MM-DD --username agent`). After the
+  year is closed, the human records the approval on the Year End page (stage 1, « Record the
+  approval »): it locks the year as a deposit does, and the ISoc return follows as stage 2.
+- A partnership that deposits anyway, or must (step 00), follows the section above instead:
+  `bnb clear-no-deposit --year <year> --reason "…" --username agent` withdraws the decision.
+
 ## Slips and other exports
 
 ```bash

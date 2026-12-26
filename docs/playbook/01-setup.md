@@ -36,7 +36,9 @@ uv run komptine setup <slug> --company-name "<Legal name> SRL" --vat-number BE01
 - `<slug>` is a short lowercase name (`dupont-srl`); it names the company in every later command:
   `uv run compta <slug> <komptine command>`.
 - `--legal-form`: `app` for a company without capital (SRL/BV, SC/CV), `kap` for one with capital
-  (SA/NV).
+  (SA/NV). An SNC/VOF or SComm/CommV is given **by its name** (`--legal-form SComm`,
+  `--legal-form VOF`): komptine keeps it on the model without capital and records the form, which
+  is what lets its year end without a deposit (step 07). Any form may be named (`SRL`, `NV`…).
 - `--vat-number` and/or `--enterprise-number` (a company that is not VAT-registered gives only the
   enterprise number). komptine checks the modulo-97 key and that both name the same company.
 - `--vat-regime` goes with the VAT number: how the company files its VAT today, as the intake
@@ -84,7 +86,10 @@ to run while both a `<slug>.env` and a workspace of that slug exist.
   the bare personal name as an alias of the company's own entity, or bank transfers to that person
   would be attributed to the company itself.
 - **Legal form** — komptine stores `kap` (companies with capital: SA/NV) or `app` (companies without
-  capital: SRL/BV, SC/CV); `setup` records it.
+  capital: SRL/BV, SC/CV, SNC/VOF, SComm/CommV); `setup` records it, with the form itself when
+  it was given by name. `uv run compta <slug> company show` prints both; an SNC/VOF or
+  SComm/CommV set up as plain `app` is corrected with
+  `uv run compta <slug> company set --legal-form SComm --username agent`.
 - **Address and contact person** — the SAF-T export, the 281.50 slips (Belcotax) and the 275F form
   need them:
 

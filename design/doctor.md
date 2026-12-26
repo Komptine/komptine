@@ -95,6 +95,12 @@ JSON (`komptine-doctor/1`) is for machines; the text is for the agent and the hu
   accounts after the handover, so the annual accounts' missing approval date is an `info` (the
   iXBRL serves the meeting, the deposit's XBRL waits for the date), never a `todo`: holding
   step 07 on it would invite recording a date still to come, which `bnb_identity` refuses.
+- **A year that owes no deposit is not asked for one.** With a partnership's recorded « no
+  deposit » decision (art. 3:9 CSA, `bnb.load_no_deposit`), step 07 does not call
+  `bnb_identification_status` and step 02 does not ask for comparatives: what is left is the
+  partners' approval, an `info` like the meeting's date. Without the decision a partnership
+  is told both ways, to record it or to complete the deposit's items
+  (`design/partnerships.md`).
 - **The year-end steps wait.** Steps 06–09 are `not_yet` until the year is over (06 and 09 until
   its exercise is over; a stub year's tax advice is that of its exercise's end year, 08 is not
   applicable). Before then the year's global audit findings still show under 07, without a

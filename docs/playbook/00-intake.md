@@ -47,10 +47,17 @@ human's reply you can work alone. Adapt the language (French, Dutch, English) to
 | | Shares issued under the VVPRbis regime? | yes · no · don't know |
 | | What do you expect? (multi-select) | books · VAT check · annual accounts · tax return figures · tax advice |
 
-An SNC/VOF or SComm/CommV files its annual accounts with the National Bank only when it is large
-and at least one partner with unlimited liability is a company (art. 3:9 CSA). komptine's year end
-(steps 07 to 09) works towards that filing, so it does not keep the books of one that files
-nothing yet: tell the human so before anything else, and stop there.
+An SNC/VOF or SComm/CommV deposits its annual accounts with the National Bank only when it is
+not small (the size test of art. 1:24 CSA) **and** at least one partner with unlimited liability
+is a company (art. 3:9 CSA):
+
+- **It owes no deposit** — it is small, or every partner with unlimited liability is an
+  individual. komptine keeps its books like any company's; its year end stops at the annual
+  accounts the partners approve, with no deposit (steps 01 and 07). This path is **indicative**:
+  no real partnership's year has been run through it yet. Say so to the human before starting,
+  and advise them to have the first year read by an accountant.
+- **It must deposit.** That takes the full model of the annual accounts, which komptine does not
+  produce: tell the human so before anything else, and stop there.
 
 Free text, in the plain message: a contact phone number (the 281.50 slips need one), the
 enterprise number if you could not find it, the names of the

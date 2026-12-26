@@ -3249,6 +3249,9 @@ def _check_net_assets_alarm(conn: Connection, max_year: int | None = None) -> Au
     meeting within two months, special report of the board), below ¼ (al. 4 —
     dissolution by a quarter of the votes), below €61.500 (art. 7:229 —
     judicial dissolution). SRL (``app``): negative net assets (art. 5:153).
+    An SNC/VOF or SComm/CommV (``company.is_partnership``) is given neither:
+    both procedures sit in the books of the SA and of the SRL, and Book 4 of the
+    code, which governs a partnership, has none.
     A warning, and deliberately not a year-close gate: the books are not
     wrong, but each flagged year owes a documented procedure — and a company
     that trips it every year would only learn to override the gate.
@@ -3288,6 +3291,17 @@ def _check_net_assets_alarm(conn: Connection, max_year: int | None = None) -> Au
                 srl="'app'",
             ),
             years=["?"],
+        )
+    from komptine.company import is_partnership
+
+    if is_partnership(conn):
+        return check(
+            passed=True,
+            details=M_(
+                "An SNC/VOF or SComm/CommV: the alarm-bell procedures of the SA/NV "
+                "(art. 7:228, 7:229 CSA) and of the SRL/BV (art. 5:153 CSA) are not "
+                "applied to it"
+            ),
         )
     through = int(last["yr"]) if max_year is None else min(int(last["yr"]), max_year)
     snapshots = {

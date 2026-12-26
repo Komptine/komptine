@@ -16,6 +16,11 @@ and non-fee accounts (``fiches``). Each module parses its list, here as on readi
 The company's numbers and its legal form's model are what komptine's filings carry: once
 an annual account or a VAT return is filed, or last year's comparatives were imported
 under them, they no longer change (:func:`set_company` names what was filed).
+
+The legal form is recorded as its model (``legal_form``: ``kap`` or ``app``), which every
+export reads, and, when the form itself is named (SRL, SComm…), as its code
+(``legal_form_code``, a member of ``bnb.LEGAL_FORMS``). :func:`is_partnership` is the
+one question the form-aware surfaces ask of it.
 """
 
 from __future__ import annotations
@@ -42,7 +47,8 @@ class Setting:
 
 SETTINGS: tuple[Setting, ...] = (
     Setting("name", "Registered name"),
-    Setting("legal_form", "Legal form: kap (SA/NV) or app (SRL/BV, SC/CV)"),
+    Setting("legal_form", "Legal form: kap (SA/NV) or app (SRL/BV, SC/CV, SNC/VOF, SComm/CommV)"),
+    Setting("legal_form_code", "Legal form by name (--legal-form SRL, SComm…)"),
     Setting("vat_number", "VAT number"),
     Setting(
         "vat_regime",
@@ -83,6 +89,13 @@ REMOVABLE = (
 )
 
 LEGAL_FORMS = ("kap", "app")
+#: Recorded with ``legal_form``, by the form's name: never set on its own.
+DERIVED = ("legal_form_code",)
+#: What a refused legal form is told, wherever it is typed.
+LEGAL_FORM_CHOICES = (
+    "'kap' (with capital: SA/NV), 'app' (without capital: SRL/BV, SC/CV, SNC/VOF,"
+    " SComm/CommV), or the form's own name (SRL, BV, SA, NV, SC, CV, SNC, VOF, SComm, CommV)"
+)
 #: How a company files its VAT: periodic returns each quarter or each month, ``mixed``
 #: (partly exempt, with a pro-rata deduction), the small-business ``franchise`` (no
 #: periodic return), or ``exempt``. komptine prepares quarterly returns only.
@@ -134,6 +147,65 @@ def belgian_identity(
     return vat, number
 
 
+def legal_form_setting(value: str) -> tuple[str, str | None]:
+    """The model (``kap`` / ``app``) and, when the form itself is named, its code.
+
+    ``kap`` and ``app`` name the model alone. A form the annual accounts' models
+    cover, by its own name (``bnb.LEGAL_FORMS``: SRL, BV, SA, SComm, CommV… or the
+    name in full), names both: the model is the form's. A name from before the CSA
+    (SPRL, SCS) is refused: the company's form is the one it has today.
+    """
+    from komptine.bnb import LEGAL_FORMS as FORMS
+
+    text = " ".join(str(value).split())
+    if text in LEGAL_FORMS:
+        return text, None
+    key = text.casefold()
+    for form in FORMS:
+        if key in {name.casefold() for name in (form.code, form.fr, form.nl, *form.aliases)}:
+            return form.model, form.code
+    raise ValidationError(f"legal form {text!r}: give {LEGAL_FORM_CHOICES}")
+
+
+def is_partnership(conn: Connection) -> bool:
+    """Whether the company is recorded as an SNC/VOF or an SComm/CommV.
+
+    The forms art. 3:9 CSA names: the ones that may owe no deposit of their annual
+    accounts, and to which the rules written for an SRL do not apply. False while the
+    form itself is not recorded (the model alone does not say).
+    """
+    from komptine.bnb import LEGAL_FORMS as FORMS
+
+    row = conn.execute("SELECT value FROM company_info WHERE key = 'legal_form_code'").fetchone()
+    if row is None:
+        return False
+    return any(form.partnership for form in FORMS if form.code == row["value"])
+
+
+def _refuse_leaving_partnership(conn: Connection, before: str | None, after: str | None) -> None:
+    """A recorded « no deposit » decision (art. 3:9 CSA) is a partnership's: the form
+    cannot stop being one while a year still holds it."""
+    from komptine.bnb import LEGAL_FORMS as FORMS
+    from komptine.bnb import NO_DEPOSIT_SECTION
+
+    partnerships = {form.code for form in FORMS if form.partnership}
+    if before not in partnerships or after in partnerships:
+        return
+    years = [
+        str(row["year"])
+        for row in conn.execute(
+            "SELECT year FROM bnb_filing_data WHERE section_key = ? ORDER BY year",
+            (NO_DEPOSIT_SECTION,),
+        )
+    ]
+    if years:
+        raise ValidationError(
+            f"{', '.join(years)}: the year records that no deposit of the annual accounts is"
+            " due (art. 3:9 CSA), which only an SNC/VOF or SComm/CommV can — withdraw that"
+            " first (komptine bnb clear-no-deposit --year … --reason … --username …)"
+        )
+
+
 def load_company(conn: Connection) -> dict[str, str | None]:
     """Every setting of :data:`SETTINGS`, ``None`` where it is not recorded."""
     rows = conn.execute(
@@ -148,10 +220,8 @@ def _clean(key: str, value: str) -> str:
     text = " ".join(value.split())
     if not text:
         raise ValidationError(f"{key}: an empty value cannot be recorded")
-    if key == "legal_form" and text not in LEGAL_FORMS:
-        raise ValidationError(
-            f"legal_form {text!r}: 'kap' (SA/NV, with capital) or 'app' (SRL/BV, SC/CV)"
-        )
+    if key == "legal_form":
+        return legal_form_setting(text)[0]
     if key == "vat_regime" and text not in VAT_REGIMES:
         raise ValidationError(f"vat_regime {text!r}: one of {', '.join(VAT_REGIMES)}")
     if key == "address_country":
@@ -297,7 +367,8 @@ def _check_identity_changes(
     every annual account and return names; the VAT number what the VAT returns
     name (removing it, the enterprise number kept, leaves the annual accounts as
     they are); the model — with or without capital — what the annual accounts and
-    the imported comparatives were drawn up in.
+    the imported comparatives were drawn up in. Naming the form within the same
+    model (an ``app`` company recorded as an SComm) changes no filing.
     """
     after = {key: changed[key][1] if key in changed else current[key] for key in current}
     numbers_before = enterprise_number_of(current)
@@ -363,9 +434,23 @@ def set_company(
     required = sorted(k for k, value in changes.items() if value is None and k not in REMOVABLE)
     if required:
         raise ValidationError(f"{', '.join(required)}: only {', '.join(REMOVABLE)} can be removed")
+    derived = sorted(set(changes) & set(DERIVED))
+    if derived:
+        raise ValidationError(
+            f"{', '.join(derived)}: recorded with the legal form — give legal_form the form's"
+            " name (komptine company set --legal-form SComm)"
+        )
 
     current = load_company(conn)
     cleaned = {key: None if value is None else _clean(key, value) for key, value in changes.items()}
+    if "legal_form" in cleaned:
+        # The form's code follows the legal form: recorded when the form is named, kept
+        # when only its own model is given again, removed when the model changes.
+        model, code = legal_form_setting(changes["legal_form"])
+        if code is None and model == current["legal_form"]:
+            code = current["legal_form_code"]
+        cleaned["legal_form_code"] = code
+        _refuse_leaving_partnership(conn, current["legal_form_code"], code)
     if "vat_number" in cleaned or "enterprise_number" in cleaned:
         vat_in = cleaned["vat_number"] if "vat_number" in cleaned else current["vat_number"]
         number_in = cleaned.get("enterprise_number", current["enterprise_number"])

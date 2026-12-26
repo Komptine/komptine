@@ -60,6 +60,10 @@ For each topic: the figures, the test, and — when it applies — the lead, wit
      2025 and 30 May 2026). Or keep the profit in the company.
    - These rates changed twice in a year: check the ones in force on the day you write.
    - Check the SRL distribution tests (art. 5:142–5:143 CSA).
+   - An SNC/VOF or SComm/CommV (`company show` names the form) is not an SRL: those tests are
+     Book 5's, the SRL's, and komptine holds no rule on what its partners may take out or on
+     how each partner is taxed. Say in the advice that this part is not covered, and leave it
+     to the human's accountant.
 3. **Advance payments for next year.** Estimate next year's tax and propose advance payments that
    avoid the surcharge for insufficient advance payments (art. 218 CIR92). For a calendar year the
    due dates are 10 April, 10 July, 10 October and 20 December: check them against today's date

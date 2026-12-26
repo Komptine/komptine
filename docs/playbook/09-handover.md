@@ -60,6 +60,14 @@ The year's page sets it.
 > Rien n'a été déposé auprès de l'administration : les déclarations restent à introduire par vous
 > ou votre comptable.
 
+For an SNC/VOF or SComm/CommV that owes no deposit of its annual accounts (step 07), the
+message also says: the partners approve the accounts within six months of the closing date
+(art. 3:1 CSA); nothing is deposited with the National Bank (art. 3:9 CSA), a decision listed
+under « Votre accord » while it is provisional; the approved accounts go with the corporate tax
+return (art. 307 CIR92); and this path is indicative, to be read by an accountant the first
+year. Once they give the approval date, record it and tell them to record the approval on the
+Year End page (step 07).
+
 Keep it short: the details live in the dashboard and in `decisions.md`. Every entry marked
 `PROVISIONAL` in `decisions.md` is in the « Votre accord » list (`AGENTS.md`, rule 3). When the
 human answers, write their answer in each entry's status, undo what they refuse, and mark 09

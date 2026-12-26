@@ -30,7 +30,7 @@ from datetime import date
 from pathlib import Path, PureWindowsPath
 
 from komptine.branding import display_name
-from komptine.company import LEGAL_FORMS, VAT_REGIMES
+from komptine.company import VAT_REGIMES, legal_form_setting
 from komptine.db import shipped_path
 from komptine.exceptions import ValidationError
 
@@ -590,10 +590,7 @@ def create_workspace(
     name = " ".join(company_name.split())
     if not name:
         raise ValidationError("the company name is required (its exact registered name)")
-    if legal_form not in LEGAL_FORMS:
-        raise ValidationError(
-            f"legal form {legal_form!r}: 'kap' (SA/NV, with capital) or 'app' (SRL/BV, SC/CV)"
-        )
+    legal_form_setting(legal_form)  # 'kap', 'app' or a form's name: refused here if neither
     who = username.strip()
     if not who:
         raise ValidationError("a username is required for the first dashboard user")

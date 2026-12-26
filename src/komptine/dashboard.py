@@ -1644,6 +1644,7 @@ def dashboard_year_end(request: Request):
         list_accruals,
         list_snapshots,
         load_no_payroll_declaration,
+        no_deposit_approval,
     )
 
     conn = _conn(request)
@@ -1653,6 +1654,7 @@ def dashboard_year_end(request: Request):
         ctx["snapshot"] = get_snapshot_info(conn, year) if isinstance(year, int) else None
         ctx["snapshot_history"] = list_snapshots(conn, year) if isinstance(year, int) else []
         ctx["filing"] = get_filing_info(conn, year) if isinstance(year, int) else None
+        ctx["no_deposit"] = no_deposit_approval(conn, year) if isinstance(year, int) else None
         ctx["accruals"] = list_accruals(conn, year) if isinstance(year, int) else []
         ctx["accrual_drift"] = accrual_drift_audit(conn, year) if isinstance(year, int) else []
         ctx["accounts"] = list_accounts(conn, active_only=True)

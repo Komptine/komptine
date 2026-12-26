@@ -621,12 +621,38 @@ def is_year_filed(conn: Connection, year: int) -> bool:
     return is_bnb_filed(conn, year) and is_biztax_filed(conn, year)
 
 
+def no_deposit_approval(conn: Connection, year: int) -> dict | None:
+    """What stage 1 of ``year`` stands for when no deposit is due, or None.
+
+    A partnership's recorded « no deposit » decision (art. 3:9 CSA,
+    ``bnb.load_no_deposit``) makes stage 1 the partners' approval of the annual
+    accounts instead of a deposit: ``{ground, limb, basis, approved_on}``, the
+    date being the year's own approval date (None until recorded). Derived at
+    read time; the decision cannot be cleared while stage 1 stands, so a year
+    never changes from approved to deposited behind its row.
+    """
+    from komptine.bnb import load_filing_data, load_no_deposit
+
+    decision = load_no_deposit(conn, year)
+    if decision is None:
+        return None
+    identification = load_filing_data(conn, year, "identification") or {}
+    return {
+        "ground": decision.ground,
+        "limb": decision.limb,
+        "basis": decision.basis,
+        "approved_on": identification.get("approval_date"),
+    }
+
+
 def get_filing_info(conn: Connection, year: int) -> dict | None:
     """Filing metadata for a year, or None if neither stage is filed.
 
     Returns a dict with two nested stages, each ``None`` until that stage is
-    filed: ``bnb`` ({filed_at, filed_by, reference}) and ``biztax`` (same shape),
-    plus a shared ``notes`` field.
+    filed: ``bnb`` ({filed_at, filed_by, reference, no_deposit}) and ``biztax``
+    ({filed_at, filed_by, reference}), plus a shared ``notes`` field.
+    ``bnb.no_deposit`` is None for a deposit and :func:`no_deposit_approval`'s
+    dict for a partnership's year approved without one.
     """
     row = conn.execute(
         "SELECT year, bnb_filed_at, bnb_filed_by, bnb_reference, "
@@ -642,6 +668,7 @@ def get_filing_info(conn: Connection, year: int) -> dict | None:
             "filed_at": row["bnb_filed_at"],
             "filed_by": row["bnb_filed_by"],
             "reference": row["bnb_reference"],
+            "no_deposit": no_deposit_approval(conn, year),
         }
         if row["bnb_filed_at"]
         else None,
@@ -669,7 +696,18 @@ def mark_bnb_filed(
     Requires the year to be closed (accounting close precedes filing) and the
     BNB not already filed. Locks the BNB filing data and blocks reopening until
     withdrawn via :func:`withdraw_bnb_filing`.
+
+    For a partnership's year with a recorded « no deposit » decision (art. 3:9
+    CSA) the same row records that the partners approved the annual accounts:
+    it needs their approval date (the year's own ``approval_date``), and the
+    result says ``approved`` instead of ``filed``. Every guard keyed on stage 1
+    then protects the year as it protects a deposited one.
     """
+    approval = no_deposit_approval(conn, year)
+    if approval is not None:
+        return _mark_approved_without_deposit(
+            conn, year, filed_by, approval, reference=reference, notes=notes
+        )
     if not is_year_closed(conn, year):
         raise KomptineError(
             f"Year {year} must be closed before the BNB annual accounts can be filed"
@@ -695,6 +733,56 @@ def mark_bnb_filed(
     }
 
 
+def _mark_approved_without_deposit(
+    conn: Connection,
+    year: int,
+    recorded_by: str,
+    approval: dict,
+    *,
+    reference: str | None,
+    notes: str | None,
+) -> dict:
+    """Stage 1 of a year that owes no deposit: the partners' approval, recorded."""
+    from komptine.bnb import no_deposit_contradiction
+
+    if not is_year_closed(conn, year):
+        raise KomptineError(
+            f"Year {year} must be closed before the approval of its annual accounts is recorded"
+        )
+    if is_bnb_filed(conn, year):
+        raise KomptineError(f"Year {year} annual accounts are already recorded as approved")
+    contradiction = no_deposit_contradiction(conn, year, approval["ground"])
+    if contradiction:
+        raise KomptineError(
+            f"Year {year}: {contradiction} — correct one of the two decisions first"
+        )
+    if not approval["approved_on"]:
+        raise KomptineError(
+            f"Year {year}: record the date the partners approved the annual accounts first"
+            f" (komptine bnb identity set --year {year} --approval-date YYYY-MM-DD"
+            " --username <you>)"
+        )
+
+    now = datetime.datetime.now(datetime.UTC).isoformat()
+    conn.execute(
+        "INSERT INTO annual_filings "
+        "(year, bnb_filed_at, bnb_filed_by, bnb_reference, notes) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (year, now, recorded_by, reference, notes),
+    )
+    conn.commit()
+    logger.info("mark_bnb_filed: year=%d by=%s (approved, no deposit)", year, recorded_by)
+    return {
+        "year": year,
+        "stage": "bnb",
+        "status": "approved",
+        "filed_at": now,
+        "filed_by": recorded_by,
+        "approved_on": approval["approved_on"],
+        "no_deposit": approval["limb"],
+    }
+
+
 def mark_biztax_filed(
     conn: Connection,
     year: int,
@@ -710,6 +798,11 @@ def mark_biztax_filed(
     :func:`withdraw_biztax_filing`.
     """
     if not is_bnb_filed(conn, year):
+        if no_deposit_approval(conn, year) is not None:
+            raise KomptineError(
+                f"Year {year}: the partners' approval of the annual accounts must be recorded"
+                " before the ISoc return"
+            )
         raise KomptineError(f"Year {year} BNB annual accounts must be filed before the ISoc return")
     if is_biztax_filed(conn, year):
         raise KomptineError(f"Year {year} ISoc return is already filed")
@@ -747,6 +840,11 @@ def withdraw_bnb_filing(conn: Connection, year: int, withdrawn_by: str) -> dict:
     if not is_bnb_filed(conn, year):
         raise KomptineError(f"Year {year} BNB annual accounts are not filed")
     if is_biztax_filed(conn, year):
+        if no_deposit_approval(conn, year) is not None:
+            raise KomptineError(
+                f"Year {year} ISoc return must be withdrawn before the record of the partners'"
+                " approval"
+            )
         raise KomptineError(f"Year {year} ISoc return must be withdrawn before the BNB filing")
 
     conn.execute("DELETE FROM annual_filings WHERE year = ?", (year,))
@@ -776,6 +874,12 @@ def withdraw_biztax_filing(conn: Connection, year: int, withdrawn_by: str) -> di
 def check_bnb_not_filed(conn: Connection, year: int) -> None:
     """Raise if the BNB annual accounts are filed (BNB data / reopen locked)."""
     if is_bnb_filed(conn, year):
+        if no_deposit_approval(conn, year) is not None:
+            raise KomptineError(
+                f"Year {year} annual accounts are recorded as approved by the partners (no"
+                " deposit, art. 3:9 CSA) — withdraw that record before modifying its data or"
+                " reopening the year"
+            )
         raise KomptineError(
             f"Year {year} BNB annual accounts are filed — withdraw the BNB "
             f"filing before modifying its data or reopening the year"

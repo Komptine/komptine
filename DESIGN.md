@@ -49,6 +49,9 @@ The native 281.50/325.50 generator: cash-paid basis from signed bank transaction
 ### [Corporate Tax Return (BizTax/ISoc)](design/biztax.md)
 The ISoc/VenB return computation: Cadre I (situation de début) is derived from the P&L at read time rather than from posted appropriation entries — komptine keeps class 6/7 open perpetually and never books an "affectation du résultat", so carried-forward is synthesised from OUV opening + accumulated after-tax result − booked reserves. Also: the two-stage close — the accounting close (`year_snapshots`) is separate from the *filed* status (`annual_filings`, annual accounts + tax return together), which locks the filing data and blocks reopening until withdrawn. Also the tax advice: komptine gathers the figures (`tax facts`), the agent writes the advice — why no tax judgement is coded.
 
+### [Partnerships that owe no deposit](design/partnerships.md)
+An SNC/VOF or SComm/CommV that owes no deposit of its annual accounts (art. 3:9 CSA) finishes its year end: the form recorded by its name beside the model (`legal_form_code`, `company.is_partnership`), a recorded yearly « no deposit » decision with its ground and basis, and stage 1 of `annual_filings` recording the partners' approval through the same row, so every filed-year guard holds. Indicative: no real partnership's year has been run through it. What is not covered: a partnership that must deposit, the annual accounts in the legal layout, the partners' side.
+
 ### [Names: the program and the display name](design/naming.md)
 Why the program is komptine everywhere one types or parses a name, while what a person sees takes the display name (`KOMPTINE_DISPLAY_NAME`, « Komptine » by default): pages, messages, the generated files' software fields, and the browser's cookie and storage names, so that a deployment keeps its name, and its users their sessions, across an upgrade.
 

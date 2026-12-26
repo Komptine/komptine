@@ -561,30 +561,60 @@
 {# ── Filing status — two sequential stages: BNB, then ISoc ───── #}
 {% set bnb = filing.bnb if filing else None %}
 {% set biztax = filing.biztax if filing else None %}
+{# A partnership's year that owes no deposit (art. 3:9 CSA, `no_deposit`): stage 1 records
+   the partners' approval of the annual accounts — same row, same guards, other words. #}
+{% if no_deposit %}
+  {% set stage1 = {
+    "intro": _("No deposit of the annual accounts is due (art. 3:9, {limb} CSA). Record the partners' approval first; the ISoc return stays open until separately filed.", limb=no_deposit.limb),
+    "title": _("1. Annual accounts — approved by the partners, not deposited"),
+    "done": _("Approved"),
+    "open": _("Not recorded"),
+    "withdraw": _("Withdraw the approval"),
+    "mark": _("Record the approval"),
+    "close_first": _("Close the year before recording the approval."),
+    "first": _("Record the partners' approval first."),
+  } %}
+{% else %}
+  {% set stage1 = {
+    "intro": _("File the BNB annual accounts first; the ISoc return stays open until separately filed."),
+    "title": _("1. BNB annual accounts"),
+    "done": _("Filed"),
+    "open": _("Not filed"),
+    "withdraw": _("Withdraw BNB filing"),
+    "mark": _("Mark BNB filed"),
+    "close_first": _("Close the year before filing."),
+    "first": _("File the BNB annual accounts first."),
+  } %}
+{% endif %}
 <div class="card" style="margin-bottom: 24px;">
   <h2 style="margin:0 0 4px;font-size:16px;">{{ _("Filing") }}</h2>
-  <span style="color:var(--ink-3);font-size:12px;">{{ _("File the BNB annual accounts first; the ISoc return stays open until separately filed.") }}</span>
+  <span style="color:var(--ink-3);font-size:12px;">{{ stage1.intro }}</span>
 
-  {# Stage 1 — BNB annual accounts #}
+  {# Stage 1 — BNB annual accounts, or the partners' approval #}
   <div style="display: flex; align-items: center; gap: 16px; flex-wrap: wrap; margin-top: 14px; border-top: 1px solid var(--line); padding-top: 12px;">
     <div>
-      <strong style="font-size:14px;">{{ _("1. BNB annual accounts") }}</strong>
+      <strong style="font-size:14px;">{{ stage1.title }}</strong>
       {% if bnb %}
-        <span class="badge badge-filed" style="margin-left: 8px;">{{ _("Filed") }}</span>
+        <span class="badge badge-filed" style="margin-left: 8px;">{{ stage1.done }}</span>
         <span style="margin-left: 8px; color: var(--ink-3); font-size: 13px;">
-          {{ bnb.filed_at[:10] }}{% if bnb.filed_by %} {{ _("by {user}", user=bnb.filed_by) }}{% endif %}{% if bnb.reference %} · {{ _("ref {reference}", reference=bnb.reference) }}{% endif %}
+          {% if no_deposit %}{{ _("approved on {date}", date=no_deposit.approved_on) }} · {{ _("recorded") }} {% endif %}{{ bnb.filed_at[:10] }}{% if bnb.filed_by %} {{ _("by {user}", user=bnb.filed_by) }}{% endif %}{% if bnb.reference %} · {{ _("ref {reference}", reference=bnb.reference) }}{% endif %}
         </span>
       {% else %}
-        <span class="badge badge-open" style="margin-left: 8px;">{{ _("Not filed") }}</span>
+        <span class="badge badge-open" style="margin-left: 8px;">{{ stage1.open }}</span>
+        {% if no_deposit and no_deposit.approved_on %}
+        <span style="margin-left: 8px; color: var(--ink-3); font-size: 13px;">{{ _("approved on {date}", date=no_deposit.approved_on) }}</span>
+        {% endif %}
       {% endif %}
     </div>
     <div style="margin-left: auto; display: flex; gap: 8px;">
       {% if bnb %}
-        <button class="btn btn-danger" onclick="withdrawBnb()"{% if biztax %} disabled title="{{ _("Withdraw the ISoc filing first") }}"{% endif %}>{{ _("Withdraw BNB filing") }}</button>
+        <button class="btn btn-danger" onclick="withdrawBnb()"{% if biztax %} disabled title="{{ _("Withdraw the ISoc filing first") }}"{% endif %}>{{ stage1.withdraw }}</button>
+      {% elif snapshot and no_deposit and not no_deposit.approved_on %}
+        <span style="color: var(--ink-3); font-size: 13px;">{{ _("Record the date of the partners' approval first: <code>komptine bnb identity set --year {year} --approval-date YYYY-MM-DD</code>", year=year) }}</span>
       {% elif snapshot %}
-        <button class="btn btn-primary" onclick="markBnbFiled()">{{ _("Mark BNB filed") }}</button>
+        <button class="btn btn-primary" onclick="markBnbFiled()">{{ stage1.mark }}</button>
       {% else %}
-        <span style="color: var(--ink-3); font-size: 13px;">{{ _("Close the year before filing.") }}</span>
+        <span style="color: var(--ink-3); font-size: 13px;">{{ stage1.close_first }}</span>
       {% endif %}
     </div>
   </div>
@@ -611,7 +641,7 @@
       {% elif bnb %}
         <button class="btn btn-primary" onclick="markBiztaxFiled()">{{ _("Mark ISoc filed") }}</button>
       {% else %}
-        <span style="color: var(--ink-3); font-size: 13px;">{{ _("File the BNB annual accounts first.") }}</span>
+        <span style="color: var(--ink-3); font-size: 13px;">{{ stage1.first }}</span>
       {% endif %}
     </div>
   </div>
@@ -694,6 +724,16 @@ var T = {
   whyReopen: {{ _("Why reopen year {year}? (recorded in the audit trail)", year=year) | tojson }},
   reopenNoReason: {{ _("Reopen cancelled — a reason is required.") | tojson }},
   reopenFailed: {{ _("Reopen failed") | tojson }},
+{% if no_deposit %}
+  noDeposit: true,
+  markBnb: {{ _("Record that the partners approved the annual accounts of {year}?", year=year) | tojson }},
+  markBnbEffects: {{ _("This locks the year's annual-accounts data and blocks reopening until the approval is withdrawn. The ISoc return stays open.") | tojson }},
+  markBnbFailed: {{ _("Recording the approval failed") | tojson }},
+  withdrawBnb: {{ _("Withdraw the partners' approval recorded for {year}?", year=year) | tojson }},
+  withdrawBnbEffects: {{ _("This unlocks the year's annual-accounts data and allows reopening the year.") | tojson }},
+  withdrawBnbFailed: {{ _("Withdrawing the approval failed") | tojson }},
+{% else %}
+  noDeposit: false,
   markBnb: {{ _("Mark the BNB annual accounts of {year} as filed?", year=year) | tojson }},
   markBnbEffects: {{ _("This locks the BNB filing data and blocks reopening until the BNB filing is withdrawn. The ISoc return stays open.") | tojson }},
   bnbReference: {{ _("BNB deposit reference (optional):") | tojson }},
@@ -701,6 +741,7 @@ var T = {
   withdrawBnb: {{ _("Withdraw the BNB filing for {year}?", year=year) | tojson }},
   withdrawBnbEffects: {{ _("This unlocks the BNB filing data and allows reopening the year.") | tojson }},
   withdrawBnbFailed: {{ _("Withdraw BNB filing failed") | tojson }},
+{% endif %}
   markBiztax: {{ _("Mark the ISoc tax return of {year} as filed?", year=year) | tojson }},
   markBiztaxEffects: {{ _("This locks the BizTax filing data until withdrawn.") | tojson }},
   biztaxReference: {{ _("ISoc filing reference (optional):") | tojson }},
@@ -1171,7 +1212,8 @@ function postFiling(url, body, errLabel) {
 
 function markBnbFiled() {
   if (!confirm(T.markBnb + '\n\n' + T.markBnbEffects)) return;
-  var ref = prompt(T.bnbReference, '') || null;
+  // No deposit, no deposit reference to ask for.
+  var ref = T.noDeposit ? null : (prompt(T.bnbReference, '') || null);
   postFiling('/fiscal-periods/bnb/mark-filed', {year: {{ year }}, reference: ref}, T.markBnbFailed);
 }
 

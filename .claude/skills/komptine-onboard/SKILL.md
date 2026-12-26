@@ -34,7 +34,10 @@ through it. Read `AGENTS.md` and `docs/playbook/README.md` first.
 
   Without `--no-vat-filing`, komptine takes a quarterly filer's returns over, and the accountant's
   can no longer be imported. A company without a VAT number gives `--enterprise-number` and no
-  VAT option. `setup` prints the mode it recorded; a re-run puts the mode back to what its
+  VAT option. An SNC/VOF or SComm/CommV is set up by its name (`--legal-form SComm`,
+  `--legal-form VOF`), never as plain `app`: the form is what lets its year end without a
+  deposit, a path that is indicative (playbook 00 says when to stop instead). `setup` prints
+  the mode it recorded; a re-run puts the mode back to what its
   options say, so give the same VAT options again. From then on, every command is
   `uv run compta <slug> <command>`, and `uv run compta <slug> doctor` gives each step's status and
   the next one. Complete the identity with `uv run compta <slug> company set …` and check it with

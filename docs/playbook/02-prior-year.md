@@ -19,6 +19,24 @@ first annual accounts have no N-1 column, and the books start from the bank stat
 deed of constitution (steps 03 to 05). A first financial year longer than twelve months is one
 exercise (step 01). Record in `decisions.md` where the constitution date comes from.
 
+## An SNC/VOF or SComm/CommV that deposited nothing
+
+A partnership that owes no deposit of its annual accounts (art. 3:9 CSA, step 00) has no
+filed XBRL: nothing to import as comparatives, no draft to make from it. Its opening balance
+comes from last year's **closing trial balance** (« From a trial balance » below), or from
+the annual accounts the partners approved. Record that the year owes no deposit as soon as
+it is established — `doctor` then stops asking for comparatives:
+
+```bash
+uv run compta <slug> bnb set-no-deposit --year <year> --ground natural-persons \
+    --basis "<who the partners with unlimited liability are, from which document>" --username agent
+```
+
+`--ground small` instead when the partnership is small (art. 3:9, 1° CSA; the size test of
+art. 1:24 CSA) and a company is among those partners. The partners' contributions are booked
+like an SRL's, on `1109` / `1119`: their heading in the annual accounts is « Avoir social »
+for a partnership (art. 3:89 §2 of the royal decree of 29 April 2019).
+
 ## Sources, from best to weakest
 
 1. The accountant's **closing trial balance** (one balance per account) and **depreciation

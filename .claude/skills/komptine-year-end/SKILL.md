@@ -59,7 +59,11 @@ komptine checkout: `uv run` runs there, and git would see the files.
 4. **Annual accounts.** Run `uv run compta <slug> bnb status --year <year>`, complete the identity
    and the directors (`uv run compta <slug> bnb identity`, `uv run compta <slug> bnb directors`),
    then `uv run compta <slug> bnb prepare --year <year> --schema <micro|abridged> --username agent`,
-   the schema by the size criteria (playbook 07).
+   the schema by the size criteria (playbook 07). An SNC/VOF or SComm/CommV that owes no
+   deposit (art. 3:9 CSA) records that instead, with the limb that applies:
+   `uv run compta <slug> bnb set-no-deposit --year <year> --ground <small|natural-persons>
+   --basis "…" --username agent`. Its year end closes on the partners' approval, and the path
+   is indicative (playbook 07).
 5. **Slips:** `uv run compta <slug> export fiches --year <year> --reconcile-only` and
    `uv run compta <slug> export form-275u --year <year> --output <workspace>/275u-<year>.pdf`.
    The 281.50 reconciliation reads `603x`, `615x` and `618x` as fees, without `6185` (the

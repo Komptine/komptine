@@ -96,6 +96,12 @@
   </div>
 
   {# ── BNB filing-readiness indicator ─────────────────────── #}
+  {% if bnb_readiness and bnb_readiness.no_deposit %}
+    <div style="padding: 10px 14px; margin-bottom: 16px; border-radius: 6px;
+                background: #e8f0fe; color: #1a3d7c; font-size: 13px">
+      {{ _("No deposit of this year's annual accounts is due (art. 3:9 CSA, recorded): the partners approve them. What follows is what a voluntary deposit would need.") }}
+    </div>
+  {% endif %}
   {% if bnb_readiness %}
     {% if bnb_readiness.is_complete %}
       <div style="display: flex; align-items: center; gap: 8px; padding: 10px 14px; margin-bottom: 16px;
