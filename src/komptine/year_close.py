@@ -963,6 +963,13 @@ def year_lock(conn: Connection, year: int) -> str | None:
     return None
 
 
+def lock_way_out(lock: str, year: int) -> str:
+    """What a refusal on a :func:`year_lock` tells its reader to do first."""
+    if lock == "BNB-filed":
+        return "Withdraw the BNB filing first."
+    return f"A superuser reopens year {year} first."
+
+
 def get_snapshot_info(conn: Connection, year: int) -> dict | None:
     """Get current-snapshot metadata for a year, or None if not closed.
 

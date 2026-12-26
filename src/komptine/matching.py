@@ -25,9 +25,16 @@ from komptine.journal import (
     create_journal_entry,
     delete_journal_entry,
     detect_journal_code,
+    payment_document_hold,
 )
 from komptine.utils import StructuredComm
-from komptine.year_close import check_year_closed_for_date, is_bnb_filed, reopen_year, year_lock
+from komptine.year_close import (
+    check_year_closed_for_date,
+    is_bnb_filed,
+    lock_way_out,
+    reopen_year,
+    year_lock,
+)
 
 logger = logging.getLogger("komptine.matching")
 
@@ -706,12 +713,7 @@ def _check_attachment_moves_nothing(
             f"Bank transaction {bank_tx_id} is booked on several accounts and already "
             f"carries a document: attaching document {document_id} for {amount} would "
             f"change how that document's VAT is spread over those accounts, in {lock} "
-            f"year {year}. "
-            + (
-                "Withdraw the BNB filing first."
-                if lock == "BNB-filed"
-                else f"A superuser reopens year {year} first."
-            )
+            f"year {year}. {lock_way_out(lock, year)}"
         )
 
 
@@ -2322,16 +2324,21 @@ def _entry_protected_reason(conn: Connection, bank_tx_id: int) -> str | None:
     redistribution, or a direct document link is load-bearing beyond the plain
     bank booking: `_rebook_on_match`'s delete would either violate the FK
     (position_closures — e.g. an entry that closes a position) or silently
-    orphan linked state.
+    orphan linked state. So is the entry of a payment matched to a document of a
+    closed or BNB-filed year, which that year reads the document's VAT from
+    (``journal.payment_document_hold``).
     Such candidates are skipped with a warning instead of matched.
     """
     entry_row = conn.execute(
-        "SELECT id FROM journal_entries WHERE bank_transaction_id = ? LIMIT 1",
+        "SELECT id, entry_date FROM journal_entries WHERE bank_transaction_id = ? LIMIT 1",
         (bank_tx_id,),
     ).fetchone()
     if entry_row is None:
         return None
     entry_id = entry_row["id"]
+    hold = payment_document_hold(conn, bank_tx_id, entry_row["entry_date"])
+    if hold:
+        return hold.read_by
     refs = [
         ("position_closures", "journal_entry_id", "referenced by a position closure"),
         ("entry_document_links", "entry_id", "directly linked to a document"),

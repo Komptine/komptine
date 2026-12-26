@@ -36,18 +36,14 @@ class HeldSource:
 
     def refusal(self, action: str) -> str:
         """The sentence a writer refuses with; ``action`` is what it was about to do."""
+        from komptine.year_close import lock_way_out
+
         return (
             f"Bank transaction {self.source_bank_tx_id} is the source of the implied VAT of"
             f" bank transaction {self.bank_tx_id} ({self.day}), in {self.lock} year"
             f" {self.year}: {action} would change that year's VAT."
-            f" {_way_out(self.lock, self.year)}"
+            f" {lock_way_out(self.lock, self.year)}"
         )
-
-
-def _way_out(lock: str, year: int) -> str:
-    if lock == "BNB-filed":
-        return "Withdraw the BNB filing first."
-    return f"A superuser reopens year {year} first."
 
 
 #: A link's reader with the date its VAT is recognised at: its entry's, or the
@@ -138,6 +134,8 @@ def check_match_free(conn: Connection, bank_tx_id: int, action: str) -> bool:
     Raises:
         ValidationError: with the movements, the year and the way out.
     """
+    from komptine.year_close import lock_way_out
+
     links = conn.execute(
         _READERS + "WHERE iv.source_bank_transaction_id = ? OR iv.bank_transaction_id = ? "
         "ORDER BY day, id",
@@ -152,7 +150,7 @@ def check_match_free(conn: Connection, bank_tx_id: int, action: str) -> bool:
             f"Bank transaction {bank_tx_id} reads its VAT from bank transaction"
             f" {own.source_bank_tx_id} (implied VAT), in {own.lock} year {own.year}:"
             f" {action} would replace that link and withdraw the VAT."
-            f" {_way_out(own.lock, own.year)}"
+            f" {lock_way_out(own.lock, own.year)}"
         )
     return any(link["id"] == bank_tx_id for link in links)
 

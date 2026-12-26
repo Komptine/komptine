@@ -2100,7 +2100,12 @@ def create_app() -> FastAPI:
                         "Check the booked_account field on GET /bank/transactions "
                         "to see the current PCMN account before rebooking."
                     ),
-                    "note": ("All of these return 400 if the transaction is locked."),
+                    "note": (
+                        "All of these return 400 if the transaction is locked. The first "
+                        "three also return 400 while the transaction is matched to a "
+                        "document dated in a closed or BNB-filed year other than its own "
+                        "(see closed_year_enforcement)."
+                    ),
                     "endpoints": [
                         "PUT /bank/transactions/{tx_id}/rebook — change to a different account",
                         "POST /bank/bulk-rebook — rebook all txns from one "
@@ -2613,7 +2618,14 @@ def create_app() -> FastAPI:
                     "for transactions in closed periods — and allocating or "
                     "unlinking a document dated in a closed year from a payment in "
                     "another year, or linking/unlinking an entry with a vat_date in "
-                    "one (the document's VAT is recognised in the closed year). To "
+                    "one (the document's VAT is recognised in the closed year). "
+                    "That year reads the VAT through the entry of the payment (no entry, "
+                    "no VAT; the booked account sets the deductible share), so a payment "
+                    "matched to a document dated in a closed or BNB-filed year other "
+                    "than its own is not booked, rebooked, unbooked or given other "
+                    "accounts either (400; its date and description stay free; the first "
+                    "booking passes when that year is BNB-filed, completing an "
+                    "allow_filed_year correction). To "
                     "make corrections in a closed year, either a superuser reopens "
                     "the year (POST /fiscal-periods/reopen-year, superuser only, with a "
                     "reason, or reopen_closed_year=true with a reason on POST /match/manual or "
@@ -7358,7 +7370,9 @@ def create_app() -> FastAPI:
         Preserves the entry ID, bank transaction link, and allocations.
         Logs the change to the audit trail. Refuses the entry booked from a year-end
         answer (stock, provisions, a write-down), and the closing entry of an invoice
-        booked unpaid while a settlement or a write-down rests on it.
+        booked unpaid while a settlement or a write-down rests on it. Refuses new
+        accounts or amounts on the entry of a payment matched to a document dated in
+        a closed or BNB-filed year other than its own.
         """
         from komptine.audit import log_audit
         from komptine.auth import require_authenticated_user
@@ -7424,7 +7438,9 @@ def create_app() -> FastAPI:
         A blank ``reason`` is refused (400); the deletion is audited. The entry booked
         from a year-end answer (stock, provisions, a write-down) is refused: withdraw
         or record the answer again, and its entry follows. So is the closing entry of
-        an invoice booked unpaid while a settlement or a write-down rests on it.
+        an invoice booked unpaid while a settlement or a write-down rests on it, and
+        the entry of a payment matched to a document dated in a closed or BNB-filed
+        year other than its own.
         """
         from komptine.auth import require_authenticated_user
         from komptine.journal import delete_entry_by_hand, get_journal_entry
@@ -7934,6 +7950,10 @@ def create_app() -> FastAPI:
 
         Use this when a transaction was booked to the wrong account.
         Example: change from 6110 (loyer) to 6120 (charges locatives).
+
+        Refused (400) while the transaction is matched to a document dated in a
+        closed or BNB-filed year other than its own: that year reads the document's
+        VAT from this entry.
         """
         from komptine.audit import log_audit
         from komptine.auth import require_authenticated_user
@@ -7998,6 +8018,8 @@ def create_app() -> FastAPI:
 
         Finds FIN journal entries targeting source_account, optionally
         filtered by counterparty_pattern, and rebooks them to target_account.
+        Stops (400) at a transaction matched to a document dated in a closed or
+        BNB-filed year other than its own; those before it stay rebooked.
         """
         from komptine.matching import bulk_rebook
 
@@ -8201,7 +8223,9 @@ def create_app() -> FastAPI:
 
         Deletes the FIN journal entry (snapshot saved to entry_deletions
         for audit). The bank transaction returns to "unbooked" state and
-        can be re-booked with POST .../book.
+        can be re-booked with POST .../book. Refused (400) while the transaction
+        is matched to a document dated in a closed or BNB-filed year other than
+        its own: that year reads the document's VAT from this entry.
         """
         from komptine.audit import log_audit
         from komptine.auth import require_authenticated_user

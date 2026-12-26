@@ -28,6 +28,7 @@ from komptine.exceptions import (
     ValidationError,
 )
 from komptine.vat import (
+    document_is_vat_neutral,
     load_vat_deductibility_overrides,
     resolve_vat_deductibility,
 )
@@ -109,6 +110,90 @@ def _check_year_closed(conn: Connection, date: str) -> None:
     from komptine.year_close import check_year_closed_for_date
 
     check_year_closed_for_date(conn, date)
+
+
+@dataclass(frozen=True)
+class DocumentHold:
+    """A document of a closed or BNB-filed year, matched to a payment of another year."""
+
+    bank_tx_id: int
+    document_id: str
+    day: str
+    year: int
+    lock: str
+
+    @property
+    def read_by(self) -> str:
+        """What the payment's entry is to the locked year, to end « its entry is … »."""
+        return (
+            f"read by {self.lock} year {self.year} for the VAT of document"
+            f" {self.document_id} ({self.day})"
+        )
+
+    def refusal(self, action: str) -> str:
+        """The sentence a writer refuses with; ``action`` is what it was about to do."""
+        from komptine.year_close import lock_way_out
+
+        return (
+            f"Bank transaction {self.bank_tx_id} pays document {self.document_id}, dated"
+            f" {self.day}: {self.lock} year {self.year} reads that document's VAT from the"
+            f" entry of this payment, and {action} would change it."
+            f" {lock_way_out(self.lock, self.year)}"
+        )
+
+
+def payment_document_hold(
+    conn: Connection, bank_tx_id: int, entry_date: str, *, filed: bool = True
+) -> DocumentHold | None:
+    """The document that holds the entry of ``bank_tx_id``, dated ``entry_date``.
+
+    A matched document's VAT is recognised at the document's date, with the entry of
+    its payment for a source: no entry, nothing in the return; the account of each
+    line says how much is deductible and which account the VAT is taken off
+    (:func:`vat_expansion_atoms`). A document dated in another year than the entry
+    therefore puts that entry in its own year's figures, and once that year is closed
+    or BNB-filed the entry is not written, rewritten or deleted.
+
+    A VAT-neutral document (``vat.document_is_vat_neutral``) expands to nothing and
+    holds nothing; a document of the entry's own year is left to the entry's year.
+    ``filed=False`` leaves BNB-filed years out, for the first booking of a payment:
+    a filed year cannot be reopened, its document reaches a payment of another year
+    by the ``allow_filed_year`` override, and booking that payment completes the
+    correction the override stands for.
+    """
+    from komptine.year_close import year_lock
+
+    rows = conn.execute(
+        "SELECT d.id, d.document_date FROM allocations a "
+        "JOIN documents d ON d.id = a.document_id AND d.is_void = 0 "
+        "WHERE a.bank_transaction_id = ? AND substr(d.document_date, 1, 4) != ? "
+        "ORDER BY d.document_date, d.id",
+        (bank_tx_id, entry_date[:4]),
+    ).fetchall()
+    locks: dict[int, str | None] = {}
+    for row in rows:
+        day = row["document_date"]
+        if not day[:4].isdigit():
+            continue
+        year = int(day[:4])
+        if year not in locks:
+            locks[year] = year_lock(conn, year)
+        if not locks[year] or (locks[year] == "BNB-filed" and not filed):
+            continue
+        if not document_is_vat_neutral(conn, row["id"]):
+            return DocumentHold(bank_tx_id, row["id"], day, year, locks[year])
+    return None
+
+
+def _check_payment_documents_free(
+    conn: Connection, bank_tx_id: int | None, entry_date: str, action: str, *, filed: bool = True
+) -> None:
+    """Refuse to write the entry of a payment that a locked year's document rests on."""
+    if bank_tx_id is None:
+        return
+    hold = payment_document_hold(conn, bank_tx_id, entry_date, filed=filed)
+    if hold:
+        raise ValidationError(hold.refusal(action))
 
 
 _BS_CLASSES = frozenset("12345")
@@ -238,6 +323,10 @@ def create_journal_entry(
     solely for :func:`komptine.year_close.post_closed_year_correction`, which posts
     sanctioned correction entries into a published year while holding the
     matching DB-trigger override. Do not set it from ordinary code paths.
+
+    The entry of a payment matched to a document of a closed year is refused:
+    booking it puts that document's VAT in that year
+    (:func:`payment_document_hold`, which says why a BNB-filed year lets it through).
     """
     logger.debug(
         "create_journal_entry: date=%s code=%s bank_tx=%s lines=%d desc=%.60s",
@@ -254,6 +343,7 @@ def create_journal_entry(
     _validate_lines(conn, lines)
     if not allow_closed:
         _check_year_closed(conn, date)
+        _check_payment_documents_free(conn, bank_transaction_id, date, "booking it", filed=False)
 
     cursor = conn.execute(
         "INSERT INTO journal_entries "
@@ -312,7 +402,9 @@ def delete_journal_entry(
     audit purposes, then removes the entry and its lines.  Any allocation
     referencing this entry has ``journal_entry_id`` cleared (the allocation
     itself is preserved — it still links the bank tx to the document).
-    A blank ``reason`` is refused: the snapshot is only worth its why.
+    A blank ``reason`` is refused: the snapshot is only worth its why. So is the
+    entry of a payment matched to a document of a closed or BNB-filed year
+    (:func:`payment_document_hold`), which every rebooking meets here first.
     """
     logger.info("delete_journal_entry: entry_id=%d reason=%s", entry_id, reason)
     if not (reason or "").strip():
@@ -322,6 +414,9 @@ def delete_journal_entry(
         raise EntryNotFoundError(entry_id)
 
     _check_year_closed(conn, entry.entry_date)
+    _check_payment_documents_free(
+        conn, entry.bank_transaction_id, entry.entry_date, f"deleting entry {entry_id}"
+    )
 
     snapshot = lines_snapshot(entry.lines)
 
@@ -412,7 +507,9 @@ def update_journal_entry(
 
     Replaces all lines and updates header fields.  The entry ID, bank
     transaction link, and allocation references are preserved. An entry a year-end
-    record rests on is refused (:func:`_check_not_held`).
+    record rests on is refused (:func:`_check_not_held`), and so is a change to the
+    accounts or amounts of a payment matched to a document of a closed or BNB-filed
+    year (:func:`payment_document_hold`); its date and description stay free.
     """
     logger.info(
         "update_journal_entry: entry_id=%d date=%s code=%s lines=%d",
@@ -434,6 +531,13 @@ def update_journal_entry(
 
     _validate_lines(conn, lines)
     _check_year_closed(conn, date)
+    if _postings(lines) != _postings(entry.lines):
+        _check_payment_documents_free(
+            conn,
+            entry.bank_transaction_id,
+            entry.entry_date,
+            f"changing the lines of entry {entry_id}",
+        )
 
     conn.execute(
         "UPDATE journal_entries SET entry_date = ?, journal_code = ?, description = ? WHERE id = ?",
@@ -459,6 +563,11 @@ def update_journal_entry(
         )
 
     _resync_accrual_pnl_account(conn, entry_id, lines)
+
+
+def _postings(lines: list[JournalEntryLine]) -> list[tuple[str, Decimal, Decimal]]:
+    """What the lines post, whatever their order and their descriptions."""
+    return sorted((ln.account_code, ln.debit, ln.credit) for ln in lines)
 
 
 def _resync_accrual_pnl_account(

@@ -131,7 +131,8 @@ and a reference carried by more than one open document is non-identifying. Layer
 invoice-reference contradiction rule, the VAT-period-bleed warning, the **filed-year guard**
 (`check_document_year_not_filed`, enforced in `_create_allocation` — the choke point for ALL
 allocation paths), the **closed-year document guard** (`check_document_year_not_closed`: reopen
-first; unlinking refused too) and the **closed-year attach** gate. Read `design/schema.md` +
+first; unlinking refused too; the payment's entry is held, `journal.payment_document_hold`)
+and the **closed-year attach** gate. Read `design/schema.md` +
 `design/bank-and-matching.md` before changing any of it.
 
 ### VAT system
