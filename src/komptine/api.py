@@ -3803,7 +3803,9 @@ def create_app() -> FastAPI:
                     "POST /fiscal-periods/biztax/mark-filed — file the ISoc return "
                     "(stage 2, requires BNB filed first). Body: {year, reference?, "
                     "notes?}. Locks the BizTax filing data; the BizTax stays open "
-                    "and editable until this is called. "
+                    "and editable until this is called. For a year approved without "
+                    "a deposit it is refused when the no-deposit ground no longer "
+                    "holds (the size decision or the year's legal form changed). "
                     "POST /fiscal-periods/biztax/mark-unfiled (Body: {year}) "
                     "withdraws the ISoc filing; "
                     "POST /fiscal-periods/bnb/mark-unfiled (Body: {year}) "
@@ -4482,7 +4484,10 @@ def create_app() -> FastAPI:
         """Mark a year's ISoc/BizTax return as filed (stage 2).
 
         Requires the BNB annual accounts to be filed first. Locks the BizTax
-        filing data until withdrawn.
+        filing data until withdrawn. For a year whose stage 1 is the partners'
+        approval (no deposit, art. 3:9 CSA), refused when the decision's ground
+        no longer holds: the year's size decision or identified legal form
+        changed since.
         """
         from komptine.auth import require_authenticated_user
         from komptine.year_close import mark_biztax_filed

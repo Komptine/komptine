@@ -9,6 +9,8 @@ it. Synthetic company; the enterprise number is the allowlisted example.
 from __future__ import annotations
 
 import datetime
+import hashlib
+import json
 import sqlite3
 from decimal import Decimal
 
@@ -21,7 +23,7 @@ from komptine.audit import _check_net_assets_alarm
 from komptine.biztax import save_small_company, save_sme_rate
 from komptine.bnb_identity import update_identification
 from komptine.company import is_partnership, load_company, set_company
-from komptine.doctor import diagnose
+from komptine.doctor import books_fingerprint, diagnose, mark_done
 from komptine.exceptions import KomptineError, ValidationError
 from komptine.journal import JournalEntryLine, create_journal_entry
 from komptine.year_close import (
@@ -399,6 +401,77 @@ def test_a_contradicted_ground_holds_the_approval(scomm):
     assert is_bnb_filed(scomm, 2025) is False
 
 
+def test_the_isoc_stage_checks_the_ground_again(scomm):
+    """The size decision stays open after stage 1: the ground is read again at stage 2."""
+    _no_deposit(scomm, ground="small", basis="Sous les seuils de l'art. 1:24 CSA")
+    _approve(scomm)
+    close_year(scomm, 2025)
+    mark_bnb_filed(scomm, 2025, filed_by="alice")
+    save_small_company(scomm, 2025, applies=False, basis="au-dessus de deux seuils")
+
+    with pytest.raises(KomptineError, match="art. 3:9, 1° CSA cannot be the ground") as refused:
+        mark_biztax_filed(scomm, 2025, filed_by="bob")
+    assert "withdraw the record of the partners' approval" in str(refused.value)
+    assert is_year_filed(scomm, 2025) is False
+
+    save_small_company(scomm, 2025, applies=True, basis="sous chaque seuil, chiffres revus")
+    assert mark_biztax_filed(scomm, 2025, filed_by="bob")["status"] == "filed"
+
+
+def _identify_as(conn, form: str, year: int = 2025) -> None:
+    """The year's identification names ``form``, written before any writer checked it."""
+    data = dict(bnb.load_filing_data(conn, year, "identification") or {})
+    data["legal_form"] = bnb.resolve_legal_form(form).code
+    conn.execute(
+        "INSERT OR REPLACE INTO bnb_filing_data (year, section_key, data, updated_at)"
+        " VALUES (?, 'identification', ?, datetime('now'))",
+        (year, json.dumps(data)),
+    )
+
+
+def test_a_year_identified_as_another_form_takes_no_decision(scomm):
+    update_identification(scomm, 2025, {"legal_form": "SRL"}, username="tester", today=AFTER_2025)
+    with pytest.raises(ValidationError, match="identification of 2025 names the company a SRL/BV"):
+        _no_deposit(scomm)
+    assert bnb.load_no_deposit(scomm, 2025) is None
+
+
+def test_a_year_that_owes_no_deposit_is_not_identified_as_another_form(scomm):
+    _no_deposit(scomm)
+    with pytest.raises(ValidationError, match="2025 records that no deposit is due"):
+        update_identification(
+            scomm, 2025, {"legal_form": "SRL"}, username="tester", today=AFTER_2025
+        )
+    update_identification(scomm, 2025, {"legal_form": "SNC"}, username="tester", today=AFTER_2025)
+    assert bnb.load_identification(scomm, 2025)["legal_form"] == "m011"
+
+
+def test_both_stages_refuse_a_year_identified_as_another_form(scomm):
+    _no_deposit(scomm)
+    _approve(scomm)
+    close_year(scomm, 2025)
+
+    _identify_as(scomm, "SRL")
+    with pytest.raises(KomptineError, match="identification of 2025 names the company a SRL/BV"):
+        mark_bnb_filed(scomm, 2025, filed_by="alice")
+    assert is_bnb_filed(scomm, 2025) is False
+
+    _identify_as(scomm, "SComm")
+    mark_bnb_filed(scomm, 2025, filed_by="alice")
+    _identify_as(scomm, "SRL")
+    with pytest.raises(KomptineError, match="identification of 2025 names the company a SRL/BV"):
+        mark_biztax_filed(scomm, 2025, filed_by="bob")
+    assert is_year_filed(scomm, 2025) is False
+
+
+def test_doctor_holds_a_year_identified_as_another_form(scomm):
+    _decide_the_tax(scomm)
+    _no_deposit(scomm)
+    _identify_as(scomm, "SRL")
+    todo = _messages(_steps(scomm)["07"], "todo")
+    assert any("identification of 2025 names the company a SRL/BV" in m for m in todo)
+
+
 # ---------------------------------------------------------------------------
 # Doctor
 # ---------------------------------------------------------------------------
@@ -477,6 +550,62 @@ def test_doctor_holds_a_contradicted_ground(scomm):
     save_small_company(scomm, 2025, applies=False, basis="au-dessus de deux seuils")
     todo = _messages(_steps(scomm)["07"], "todo")
     assert any("art. 3:9, 1° CSA cannot be the ground" in m for m in todo)
+
+
+def _hand_over(conn) -> None:
+    mark_done(conn, 2025, "09", note="remis à la gérante", username="tester", today=AFTER_2025)
+
+
+def test_the_handover_is_due_again_once_the_decision_is_withdrawn(scomm):
+    """The handover told the human that nothing is deposited: without the decision it
+    says the opposite, so the mark no longer stands."""
+    _decide_the_tax(scomm)
+    _no_deposit(scomm)
+    _hand_over(scomm)
+    assert _steps(scomm)["09"].status == "done"
+
+    bnb.clear_no_deposit(scomm, 2025, username="tester", reason="une société commanditée")
+    step = _steps(scomm)["09"]
+    assert step.status == "manual"
+    assert any("changed since it was marked done" in m for m in _messages(step, "todo"))
+
+
+def test_the_handover_is_due_again_once_the_decision_is_recorded_or_changes_ground(scomm):
+    _decide_the_tax(scomm)
+    _hand_over(scomm)
+    _no_deposit(scomm)
+    assert _steps(scomm)["09"].status == "manual"
+
+    _hand_over(scomm)
+    assert _steps(scomm)["09"].status == "done"
+    _no_deposit(scomm, basis="Acte constitutif, relu")  # the same ground, another basis
+    assert _steps(scomm)["09"].status == "done"
+    _no_deposit(scomm, ground="small", basis="Sous les seuils de l'art. 1:24 CSA")
+    assert _steps(scomm)["09"].status == "manual"
+
+
+def test_the_handover_is_due_again_once_the_company_becomes_a_partnership(srl):
+    _decide_the_tax(srl)
+    _hand_over(srl)
+    assert _steps(srl)["09"].status == "done"
+    set_company(srl, {"legal_form": "SComm"}, username="tester")
+    assert _steps(srl)["09"].status == "manual"
+
+
+def test_the_handover_of_a_company_that_deposits_keeps_its_mark(srl):
+    """What the handover covers grew: a mark made before, over books with no
+    partnership and no decision, still stands."""
+    from komptine.doctor import _books_queries, _tax_input_queries
+
+    _decide_the_tax(srl)
+    _hand_over(srl)
+    before = hashlib.sha256()
+    for queries in (_books_queries, _tax_input_queries):
+        for table, sql, params in queries("2025-01-01", "2025-12-31"):
+            before.update(f"\x1d{table}".encode())
+            for row in srl.execute(sql, params):
+                before.update(("\x1e" + "\x1f".join(row)).encode())
+    assert books_fingerprint(srl, 2025, "09") == before.hexdigest()
 
 
 # ---------------------------------------------------------------------------
@@ -594,6 +723,17 @@ def test_a_partnership_takes_the_demo_year_to_its_end_without_a_deposit(demo_boo
 
     bnb.save_no_deposit(
         conn, DEMO_YEAR, ground="small", basis="Sous les seuils de l'art. 1:24", username="agent"
+    )
+    conn.commit()
+    # The demo handed the year over as a company that deposits: that no longer holds.
+    assert _demo_states(conn)["09"].status == "manual"
+    mark_done(
+        conn,
+        DEMO_YEAR,
+        "09",
+        note="handed over again: no deposit, the partners approve",
+        username="agent",
+        today=datetime.date(DEMO_YEAR + 1, 6, 30),
     )
     conn.commit()
     steps = _demo_states(conn)

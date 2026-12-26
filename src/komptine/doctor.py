@@ -445,12 +445,49 @@ def _tax_input_queries(start: str, end: str) -> tuple[tuple[str, str, tuple], ..
     )
 
 
+def _handover_queries(start: str, end: str) -> tuple[tuple[str, str, tuple], ...]:
+    """What the handover tells the human to do with the annual accounts, beside the
+    figures: deposit them, or — a partnership with a recorded « no deposit » decision
+    (art. 3:9 CSA) — have the partners approve them and attach them to the return.
+
+    The company's form when it is a partnership's, and each year's decision by its
+    ground (its basis, author and time left out). Both are :data:`_COVERED_WHEN_PRESENT`.
+    """
+    from komptine.bnb import LEGAL_FORMS, NO_DEPOSIT_SECTION
+
+    q = _quoted
+    years = tuple(range(int(start[:4]), int(end[:4]) + 1))
+    codes = tuple(form.code for form in LEGAL_FORMS if form.partnership)
+    decision = q("year", "json_extract(data, '$.ground')")
+    return (
+        (
+            "partnership",
+            f"SELECT {q('value')} FROM company_info WHERE key = 'legal_form_code'"
+            f" AND value IN ({','.join('?' * len(codes))})",
+            codes,
+        ),
+        (
+            "no_deposit",
+            f"SELECT {decision} FROM bnb_filing_data"
+            f" WHERE section_key = ? AND year IN ({','.join('?' * len(years))}) ORDER BY year",
+            (NO_DEPOSIT_SECTION, *years),
+        ),
+    )
+
+
 #: What each judgment step covers. The review (06) goes through the year's books: its
 #: bookings, bank movements, documents and their links (:func:`_books_queries`). The
 #: handover (09) gives the human the year end too: the tax data step 07 records
-#: (:func:`_tax_input_queries`). A year-end decision never reopens the review; a year-end
+#: (:func:`_tax_input_queries`) and what becomes of the annual accounts
+#: (:func:`_handover_queries`). A year-end decision never reopens the review; a year-end
 #: entry, a booking like any other, does.
-_COVERS = {"06": (_books_queries,), "09": (_books_queries, _tax_input_queries)}
+_COVERS = {
+    "06": (_books_queries,),
+    "09": (_books_queries, _tax_input_queries, _handover_queries),
+}
+#: Covered since marks were already made: such a table enters the digest only when it
+#: holds a row, so a mark made over books without any (a company that deposits) stands.
+_COVERED_WHEN_PRESENT = frozenset({"partnership", "no_deposit"})
 
 
 def books_fingerprint(conn: Connection, year: int, step: str) -> str:
@@ -466,8 +503,11 @@ def books_fingerprint(conn: Connection, year: int, step: str) -> str:
     digest = hashlib.sha256()
     for queries in _COVERS[step]:
         for table, sql, params in queries(start, end):
+            rows = conn.execute(sql, params).fetchall()
+            if not rows and table in _COVERED_WHEN_PRESENT:
+                continue
             digest.update(f"\x1d{table}".encode())
-            for row in conn.execute(sql, params):
+            for row in rows:
                 digest.update(("\x1e" + "\x1f".join(row)).encode())
     return digest.hexdigest()
 

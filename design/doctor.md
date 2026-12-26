@@ -71,7 +71,13 @@ JSON (`komptine-doctor/1`) is for machines; the text is for the agent and the hu
   accounts, the art. 75 verdicts and the disposal prices of the assets, the lost-VAT write-off
   of an expiry year in the exercise with its pool's decisions, the corporate-tax write-off
   booked in it, and the company settings the tax reads (the constitution, the company-wide
-  reduced-rate flag). Every value goes through SQLite's `quote()`, so the digest is the same on
+  reduced-rate flag). It also covers what the handover says becomes of the annual accounts
+  (`_handover_queries`): the company's form when it is a partnership's, and each year's « no
+  deposit » decision by its ground — recording, changing or withdrawing it turns « deposit »
+  into « the partners approve, attach to the return », or back. These two were added after
+  marks existed, so they enter the digest only when they hold a row
+  (`_COVERED_WHEN_PRESENT`): the mark of a company that deposits still stands.
+  Every value goes through SQLite's `quote()`, so the digest is the same on
   every transport. One cheap query per table.
   - **Only what the year's figures depend on.** A column no figure depends on (notes, file names,
     parse metadata, bases, authors, creation times) is left out. So is what a later year writes:

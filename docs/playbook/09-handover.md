@@ -76,6 +76,7 @@ again.
 The advice page ([`08-tax-advice.md`](08-tax-advice.md)) must exist before you send this message.
 Once it is sent: `uv run compta <slug> doctor done 09 --year <year> --note "message sent"
 --username agent`. Until then doctor keeps the year as the one to finish, even when the next year
-has begun. If the books or the year's tax data change after the handover, doctor asks for it again: tell the human what
-changed, then mark it again. Quarterly VAT filing is described in
+has begun. If the books or the year's tax data change after the handover, or a partnership's
+decision on its deposit, doctor asks for it again: tell the human what changed, then mark it
+again. Quarterly VAT filing is described in
 [`10-vat-quarterly.md`](10-vat-quarterly.md).

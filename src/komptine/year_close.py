@@ -796,9 +796,15 @@ def mark_biztax_filed(
     Requires the BNB annual accounts to be filed first and the ISoc not already
     filed. Locks the BizTax filing data until withdrawn via
     :func:`withdraw_biztax_filing`.
+
+    A year whose stage 1 is the partners' approval (no deposit, art. 3:9 CSA) has
+    its ground read again here (``bnb.no_deposit_contradiction``): the size
+    decision and the year's identification stay open after stage 1, and a year
+    that turns out to owe its deposit is not finished without it.
     """
+    approval = no_deposit_approval(conn, year)
     if not is_bnb_filed(conn, year):
-        if no_deposit_approval(conn, year) is not None:
+        if approval is not None:
             raise KomptineError(
                 f"Year {year}: the partners' approval of the annual accounts must be recorded"
                 " before the ISoc return"
@@ -806,6 +812,16 @@ def mark_biztax_filed(
         raise KomptineError(f"Year {year} BNB annual accounts must be filed before the ISoc return")
     if is_biztax_filed(conn, year):
         raise KomptineError(f"Year {year} ISoc return is already filed")
+    if approval is not None:
+        from komptine.bnb import no_deposit_contradiction
+
+        contradiction = no_deposit_contradiction(conn, year, approval["ground"])
+        if contradiction:
+            raise KomptineError(
+                f"Year {year}: {contradiction} — correct one of the two decisions first; if"
+                " the deposit is due after all, withdraw the record of the partners' approval"
+                " and the « no deposit » decision, and deposit the annual accounts"
+            )
 
     now = datetime.datetime.now(datetime.UTC).isoformat()
     if notes is not None:

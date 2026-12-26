@@ -243,6 +243,12 @@ def _check_identification(
                 f" the company's annual accounts are the '{model}' model: correct the company's"
                 " legal form first (komptine company set --legal-form)"
             )
+        if not form.partnership and bnb.load_no_deposit(conn, year) is not None:
+            raise ValidationError(
+                f"{year} records that no deposit is due (art. 3:9 CSA), which is for an SNC/VOF"
+                f" or an SComm/CommV, not a {form.fr}/{form.nl}: withdraw that decision first"
+                f" (komptine bnb clear-no-deposit --year {year} --reason … --username <you>)"
+            )
     if "approval_date" in changed:
         _start, end = bnb.exercise_window(conn, year)
         if data["approval_date"] <= end:

@@ -2195,11 +2195,32 @@ def load_no_deposit(conn: Connection, year: int) -> NoDepositDecision | None:
 
 
 def no_deposit_contradiction(conn: Connection, year: int, ground: str) -> str | None:
-    """Why ``ground`` cannot hold for ``year`` given another recorded decision, or None.
+    """Why ``ground`` cannot hold for ``year`` given another record, or None.
 
-    Limb 1° rests on the company being small (art. 1:24 CSA), the size test the
-    year's ``small_company`` decision records: the two cannot disagree.
+    Art. 3:9 CSA is for an SNC/VOF or an SComm/CommV: the company's form must be
+    one, and so must the form the year's own identification names (it is the
+    year's, and may differ from the company's of today).  Limb 1° rests on the
+    company being small (art. 1:24 CSA), the size test the year's
+    ``small_company`` decision records: the two cannot disagree.
+
+    Each of these records stays open after the decision, the size decision even
+    after stage 1: the decision's writer, **both** filing stages
+    (``year_close.mark_bnb_filed`` / ``mark_biztax_filed``) and the doctor read
+    this again.
     """
+    if not _is_partnership(conn):
+        return (
+            "the company is not recorded as an SNC/VOF or an SComm/CommV: art. 3:9 CSA does"
+            " not apply"
+        )
+    named = (load_identification(conn, year) or {}).get("legal_form")
+    form = _LEGAL_FORMS_BY_CODE.get(legal_form_code(named) or "") if named else None
+    if form is not None and not form.partnership:
+        return (
+            f"the identification of {year} names the company a {form.fr}/{form.nl}, and art."
+            " 3:9 CSA is for an SNC/VOF or an SComm/CommV (komptine bnb identity set --year"
+            f" {year} --legal-form … when the year's form is wrong)"
+        )
     if ground != "small":
         return None
     from komptine.biztax import load_small_company
@@ -2233,8 +2254,9 @@ def save_no_deposit(
     and ``username`` who decides — all mandatory.  Refused for a company that is
     not recorded as a partnership (``company.is_partnership``), for a stub year of
     a longer exercise (the decision is the exercise's, on its end year), when the
-    year's small-company decision contradicts limb 1°, and once stage 1 of the
-    year is recorded.  The caller commits.
+    year's identification names another form or its small-company decision
+    contradicts limb 1° (:func:`no_deposit_contradiction`), and once stage 1 of
+    the year is recorded.  The caller commits.
     """
     from komptine.audit import log_audit
     from komptine.biztax import exercise_for_year

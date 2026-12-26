@@ -51,9 +51,21 @@ recorded_by, recorded_at}` — `ground` is `small` (1°) or `natural_persons` (2
 audited writer, `bnb.save_no_deposit` (`komptine bnb set-no-deposit`), on the `debt_maturity`
 pattern: mandatory basis and username, the generic writers refuse the section,
 `clear_no_deposit` needs a reason. It is refused for a company that is not a partnership, on
-a stub year of a longer exercise, when the year's `small_company` decision says the company
-is not small and the ground is `small`, and once stage 1 of the year is recorded. No table,
-no migration.
+a stub year of a longer exercise, when the year's own identification names another form,
+when the year's `small_company` decision says the company is not small and the ground is
+`small`, and once stage 1 of the year is recorded. No table, no migration.
+
+**The ground is read again at both stages.** What the decision rests on stays open after it:
+the size decision even after stage 1 (it is BizTax data, locked at stage 2 only), and the
+year's identification, which carries the year's own legal form and takes any form of the
+same model — an SRL and an SComm are both `app`. `bnb.no_deposit_contradiction` is the one
+check: the company is a partnership, the year's identification names none other, and the
+size decision does not deny limb 1°. The decision's writer, `mark_bnb_filed`,
+`mark_biztax_filed` and the doctor all call it, and the identity writer refuses another
+form on a year that holds the decision. A year whose ground fell after the approval was
+recorded is therefore not finished: the ISoc stage refuses until the record is corrected, or
+the approval and the decision are withdrawn and the accounts deposited.
+*Why:* a decision checked once, when written, vouches for nothing by the time it is used.
 
 **Stage 1 records the partners' approval through the same row.** `annual_filings.bnb_*` is
 what some thirty guards read (`is_bnb_filed`, `check_bnb_not_filed`, the filed calendar
@@ -62,8 +74,8 @@ partners' approval date (the year's own `identification.approval_date`, the writ
 company uses) instead of a deposit, and answers `approved`. « Approved, not deposited » is
 *derived*: stage 1 recorded and a decision present (`year_close.no_deposit_approval`,
 `get_filing_info()["bnb"]["no_deposit"]`). It cannot flip behind the row, since the decision
-and the approval date are locked while stage 1 stands. The ISoc stage and both withdrawals
-work as for any company.
+and the approval date are locked while stage 1 stands. Both withdrawals work as for any
+company; the ISoc stage reads the ground again (above).
 *Alternative refused:* a second marker (« approved ») beside the stage. Each guard would have
 had to learn it, and one forgotten guard is a year that reopens after its accounts were
 approved.
