@@ -76,6 +76,13 @@ the deposit's items and deposit anyway (the micro and abridged models carry both
 The debt-maturity question is not the deposit's alone — it is a standing audit check — and
 stays.
 
+**The accounts go with the tax return.** Stage 1 of such a year is the partners' approval,
+never a deposit, so a reader of `annual_filings.bnb_filed_at` that concludes « deposited »
+is wrong for it. The BizTax fill sheet's attachments line is one: with the decision it says
+that no deposit is due and that the annual accounts are to be attached (art. 307 CIR92),
+before stage 1 and after it. `komptine tax facts` names the form (`company.legal_form_name`,
+`company.partnership`), so the advice does not apply an SRL's distribution tests to it.
+
 **Rules written for another form are not applied.** The alarm-bell procedures sit in the
 books of the SRL (art. 5:153 CSA) and of the SA (art. 7:228–7:229); Book 4, which governs a
 partnership, has none: the audit check passes with that sentence. The SRL's gate on a

@@ -107,6 +107,16 @@ def _expiry_warnings(stock, year: int) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
+def _legal_form_name(code: str | None) -> str | None:
+    """« SComm / CommV » for a recorded form's code, None while only the model is known."""
+    from komptine.bnb import LEGAL_FORMS
+
+    for form in LEGAL_FORMS:
+        if form.code == code:
+            return f"{form.fr} / {form.nl}"
+    return None
+
+
 def tax_facts(conn: Connection, year: int, *, linked_conn: Connection | None) -> dict:
     """The figures behind the tax advice of the fiscal exercise ending in ``year``.
 
@@ -131,7 +141,7 @@ def tax_facts(conn: Connection, year: int, *, linked_conn: Connection | None) ->
         load_sme_rate,
     )
     from komptine.biztax_fillsheet import compute_fill_sheet
-    from komptine.company import load_company
+    from komptine.company import is_partnership, load_company
     from komptine.reports import filed_balance_sheet, profit_and_loss
     from komptine.vat import reconciliation_summary
     from komptine.vehicles import compute_vehicle_dna
@@ -203,7 +213,14 @@ def tax_facts(conn: Connection, year: int, *, linked_conn: Connection | None) ->
     return {
         "format": TAX_FACTS_FORMAT,
         "company": {
-            key: company[key] for key in ("name", "legal_form", "vat_number", "enterprise_number")
+            **{
+                key: company[key]
+                for key in ("name", "legal_form", "vat_number", "enterprise_number")
+            },
+            # The form by its name, when recorded: an SNC/VOF or SComm/CommV is not an SRL,
+            # and the distribution tests of an SRL are not its own.
+            "legal_form_name": _legal_form_name(company["legal_form_code"]),
+            "partnership": is_partnership(conn),
         },
         "exercise": {
             "year": year,

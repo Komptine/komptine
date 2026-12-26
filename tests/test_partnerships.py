@@ -480,6 +480,65 @@ def test_doctor_holds_a_contradicted_ground(scomm):
 
 
 # ---------------------------------------------------------------------------
+# The corporate tax return of a year that owes no deposit
+# ---------------------------------------------------------------------------
+
+
+def _attachments(conn, year: int = 2025) -> str:
+    from komptine.biztax_fillsheet import compute_fill_sheet
+
+    (tab,) = [t for t in compute_fill_sheet(conn, year).tabs if t.tab == "275.1.B"]
+    return str(tab.detail)
+
+
+def test_the_fill_sheet_has_the_accounts_attached_when_no_deposit_is_due(scomm):
+    """Stage 1 of such a year is the partners' approval: it is no deposit, so the annual
+    accounts still go with the return (art. 307 CIR92), before that stage and after it."""
+    _no_deposit(scomm)
+    before = _attachments(scomm)
+    assert "aucun dépôt des comptes annuels à la BNB n'est dû (art. 3:9 CSA)" in before
+    assert "à joindre" in before and "pas à joindre" not in before
+    assert "art. 307 CIR92" in before
+
+    _approve(scomm)
+    close_year(scomm, 2025)
+    mark_bnb_filed(scomm, 2025, filed_by="alice")
+    assert is_bnb_filed(scomm, 2025)
+    assert _attachments(scomm) == before
+
+
+def test_the_fill_sheet_of_a_company_that_deposits_is_unchanged(srl):
+    assert "comptes annuels NON déposés à la BNB" in _attachments(srl)
+    _approve(srl)
+    close_year(srl, 2025)
+    mark_bnb_filed(srl, 2025, filed_by="alice")
+    assert "comptes annuels déposés à la BNB le" in _attachments(srl)
+    assert "pas à joindre" in _attachments(srl)
+
+
+def test_the_fill_sheet_of_a_partnership_without_the_decision_is_unchanged(scomm):
+    assert "comptes annuels NON déposés à la BNB" in _attachments(scomm)
+
+
+def test_the_tax_facts_name_the_form(scomm):
+    from komptine.tax_advice import tax_facts
+
+    company = tax_facts(scomm, 2025, linked_conn=None)["company"]
+    assert company["legal_form"] == "app"
+    assert company["legal_form_name"] == "SComm / CommV"
+    assert company["partnership"] is True
+
+
+def test_the_tax_facts_of_a_company_known_by_its_model_alone(db_conn):
+    from komptine.tax_advice import tax_facts
+
+    _books(db_conn, "app", "Exemple")
+    company = tax_facts(db_conn, 2025, linked_conn=None)["company"]
+    assert company["legal_form"] == "app"
+    assert company["legal_form_name"] is None and company["partnership"] is False
+
+
+# ---------------------------------------------------------------------------
 # A whole year, from the demo's books
 # ---------------------------------------------------------------------------
 

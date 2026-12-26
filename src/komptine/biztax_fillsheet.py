@@ -1974,8 +1974,20 @@ def _tab_statuses(conn, year: int, exercise, form275u_needed: bool, form275u_res
             M_("this sheet", fr="cette fiche"),
         ),
     ]
+    from komptine.year_close import no_deposit_approval
+
     bnb = conn.execute("SELECT bnb_filed_at FROM annual_filings WHERE year = ?", (year,)).fetchone()
-    if bnb is not None and bnb["bnb_filed_at"]:
+    if no_deposit_approval(conn, year) is not None:
+        # A partnership's year that owes no deposit (art. 3:9 CSA): stage 1 of
+        # ``annual_filings`` then records the partners' approval, never a deposit, so the
+        # accounts go with the return whether that stage is recorded or not.
+        accounts_detail = M_(
+            "no deposit of the annual accounts with the NBB is due (art. 3:9 CSA): to attach,"
+            " as the partners approved them (art. 307 CIR92)",
+            fr="aucun dépôt des comptes annuels à la BNB n'est dû (art. 3:9 CSA) : à joindre,"
+            " tels que les associés les ont approuvés (art. 307 CIR92)",
+        )
+    elif bnb is not None and bnb["bnb_filed_at"]:
         accounts_detail = M_(
             "annual accounts filed with the NBB on {date}: not to be attached",
             fr="comptes annuels déposés à la BNB le {date} : pas à joindre",

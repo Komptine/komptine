@@ -60,7 +60,8 @@ For each topic: the figures, the test, and — when it applies — the lead, wit
      2025 and 30 May 2026). Or keep the profit in the company.
    - These rates changed twice in a year: check the ones in force on the day you write.
    - Check the SRL distribution tests (art. 5:142–5:143 CSA).
-   - An SNC/VOF or SComm/CommV (`company show` names the form) is not an SRL: those tests are
+   - An SNC/VOF or SComm/CommV (the facts say so: `company.partnership`, with the form in
+     `company.legal_form_name`) is not an SRL: those tests are
      Book 5's, the SRL's, and komptine holds no rule on what its partners may take out or on
      how each partner is taxed. Say in the advice that this part is not covered, and leave it
      to the human's accountant.
