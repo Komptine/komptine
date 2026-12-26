@@ -46,7 +46,7 @@ GLOBAL_CHECKS = {
     "debt_maturity", "document_dates", "derived_symmetry", "sub_cent_amounts", "entity_backfill",
     "entity_vat_consistency", "bs_currency_mixing", "fx_bank_position_coverage",
     "allocation_sign_mismatches", "implied_vat_on_offsets", "offset_account_divergence",
-    "offset_over_explanation", "excluded_docs_linked",
+    "offset_over_explanation", "excluded_docs_linked", "open_items",
 }  # fmt: skip
 
 

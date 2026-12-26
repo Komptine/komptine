@@ -495,9 +495,9 @@
           </tr>
           {% if tax_return.cadre_viii.taxed_write_downs_change %}
           <tr>
-            <td>{{ _("+ Taxed write-downs on bonds (code 1020) — change of the period") }}
+            <td>{{ _("+ Taxed write-downs and provisions (codes 1020 and 1009) — change of the period") }}
               <div class="bt-provision-note">
-                {{ _("Write-downs on bonds (529): never exempt, a taxed reserve whose change enters the base.") }}
+                {{ _("Write-downs on bonds (529), and the write-downs and provisions recorded as taxed: a taxed reserve whose change enters the base.") }}
               </div>
             </td>
             <td class="amount">{{ tax_return.cadre_viii.taxed_write_downs_change | euros }}</td>

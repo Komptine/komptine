@@ -1652,6 +1652,17 @@ def journal_auto_book_bank_to_account(ctx: click.Context, dry_run: bool, year: i
             click.echo(f"{prefix}REBOOK {desc}")
         for entry in result.booked:
             click.echo(f"{prefix}{entry.description}")
+        for paid in result.settled:
+            click.echo(
+                f"{prefix}TX #{paid.bank_tx_id} → {paid.account_code} settles"
+                f" {paid.document_number} ({paid.counterparty}), booked unpaid: {paid.amount}"
+            )
+        for line in result.open_item_candidates:
+            open_now = ", ".join(f"{number} {left} [{doc}]" for doc, number, left in line.documents)
+            click.echo(
+                f"{prefix}OPEN ITEM? TX #{line.bank_tx_id}  {line.tx_date}  {line.amount}  "
+                f"{line.counterparty_name or ''}: {line.reason or open_now}"
+            )
         for line in result.no_party:
             text = (
                 line.counterparty_name or line.communication or "no counterparty, no communication"
@@ -1666,6 +1677,18 @@ def journal_auto_book_bank_to_account(ctx: click.Context, dry_run: bool, year: i
             f"(skipped: no party={len(result.no_party)}, no text={result.no_text}, "
             f"no rule match={result.no_rule_match})."
         )
+        if result.settled or result.open_item_candidates:
+            click.echo(
+                f"{prefix}{len(result.settled)} settled an invoice booked unpaid at a closing"
+                f" date, {len(result.open_item_candidates)} left unbooked for the same reason."
+            )
+        if result.open_item_candidates:
+            click.echo(
+                "A line of a counterparty with invoices still open is not booked from a rule: "
+                "say which invoice it pays with `komptine year-end settle <tx_id> <document_id> "
+                "--username <you>`, or book it by hand if it pays something else "
+                "(`komptine bank book`)."
+            )
         if result.no_party:
             click.echo(
                 "A line without a party is never booked: give it one with "
@@ -7072,6 +7095,566 @@ def fa_import_csv(ctx: click.Context, csv_file: str) -> None:
         click.echo(f"Fixed assets imported: {result.inserted}")
         for w in result.warnings:
             click.echo(f"  WARNING: {w}")
+    finally:
+        conn.close()
+
+
+@main.group("year-end")
+def year_end() -> None:
+    """Year end: unpaid invoices, stock, provisions and doubtful customers."""
+
+
+def _year_end_accounts(pairs: tuple[str, ...]) -> dict[str, str]:
+    accounts = {}
+    for pair in pairs:
+        document_id, sep, account = pair.partition("=")
+        if not sep or not document_id.strip() or not account.strip():
+            raise click.ClickException(f"--account takes DOCUMENT_ID=ACCOUNT, not {pair!r}")
+        accounts[document_id.strip()] = account.strip()
+    return accounts
+
+
+def _echo_unpaid(doc, prefix: str = "") -> None:
+    target = f"→ {doc.account_code} ({doc.account_source})" if doc.account_code else "→ no account"
+    click.echo(
+        f"{prefix}{doc.document_date}  {doc.document_number}  {doc.counterparty}  "
+        f"{doc.unpaid} unpaid of {doc.gross}  {doc.trade_account} {target}  [{doc.document_id}]"
+    )
+    for payment in doc.later_payments:
+        click.echo(
+            f"{prefix}    paid {payment.amount} on {payment.tx_date}"
+            f" (movement {payment.bank_transaction_id}, matched)"
+        )
+    if doc.blocker:
+        click.echo(f"{prefix}    ! not booked: {doc.blocker}")
+    elif doc.possible_payment is not None:
+        click.echo(
+            f"{prefix}    ? movement {doc.possible_payment} has this amount and counterparty and"
+            f" is matched to nothing: if it pays this invoice, `komptine match manual"
+            f" {doc.possible_payment} {doc.document_id} --username <you>`; if not, book the"
+            f" invoice as unpaid with --document {doc.document_id}"
+        )
+
+
+@year_end.command("unpaid")
+@click.option("--year", required=True, type=int, help="The year the exercise closes in.")
+@click.pass_context
+def year_end_unpaid(ctx: click.Context, year: int) -> None:
+    """List the invoices of YEAR not paid at its closing date and not yet booked in it.
+
+    For each: what is unpaid, the trade account (400 customers, 440 suppliers), the
+    account its closing entry would take and where that comes from, and any payment
+    made after the closing date and already matched. `year-end book-unpaid` books them.
+    """
+    from komptine.exceptions import KomptineError
+    from komptine.open_items import unpaid_at_closing
+
+    conn = _get_conn(ctx)
+    try:
+        try:
+            unpaid = unpaid_at_closing(conn, year)
+        except KomptineError as exc:
+            raise click.ClickException(str(exc)) from exc
+        if not unpaid:
+            click.echo(f"Every invoice of {year} is paid at its closing date, or booked in it.")
+            return
+        for doc in unpaid:
+            _echo_unpaid(doc)
+        blocked = sum(1 for doc in unpaid if doc.blocker)
+        click.echo(
+            f"{len(unpaid)} invoice(s) unpaid on 31 December {year} and not booked in the year"
+            f" ({blocked} to book by hand or to give an account)."
+        )
+    finally:
+        conn.close()
+
+
+@year_end.command("book-unpaid")
+@click.option("--year", required=True, type=int, help="The year the exercise closes in.")
+@click.option(
+    "--account",
+    "accounts",
+    multiple=True,
+    metavar="DOCUMENT_ID=ACCOUNT",
+    help="The account one invoice is for, where none is found or another is right (repeatable).",
+)
+@click.option("--document", "documents", multiple=True, help="Only this document (repeatable).")
+@click.option("--dry-run", is_flag=True, help="Show what would be booked, write nothing.")
+@click.option("--username", required=True, help="Who books them (audited).")
+@click.pass_context
+def year_end_book_unpaid(
+    ctx: click.Context,
+    year: int,
+    accounts: tuple[str, ...],
+    documents: tuple[str, ...],
+    dry_run: bool,
+    username: str,
+) -> None:
+    """Book the invoices of YEAR unpaid at its closing date, each on its trade account.
+
+    One entry per invoice on 31 December: 400 against the sales account for a
+    customer's, the cost account against 440 for a supplier's, for the unpaid gross
+    amount, linked to the invoice (its VAT is read from it, at the invoice's date). A
+    payment made after the closing date and already matched is turned into the
+    settlement of that entry: its match removed (audited), its own entry moved to
+    400 / 440. An invoice that cannot be booked this way is listed with the reason.
+    Running it again books only what is new.
+    """
+    from komptine.exceptions import KomptineError
+    from komptine.open_items import book_unpaid
+
+    conn = _get_conn(ctx)
+    try:
+        try:
+            result = book_unpaid(
+                conn,
+                year,
+                username=username,
+                accounts=_year_end_accounts(accounts),
+                documents=list(documents) or None,
+                dry_run=dry_run,
+            )
+        except KomptineError as exc:
+            raise click.ClickException(str(exc)) from exc
+        prefix = "[DRY RUN] " if dry_run else ""
+        for doc, entry_id in result.booked:
+            entry = "" if dry_run else f"  entry #{entry_id}"
+            click.echo(
+                f"{prefix}{doc.document_number}  {doc.counterparty}  {doc.unpaid}  "
+                f"{doc.trade_account} ↔ {doc.account_code}{entry}"
+            )
+        for tx_id, document_id, amount in result.settled:
+            click.echo(f"{prefix}movement {tx_id} now settles {document_id}: {amount}")
+        for doc in result.left:
+            _echo_unpaid(doc, prefix)
+        click.echo(
+            f"{prefix}{len(result.booked)} invoice(s) booked on {result.closing},"
+            f" {len(result.settled)} later payment(s) turned into settlements,"
+            f" {len(result.left)} left."
+        )
+    finally:
+        conn.close()
+
+
+@year_end.command("open-items")
+@click.option("--at", default=None, help="The position on this day (YYYY-MM-DD); default: today.")
+@click.option("--settlements", is_flag=True, help="Also list each settlement, with its id.")
+@click.pass_context
+def year_end_open_items(ctx: click.Context, at: str | None, settlements: bool) -> None:
+    """List the invoices booked unpaid and still open, oldest first, with their age.
+
+    The age counts from the due date, or from the invoice's date when it has none.
+    """
+    import datetime
+
+    from komptine.open_items import list_settlements, open_items
+
+    conn = _get_conn(ctx)
+    try:
+        day = datetime.date.fromisoformat(at) if at else datetime.date.today()
+        items = open_items(conn, at=at, include_settled=settlements)
+        totals: dict[str, Decimal] = {}
+        for item in items:
+            since = datetime.date.fromisoformat((item.due_date or item.document_date)[:10])
+            age = (day - since).days
+            late = f"{age} days past due" if item.due_date else f"{age} days old"
+            click.echo(
+                f"{item.account_code}  {item.document_date}  {item.document_number}  "
+                f"{item.counterparty}  open {item.open} of {item.booked}  {late}  "
+                f"[{item.document_id}]"
+            )
+            totals[item.account_code] = totals.get(item.account_code, Decimal("0")) + item.open
+            if settlements:
+                for row in list_settlements(conn, item.document_id):
+                    how = (
+                        f"movement {row['bank_transaction_id']}"
+                        if row["bank_transaction_id"] is not None
+                        else f"no payment: {row['reason']}"
+                    )
+                    click.echo(
+                        f"    settlement #{row['id']}  {row['settled_on']}  {row['amount']}  {how}"
+                    )
+        if not items:
+            click.echo("No invoice booked unpaid is open.")
+        for account in sorted(totals):
+            click.echo(f"Open on {account}: {totals[account]}")
+    finally:
+        conn.close()
+
+
+@year_end.command("settle")
+@click.argument("tx_id", type=int)
+@click.argument("document_id")
+@click.option("--amount", default=None, help="Part of the movement, when it pays several.")
+@click.option("--username", required=True, help="Who records it (audited).")
+@click.pass_context
+def year_end_settle(
+    ctx: click.Context, tx_id: int, document_id: str, amount: str | None, username: str
+) -> None:
+    """Record that bank movement TX_ID pays the invoice DOCUMENT_ID, booked unpaid.
+
+    The movement is booked on the invoice's trade account (400 / 440), or moved there
+    if a rule had booked it elsewhere. `journal auto-book-bank-to-account` does this by
+    itself when the movement names the invoice or is the only one of that amount.
+    """
+    from komptine.exceptions import KomptineError
+    from komptine.open_items import settle
+
+    conn = _get_conn(ctx)
+    try:
+        try:
+            done = settle(
+                conn,
+                tx_id,
+                document_id,
+                username=username,
+                amount=Decimal(amount) if amount else None,
+            )
+        except (KomptineError, ArithmeticError) as exc:
+            raise click.ClickException(str(exc)) from exc
+        click.echo(
+            f"TX #{tx_id} settles {document_id}: {done.amount} on {done.account_code}"
+            f" (settlement #{done.id})"
+        )
+    finally:
+        conn.close()
+
+
+@year_end.command("settle-without-payment")
+@click.argument("document_id")
+@click.option("--on", "settled_on", required=True, help="The day it stopped being open.")
+@click.option("--amount", default=None, help="Part of what is open (default: all of it).")
+@click.option("--reason", required=True, help="Set off against a credit note, paid in cash…")
+@click.option("--username", required=True, help="Who records it (audited).")
+@click.pass_context
+def year_end_settle_without_payment(
+    ctx: click.Context,
+    document_id: str,
+    settled_on: str,
+    amount: str | None,
+    reason: str,
+    username: str,
+) -> None:
+    """Close an invoice booked unpaid that no bank movement pays.
+
+    Records that it is no longer open and why. The entry that takes it off 400 / 440
+    (against the credit note's account, the cash account, a loss) is yours to book.
+    """
+    import datetime
+
+    from komptine.exceptions import KomptineError
+    from komptine.open_items import settle_without_payment
+
+    conn = _get_conn(ctx)
+    try:
+        try:
+            datetime.date.fromisoformat(settled_on)
+            done = settle_without_payment(
+                conn,
+                document_id,
+                amount=Decimal(amount) if amount else None,
+                settled_on=settled_on,
+                reason=reason,
+                username=username,
+            )
+        except (KomptineError, ValueError, ArithmeticError) as exc:
+            raise click.ClickException(str(exc)) from exc
+        click.echo(f"{document_id}: {done.amount} closed on {settled_on} (settlement #{done.id})")
+    finally:
+        conn.close()
+
+
+@year_end.command("unsettle")
+@click.argument("settlement_id", type=int)
+@click.option("--reason", required=True, help="Why the settlement was wrong.")
+@click.option("--username", required=True, help="Who removes it (audited).")
+@click.pass_context
+def year_end_unsettle(ctx: click.Context, settlement_id: int, reason: str, username: str) -> None:
+    """Remove one settlement (`year-end open-items --settlements` lists them)."""
+    from komptine.exceptions import KomptineError
+    from komptine.open_items import unsettle
+
+    conn = _get_conn(ctx)
+    try:
+        try:
+            gone = unsettle(conn, settlement_id, username=username, reason=reason)
+        except (KomptineError, ValueError) as exc:
+            raise click.ClickException(str(exc)) from exc
+        click.echo(
+            f"Settlement #{settlement_id} removed: {gone['document_id']} is open again for"
+            f" {gone['amount']}."
+        )
+    finally:
+        conn.close()
+
+
+@year_end.command("set-stock")
+@click.option("--year", required=True, type=int, help="The year the exercise closes in.")
+@click.option("--raw-materials", default=None, help="Inventory value of raw materials (300).")
+@click.option("--supplies", default=None, help="Inventory value of supplies (310).")
+@click.option("--work-in-progress", default=None, help="Value of work in progress (320).")
+@click.option("--finished-goods", default=None, help="Value of finished goods (330).")
+@click.option("--goods", default=None, help="Inventory value of goods bought for resale (340).")
+@click.option("--none", "no_stock", is_flag=True, help="The company holds no stock.")
+@click.option("--basis", required=True, help="What the answer rests on (the inventory, who).")
+@click.option("--username", required=True, help="Who records it (audited).")
+@click.pass_context
+def year_end_set_stock(
+    ctx: click.Context,
+    year: int,
+    raw_materials: str | None,
+    supplies: str | None,
+    work_in_progress: str | None,
+    finished_goods: str | None,
+    goods: str | None,
+    no_stock: bool,
+    basis: str,
+    username: str,
+) -> None:
+    """Record the stock on 31 December YEAR and book it.
+
+    Give the inventory value of each kind the company holds (a kind already in the
+    books needs its value, 0 included), or --none. One entry on the closing date
+    brings each stock account to its count: against 609 for what was bought, against
+    71 for what was produced. Recording it again replaces the answer and its entry.
+    """
+    from komptine.exceptions import KomptineError
+    from komptine.year_end import set_stock
+
+    given = {
+        "raw_materials": raw_materials,
+        "supplies": supplies,
+        "work_in_progress": work_in_progress,
+        "finished_goods": finished_goods,
+        "goods": goods,
+    }
+    counts = {kind: value for kind, value in given.items() if value is not None}
+    if no_stock == bool(counts):
+        raise click.ClickException("Give the value of each kind of stock, or --none (not both).")
+    conn = _get_conn(ctx)
+    try:
+        try:
+            answer = set_stock(conn, year, counts=counts or None, basis=basis, username=username)
+        except KomptineError as exc:
+            raise click.ClickException(str(exc)) from exc
+        what = "no stock" if answer.none else ", ".join(f"{k} {v}" for k, v in counts.items())
+        entry = f"entry #{answer.entry_id}" if answer.entry_id else "no entry needed"
+        click.echo(f"Stock on 31 December {year}: {what} ({entry}).")
+    finally:
+        conn.close()
+
+
+@year_end.command("set-provisions")
+@click.option("--year", required=True, type=int, help="The year the exercise closes in.")
+@click.option(
+    "--file",
+    "file_path",
+    type=click.Path(exists=True, dir_okay=False),
+    default=None,
+    help="A JSON list of the provisions standing: kind, label, amount, tax, tax_basis.",
+)
+@click.option("--none", "no_provision", is_flag=True, help="No provision is needed.")
+@click.option("--basis", required=True, help="What the answer rests on (who was asked, when).")
+@click.option("--username", required=True, help="Who records it (audited).")
+@click.pass_context
+def year_end_set_provisions(
+    ctx: click.Context,
+    year: int,
+    file_path: str | None,
+    no_provision: bool,
+    basis: str,
+    username: str,
+) -> None:
+    """Record the provisions standing on 31 December YEAR and book them.
+
+    The file lists every provision still needed, the ones of earlier years included:
+    `kind` (pensions, major_repairs, environmental, other), `label` (what it covers),
+    `amount`, `tax` (exempt or taxed) and `tax_basis`. A taxed provision enters the
+    corporate-tax base (return code 1009); an exempt one needs every condition of art.
+    48 CIR92 and art. 24 to 27 AR/CIR92, and the form 204.3. One entry on the closing
+    date brings 160 / 162 / 163 / 164 to the list. Recording again replaces it.
+    """
+    import json
+
+    from komptine.exceptions import KomptineError
+    from komptine.year_end import provisions_of, set_provisions
+
+    if no_provision == bool(file_path):
+        raise click.ClickException("Give --file with the provisions, or --none (not both).")
+    items = None
+    if file_path:
+        try:
+            items = json.loads(Path(file_path).read_text(encoding="utf-8"))
+        except ValueError as exc:
+            raise click.ClickException(f"{file_path} is not JSON: {exc}") from exc
+        if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
+            raise click.ClickException(f"{file_path} must hold a JSON list of provisions")
+    conn = _get_conn(ctx)
+    try:
+        try:
+            answer = set_provisions(conn, year, items=items, basis=basis, username=username)
+        except KomptineError as exc:
+            raise click.ClickException(str(exc)) from exc
+        for item in provisions_of(answer):
+            click.echo(f"  {item.kind}  {item.amount}  {item.tax or '-'}  {item.label}")
+        entry = f"entry #{answer.entry_id}" if answer.entry_id else "no entry needed"
+        count = "none" if answer.none else str(len(provisions_of(answer)))
+        click.echo(f"Provisions on 31 December {year}: {count} ({entry}).")
+    finally:
+        conn.close()
+
+
+@year_end.command("doubtful")
+@click.option("--year", required=True, type=int, help="The year the exercise closes in.")
+@click.pass_context
+def year_end_doubtful(ctx: click.Context, year: int) -> None:
+    """List the customer invoices to look at on 31 December YEAR, and those decided.
+
+    To look at: still open on that date more than 90 days after they fell due, or
+    carrying a write-down from an earlier year. `year-end write-down` records the
+    decision for each one.
+    """
+    from komptine.exceptions import KomptineError
+    from komptine.year_end import receivables_to_review, write_downs_standing
+
+    conn = _get_conn(ctx)
+    try:
+        try:
+            due = receivables_to_review(conn, year)
+        except KomptineError as exc:
+            raise click.ClickException(str(exc)) from exc
+        for item in due:
+            click.echo(
+                f"TO DECIDE  {item.document_date}  due {item.due_date or '-'}  "
+                f"{item.document_number}  {item.counterparty}  open {item.open}  "
+                f"[{item.document_id}]"
+            )
+        for row in write_downs_standing(conn, f"{year}-12-31"):
+            if row.year == year or row.amount:
+                click.echo(
+                    f"DECIDED {row.year}  written down {row.amount}  {row.tax_treatment}  "
+                    f"{row.reason}  [{row.document_id}]"
+                )
+        click.echo(f"{len(due)} customer invoice(s) to decide for 31 December {year}.")
+    finally:
+        conn.close()
+
+
+@year_end.command("write-down")
+@click.argument("document_id")
+@click.option("--year", required=True, type=int, help="The year the exercise closes in.")
+@click.option("--amount", required=True, help="What is judged lost at that date; 0 = nothing.")
+@click.option("--reason", required=True, help="Why: what the customer said or did, or did not.")
+@click.option(
+    "--tax",
+    "tax_treatment",
+    type=click.Choice(["exempt", "taxed"]),
+    default=None,
+    help="How a positive amount is taxed.",
+)
+@click.option("--tax-basis", default=None, help="Why it is exempt, or why it is not.")
+@click.option("--username", required=True, help="Who records it (audited).")
+@click.pass_context
+def year_end_write_down(
+    ctx: click.Context,
+    document_id: str,
+    year: int,
+    amount: str,
+    reason: str,
+    tax_treatment: str | None,
+    tax_basis: str | None,
+    username: str,
+) -> None:
+    """Record what is judged lost on one customer invoice on 31 December YEAR.
+
+    AMOUNT is the write-down standing at that date: komptine books the change since
+    the previous decision (6340 ↔ 409, a reversal 409 ↔ 6341). A taxed write-down
+    enters the corporate-tax base (return code 1020); an exempt one needs every
+    condition of art. 48 CIR92 and art. 22 to 27 AR/CIR92, and the form 204.3.
+    """
+    from komptine.exceptions import KomptineError
+    from komptine.year_end import set_write_down
+
+    conn = _get_conn(ctx)
+    try:
+        try:
+            done = set_write_down(
+                conn,
+                document_id,
+                year,
+                amount=amount,
+                reason=reason,
+                tax_treatment=tax_treatment,
+                tax_basis=tax_basis,
+                username=username,
+            )
+        except KomptineError as exc:
+            raise click.ClickException(str(exc)) from exc
+        entry = f"entry #{done.entry_id}" if done.entry_id else "no entry needed"
+        click.echo(
+            f"{document_id}: write-down of {done.amount} on 31 December {year}"
+            f" ({done.tax_treatment}, {entry})."
+        )
+    finally:
+        conn.close()
+
+
+@year_end.command("clear")
+@click.option("--year", required=True, type=int, help="The year the exercise closes in.")
+@click.option("--stock", "what", flag_value="stock", help="Withdraw the stock answer.")
+@click.option("--provisions", "what", flag_value="provisions", help="Withdraw the provisions.")
+@click.option("--write-down", "document_id", default=None, help="Withdraw this invoice's decision.")
+@click.option("--reason", required=True, help="Why the answer is withdrawn.")
+@click.option("--username", required=True, help="Who withdraws it (audited).")
+@click.pass_context
+def year_end_clear(
+    ctx: click.Context,
+    year: int,
+    what: str | None,
+    document_id: str | None,
+    reason: str,
+    username: str,
+) -> None:
+    """Withdraw one year-end answer of YEAR and the entry booked from it."""
+    from komptine.exceptions import KomptineError
+    from komptine.year_end import clear_answer, clear_write_down
+
+    if bool(what) == bool(document_id):
+        raise click.ClickException("Give one of --stock, --provisions or --write-down DOCUMENT_ID.")
+    conn = _get_conn(ctx)
+    try:
+        try:
+            if document_id:
+                clear_write_down(conn, document_id, year, username=username, reason=reason)
+            else:
+                clear_answer(conn, year, what, username=username, reason=reason)
+        except KomptineError as exc:
+            raise click.ClickException(str(exc)) from exc
+        click.echo(f"Withdrawn: {document_id or what} of {year}.")
+    finally:
+        conn.close()
+
+
+@year_end.command("show")
+@click.option("--year", required=True, type=int, help="The year the exercise closes in.")
+@click.pass_context
+def year_end_show(ctx: click.Context, year: int) -> None:
+    """Show the stock and provisions answers recorded for YEAR, with their basis."""
+    import json
+
+    from komptine.year_end import get_answer
+
+    conn = _get_conn(ctx)
+    try:
+        for question in ("stock", "provisions"):
+            answer = get_answer(conn, year, question)
+            if answer is None:
+                click.echo(f"{question}: not recorded")
+                continue
+            click.echo(
+                f"{question}: {json.dumps(answer.answer, ensure_ascii=False)}  — {answer.basis}"
+                f" ({answer.recorded_by}, {answer.recorded_at[:10]})"
+            )
     finally:
         conn.close()
 

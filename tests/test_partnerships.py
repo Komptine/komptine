@@ -17,7 +17,7 @@ from decimal import Decimal
 import pytest
 from click.testing import CliRunner
 
-from komptine import bnb
+from komptine import bnb, year_end
 from komptine.accounts import add_account
 from komptine.audit import _check_net_assets_alarm
 from komptine.biztax import save_small_company, save_sme_rate
@@ -491,6 +491,9 @@ def _decide_the_tax(conn) -> None:
         basis="Aucun emprunt : les dettes sont à moins d'un an",
         username="tester",
     )
+    year_end.set_provisions(
+        conn, 2025, items=None, basis="Aucun risque ni charge à provisionner", username="tester"
+    )
 
 
 def test_doctor_asks_a_partnership_year_for_no_deposit(scomm):
@@ -595,15 +598,18 @@ def test_the_handover_is_due_again_once_the_company_becomes_a_partnership(srl):
 def test_the_handover_of_a_company_that_deposits_keeps_its_mark(srl):
     """What the handover covers grew: a mark made before, over books with no
     partnership and no decision, still stands."""
-    from komptine.doctor import _books_queries, _tax_input_queries
+    from komptine.doctor import _COVERED_WHEN_PRESENT, _books_queries, _tax_input_queries
 
     _decide_the_tax(srl)
     _hand_over(srl)
     before = hashlib.sha256()
     for queries in (_books_queries, _tax_input_queries):
         for table, sql, params in queries("2025-01-01", "2025-12-31"):
+            rows = srl.execute(sql, params).fetchall()
+            if not rows and table in _COVERED_WHEN_PRESENT:
+                continue  # a year-end table nothing was recorded in writes nothing either
             before.update(f"\x1d{table}".encode())
-            for row in srl.execute(sql, params):
+            for row in rows:
                 before.update(("\x1e" + "\x1f".join(row)).encode())
     assert books_fingerprint(srl, 2025, "09") == before.hexdigest()
 

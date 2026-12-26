@@ -1348,7 +1348,15 @@ valeur) and every realised loss (moins-value); corporate tax follows the asset.
    very receivable (not a general risk), booked at the closing on separate
    accounts and justified receivable by receivable; otherwise a taxed reserve
    (1020). **Any movement on these contras is a blocker** naming the conditions,
-   1101, 204.3 and 1020. 2819 / 2839 / 2859 also carry the bonds 2812 / 2832 /
+   1101, 204.3 and 1020 — except the write-downs recorded invoice by invoice with
+   their treatment (`komptine year-end write-down`, `design/year-end.md`): a
+   `taxed` one joins the taxed reserve 1020 with the bonds', an `exempt` one is a
+   note naming 1101 and the form 204.3, and their entries leave the blocker. The
+   same holds for provisions: a recorded `taxed` provision is a taxed reserve on
+   code **1009** « Provisions imposables » (« Belastbare voorzieningen »), and the
+   class 16 blocker is lifted only when the recorded provisions equal the booked
+   balance at both ends of the exercise. komptine never judges the exemption: the
+   treatment is the human's statement, with its basis. 2819 / 2839 / 2859 also carry the bonds 2812 / 2832 /
    2852: the blocker says such a write-down is never exonerated (1020).
 4. **Other non-monetary items** (commodities such as gold …): the « à trancher »
    blocker, which a position held on a share account does not raise.

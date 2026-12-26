@@ -1325,6 +1325,7 @@ def test_annual_checks_have_annual_scope(clean_db):
         "Offset account symmetry",
         "Offset over-explanation",
         "Excluded documents still funding a payment",
+        "Invoices booked unpaid and their payments",
     }
 
 

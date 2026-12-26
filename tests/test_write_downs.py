@@ -757,11 +757,11 @@ def test_the_pages_and_the_pdf_show_1217_and_1020(dashboard, tmp_path):
     client, connect = dashboard
     page = client.get("/dashboard/biztax?year=2025", auth=("boss", "pw"))
     assert page.status_code == 200, page.text
-    assert "code 1217" in page.text and "code 1020" in page.text
+    assert "code 1217" in page.text and "codes 1020 and 1009" in page.text
     sheet = client.get("/dashboard/biztax/fill-sheet?year=2025", auth=("boss", "pw"))
     assert sheet.status_code == 200 and "1217" in sheet.text and "1020" in sheet.text
     pnl = client.get("/dashboard/pnl?year=2025", auth=("boss", "pw"))
-    assert pnl.status_code == 200 and "Taxable write-downs (bonds)" in pnl.text
+    assert pnl.status_code == 200 and "Taxable write-downs and provisions" in pnl.text
     dna = client.get("/dashboard/dna?year=2025", auth=("boss", "pw"))
     assert dna.status_code == 200 and "Write-downs and capital losses on shares" in dna.text
     data = client.get("/biztax/return?year=2025", auth=("boss", "pw")).json()
@@ -782,4 +782,4 @@ def test_the_pages_and_the_pdf_show_1217_and_1020(dashboard, tmp_path):
         conn.close()
     reader = PdfReader(io.BytesIO((tmp_path / "isoc.pdf").read_bytes()))
     text = "\n".join(page.extract_text() for page in reader.pages)
-    assert "actions ou parts" in text and "code 1020" in text
+    assert "actions ou parts" in text and "codes 1020 et 1009" in text

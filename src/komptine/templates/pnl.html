@@ -120,8 +120,8 @@
       {% endif %}
       {% if d.taxed_write_downs_change != zero %}
       <tr>
-        <td class="grid-code">1020</td>
-        <td>+ {{ _("Taxable write-downs (bonds) — change for the year") }}</td>
+        <td class="grid-code">1020 · 1009</td>
+        <td>+ {{ _("Taxable write-downs and provisions — change for the year") }}</td>
         <td class="grid-amount" style="width:120px">{{ d.taxed_write_downs_change | euros }}</td>
       </tr>
       {% endif %}

@@ -69,8 +69,7 @@ from which quarter (the one after the last return filed). The answers give `komp
 `--no-vat-filing` (step 01). komptine prepares quarterly returns only.
 For the year end: with stock, the count at the closing date, valued at cost; with a dispute, a
 guarantee or a customer unlikely to pay, what happened and the amount at stake. Nothing in the
-bank statements or the invoices shows either, and komptine has no stock module: step 07 books
-them from these answers.
+bank statements or the invoices shows either: step 07 records each answer and books it.
 
 ### The documents (plain message)
 

@@ -325,6 +325,9 @@ def _build_match_context(
             effective = stored_amount
         tx_alloc_totals[r["bank_transaction_id"]] += effective
         doc_alloc_totals[r["document_id"]] += stored_amount
+    # A movement that settles an open item is spent to that extent, like a matched one.
+    for settled_tx, settled_amount in _settlement_totals(conn).items():
+        tx_alloc_totals[settled_tx] += settled_amount
 
     # ── Entry document links (for doc remaining) ──
     edl_rows = conn.execute(
@@ -482,7 +485,33 @@ def _remaining_bank_amount(conn: Connection, bank_tx_id: int, bank_abs: Decimal)
     ).fetchall()
     alloc_total = sum((Decimal(r["allocated_amount"] or "0") for r in rows), Decimal("0"))
     off_total = _offset_total_for_tx(conn, bank_tx_id)
-    return bank_abs - alloc_total - off_total
+    settled = _settlement_totals(conn, bank_tx_id).get(bank_tx_id, Decimal("0"))
+    return bank_abs - alloc_total - off_total - settled
+
+
+def _settlement_totals(conn: Connection, bank_tx_id: int | None = None) -> dict[int, Decimal]:
+    """What each bank movement gave to open items (``open_item_settlements``).
+
+    A movement that settles an invoice booked unpaid at a closing date is spent as
+    much as one matched to a document: no later match may take it. Empty when the
+    table is absent, so a hand-built test schema behaves like books with no open item.
+    """
+    sql = (
+        "SELECT bank_transaction_id, amount FROM open_item_settlements "
+        "WHERE bank_transaction_id IS NOT NULL"
+    )
+    params: tuple = ()
+    if bank_tx_id is not None:
+        sql += " AND bank_transaction_id = ?"
+        params = (bank_tx_id,)
+    try:
+        rows = conn.execute(sql, params).fetchall()
+    except OperationalError:
+        return {}
+    totals: dict[int, Decimal] = defaultdict(Decimal)
+    for r in rows:
+        totals[r["bank_transaction_id"]] += Decimal(r["amount"])
+    return totals
 
 
 def _remaining_doc_amount(conn: Connection, document_id: str, doc_abs: Decimal) -> Decimal:
@@ -3475,13 +3504,41 @@ class LineWithoutParty:
     communication: str | None
 
 
+@dataclass(frozen=True)
+class SettledOpenItem:
+    """A bank line booked on a trade account as the payment of an invoice booked unpaid."""
+
+    bank_tx_id: int
+    document_id: str
+    document_number: str
+    counterparty: str
+    account_code: str
+    amount: Decimal
+
+
+@dataclass(frozen=True)
+class OpenItemCandidates:
+    """An unbooked bank line left alone: its counterparty has invoices booked unpaid and
+    still open, and which one it pays is not clear."""
+
+    bank_tx_id: int
+    tx_date: str
+    amount: Decimal
+    counterparty_name: str | None
+    #: (document id, document number, amount still open)
+    documents: tuple[tuple[str, str, Decimal], ...]
+    reason: str = ""
+
+
 @dataclass
 class AutoBookResult:
     """Outcome of an auto_book_bank_to_account run, including diagnostic counters.
 
     ``no_party`` lists the lines skipped for want of an entity, to be given one (they
     never block the run); ``no_text`` counts the skipped lines that carry neither a
-    counterparty name nor a communication.
+    counterparty name nor a communication. ``settled`` lists the lines booked as the
+    payment of an invoice booked unpaid at a closing date, ``open_item_candidates``
+    those left unbooked because which such invoice they pay is not clear.
     """
 
     booked: list[BookedEntry]
@@ -3490,6 +3547,8 @@ class AutoBookResult:
     no_text: int = 0
     no_rule_match: int = 0
     no_party: list[LineWithoutParty] = field(default_factory=list)
+    settled: list[SettledOpenItem] = field(default_factory=list)
+    open_item_candidates: list[OpenItemCandidates] = field(default_factory=list)
 
 
 def _is_busy(exc: Exception) -> bool:
@@ -3502,6 +3561,8 @@ def auto_book_bank_to_account(
     dry_run: bool = False,
     year: int | None = None,
     tx_ids: list[int] | None = None,
+    *,
+    username: str | None = None,
 ) -> AutoBookResult:
     """Auto-book unbooked bank transactions using counterparty rules.
 
@@ -3514,6 +3575,13 @@ def auto_book_bank_to_account(
     else a rule whose entity's name or alias its counterparty_name, then its free_comm,
     contains (case-insensitive substring, first match wins). A candidate without an
     entity is never booked: it is skipped and listed in ``no_party``.
+
+    Before any rule, a candidate that pays an invoice booked unpaid at a closing date
+    settles it on its trade account (``open_items.settlement_plan``), audited under
+    ``username`` (``auto-book`` when the run names nobody). One whose counterparty has
+    such invoices open without it being clear which it pays is left unbooked and
+    listed in ``open_item_candidates``: a rule would put on the result what the
+    closing entry already put there.
     """
     logger.info("auto_book: starting (dry_run=%s, year=%s)", dry_run, year)
     booked: list[BookedEntry] = []
@@ -3599,6 +3667,52 @@ def auto_book_bank_to_account(
     rows = conn.execute(_p2_sql, _p2_params).fetchall()
 
     _check_unmapped_bank_counterparties(conn, year=year)
+    candidate_count = len(rows)
+
+    # Phase 1.5: the payment of an invoice booked unpaid at a closing date settles it on
+    # its trade account, before a rule could book it on the result a second time.
+    from komptine import open_items as _open_items
+
+    settled: list[SettledOpenItem] = []
+    open_item_candidates: list[OpenItemCandidates] = []
+    plan = _open_items.settlement_plan(conn, rows)
+    for row in rows:
+        hit = plan.get(row["id"])
+        if hit is None:
+            continue
+        refused = ""
+        if not isinstance(hit, tuple) and not dry_run:
+            try:
+                _open_items.settle(
+                    conn, row["id"], hit.document_id, username=username or "auto-book"
+                )
+            except ValidationError as exc:
+                conn.rollback()
+                refused = str(exc)
+        if isinstance(hit, tuple) or refused:
+            items = hit if isinstance(hit, tuple) else (hit,)
+            open_item_candidates.append(
+                OpenItemCandidates(
+                    bank_tx_id=row["id"],
+                    tx_date=row["tx_date"],
+                    amount=Decimal(row["amount"]),
+                    counterparty_name=row["counterparty_name"],
+                    documents=tuple((i.document_id, i.document_number, i.open) for i in items),
+                    reason=refused,
+                )
+            )
+            continue
+        settled.append(
+            SettledOpenItem(
+                bank_tx_id=row["id"],
+                document_id=hit.document_id,
+                document_number=hit.document_number,
+                counterparty=hit.counterparty,
+                account_code=hit.account_code,
+                amount=min(abs(Decimal(row["amount"])), hit.open),
+            )
+        )
+    rows = [row for row in rows if row["id"] not in plan]
 
     no_text = 0
     no_rule_match = 0
@@ -3795,7 +3909,7 @@ def auto_book_bank_to_account(
         "%d no_rule",
         len(booked),
         len(rebooked),
-        len(rows),
+        candidate_count,
         len(no_party),
         no_text,
         no_rule_match,
@@ -3803,10 +3917,12 @@ def auto_book_bank_to_account(
     return AutoBookResult(
         booked=booked,
         rebooked=rebooked,
-        candidates=len(rows),
+        candidates=candidate_count,
         no_text=no_text,
         no_rule_match=no_rule_match,
         no_party=no_party,
+        settled=settled,
+        open_item_candidates=open_item_candidates,
     )
 
 

@@ -73,8 +73,14 @@ withdraws the mark).
 ## Known limits
 
 - komptine counts an invoice once it is linked to a booked payment or a journal entry. Invoices
-  unpaid at 31 December are therefore not yet in the books: list them now (customers and
-  suppliers), they are handled in step 07.
+  unpaid at 31 December are therefore not yet in the books: step 07 books them
+  (`year-end book-unpaid`).
+- **The payment of an invoice booked unpaid last year** settles it on `400` / `440`:
+  `journal auto-book-bank-to-account` does that before any rule when the movement names the
+  invoice or is the only one of that amount. A movement of a counterparty with such invoices
+  open, where it is not clear which one it pays, is left unbooked and listed: say which with
+  `uv run compta <slug> year-end settle <tx_id> <document_id> --username agent`, or book it by
+  hand (`bank book`) when it pays something else.
 - **Card settlements:** a credit card's monthly debit pays many purchases. With the card's
   detailed statement, link each purchase's document to that one movement (`match manual`, once
   per document). Without it, book the debit on `499` and ask the human for the statement.

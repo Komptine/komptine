@@ -971,25 +971,13 @@ def _keep_the_books(run: _Run, year_plan: Plan, inbox: Inbox, constituted: date)
 
     run.title("07 Year end")
     closing = date(year, 12, 31).isoformat()
-    for invoice in year_plan.unpaid:
-        account = invoice.party.account
-        debit, credit = ("400", account) if invoice.sale else (account, "440")
-        entry = run.api(
-            "POST", "/journal/entries",
-            {
-                "date": closing, "journal_code": "OD",
-                "description": f"Facture {invoice.number} impayée au 31/12, {invoice.party.name}",
-                "lines": [
-                    {"account_code": debit, "debit": _money(invoice.total)},
-                    {"account_code": credit, "credit": _money(invoice.total)},
-                ],
-            },
-            why=f"invoice {invoice.number} is not paid on 31 December",
-        )  # fmt: skip
-        run.api(
-            "POST", f"/journal/entries/{entry['entry_id']}/link-document",
-            {"document_id": _document(invoice.number), "vat_date": invoice.day.isoformat()},
-        )  # fmt: skip
+    # The invoices not paid on 31 December belong to the year: booked on 400 / 440.
+    run.cli("year-end", "book-unpaid", "--year", str(year), *by)
+    run.cli(
+        "year-end", "set-provisions", "--year", str(year), "--none", *by,
+        "--basis", "Aucun litige, aucune garantie donnée, aucune grosse réparation prévue : "
+        "réponse du gérant à la clôture",
+    )  # fmt: skip
     run.api(
         "POST", "/journal/entries",
         {

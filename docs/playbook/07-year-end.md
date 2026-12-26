@@ -7,37 +7,89 @@ accountant files.
 ## Complete the year
 
 - **Invoices unpaid at 31 December** (komptine counts an invoice once it is linked to a payment or an
-  entry): book a journal entry `400 ↔ 70x` for each unpaid sales invoice and `6x ↔ 440` for each
-  unpaid purchase invoice, for the gross amount, and link the invoice with
-  `POST /journal/entries/{id}/link-document` (its `vat_date` sets the VAT period). Next year's
-  payment is then booked against `400` / `440`.
+  entry):
+
+  ```bash
+  uv run compta <slug> year-end unpaid --year <year>          # the list, and what each would get
+  uv run compta <slug> year-end book-unpaid --year <year> --username agent
+  ```
+
+  Each invoice is booked on 31 December for what is unpaid, gross: `400 ↔ 70x` for a customer's,
+  `6x ↔ 440` for a supplier's, on the account of the counterparty's rule, linked to the invoice
+  (its VAT is read from it, at the invoice's date). An invoice paid since, whose payment is
+  already matched, is brought back into the year: the match becomes the settlement of that entry.
+  What the command leaves, it lists with the reason:
+  - no rule for the counterparty: give the account, `--account <document_id>=<account>`;
+  - a movement of the year has the same amount and counterparty and is matched to nothing: match
+    it (`match manual <tx_id> <document_id> --username agent`) if it pays the invoice, or state
+    the invoice is unpaid with `--document <document_id>`;
+  - an invoice not in euro, or for a fixed asset: book it by hand (`POST /journal/entries`, then
+    `POST /journal/entries/{id}/link-document`, whose `vat_date` sets the VAT period).
+
+  Next year's payment settles the invoice on `400` / `440`, never on the result a second time:
+  `journal auto-book-bank-to-account` does it when the movement names the invoice (structured
+  communication, invoice number) or is the only one of that amount, and lists the others for
+  `year-end settle <tx_id> <document_id> --username agent`. `year-end open-items` shows what is
+  still open, with its age.
 - **Costs of the year paid next year** — social contributions for the last quarter, withholding
   tax, utilities, the accountant's fee: accrue them (`POST /journal/entries`, `45x`/`444`).
 - **Prepaid or accrued items** spanning two years: `POST /accruals` (deferral accounts 490–493).
-- **Stock at 31 December** (goods, materials, work in progress), where the intake says there is
-  some. komptine has no stock module, and nothing in the payments shows a stock: the human gives
-  the count, valued at acquisition cost, or at the market value at the closing date where that
-  is lower (art. 3:47 of the royal decree of 29 April 2019 implementing the CSA; the yearly
-  inventory of art. 3:1 CSA). Book the change since last year's closing stock (class 3 of the
-  opening balance): materials and goods against `609` (stock up: debit `340`, credit `609`;
-  stock down: the reverse), work in progress, finished goods and orders in progress against
-  `71`. Add an account the chart lacks first (`komptine accounts add`). Without a count, never
-  estimate one: the accounts are not complete, so tell the human and list it in the handover.
-- **Provisions**, where the intake names a dispute, a guarantee given or a large repair to come.
-  A provision covers a loss or a cost clearly identified, probable or certain at the closing
-  date, whose amount is not yet known (art. 3:28 and 3:32 of the same decree). Book it only from
-  a paper that supports the amount, `63x ↔ 16x` by its kind: `635`/`160` pensions, `636`/`162`
-  major repairs, `637`/`163` environmental obligations, `638`/`164` other risks and charges
-  (add the `63x` account first). The ISoc fill sheet then holds a blocker on class 16: a
-  provision is exempt from tax only under art. 48 and 194 CIR92 and art. 22 to 27 AR/CIR92, with
-  the statement to attach to the return (form 204.3); otherwise it is taxed. The human or their
-  accountant decides that: report the blocker, and record their answer, never your own.
+- **Stock at 31 December** (goods, materials, work in progress). Nothing in the payments shows
+  a stock: the human gives the count, valued at acquisition cost, or at the market value at the
+  closing date where that is lower (art. 3:47 of the royal decree of 29 April 2019 implementing
+  the CSA; the yearly inventory of art. 3:1 CSA). `doctor` asks for it once the books show
+  purchases of goods (class 60) or a stock (class 3). Record the answer, and komptine books it:
+
+  ```bash
+  uv run compta <slug> year-end set-stock --year <year> --goods <value> \
+      --basis "<the inventory: who counted, when, valued how>" --username agent
+  uv run compta <slug> year-end set-stock --year <year> --none --basis "<why>" --username agent
+  ```
+
+  One value per kind held (`--raw-materials`, `--supplies`, `--work-in-progress`,
+  `--finished-goods`, `--goods`); a kind already in the books needs its value, 0 included. The
+  entry brings each stock account to its count: materials and goods against `609`, work in
+  progress and finished goods against `71`. Orders in progress (`37`) and a write-down of the
+  stock (`6310`) stay entries by hand. Without a count, never estimate one: the accounts are not
+  complete, so tell the human and list it in the handover.
+- **Provisions.** A provision covers a loss or a cost clearly identified, probable or certain at
+  the closing date, whose amount is not yet known (art. 3:28 and 3:32 of the same decree): a
+  dispute, a guarantee given, a large repair to come. `doctor` asks the question every year; the
+  answer is the human's, with the paper that supports each amount:
+
+  ```bash
+  uv run compta <slug> year-end set-provisions --year <year> --file provisions.json \
+      --basis "<who was asked, when>" --username agent
+  uv run compta <slug> year-end set-provisions --year <year> --none --basis "<why>" --username agent
+  ```
+
+  The file lists every provision standing at the closing date, the ones of earlier years
+  included (amount 0 to reverse one): `kind` (`pensions`, `major_repairs`, `environmental`,
+  `other`), `label`, `amount`, `tax` and `tax_basis`. komptine books the change `63x ↔ 16x`
+  (`160` pensions, `162` major repairs, `163` environmental obligations, `164` other risks).
+  `tax` is `exempt` or `taxed`: a provision is exempt only under art. 48 and 194 CIR92 and art.
+  22 to 27 AR/CIR92, with the statement to attach to the return (form 204.3); otherwise it is
+  taxed, and komptine adds it to the base (return code 1009). The human or their accountant
+  decides that: record their answer and its reason, never your own. A provision for taxes (`161`)
+  or a deferred tax (`168`) stays an entry by hand, and keeps the fill sheet's blocker.
 - **A customer unlikely to pay.** A receivable is written down when its payment at maturity is
-  uncertain or compromised, in whole or in part (art. 3:46 of the same decree). Move it to `407`
-  and book `6340 ↔ 409` for the part the human judges lost, with the reason and the paper behind
-  it. The fill sheet holds a blocker here too: the write-down is exempt only receivable by
-  receivable, on circumstances of the year particular to that customer (art. 48 CIR92, art. 22
-  AR/CIR92). The human's decision as well.
+  uncertain or compromised, in whole or in part (art. 3:46 of the same decree). `doctor` puts to
+  the human every customer invoice still open at the closing date more than 90 days after it
+  fell due, and every one written down before:
+
+  ```bash
+  uv run compta <slug> year-end doubtful --year <year>
+  uv run compta <slug> year-end write-down <document_id> --year <year> --amount <lost> \
+      --reason "<what happened>" --tax taxed --tax-basis "<why>" --username agent
+  ```
+
+  `--amount` is the write-down standing at that date, `0` when nothing is lost (no `--tax`
+  then); komptine books the change, `6340 ↔ 409`, a reversal through `6341`. `--tax exempt`
+  needs circumstances of the year particular to that customer, receivable by receivable (art.
+  48 CIR92, art. 22 AR/CIR92) and the form 204.3; `--tax taxed` adds it to the base (return
+  code 1020). The human's decision as well. The invoice stays on `400`: `407` is a
+  presentation the balance sheet does not need. A receivable lost for good (a closed
+  bankruptcy) is an entry by hand, then `year-end settle-without-payment`.
 - **Depreciation** is computed from the asset register; check it with
   `uv run compta <slug> fa list` and `fa show <asset_id>`.
 - **Payroll:** `uv run compta <slug> wage status`. When it shows class 62 activity that is not
@@ -173,8 +225,9 @@ uv run compta <slug> export workbook --year <year> --output books-<year>.xlsx
 
 - `uv run compta <slug> audit` without errors: doctor holds the next step on any of them.
 - The balance sheet foots; the bank accounts equal the statements at 31 December.
-- Where the intake named stock, a dispute, a guarantee or a customer unlikely to pay: its entry
-  is booked, or the handover says why it is not.
+- `uv run compta <slug> year-end show --year <year>`: the stock and the provisions are answered,
+  each with its basis; `year-end doubtful` has nothing left to decide. An answer you recorded
+  without the human's own words is provisional: list it in the handover.
 - The ISoc fill sheet has no unresolved blocker.
 - The year-end entries changed the books the review (step 06) was marked on: look at what they
   added and mark 06 again (`doctor` shows it as to do). The tax decisions alone leave it done.

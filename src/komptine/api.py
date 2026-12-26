@@ -2211,6 +2211,13 @@ def create_app() -> FastAPI:
                         "/bank/transactions/{tx_id} {entity_id}). The run is refused (400) "
                         "while a transaction of the year carries a counterparty name no "
                         "entity has. "
+                        "Before any rule: a transaction that pays an invoice booked unpaid "
+                        "at a closing date (komptine year-end book-unpaid) settles it on "
+                        "400 / 440 and is listed in settled; one whose counterparty has "
+                        "such invoices open without naming one (structured communication, "
+                        "invoice number, the only one of that amount) is left unbooked and "
+                        "listed in open_item_candidates: komptine year-end settle <tx_id> "
+                        "<document_id> --username <you>. "
                         "Direction-aware rules: if the rule has account_code_incoming "
                         "and the tx amount > 0, that account is used; similarly for "
                         "account_code_outgoing and amount < 0. Otherwise falls back "
@@ -3357,7 +3364,11 @@ def create_app() -> FastAPI:
                     "reserve 1020 (fiscal_tax.taxed_write_downs_start/end, its change in "
                     "the base, cadre_viii.taxed_write_downs_change); a movement on a "
                     "receivable write-down contra (409/419/2819/2839/2859) is a blocker "
-                    "(art. 48 CIR92: exempt 1101 / relevé 204.3, or taxed 1020). None of "
+                    "(art. 48 CIR92: exempt 1101 / relevé 204.3, or taxed 1020). A "
+                    "write-down recorded per customer invoice and a provision recorded "
+                    "at the closing date (komptine year-end write-down / set-provisions) "
+                    "carry the treatment the human stated: taxed ones join that reserve "
+                    "(write-downs 1020, provisions 1009), exempt ones are a note. None of "
                     "it reaches an exercise whose ISoc return was filed before "
                     "the date these rules took effect (write_downs.RULE_SINCE)."
                 ),
@@ -7385,6 +7396,7 @@ def create_app() -> FastAPI:
 
     @app.post("/journal/auto-book-bank-to-account", tags=["journal"])
     def api_auto_book_bank_to_account(
+        request: Request,
         dry_run: bool = False,
         year: int | None = None,
         tx_ids: list[int] | None = Body(None, embed=True),  # noqa: B008
@@ -7396,7 +7408,12 @@ def create_app() -> FastAPI:
         entity has. A line without a party is never booked: it is skipped and
         listed in ``no_party`` (``skipped_no_party`` counts them), to be given its
         party (``PATCH /bank/transactions/{tx_id}``) and booked by a later run.
+        A line that pays an invoice booked unpaid at a closing date settles it on
+        its trade account (``settled``); one whose counterparty has such invoices
+        open without it being clear which it pays is left unbooked
+        (``open_item_candidates``): ``komptine year-end settle``.
         """
+        from komptine.auth import get_authenticated_user
         from komptine.matching import auto_book_bank_to_account
 
         conn = _conn()
@@ -7406,6 +7423,7 @@ def create_app() -> FastAPI:
                 dry_run=dry_run,
                 year=year,
                 tx_ids=tx_ids,
+                username=get_authenticated_user(request),
             )
             all_tx_ids = [b.bank_tx_id for b in result.booked] + [
                 tx_id for tx_id, _ in result.rebooked
@@ -7437,6 +7455,29 @@ def create_app() -> FastAPI:
                 "skipped_no_text": result.no_text,
                 "skipped_no_rule_match": result.no_rule_match,
                 "skipped_no_party": len(result.no_party),
+                "settled": [
+                    {
+                        "bank_tx_id": paid.bank_tx_id,
+                        "document_id": paid.document_id,
+                        "document_number": paid.document_number,
+                        "account_code": paid.account_code,
+                        "amount": str(paid.amount),
+                    }
+                    for paid in result.settled
+                ],
+                "open_item_candidates": [
+                    {
+                        "bank_tx_id": line.bank_tx_id,
+                        "tx_date": line.tx_date,
+                        "amount": str(line.amount),
+                        "documents": [
+                            {"id": doc, "document_number": number, "open": str(left)}
+                            for doc, number, left in line.documents
+                        ],
+                        "reason": line.reason,
+                    }
+                    for line in result.open_item_candidates
+                ],
                 "no_party": [
                     {
                         "bank_tx_id": line.bank_tx_id,
@@ -9240,7 +9281,9 @@ def create_app() -> FastAPI:
         Bond write-downs (529) are taxed reserve 1020, with start/end in fiscal_tax
         and the change in cadre_viii.taxed_write_downs_change. Receivable contras
         409/419/2819/2839/2859 block pending art. 48 classification: exempt 1101
-        with relevé 204.3, or taxed 1020. These rules exclude exercises whose
+        with relevé 204.3, or taxed 1020. Write-downs and provisions recorded with
+        their treatment (``komptine year-end``) join the taxed reserve when taxed
+        (1020, provisions 1009). These rules exclude exercises whose
         ISoc return was filed before they took effect (write_downs.RULE_SINCE).
         """
         from komptine.biztax import (

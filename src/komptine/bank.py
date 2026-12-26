@@ -1505,6 +1505,7 @@ def check_before_opening(conn: Connection, rows: list[dict]) -> None:
 _MOVEMENT_USES = (
     ("journal_entries", "bank_transaction_id", "booked"),
     ("allocations", "bank_transaction_id", "matched to a document"),
+    ("open_item_settlements", "bank_transaction_id", "settling an invoice booked unpaid"),
     ("bank_transaction_implied_vat", "bank_transaction_id", "given implied VAT"),
     ("bank_transaction_implied_vat", "source_bank_transaction_id", "a source of implied VAT"),
     ("bank_transaction_offsets", "bank_transaction_id", "offset"),

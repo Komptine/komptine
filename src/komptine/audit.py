@@ -4269,6 +4269,40 @@ def _check_na_docs_with_vat_expansion(conn: Connection, year: int | None = None)
 # ---------------------------------------------------------------------------
 
 
+def _check_open_items(conn: Connection) -> AuditCheck:
+    """An invoice booked unpaid at a closing date is paid on its trade account, once.
+
+    The closing entry put it in the result; its payment must settle it on 400 / 440.
+    A payment of that invoice booked on the result counts it twice.
+    """
+    from komptine.open_items import inconsistencies
+
+    name = M_("Invoices booked unpaid and their payments")
+    desc = M_(
+        "An invoice booked at a closing date on 400 / 440 is settled by its payment on that"
+        " account. Flags a settlement that no longer ties to its entries, and a movement"
+        " booked on the result that has the amount and the counterparty of an invoice still"
+        " open: the same income or cost counted twice."
+    )
+    found = inconsistencies(conn)
+    severity = "error" if any(kind == "error" for _, _, kind in found) else "warning"
+    check = functools.partial(AuditCheck, name, severity=severity, description=desc, scope="global")
+    if not found:
+        return check(passed=True, details=M_("Every invoice booked unpaid ties to its payments"))
+    shown = "; ".join(text for _, text, _ in found[:10])
+    more = M_(" … and {count} more", count=len(found) - 10) if len(found) > 10 else ""
+    return check(
+        passed=False,
+        details=M_(
+            "{count} point(s) on invoices booked unpaid: {shown}{more}",
+            count=len(found),
+            shown=shown,
+            more=more,
+        ),
+        years=_years_from(day for day, _, _ in found),
+    )
+
+
 def run_audit(
     conn: Connection,
     year: int | None = None,
@@ -4344,6 +4378,7 @@ def run_audit(
         ("offset_account_divergence", lambda: _check_offset_account_divergence(conn)),
         ("offset_over_explanation", lambda: _check_over_explained_offsets(conn)),
         ("excluded_docs_linked", lambda: _check_excluded_documents_still_linked(conn)),
+        ("open_items", lambda: _check_open_items(conn)),
     ]
     checks = []
     for name, fn in all_checks:

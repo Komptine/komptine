@@ -86,6 +86,7 @@ _AUDIT_STEP = {
     "offset_account_divergence": "05",
     "offset_over_explanation": "05",
     "excluded_docs_linked": "05",
+    "open_items": "05",
     "fixed_asset_coverage": "07",
     "fa_note_bs_footing": "07",
     "class2_credits_unregistered": "07",
@@ -370,6 +371,18 @@ def _tax_input_queries(start: str, end: str) -> tuple[tuple[str, str, tuple], ..
             years,
         ),
         (
+            "year_end_answers",
+            f"SELECT {q('year', 'question', 'answer')} FROM year_end_answers"
+            f" WHERE year IN ({marks}) ORDER BY year, question",
+            years,
+        ),
+        (
+            "receivable_write_downs",
+            f"SELECT {q('document_id', 'year', 'amount', 'tax_treatment')}"
+            f" FROM receivable_write_downs WHERE year IN ({marks}) ORDER BY document_id, year",
+            years,
+        ),
+        (
             "account_vat_deductibility",
             f"SELECT {q('account_code', 'rate')} FROM account_vat_deductibility"
             " ORDER BY account_code",
@@ -486,8 +499,11 @@ _COVERS = {
     "09": (_books_queries, _tax_input_queries, _handover_queries),
 }
 #: Covered since marks were already made: such a table enters the digest only when it
-#: holds a row, so a mark made over books without any (a company that deposits) stands.
-_COVERED_WHEN_PRESENT = frozenset({"partnership", "no_deposit"})
+#: holds a row, so a mark made over books without any (a company that deposits, books
+#: that never recorded a year-end answer) stands.
+_COVERED_WHEN_PRESENT = frozenset(
+    {"partnership", "no_deposit", "year_end_answers", "receivable_write_downs"}
+)
 
 
 def books_fingerprint(conn: Connection, year: int, step: str) -> str:
@@ -1155,17 +1171,32 @@ def _year_end(
     from komptine.bnb import bnb_identification_status
 
     found = []
-    open_docs = coverage["doc_gaps"]
+    exercise = exercise_for_year(conn, year)
+    unpaid = _unpaid_at_closing(conn, year) if exercise[-1] == year else []
+    if unpaid:
+        later = sum(1 for doc in unpaid if doc.later_payments)
+        paid_since = f" ({later} paid since, and counted in the next year)" if later else ""
+        found.append(
+            Finding(
+                "todo",
+                f"{len(unpaid)} invoice(s) of {year} unpaid on 31 December are not booked in the"
+                f" year{paid_since}: book them on 400 / 440 at the closing date",
+                f"komptine year-end unpaid --year {year}, then komptine year-end book-unpaid"
+                f" --year {year} --username <you>",
+            )
+        )
+    listed = {doc.document_id for doc in unpaid}
+    open_docs = [gap for gap in coverage["doc_gaps"] if gap["id"] not in listed]
     if open_docs:
         found.append(
             Finding(
                 "todo",
                 f"{len(open_docs)} document(s) of {year} still linked to no payment or entry:"
-                " book each unpaid one (400 / 440) and link it",
-                "POST /journal/entries, then POST /journal/entries/{id}/link-document",
+                " match each to its payment, or book it by hand and link it",
+                "komptine match auto, or POST /journal/entries then POST"
+                " /journal/entries/{id}/link-document",
             )
         )
-    exercise = exercise_for_year(conn, year)
     if exercise[-1] != year:
         found.append(
             Finding(
@@ -1175,6 +1206,7 @@ def _year_end(
             )
         )
         return found
+    found += _year_end_answers(conn, year)
     if load_sme_rate(conn, year) is None:
         found.append(
             Finding(
@@ -1319,6 +1351,63 @@ def _no_deposit_year_end(conn: Connection, year: int) -> list[Finding] | None:
                 " closing date (art. 3:1 CSA) — record the date once they have",
                 f"komptine bnb identity set --year {year} --approval-date YYYY-MM-DD"
                 " --username <you>",
+            )
+        )
+    return found
+
+
+def _unpaid_at_closing(conn: Connection, year: int) -> list:
+    """The invoices unpaid at the closing date that no entry holds — of an open year only:
+    a closed year takes no entry, so there is nothing to ask of it."""
+    from komptine.open_items import unpaid_at_closing
+    from komptine.year_close import is_year_closed
+
+    if is_year_closed(conn, year):
+        return []
+    return unpaid_at_closing(conn, year)
+
+
+def _year_end_answers(conn: Connection, year: int) -> list[Finding]:
+    """The three questions of a closing date no document answers: the stock, the
+    provisions, the customers who may not pay. Asked of an open year only."""
+    from komptine import year_end
+    from komptine.year_close import is_year_closed
+
+    if is_year_closed(conn, year):
+        return []
+    found = []
+    if year_end.get_answer(conn, year, "stock") is None and year_end.stock_question_due(conn, year):
+        found.append(
+            Finding(
+                "todo",
+                f"the stock on 31 December {year} is not recorded: the books show purchases of"
+                " goods or a stock, ask the human for the inventory (or that there is none)",
+                f"komptine year-end set-stock --year {year} --goods <value> --basis <text>"
+                " --username <you>",
+            )
+        )
+    if year_end.get_answer(conn, year, "provisions") is None:
+        found.append(
+            Finding(
+                "todo",
+                f"the provisions on 31 December {year} are not recorded: ask the human which"
+                " risks and charges call for one (a dispute, a warranty, a major repair), or"
+                " that none does",
+                f"komptine year-end set-provisions --year {year} --none --basis <text>"
+                " --username <you>",
+            )
+        )
+    doubtful = year_end.receivables_to_review(conn, year)
+    if doubtful:
+        found.append(
+            Finding(
+                "todo",
+                f"{len(doubtful)} customer invoice(s) still open on 31 December {year}, more than"
+                f" {year_end.OVERDUE_DAYS} days after they fell due or already written down: ask"
+                " the human what will not be paid, and record the answer for each (0 = nothing"
+                " lost)",
+                f"komptine year-end doubtful --year {year}, then komptine year-end write-down"
+                f" <document_id> --year {year} --amount <amount> --reason <text> --username <you>",
             )
         )
     return found

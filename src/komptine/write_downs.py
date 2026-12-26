@@ -23,7 +23,13 @@ they bear on:
   2859): a write-down is exempt (reserve 1101, relevé 204.3) only if art. 48
   CIR92 and art. 22 to 27 AR/CIR92 are all met, which is judged receivable by
   receivable — otherwise it is a taxed reserve (1020). Any movement on those
-  contras is a fill-sheet blocker.
+  contras is a fill-sheet blocker, except a write-down recorded invoice by
+  invoice with the treatment the human states (:mod:`komptine.year_end`): a
+  taxed one joins the 1020 reserve, an exempt one is a note.
+- **Provisions** recorded at a closing date as taxed (:mod:`komptine.year_end`)
+  are a taxed reserve too, code **1009**. :func:`exercise_taxed_reserve_parts`
+  gives the three parts; :func:`exercise_taxed_write_downs` is their sum, the
+  one figure the base reads.
 - Every other non-monetary item (crypto-assets …) keeps the fill sheet's
   « à trancher » blocker — and so does every position of the register held
   under 51, where a chart may keep crypto-asset and currency trading pools
@@ -489,19 +495,70 @@ def exercise_taxed_write_downs(
     *,
     _cache: dict,
 ) -> tuple[Decimal, Decimal]:
-    """Code 1020 of the exercise ending in ``year``: (start, end) of the period.
+    """The taxed reserve of the exercise ending in ``year``: (start, end) of the period.
 
+    Return codes 1020 (write-downs) and 1009 (provisions) together; what it is
+    made of is :func:`exercise_taxed_reserve_parts`.
     Start = the reserve the day before the exercise's first year, end = at
     ``end_date`` (an open-year estimate truncates it). Both zero for an
     exercise whose return was filed before the rule (:func:`rule_applies`). The change enters the
     taxable base: an increase is a write-down the result deducted and the law
     does not, a decrease a reversal or a disposal the result taxed.
     """
-    if not rule_applies(conn, year, _cache=_cache):
-        return ZERO.quantize(_Q), ZERO.quantize(_Q)
-    start = bond_write_down_reserve(conn, f"{exercise_years[0] - 1}-12-31", _cache=_cache)
-    end = bond_write_down_reserve(conn, end_date, _cache=_cache)
+    parts = exercise_taxed_reserve_parts(conn, year, exercise_years, end_date, _cache=_cache)
+    start = sum((s for s, _ in parts.values()), ZERO).quantize(_Q)
+    end = sum((e for _, e in parts.values()), ZERO).quantize(_Q)
     return start, end
+
+
+def exercise_taxed_reserve_parts(
+    conn: Connection,
+    year: int,
+    exercise_years: tuple[int, ...],
+    end_date: str,
+    *,
+    _cache: dict,
+) -> dict[str, tuple[Decimal, Decimal]]:
+    """What the taxed reserve of :func:`exercise_taxed_write_downs` is made of.
+
+    ``bonds``: the write-downs booked on bonds (529). ``receivables``: the
+    write-downs on customer invoices recorded as taxed. ``provisions``: the
+    provisions recorded as taxed (return code 1009; the two others are 1020).
+    Each a (start, end) pair; all zero for an exercise whose return was filed
+    before the rule. The two recorded parts are zero without a recorded answer
+    (``komptine.year_end``), so such books compute as before.
+    """
+    zero = (ZERO.quantize(_Q), ZERO.quantize(_Q))
+    if not rule_applies(conn, year, _cache=_cache):
+        return {"bonds": zero, "receivables": zero, "provisions": zero}
+    eve = f"{exercise_years[0] - 1}-12-31"
+    return {
+        "bonds": (
+            bond_write_down_reserve(conn, eve, _cache=_cache),
+            bond_write_down_reserve(conn, end_date, _cache=_cache),
+        ),
+        "receivables": (
+            _recorded_taxed(conn, eve, _cache)[0],
+            _recorded_taxed(conn, end_date, _cache)[0],
+        ),
+        "provisions": (
+            _recorded_taxed(conn, eve, _cache)[1],
+            _recorded_taxed(conn, end_date, _cache)[1],
+        ),
+    }
+
+
+def _recorded_taxed(conn: Connection, as_of: str, _cache: dict) -> tuple[Decimal, Decimal]:
+    """(write-downs on customer invoices, provisions) recorded as taxed, on ``as_of``."""
+    key = ("write_downs", "recorded_taxed", as_of)
+    if key not in _cache:
+        from komptine import year_end
+
+        _cache[key] = (
+            year_end.taxed_receivable_write_downs(conn, as_of),
+            year_end.taxed_provisions(conn, as_of),
+        )
+    return _cache[key]
 
 
 # ---------------------------------------------------------------------------
@@ -510,15 +567,20 @@ def exercise_taxed_write_downs(
 
 
 def receivable_write_downs(
-    conn: Connection, from_date: str, to_date: str
+    conn: Connection,
+    from_date: str,
+    to_date: str,
+    *,
+    exclude_entries: frozenset[int] = frozenset(),
 ) -> tuple[ReceivableWriteDown, ...]:
     """Movements on the receivable write-down contras inside a window.
 
     409, 419, 2819, 2839, 2859 and their sub-accounts; EUR lines, OUV
-    excluded. One row per account that moved.
+    excluded. One row per account that moved. ``exclude_entries`` leaves out
+    the entries booked from a recorded decision, whose tax treatment is known.
     """
     rows = conn.execute(
-        "SELECT jel.account_code AS code, jel.debit, jel.credit "
+        "SELECT jel.account_code AS code, jel.debit, jel.credit, je.id AS entry_id "
         "FROM journal_entry_lines jel "
         "JOIN journal_entries je ON je.id = jel.entry_id "
         "WHERE je.journal_code != 'OUV' AND je.entry_date >= ? AND je.entry_date <= ? "
@@ -530,6 +592,8 @@ def receivable_write_downs(
     charged: dict[str, Decimal] = {}
     released: dict[str, Decimal] = {}
     for r in rows:
+        if r["entry_id"] in exclude_entries:
+            continue
         code = r["code"]
         charged[code] = charged.get(code, ZERO) + Decimal(str(r["credit"] or "0"))
         released[code] = released.get(code, ZERO) + Decimal(str(r["debit"] or "0"))

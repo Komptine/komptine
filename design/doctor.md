@@ -97,6 +97,12 @@ JSON (`komptine-doctor/1`) is for machines; the text is for the agent and the hu
     them must not send doctor back to step 06. A year-end entry
     is a booking and reopens the review. A review whose row holds the handover's digest
     stays done while that digest holds.
+- **Step 07 asks what no payment shows** (`design/year-end.md`): the invoices unpaid at the
+  closing date and not booked, the stock (once the books show purchases of goods or a stock),
+  the provisions (every year), the customer invoices long overdue. Each is a `todo` with its
+  command, of an open year only. The answers are in the handover's digest; their tables joined
+  it after marks were given, so each is in `_COVERED_WHEN_PRESENT` and counts only once it
+  holds a row: books that never used it keep their mark.
 - **The meeting's date is not step 07's.** The general meeting approves the
   accounts after the handover, so the annual accounts' missing approval date is an `info` (the
   iXBRL serves the meeting, the deposit's XBRL waits for the date), never a `todo`: holding

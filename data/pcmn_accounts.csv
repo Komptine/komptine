@@ -92,6 +92,18 @@ code,label,account_type,parent_code
 29,Créances à plus d'un an,asset,2
 290,Créances commerciales à plus d'un an,asset,29
 291,Autres créances à plus d'un an,asset,29
+30,Approvisionnements - matières premières,asset,3
+300,Matières premières - valeur d'acquisition,asset,30
+309,Matières premières - réductions de valeur actées (-),asset,30
+31,Approvisionnements - fournitures,asset,3
+310,Fournitures - valeur d'acquisition,asset,31
+319,Fournitures - réductions de valeur actées (-),asset,31
+32,En-cours de fabrication,asset,3
+320,En-cours de fabrication - valeur d'acquisition,asset,32
+329,En-cours de fabrication - réductions de valeur actées (-),asset,32
+33,Produits finis,asset,3
+330,Produits finis - valeur d'acquisition,asset,33
+339,Produits finis - réductions de valeur actées (-),asset,33
 34,Marchandises,asset,3
 340,Marchandises - valeur d'acquisition,asset,34
 349,Marchandises - réductions de valeur actées (-),asset,34
@@ -210,6 +222,14 @@ code,label,account_type,parent_code
 6311,Reprise réductions de valeur stocks (-),expense,63
 6340,Dotation réductions de valeur créances commerciales,expense,63
 6341,Reprise réductions de valeur créances commerciales (-),expense,63
+6350,Dotation provisions pour pensions et obligations similaires,expense,63
+6351,Utilisations et reprises de provisions pour pensions et obligations similaires (-),expense,63
+6360,Dotation provisions pour grosses réparations et gros entretien,expense,63
+6361,Utilisations et reprises de provisions pour grosses réparations et gros entretien (-),expense,63
+6370,Dotation provisions pour obligations environnementales,expense,63
+6371,Utilisations et reprises de provisions pour obligations environnementales (-),expense,63
+6380,Dotation provisions pour autres risques et charges,expense,63
+6381,Utilisations et reprises de provisions pour autres risques et charges (-),expense,63
 64,Autres charges d'exploitation,expense,6
 640,Charges fiscales d'exploitation,expense,64
 6400,Taxes de circulation,expense,640

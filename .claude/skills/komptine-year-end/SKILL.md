@@ -16,12 +16,13 @@ komptine checkout: `uv run` runs there, and git would see the files.
 
 1. **Complete it.**
    - Unpaid invoices at 31 December go on 400 / 440 with their documents linked:
-     `POST /journal/entries`, then `POST /journal/entries/{id}/link-document`, through the API
-     (`docs/playbook/README.md`, « Using the API »).
+     `uv run compta <slug> year-end book-unpaid --year <year> --username agent` (`year-end
+     unpaid` lists them first). What it leaves, it lists with the reason and the way out.
    - Costs of the year paid next year are accrued, and deferrals go through `POST /accruals`.
-   - Stock, a provision, a customer unlikely to pay, where the intake says there is one:
-     `docs/playbook/07-year-end.md` gives each entry. Stock without a count: never estimate it,
-     ask.
+   - Stock, provisions, customers unlikely to pay: `doctor` asks each question; record the
+     human's answer (`year-end set-stock`, `set-provisions`, `write-down`) and komptine books
+     it. `docs/playbook/07-year-end.md` gives each command. Never estimate a stock or decide a
+     tax treatment yourself: ask.
    - Check the depreciation (`uv run compta <slug> fa list`) and the payroll
      (`uv run compta <slug> wage status`).
 2. **Record each corporate-tax decision komptine cannot derive**, with its legal basis, through its

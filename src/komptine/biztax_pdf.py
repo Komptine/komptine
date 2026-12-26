@@ -394,12 +394,13 @@ def write_biztax_pdf(
             False,
         ),
     ]
-    # The taxed reserve 1020 (write-downs on bonds) is part of the reserved
-    # profit, so its change joins the result before every deduction.
+    # The taxed reserve (1020 write-downs, 1009 provisions) is part of the
+    # reserved profit, so its change joins the result before every deduction.
     if cadre_viii.taxed_write_downs_change != ZERO:
         viii_rows.append(
             (
-                "+ Réductions de valeur imposables (code 1020), variation de l'exercice",
+                "+ Réductions de valeur et provisions imposables (codes 1020 et 1009),"
+                " variation de l'exercice",
                 cadre_viii.taxed_write_downs_change,
                 False,
             )

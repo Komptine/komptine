@@ -336,16 +336,20 @@ def _reserves_section(
     prior_end: str,
     to_date: str,
     blockers: list[str],
+    notes: list[str],
     *,
     prior_exercise_under_rule: bool,
+    taxed_parts: dict,
 ):
     """The reserve lines, start and end of the period, down to 1080.
 
     ``prior_exercise_under_rule`` says whether the previous exercise is in
     komptine's books and its return was computed with the write-down rules
     (``write_downs.rule_applies``): only then is the 1020 balance it ended
-    with a reserve its return declared as taxed.
+    with a reserve its return declared as taxed. ``taxed_parts`` is what the
+    engine's taxed reserve is made of (``exercise_taxed_reserve_parts``).
     """
+    from komptine import year_end
     from komptine.biztax import _booked_balance
 
     cadre_i = tax_return.cadre_i
@@ -400,6 +404,8 @@ def _reserves_section(
     ):
         start = _booked_balance(conn, prefix, prior_end)
         end = _booked_balance(conn, prefix, to_date)
+        if prefix == "16" and _provisions_explained(conn, start, end, prior_end, to_date, notes):
+            continue
         if start or end:
             blockers.append(
                 M_(
@@ -431,22 +437,56 @@ def _reserves_section(
     # taxed reserve, whose change the engine already put in the base.
     taxed_start = fiscal.taxed_write_downs_start
     taxed_end = fiscal.taxed_write_downs_end
-    if taxed_start or taxed_end:
+    provisions_start, provisions_end = taxed_parts["provisions"]
+    if provisions_start or provisions_end:
         lines.append(
             FillLine(
-                "1020",
-                M_("Taxed write-downs", fr="Réductions de valeur imposables"),
-                amount=taxed_end,
-                start=taxed_start,
+                "1009",
+                M_("Taxable provisions", fr="Provisions imposables"),
+                amount=provisions_end,
+                start=provisions_start,
                 source=M_(
+                    "provisions recorded as taxed at the closing date (komptine year-end"
+                    " set-provisions)",
+                    fr="provisions enregistrées comme imposables à la clôture (komptine year-end"
+                    " set-provisions)",
+                ),
+            )
+        )
+    bonds_start, bonds_end = taxed_parts["bonds"]
+    recorded_start, recorded_end = taxed_parts["receivables"]
+    write_downs_start = (bonds_start + recorded_start).quantize(_Q)
+    write_downs_end = (bonds_end + recorded_end).quantize(_Q)
+    if write_downs_start or write_downs_end:
+        sources = []
+        if bonds_start or bonds_end:
+            sources.append(
+                M_(
                     "write-downs booked on bonds and fixed-income securities (529): never"
                     " exempt (art. 22 §1 1° AR/CIR92)",
                     fr="réductions de valeur actées sur obligations et titres à revenu fixe "
                     "(529) : jamais exonérées (art. 22 §1 1° AR/CIR92)",
-                ),
+                )
+            )
+        if recorded_start or recorded_end:
+            sources.append(
+                M_(
+                    "write-downs on customer invoices recorded as taxed (komptine year-end"
+                    " write-down)",
+                    fr="réductions de valeur sur factures clients enregistrées comme imposables"
+                    " (komptine year-end write-down)",
+                )
+            )
+        lines.append(
+            FillLine(
+                "1020",
+                M_("Taxed write-downs", fr="Réductions de valeur imposables"),
+                amount=write_downs_end,
+                start=write_downs_start,
+                source=join_messages(" ; ", sources),
             )
         )
-        if taxed_start and not prior_exercise_under_rule:
+        if bonds_start and not prior_exercise_under_rule:
             blockers.append(
                 M_(
                     "Taxed write-downs (1020) at the start of the period: {amount}, taken from"
@@ -463,10 +503,11 @@ def _reserves_section(
                     "montant figure "
                     "en 1020 à la fin de la déclaration précédente. S'il y a été déduit, sa "
                     "reprise est imposable : corriger le début de 1020 et la base à la main.",
-                    amount=biztax_amount(taxed_start),
+                    amount=biztax_amount(bonds_start),
                     product=display_name(),
                 )
             )
+    _recorded_write_down_notes(conn, year_end, prior_end, to_date, notes)
     total_start = (cadre_i.reserves_start + cadre_i.carried_forward_start + taxed_start).quantize(
         _Q
     )
@@ -725,11 +766,97 @@ def _share_reversal_blocker(cadre_iii, blockers: list[str]) -> None:
     )
 
 
+def _provisions_explained(
+    conn, start: Decimal, end: Decimal, prior_end: str, to_date: str, notes: list[str]
+) -> bool:
+    """Whether the recorded provisions account for the whole class 16 balance.
+
+    They do when the provisions standing in the records at both ends of the
+    period are the balances the books carry: each one then has its tax treatment
+    on record, the taxed ones in 1009. Otherwise the balance keeps its blocker.
+    """
+    from komptine import year_end
+
+    if not (start or end):
+        return False
+    before = year_end.provisions_standing(conn, prior_end)
+    after = year_end.provisions_standing(conn, to_date)
+    if (
+        sum((p.amount for p in before), ZERO) != start
+        or sum((p.amount for p in after), ZERO) != end
+    ):
+        return False
+    exempt_start = sum((p.amount for p in before if p.tax == "exempt"), ZERO)
+    exempt = [p for p in after if p.tax == "exempt" and p.amount]
+    if exempt_start or exempt:
+        notes.append(
+            M_(
+                "Provisions recorded as exempt: start {start}, end {end} ({detail}). They stay"
+                " in the result as booked. Type them among the exempt reserves (codes 1101 to"
+                " 1140) and attach form 204.3: the exemption needs every condition of art. 48"
+                " CIR92 and of art. 24 to 27 AR/CIR92.",
+                fr="Provisions enregistrées comme exonérées : début {start}, fin {end}"
+                " ({detail}). Elles restent dans le résultat telles que comptabilisées. À"
+                " reprendre parmi les réserves exonérées (codes 1101 à 1140), avec le relevé"
+                " 204.3 : l'exonération suppose toutes les conditions de l'art. 48 CIR92 et des"
+                " art. 24 à 27 AR/CIR92.",
+                start=biztax_amount(exempt_start),
+                end=biztax_amount(sum((p.amount for p in exempt), ZERO)),
+                detail=" ; ".join(f"{p.label} {biztax_amount(p.amount)}" for p in exempt) or "—",
+            )
+        )
+    return True
+
+
+def _recorded_write_down_notes(conn, year_end, prior_end: str, to_date: str, notes) -> None:
+    """The write-downs on customer invoices recorded as exempt: code 1101, form 204.3."""
+    before = year_end.write_downs_standing(conn, prior_end)
+    after = year_end.write_downs_standing(conn, to_date)
+    start = sum((w.amount for w in before if w.tax_treatment == "exempt"), ZERO)
+    exempt = [w for w in after if w.tax_treatment == "exempt" and w.amount]
+    if not (start or exempt):
+        return
+    numbers = {
+        r["id"]: r["document_number"]
+        for r in conn.execute(
+            "SELECT id, document_number FROM documents WHERE id IN ("
+            + ",".join("?" * len(exempt))
+            + ")",
+            [w.document_id for w in exempt],
+        ).fetchall()
+    }
+    notes.append(
+        M_(
+            "Write-downs on customer invoices recorded as exempt: exempt reserve 1101, start"
+            " {start}, end {end} ({detail}). They stay in the result as booked. Attach form"
+            " 204.3, receivable by receivable (art. 48 CIR92, art. 22 to 27 AR/CIR92).",
+            fr="Réductions de valeur sur factures clients enregistrées comme exonérées : réserve"
+            " exonérée 1101, début {start}, fin {end} ({detail}). Elles restent dans le"
+            " résultat telles que comptabilisées. Joindre le relevé 204.3, créance par créance"
+            " (art. 48 CIR92, art. 22 à 27 AR/CIR92).",
+            start=biztax_amount(start),
+            end=biztax_amount(sum((w.amount for w in exempt), ZERO)),
+            detail=" ; ".join(
+                f"{numbers.get(w.document_id, w.document_id)} {biztax_amount(w.amount)}"
+                for w in exempt
+            )
+            or "—",
+        )
+    )
+
+
 def _receivable_blocker(conn, from_date: str, to_date: str, blockers: list[str]) -> None:
-    """A write-down or reversal on receivables: exempt only under art. 48, else 1020."""
+    """A write-down or reversal on receivables: exempt only under art. 48, else 1020.
+
+    The entries booked from a recorded decision (``year_end.set_write_down``) carry
+    their tax treatment and are left out: what remains was booked by hand.
+    """
+    from komptine import year_end
     from komptine.write_downs import SECURITIES_RECEIVABLE_CONTRAS, receivable_write_downs
 
-    movements = receivable_write_downs(conn, from_date, to_date)
+    movements = receivable_write_downs(
+        conn, from_date, to_date, exclude_entries=year_end.recorded_write_down_entries(conn)
+    )
     if not movements:
         return
     detail = join_messages(
@@ -2127,13 +2254,17 @@ def compute_fill_sheet(
     blockers: list[str] = []
     notes: list[str] = []
 
+    from komptine.write_downs import exercise_taxed_reserve_parts
+
     reserves, reserved_profit = _reserves_section(
         conn,
         tax_return,
         prior_end,
         period_to,
         blockers,
+        notes,
         prior_exercise_under_rule=prior_exercise_under_rule,
+        taxed_parts=exercise_taxed_reserve_parts(conn, year, exercise, period_to, _cache={}),
     )
     dna, dna_total = _dna_section(conn, tax_return, exercise, notes)
     _share_reversal_blocker(tax_return.cadre_iii, blockers)

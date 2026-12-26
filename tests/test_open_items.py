@@ -1,0 +1,570 @@
+"""Invoices unpaid at a closing date, and the payments that settle them.
+
+The books follow the payments, so an invoice of December paid in January belongs to
+neither year until it is booked at the closing date. These tests follow that invoice:
+booked on 31 December on its trade account, then settled by its payment — which must
+never reach the result a second time.
+"""
+
+from __future__ import annotations
+
+from decimal import Decimal
+
+import pytest
+
+from komptine import open_items
+from komptine.accounts import add_account
+from komptine.exceptions import KomptineError, ValidationError
+from komptine.matching import (
+    _remaining_bank_amount,
+    add_rule,
+    auto_book_bank_to_account,
+    book_bank_transaction,
+    find_match_candidates,
+    manual_match,
+)
+
+YEAR = 2025
+WHO = "agent"
+
+
+@pytest.fixture
+def books(db_conn):
+    """A company with one customer and one supplier, each with its booking rule."""
+    for code, label, kind in (
+        ("400", "Customers", "asset"),
+        ("409", "Write-downs on customers", "asset"),
+        ("440", "Suppliers", "liability"),
+        ("550", "Bank", "asset"),
+        ("6120", "Supplies", "expense"),
+        ("6110", "Maintenance", "expense"),
+        ("703", "Services", "income"),
+    ):
+        add_account(db_conn, code, label, kind)
+    db_conn.execute(
+        "INSERT INTO bank_accounts (iban, currency, account_code) VALUES ('BE-TEST', 'EUR', '550')"
+    )
+    db_conn.execute("INSERT INTO entities (name, entity_type) VALUES ('Alpha NV', 'customer')")
+    db_conn.execute("INSERT INTO entities (name, entity_type) VALUES ('Beta SRL', 'supplier')")
+    db_conn.commit()
+    add_rule(db_conn, entity_id=1, account_code="703")
+    add_rule(db_conn, entity_id=2, account_code="6120")
+    db_conn.commit()
+    return db_conn
+
+
+CUSTOMER, SUPPLIER = 1, 2
+
+
+def _doc(conn, doc_id, kind, entity_id, day, gross, *, number=None, comm=None, currency="EUR"):
+    gross = Decimal(gross)
+    net = (gross / Decimal("1.21")).quantize(Decimal("0.01"))
+    name = conn.execute("SELECT name FROM entities WHERE id = ?", (entity_id,)).fetchone()[0]
+    conn.execute(
+        "INSERT INTO documents (id, composite_hash, document_type, supplier_or_customer, "
+        "document_number, document_date, amount_excl_vat, vat_amount, amount_incl_vat, "
+        "source_file, entity_id, structured_comm, currency) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'f.pdf', ?, ?, ?)",
+        (
+            doc_id,
+            "hash-" + doc_id,
+            kind,
+            name,
+            number or doc_id.upper(),
+            day,
+            str(net),
+            str(gross - net),
+            str(gross),
+            entity_id,
+            comm,
+            currency,
+        ),
+    )
+    conn.execute(
+        "INSERT INTO document_vat_lines (document_id, vat_rate, base_amount, vat_amount, "
+        "vat_grid_code) VALUES (?, '21', ?, ?, ?)",
+        (doc_id, str(net), str(gross - net), "03" if kind.startswith("sale") else "82"),
+    )
+    conn.commit()
+    return doc_id
+
+
+def _tx(conn, day, amount, entity_id, *, comm=None, text=None):
+    ref = f"REF-{day}-{amount}-{comm or text or ''}"
+    name = conn.execute("SELECT name FROM entities WHERE id = ?", (entity_id,)).fetchone()[0]
+    cursor = conn.execute(
+        "INSERT INTO bank_transactions (bank_account, tx_date, booking_date, amount, "
+        "counterparty_name, structured_comm, free_comm, bank_ref, import_batch, account_code, "
+        "entity_id) VALUES ('BE-TEST', ?, ?, ?, ?, ?, ?, ?, 'batch', '550', ?)",
+        (day, day, amount, name, comm, text, ref, entity_id),
+    )
+    conn.commit()
+    return cursor.lastrowid
+
+
+def _lines(conn, *, tx_id=None, entry_id=None):
+    where, key = ("je.bank_transaction_id = ?", tx_id) if tx_id else ("je.id = ?", entry_id)
+    return [
+        (r["entry_date"], r["account_code"], Decimal(r["debit"]), Decimal(r["credit"]))
+        for r in conn.execute(
+            "SELECT je.entry_date, jel.account_code, jel.debit, jel.credit "
+            "FROM journal_entries je JOIN journal_entry_lines jel ON jel.entry_id = je.id "
+            f"WHERE {where} ORDER BY jel.id",
+            (key,),
+        ).fetchall()
+    ]
+
+
+def _balance(conn, prefix, *, start="0000-01-01", end="9999-12-31"):
+    rows = conn.execute(
+        "SELECT jel.debit, jel.credit FROM journal_entry_lines jel "
+        "JOIN journal_entries je ON je.id = jel.entry_id "
+        "WHERE jel.account_code LIKE ? AND je.entry_date BETWEEN ? AND ?",
+        (prefix + "%", start, end),
+    ).fetchall()
+    return sum((Decimal(r["debit"]) - Decimal(r["credit"]) for r in rows), Decimal("0"))
+
+
+def _close(conn, year):
+    conn.execute(
+        "INSERT INTO year_snapshots (year, closed_at, balance_sheet_json, pnl_json, "
+        "trial_balance_json, vat_snapshots_json, metadata_json) "
+        "VALUES (?, '2026-02-01T00:00:00', '{}', '{}', '[]', '[]', '{}')",
+        (year,),
+    )
+    conn.commit()
+
+
+# ---------------------------------------------------------------------------
+# What is unpaid at the closing date
+# ---------------------------------------------------------------------------
+
+
+def test_an_invoice_paid_in_the_year_is_not_unpaid(books):
+    _doc(books, "s0", "sale_invoice", CUSTOMER, "2025-06-01", "1210.00")
+    tx = _tx(books, "2025-06-20", "1210.00", CUSTOMER)
+    manual_match(books, tx, "s0", username=WHO)
+    books.commit()
+
+    assert open_items.unpaid_at_closing(books, YEAR) == []
+
+
+def test_unpaid_invoices_are_listed_with_the_account_of_the_counterparty_rule(books):
+    _doc(books, "s1", "sale_invoice", CUSTOMER, "2025-12-10", "5445.00")
+    _doc(books, "p1", "purchase_invoice", SUPPLIER, "2025-12-20", "1210.00")
+    _doc(books, "next", "sale_invoice", CUSTOMER, "2026-01-05", "100.00")
+
+    unpaid = {d.document_id: d for d in open_items.unpaid_at_closing(books, YEAR)}
+
+    assert set(unpaid) == {"s1", "p1"}
+    assert (unpaid["s1"].trade_account, unpaid["s1"].account_code) == ("400", "703")
+    assert (unpaid["p1"].trade_account, unpaid["p1"].account_code) == ("440", "6120")
+    assert unpaid["s1"].unpaid == Decimal("5445.00") and unpaid["s1"].account_source == "rule"
+    assert unpaid["s1"].blocker is None and unpaid["p1"].blocker is None
+
+
+def test_only_the_part_unpaid_at_the_closing_date_is_listed(books):
+    _doc(books, "s1", "sale_invoice", CUSTOMER, "2025-11-10", "1000.00")
+    tx = _tx(books, "2025-12-01", "400.00", CUSTOMER)
+    manual_match(books, tx, "s1", username=WHO)
+    books.commit()
+
+    (doc,) = open_items.unpaid_at_closing(books, YEAR)
+
+    assert (doc.gross, doc.unpaid) == (Decimal("1000.00"), Decimal("600.00"))
+
+
+def test_an_invoice_without_a_rule_or_in_another_currency_is_left_with_its_reason(books):
+    books.execute("INSERT INTO entities (name, entity_type) VALUES ('Gamma BV', 'supplier')")
+    _doc(books, "norule", "purchase_invoice", 3, "2025-12-01", "121.00")
+    _doc(books, "usd", "purchase_invoice", SUPPLIER, "2025-12-02", "500.00", currency="USD")
+
+    unpaid = {d.document_id: d for d in open_items.unpaid_at_closing(books, YEAR)}
+
+    assert "no account" in unpaid["norule"].blocker
+    assert "USD" in unpaid["usd"].blocker
+
+    result = open_items.book_unpaid(books, YEAR, username=WHO, accounts={"norule": "6110"})
+    assert [d.document_id for d, _ in result.booked] == ["norule"]
+    assert [d.document_id for d in result.left] == ["usd"]
+
+
+# ---------------------------------------------------------------------------
+# The closing entries
+# ---------------------------------------------------------------------------
+
+
+def test_book_unpaid_books_each_invoice_on_its_trade_account_at_the_closing_date(books):
+    _doc(books, "s1", "sale_invoice", CUSTOMER, "2025-12-10", "5445.00")
+    _doc(books, "p1", "purchase_invoice", SUPPLIER, "2025-12-20", "1210.00")
+    _doc(books, "cn", "credit_note_sale_reversal", CUSTOMER, "2025-12-22", "121.00")
+
+    result = open_items.book_unpaid(books, YEAR, username=WHO)
+
+    entries = {doc.document_id: entry for doc, entry in result.booked}
+    assert _lines(books, entry_id=entries["s1"]) == [
+        ("2025-12-31", "400", Decimal("5445.00"), Decimal("0")),
+        ("2025-12-31", "703", Decimal("0"), Decimal("5445.00")),
+    ]
+    assert _lines(books, entry_id=entries["p1"]) == [
+        ("2025-12-31", "6120", Decimal("1210.00"), Decimal("0")),
+        ("2025-12-31", "440", Decimal("0"), Decimal("1210.00")),
+    ]
+    assert _lines(books, entry_id=entries["cn"]) == [
+        ("2025-12-31", "703", Decimal("121.00"), Decimal("0")),
+        ("2025-12-31", "400", Decimal("0"), Decimal("121.00")),
+    ]
+    link = books.execute(
+        "SELECT allocated_amount, vat_date FROM entry_document_links WHERE document_id = 's1'"
+    ).fetchone()
+    assert (link["allocated_amount"], link["vat_date"]) == ("5445.00", "2025-12-10")
+    audited = books.execute(
+        "SELECT username FROM audit_log WHERE action = 'book_unpaid' AND entity_id = 's1'"
+    ).fetchone()
+    assert audited["username"] == WHO
+
+    assert open_items.unpaid_at_closing(books, YEAR) == []
+    again = open_items.book_unpaid(books, YEAR, username=WHO)
+    assert again.booked == [] and again.left == []
+
+
+def test_the_vat_of_a_closing_entry_is_read_from_its_invoice(books):
+    from komptine.journal import expand_entry_vat, get_journal_entry
+
+    _doc(books, "p1", "purchase_invoice", SUPPLIER, "2025-12-20", "1210.00")
+    ((_, entry_id),) = open_items.book_unpaid(books, YEAR, username=WHO).booked
+
+    expanded = expand_entry_vat(books, get_journal_entry(books, entry_id))
+
+    by_account = {line.account_code: line.debit - line.credit for line in expanded.lines}
+    assert by_account["6120"] == Decimal("1000.00")
+    assert by_account["440"] == Decimal("-1210.00")
+    assert sum(by_account.values()) == 0
+
+
+def test_booked_invoices_are_the_open_items(books):
+    _doc(books, "s1", "sale_invoice", CUSTOMER, "2025-12-10", "5445.00", number="2025-015")
+    _doc(books, "p1", "purchase_invoice", SUPPLIER, "2025-12-20", "1210.00")
+    open_items.book_unpaid(books, YEAR, username=WHO)
+
+    items = {i.document_id: i for i in open_items.open_items(books)}
+
+    assert items["s1"].account_code == "400" and items["s1"].open == Decimal("5445.00")
+    assert items["p1"].account_code == "440" and items["p1"].open == Decimal("1210.00")
+    assert items["s1"].receivable and not items["p1"].receivable
+    assert open_items.open_items(books, at="2025-12-30") == []
+
+
+def test_a_dry_run_writes_nothing(books):
+    _doc(books, "s1", "sale_invoice", CUSTOMER, "2025-12-10", "5445.00")
+
+    result = open_items.book_unpaid(books, YEAR, username=WHO, dry_run=True)
+
+    assert [d.document_id for d, _ in result.booked] == ["s1"]
+    assert books.execute("SELECT COUNT(*) FROM journal_entries").fetchone()[0] == 0
+
+
+def test_an_invoice_a_movement_of_the_year_may_have_paid_is_not_booked_unasked(books):
+    _doc(books, "s1", "sale_invoice", CUSTOMER, "2025-11-10", "1000.00")
+    tx = _tx(books, "2025-12-05", "1000.00", CUSTOMER)  # booked by the rule, never matched
+    auto_book_bank_to_account(books, year=2025, username=WHO)
+
+    (doc,) = open_items.unpaid_at_closing(books, YEAR)
+    assert doc.possible_payment == tx and doc.blocker is None
+
+    result = open_items.book_unpaid(books, YEAR, username=WHO)
+    assert result.booked == [] and [d.document_id for d in result.left] == ["s1"]
+
+    # The human says it is unpaid all the same: the movement paid something else.
+    named = open_items.book_unpaid(books, YEAR, username=WHO, documents=["s1"])
+    assert [d.document_id for d, _ in named.booked] == ["s1"]
+    (finding,) = open_items.inconsistencies(books)
+    assert finding[2] == "warning" and f"movement {tx} " in finding[1]
+
+
+def test_book_unpaid_needs_a_name_and_an_open_year(books):
+    _doc(books, "s1", "sale_invoice", CUSTOMER, "2025-12-10", "5445.00")
+    with pytest.raises(ValidationError, match="username"):
+        open_items.book_unpaid(books, YEAR, username=" ")
+    _close(books, YEAR)
+    with pytest.raises(KomptineError):
+        open_items.book_unpaid(books, YEAR, username=WHO)
+
+
+# ---------------------------------------------------------------------------
+# The payment that comes the next year
+# ---------------------------------------------------------------------------
+
+
+def test_the_january_payment_settles_the_invoice_and_never_reaches_the_result(books):
+    _doc(books, "s1", "sale_invoice", CUSTOMER, "2025-12-10", "5445.00")
+    open_items.book_unpaid(books, YEAR, username=WHO)
+    tx = _tx(books, "2026-01-15", "5445.00", CUSTOMER)
+
+    result = auto_book_bank_to_account(books, year=2026, username=WHO)
+
+    assert [(s.bank_tx_id, s.document_id, s.account_code) for s in result.settled] == [
+        (tx, "s1", "400")
+    ]
+    assert result.booked == [] and result.candidates == 1
+    assert _lines(books, tx_id=tx) == [
+        ("2026-01-15", "550", Decimal("5445.00"), Decimal("0")),
+        ("2026-01-15", "400", Decimal("0"), Decimal("5445.00")),
+    ]
+    assert _balance(books, "400") == 0
+    assert _balance(books, "703", start="2025-01-01", end="2025-12-31") == Decimal("-5445.00")
+    assert _balance(books, "703", start="2026-01-01", end="2026-12-31") == 0
+    assert open_items.open_items(books) == []
+    assert open_items.inconsistencies(books) == []
+
+
+def test_a_settled_payment_is_spent_for_the_matching_engine(books):
+    _doc(books, "s1", "sale_invoice", CUSTOMER, "2025-12-10", "5445.00")
+    open_items.book_unpaid(books, YEAR, username=WHO)
+    tx = _tx(books, "2026-01-15", "5445.00", CUSTOMER)
+    auto_book_bank_to_account(books, year=2026, username=WHO)
+    # A second invoice of the same amount must not be matched to the spent payment.
+    _doc(books, "s2", "sale_invoice", CUSTOMER, "2026-01-10", "5445.00")
+
+    assert _remaining_bank_amount(books, tx, Decimal("5445.00")) == 0
+    candidates, _ambiguous, _reverse, _warnings = find_match_candidates(books)
+    assert [c for c in candidates if c.bank_tx_id == tx] == []
+    with pytest.raises(ValidationError):
+        manual_match(books, tx, "s2", username=WHO)
+
+
+def test_a_supplier_invoice_is_settled_by_its_payment(books):
+    _doc(books, "p1", "purchase_invoice", SUPPLIER, "2025-12-20", "1210.00")
+    open_items.book_unpaid(books, YEAR, username=WHO)
+    tx = _tx(books, "2026-01-08", "-1210.00", SUPPLIER)
+
+    auto_book_bank_to_account(books, year=2026, username=WHO)
+
+    assert _lines(books, tx_id=tx) == [
+        ("2026-01-08", "440", Decimal("1210.00"), Decimal("0")),
+        ("2026-01-08", "550", Decimal("0"), Decimal("1210.00")),
+    ]
+    assert _balance(books, "6120", start="2026-01-01") == 0
+
+
+def test_two_open_invoices_of_one_amount_are_not_guessed(books):
+    _doc(books, "s1", "sale_invoice", CUSTOMER, "2025-12-10", "1000.00", number="2025-014")
+    _doc(books, "s2", "sale_invoice", CUSTOMER, "2025-12-12", "1000.00", number="2025-015")
+    open_items.book_unpaid(books, YEAR, username=WHO)
+    tx = _tx(books, "2026-01-15", "1000.00", CUSTOMER)
+
+    result = auto_book_bank_to_account(books, year=2026, username=WHO)
+
+    assert result.settled == [] and result.booked == []
+    (waiting,) = result.open_item_candidates
+    assert waiting.bank_tx_id == tx
+    assert {doc for doc, _number, _left in waiting.documents} == {"s1", "s2"}
+    assert _lines(books, tx_id=tx) == []
+
+
+def test_the_invoice_number_or_the_structured_communication_names_the_invoice(books):
+    _doc(books, "s1", "sale_invoice", CUSTOMER, "2025-12-10", "1000.00", number="2025-014")
+    _doc(
+        books,
+        "s2",
+        "sale_invoice",
+        CUSTOMER,
+        "2025-12-12",
+        "1000.00",
+        number="2025-015",
+        comm="+++000/0000/00101+++",
+    )
+    open_items.book_unpaid(books, YEAR, username=WHO)
+    by_number = _tx(books, "2026-01-15", "1000.00", CUSTOMER, text="Invoice 2025/014 thanks")
+    by_comm = _tx(books, "2026-01-16", "1000.00", CUSTOMER, comm="000/0000/00101")
+
+    result = auto_book_bank_to_account(books, year=2026, username=WHO)
+
+    assert {(s.bank_tx_id, s.document_id) for s in result.settled} == {
+        (by_number, "s1"),
+        (by_comm, "s2"),
+    }
+
+
+def test_a_payment_of_another_amount_is_left_for_the_human(books):
+    _doc(books, "s1", "sale_invoice", CUSTOMER, "2025-12-10", "1000.00")
+    open_items.book_unpaid(books, YEAR, username=WHO)
+    tx = _tx(books, "2026-01-15", "750.00", CUSTOMER)
+
+    result = auto_book_bank_to_account(books, year=2026, username=WHO)
+
+    assert result.settled == [] and result.booked == []
+    assert [c.bank_tx_id for c in result.open_item_candidates] == [tx]
+
+    done = open_items.settle(books, tx, "s1", username=WHO)
+    assert done.amount == Decimal("750.00")
+    (item,) = open_items.open_items(books)
+    assert item.open == Decimal("250.00")
+
+
+def test_a_customer_with_nothing_open_is_booked_by_its_rule_as_before(books):
+    tx = _tx(books, "2026-01-15", "1000.00", CUSTOMER)
+
+    result = auto_book_bank_to_account(books, year=2026, username=WHO)
+
+    assert [b.bank_tx_id for b in result.booked] == [tx]
+    assert result.settled == [] and result.open_item_candidates == []
+    assert _lines(books, tx_id=tx)[1][1] == "703"
+
+
+def test_a_dry_run_of_auto_book_reports_the_settlement_without_writing(books):
+    _doc(books, "s1", "sale_invoice", CUSTOMER, "2025-12-10", "5445.00")
+    open_items.book_unpaid(books, YEAR, username=WHO)
+    tx = _tx(books, "2026-01-15", "5445.00", CUSTOMER)
+
+    result = auto_book_bank_to_account(books, dry_run=True, year=2026)
+
+    assert [s.bank_tx_id for s in result.settled] == [tx]
+    assert _lines(books, tx_id=tx) == []
+    assert open_items.list_settlements(books) == []
+
+
+# ---------------------------------------------------------------------------
+# A payment already matched when the year is closed
+# ---------------------------------------------------------------------------
+
+
+def test_a_later_payment_already_matched_is_turned_into_a_settlement(books):
+    _doc(books, "s1", "sale_invoice", CUSTOMER, "2025-12-05", "5445.00")
+    tx = _tx(books, "2026-01-10", "5445.00", CUSTOMER)
+    book_bank_transaction(books, tx, "703", document_id="s1")
+    books.commit()
+    assert _balance(books, "703", start="2026-01-01") == Decimal("-5445.00")
+
+    (doc,) = open_items.unpaid_at_closing(books, YEAR)
+    assert [p.bank_transaction_id for p in doc.later_payments] == [tx]
+    assert (doc.account_code, doc.account_source) == ("703", "payment")
+
+    result = open_items.book_unpaid(books, YEAR, username=WHO)
+
+    assert result.settled == [(tx, "s1", Decimal("5445.00"))]
+    assert _balance(books, "703", start="2025-01-01", end="2025-12-31") == Decimal("-5445.00")
+    assert _balance(books, "703", start="2026-01-01") == 0
+    assert _lines(books, tx_id=tx)[1] == ("2026-01-10", "400", Decimal("0"), Decimal("5445.00"))
+    assert books.execute("SELECT COUNT(*) FROM allocations").fetchone()[0] == 0
+    unlinked = books.execute(
+        "SELECT COUNT(*) FROM audit_log WHERE username = ? AND entity_type = 'document' "
+        "AND entity_id = 's1'",
+        (WHO,),
+    ).fetchone()[0]
+    assert unlinked >= 2  # the match removed, the closing entry, the settlement
+    assert open_items.open_items(books) == []
+    assert open_items.inconsistencies(books) == []
+
+
+def test_a_later_payment_that_pays_other_documents_too_is_left_to_the_human(books):
+    _doc(books, "s1", "sale_invoice", CUSTOMER, "2025-12-05", "1000.00")
+    _doc(books, "s2", "sale_invoice", CUSTOMER, "2026-01-03", "500.00")
+    tx = _tx(books, "2026-01-10", "1500.00", CUSTOMER)
+    manual_match(books, tx, "s1", username=WHO)
+    manual_match(books, tx, "s2", username=WHO)
+    books.commit()
+
+    result = open_items.book_unpaid(books, YEAR, username=WHO)
+
+    assert result.booked == []
+    assert "also pays 1 other document" in result.left[0].blocker
+    assert books.execute("SELECT COUNT(*) FROM allocations").fetchone()[0] == 2
+
+
+# ---------------------------------------------------------------------------
+# Settling by hand, and undoing it
+# ---------------------------------------------------------------------------
+
+
+def test_settle_moves_a_payment_a_rule_had_booked_on_the_result(books):
+    tx = _tx(books, "2026-01-15", "5445.00", CUSTOMER)
+    auto_book_bank_to_account(books, year=2026, username=WHO)  # nothing open yet: 703
+    _doc(books, "s1", "sale_invoice", CUSTOMER, "2025-12-10", "5445.00")
+    open_items.book_unpaid(books, YEAR, username=WHO)
+    (finding,) = open_items.inconsistencies(books)
+    assert f"year-end settle {tx} s1" in finding[1] and finding[0] == "2026-01-15"
+
+    open_items.settle(books, tx, "s1", username=WHO)
+
+    assert _lines(books, tx_id=tx)[1][1] == "400"
+    assert _balance(books, "703", start="2026-01-01") == 0
+    assert open_items.inconsistencies(books) == []
+
+
+def test_settle_refuses_what_cannot_settle(books):
+    _doc(books, "s1", "sale_invoice", CUSTOMER, "2025-12-10", "1000.00")
+    _doc(books, "other", "sale_invoice", CUSTOMER, "2026-01-02", "300.00")
+    paid_out = _tx(books, "2026-01-15", "-1000.00", CUSTOMER)
+    matched = _tx(books, "2026-01-16", "300.00", CUSTOMER)
+    good = _tx(books, "2026-01-17", "1000.00", CUSTOMER)
+    manual_match(books, matched, "other", username=WHO)
+    books.commit()
+
+    with pytest.raises(ValidationError, match="not an open item"):
+        open_items.settle(books, good, "s1", username=WHO)
+    open_items.book_unpaid(books, YEAR, username=WHO)
+    with pytest.raises(ValidationError, match="money paid"):
+        open_items.settle(books, paid_out, "s1", username=WHO)
+    with pytest.raises(ValidationError, match="matched to 1 document"):
+        open_items.settle(books, matched, "s1", username=WHO)
+    with pytest.raises(ValidationError, match="username"):
+        open_items.settle(books, good, "s1", username="")
+    with pytest.raises(ValidationError, match="does not fit"):
+        open_items.settle(books, good, "s1", username=WHO, amount=Decimal("1200"))
+
+    open_items.settle(books, good, "s1", username=WHO)
+    with pytest.raises(ValidationError, match="already settled"):
+        open_items.settle(books, good, "s1", username=WHO)
+
+
+def test_unsettle_reopens_the_invoice_with_who_and_why(books):
+    _doc(books, "s1", "sale_invoice", CUSTOMER, "2025-12-10", "1000.00")
+    open_items.book_unpaid(books, YEAR, username=WHO)
+    tx = _tx(books, "2026-01-15", "1000.00", CUSTOMER)
+    done = open_items.settle(books, tx, "s1", username=WHO)
+
+    with pytest.raises(ValidationError):
+        open_items.unsettle(books, done.id, username=WHO, reason=" ")
+    open_items.unsettle(books, done.id, username=WHO, reason="paid another invoice")
+
+    (item,) = open_items.open_items(books)
+    assert item.open == Decimal("1000.00")
+    row = books.execute(
+        "SELECT changes FROM audit_log WHERE action = 'open_item_unsettle' "
+        "AND entity_type = 'bank_transaction'"
+    ).fetchone()
+    assert "paid another invoice" in row["changes"]
+
+
+def test_an_invoice_no_payment_settles_is_closed_with_a_reason(books):
+    _doc(books, "s1", "sale_invoice", CUSTOMER, "2025-12-10", "1000.00")
+    open_items.book_unpaid(books, YEAR, username=WHO)
+
+    with pytest.raises(ValidationError):
+        open_items.settle_without_payment(
+            books, "s1", settled_on="2026-02-01", reason="", username=WHO
+        )
+    open_items.settle_without_payment(
+        books, "s1", settled_on="2026-02-01", reason="set off against credit note", username=WHO
+    )
+
+    assert open_items.open_items(books) == []
+    assert [i.document_id for i in open_items.open_items(books, at="2026-01-31")] == ["s1"]
+
+
+def test_a_settlement_whose_payment_left_the_trade_account_is_reported(books):
+    _doc(books, "s1", "sale_invoice", CUSTOMER, "2025-12-10", "1000.00")
+    open_items.book_unpaid(books, YEAR, username=WHO)
+    tx = _tx(books, "2026-01-15", "1000.00", CUSTOMER)
+    open_items.settle(books, tx, "s1", username=WHO)
+    books.execute(
+        "UPDATE journal_entry_lines SET account_code = '703' WHERE account_code = '400' "
+        "AND entry_id = (SELECT id FROM journal_entries WHERE bank_transaction_id = ?)",
+        (tx,),
+    )
+    books.commit()
+
+    (finding,) = open_items.inconsistencies(books)
+
+    assert f"movement {tx} settles" in finding[1] and "booked on 703" in finding[1]
