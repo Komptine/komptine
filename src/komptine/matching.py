@@ -681,6 +681,40 @@ def check_document_year_not_closed(
         )
 
 
+def _check_attachment_moves_nothing(
+    conn: Connection, bank_tx_id: int, document_id: str, amount: Decimal, tx_date: str
+) -> None:
+    """Refuse a closed-year attachment that would move the VAT of a document beside it.
+
+    A VAT-neutral document adds nothing of its own. But on a payment booked on
+    several accounts the split of the documents is read from their amounts, and a
+    newcomer equal to a line takes that line: the invoice already there moves to
+    the other accounts, deductible at their rates
+    (``journal.attachment_moves_shares``). Nothing is asked in an open year.
+
+    Raises:
+        ValidationError: with the year and the way out.
+    """
+    year = int(tx_date[:4])
+    lock = year_lock(conn, year)
+    if not lock:
+        return
+    from komptine.journal import attachment_moves_shares
+
+    if attachment_moves_shares(conn, bank_tx_id, document_id, amount):
+        raise ValidationError(
+            f"Bank transaction {bank_tx_id} is booked on several accounts and already "
+            f"carries a document: attaching document {document_id} for {amount} would "
+            f"change how that document's VAT is spread over those accounts, in {lock} "
+            f"year {year}. "
+            + (
+                "Withdraw the BNB filing first."
+                if lock == "BNB-filed"
+                else f"A superuser reopens year {year} first."
+            )
+        )
+
+
 def _create_allocation(
     conn: Connection,
     bank_tx_id: int,
@@ -703,8 +737,10 @@ def _create_allocation(
 
     ``allow_closed_year`` skips the closed-year block for the bank TX date.
     Callers (``manual_match``) must have verified the document is VAT-neutral
-    first (`vat.document_is_vat_neutral`) — attaching a neutral supporting
-    document moves no figure, so the closed snapshot stays intact.
+    first (`vat.document_is_vat_neutral`) — a neutral supporting document adds
+    no figure of its own. It is still refused where it would move another
+    document's (:func:`_check_attachment_moves_nothing`), so the closed
+    snapshot stays intact.
 
     Returns a warning string for cross-currency allocations, or None.
     """
@@ -717,6 +753,8 @@ def _create_allocation(
 
     if tx_row and not allow_closed_year:
         check_year_closed_for_date(conn, tx_row["tx_date"])
+    elif tx_row:
+        _check_attachment_moves_nothing(conn, bank_tx_id, document_id, amount, tx_row["tx_date"])
 
     _check_not_settling(conn, bank_tx_id, document_id)
 

@@ -48,7 +48,8 @@ and `POST /documents/{id}/apply-reparse` (403 in-route) —, `?force=true` on `P
 /bank/transactions/{id}` (403 in-route), `allow_filed_year` / `allow_closed_year` /
 `reopen_closed_year` on `POST /match/manual` and `allow_filed_year` / `reopen_closed_year` on the
 link-document `POST` (403 in-route; `allow_filed_year` and `reopen_closed_year` also need a non-empty
-`reason`, 400 on blank), `POST /entities/import`, `DELETE /documents/{id}/file`,
+`reason`, 400 on blank; `allow_closed_year` answers 400 on a transaction booked on several accounts
+when the document would take a line from one already attached), `POST /entities/import`, `DELETE /documents/{id}/file`,
 `PATCH/DELETE /files/{id}`, `POST /files/backfill-page-counts` and the bank-account register
 (`POST /bank/accounts`, `PATCH/DELETE /bank/accounts/{iban}`). **fiscaliste**:
 `GET /reports/balance-sheet`, `GET /export/balance-sheet.xlsx`, `GET /export/pnl.xlsx` — nothing else (the JSON P&L is for `user`: its

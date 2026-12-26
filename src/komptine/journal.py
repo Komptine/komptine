@@ -880,6 +880,41 @@ def _split_entry_document_weights(
     return weights
 
 
+def attachment_moves_shares(
+    conn: Connection, bank_tx_id: int, document_id: str, amount: Decimal
+) -> bool:
+    """Whether matching ``document_id`` for ``amount`` to ``bank_tx_id`` would change
+    the share of a line that a document already on its entry carries.
+
+    The split of an entry booked on several accounts is inferred from amounts
+    (:func:`apportion_document_weights`): a newcomer whose amount equals a set of
+    lines is bound to them, and takes them from the documents beside it. So a
+    document with no VAT of its own can still move theirs, to an account
+    deductible at another rate. Asked with the rule itself, never a copy of it.
+
+    False for a movement that is not booked, an entry with a single expandable
+    line, and one that carries no other document: nothing is there to move.
+    """
+    entry = conn.execute(
+        "SELECT id FROM journal_entries WHERE bank_transaction_id = ?", (bank_tx_id,)
+    ).fetchone()
+    if entry is None:
+        return False
+    lines = _read_expandable_lines(conn, "entry_id = ?", [entry["id"]]).get(entry["id"], [])
+    if len(lines) <= 1:
+        return False
+    direct, _implied = _entry_documents_by_source(conn, [entry["id"]])
+    held = [
+        (doc, share) for doc, share in direct.get(entry["id"], {}).items() if doc != document_id
+    ]
+    if not held:
+        return False
+    keyed = [(line_id, line_amount) for line_id, _account, line_amount in lines]
+    before = apportion_document_weights(keyed, held)
+    after = apportion_document_weights(keyed, [*held, (document_id, abs(amount))])
+    return any(after[pair] != share for pair, share in before.items())
+
+
 def expansion_document_shares(
     conn: Connection, entry_ids: Collection[int]
 ) -> dict[tuple[int, str], tuple[tuple[Decimal, str], ...]]:

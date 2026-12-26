@@ -134,7 +134,9 @@ class ManualMatchIn(BaseModel):
     allow_closed_year (superuser only) permits attaching a supporting
     document to a bank TX in a CLOSED year — accepted only when the document
     is VAT-neutral (every vat_amount 0, no VAT-return grid), so the closed
-    snapshot cannot move. Audit-logged as closed_year_attach.
+    snapshot cannot move. Refused (400) on a TX booked on several accounts
+    when the document's amount would take a line from a document already
+    attached. Audit-logged as closed_year_attach.
 
     reopen_closed_year (superuser only, with a non-empty reason) reopens the
     earliest closed year the match touches (the document's or the bank TX's)
@@ -3502,7 +3504,10 @@ def create_app() -> FastAPI:
                     "allow_closed_year=true (superuser, VAT-neutral document "
                     "only) to attach a supporting document to a bank TX in a "
                     "closed year — pieces justificatives may arrive after "
-                    "filing; figures never move. Audit-logged (unvoid / "
+                    "filing; figures never move: on a TX booked on several "
+                    "accounts the attachment is refused (400) when the document's "
+                    "amount equals a line and would take it from a document "
+                    "already attached. Audit-logged (unvoid / "
                     "closed_year_attach)."
                 ),
                 "mark_duplicate": (

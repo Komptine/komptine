@@ -689,7 +689,9 @@ def document_is_vat_neutral(conn, document_id: str) -> bool:
     This is the gate for attaching supporting documents to a CLOSED year
     (``manual_match(allow_closed_year=True)`` / ``unvoid_document``): the
     closed year's snapshot stays byte-identical because the document
-    contributes zero to every read-time figure.
+    contributes zero to every read-time figure. It says nothing of the
+    documents beside it: on a payment booked on several accounts the
+    attachment also passes ``journal.attachment_moves_shares``.
     """
     rows = conn.execute(
         "SELECT vat_grid_code, vat_amount FROM document_vat_lines WHERE document_id = ?",
