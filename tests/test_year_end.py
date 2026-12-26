@@ -17,7 +17,13 @@ from komptine.accounts import add_account
 from komptine.biztax import compute_tax_return
 from komptine.biztax_fillsheet import compute_fill_sheet
 from komptine.exceptions import KomptineError, ValidationError
-from komptine.journal import JournalEntryLine, create_journal_entry, delete_journal_entry
+from komptine.journal import (
+    JournalEntryLine,
+    create_journal_entry,
+    delete_entry_by_hand,
+    delete_journal_entry,
+    update_journal_entry,
+)
 from komptine.matching import add_rule
 from komptine.write_downs import exercise_taxed_reserve_parts
 
@@ -224,23 +230,25 @@ LAWSUIT = {
     "tax": "taxed",
     "tax_basis": "a general risk, no event of the year",
 }
-ROOF = {
-    "kind": "major_repairs",
-    "label": "roof, planned 2027",
+#: Exempt for a company only as an obligation it contracted, or a legal or regulatory
+#: one other than accounting law (art. 194 CIR92): a repair merely planned is neither.
+CLEAN_UP = {
+    "kind": "environmental",
+    "label": "soil clean-up ordered in 2025",
     "amount": "2000",
     "tax": "exempt",
-    "tax_basis": "periodic repair, plan and quote on file (art. 25 AR/CIR92)",
+    "tax_basis": "ordered by the regional authority on 3 October 2025 (art. 194 CIR92)",
 }
 
 
 def test_provisions_are_booked_and_the_taxed_one_enters_the_base(books):
     answer = year_end.set_provisions(
-        books, 2025, items=[LAWSUIT, ROOF], basis="reviewed with the manager", username=WHO
+        books, 2025, items=[LAWSUIT, CLEAN_UP], basis="reviewed with the manager", username=WHO
     )
 
     assert _entry(books, answer.entry_id) == [
-        ("6360", Decimal("2000.00"), ZERO),
-        ("162", ZERO, Decimal("2000.00")),
+        ("6370", Decimal("2000.00"), ZERO),
+        ("163", ZERO, Decimal("2000.00")),
         ("6380", Decimal("5000.00"), ZERO),
         ("164", ZERO, Decimal("5000.00")),
     ]
@@ -259,7 +267,8 @@ def test_provisions_are_booked_and_the_taxed_one_enters_the_base(books):
         sheet.line("1020")
     assert sheet.blockers == ()
     (note,) = [n for n in sheet.notes if "204.3" in str(n)]
-    assert "2000,00" in str(note) and "roof, planned 2027" in str(note)
+    assert "2000,00" in str(note) and "soil clean-up ordered in 2025" in str(note)
+    assert "194" in str(note)
     reserves = sheet.line("1040")
     assert reserves.amount - reserves.start == sheet.line("1080").amount
 
@@ -745,7 +754,13 @@ def test_a_refused_answer_adds_no_account_to_the_chart(books):
             books, 2025, counts={"goods": Decimal("5000")}, basis=BASIS, username=WHO
         )
     with pytest.raises(ValidationError, match="carry a provision of 700.00"):
-        year_end.set_provisions(books, 2025, items=[ROOF], basis="reviewed", username=WHO)
+        year_end.set_provisions(
+            books,
+            2025,
+            items=[{**LAWSUIT, "kind": "major_repairs"}],
+            basis="reviewed",
+            username=WHO,
+        )
 
     added = books.execute(
         "SELECT code FROM accounts WHERE code IN ('340', '609', '162', '6360', '6361')"
@@ -765,3 +780,127 @@ def test_books_without_an_answer_compute_as_before(books):
     fiscal = compute_tax_return(books, 2025).fiscal_tax
     assert fiscal.taxable_base == fiscal.pretax_result == Decimal("20000.00")
     assert compute_fill_sheet(books, 2025).blockers == ()
+
+
+# ---------------------------------------------------------------------------
+# Second review: what an answer must never leave behind
+# ---------------------------------------------------------------------------
+
+
+def test_an_opening_statement_reads_at_the_start_of_its_exercise_and_never_earlier(books):
+    """Recorded with the answer of 2025, it says nothing about 2024 or before."""
+    add_account(books, "164", "Provisions for other risks", "liability")
+    add_account(books, "6380", "Provisions for other risks - additions", "expense")
+    _je(books, "2024-12-31", "OD", ("6380", "700", "0"), ("164", "0", "700"))
+    before = compute_tax_return(books, 2024).fiscal_tax
+    year_end.set_provisions(
+        books,
+        2025,
+        items=[{**LAWSUIT, "amount": "700"}],
+        basis="reviewed",
+        username=WHO,
+        opening_taxed=Decimal("700"),
+        opening_basis="code 1009 of the return of assessment year 2025",
+    )
+
+    earlier = compute_tax_return(books, 2024).fiscal_tax
+    assert (earlier.taxed_write_downs_start, earlier.taxed_write_downs_end) == (ZERO, ZERO)
+    assert earlier.taxable_base == before.taxable_base
+    sheet = compute_fill_sheet(books, 2024)
+    with pytest.raises(KeyError):
+        sheet.line("1009")  # no provision of 700 that 2024 never opened with
+    assert len(_class_16_blockers(books, 2024)) == 1  # nothing on record explains its 164
+    assert year_end.provisions_at(books, "2023-12-31", opening=True) is None
+    assert year_end.provisions_at(books, "2024-12-31") is None  # the end of 2024
+    assert year_end.provisions_at(books, "2024-12-31", opening=True) == (
+        Decimal("700.00"),
+        Decimal("700.00"),
+    )  # the start of 2025
+    line = compute_fill_sheet(books, 2025).line("1009")
+    assert (line.start, line.amount) == (Decimal("700.00"), Decimal("700.00"))
+
+
+def test_an_entry_booked_from_an_answer_is_not_deleted_or_rewritten_by_hand(late):
+    """Deleted alone, a taxed write-down would stay in the base with nothing in the books."""
+    done = _decide(late, 2025, "1000", **TAXED)
+    provisions = year_end.set_provisions(
+        late, 2025, items=[LAWSUIT], basis="reviewed", username=WHO
+    )
+    stock = year_end.set_stock(
+        late, 2025, counts={"goods": Decimal("800")}, basis=BASIS, username=WHO
+    )
+    base = compute_tax_return(late, 2025).fiscal_tax.taxable_base
+
+    for entry_id, owner in (
+        (done.entry_id, "write-down decision of 2025 on document inv1"),
+        (provisions.entry_id, "provisions answer of 2025"),
+        (stock.entry_id, "stock answer of 2025"),
+    ):
+        with pytest.raises(ValidationError, match=owner):
+            delete_entry_by_hand(late, entry_id, username=WHO, reason="tidying up")
+        with pytest.raises(ValidationError, match=owner):
+            update_journal_entry(
+                late,
+                entry_id,
+                "2025-12-31",
+                "OD",
+                "rewritten",
+                [
+                    JournalEntryLine("604", Decimal("1"), ZERO),
+                    JournalEntryLine("700", ZERO, Decimal("1")),
+                ],
+            )
+    assert compute_tax_return(late, 2025).fiscal_tax.taxable_base == base
+    assert _on_closing_date(late, journal="OD") == 3
+
+    # Withdrawn with its answer, the entry goes and the base follows.
+    year_end.clear_write_down(late, "inv1", 2025, username=WHO, reason="recorded on the wrong one")
+    assert _on_closing_date(late, journal="OD") == 2
+    assert compute_tax_return(late, 2025).fiscal_tax.taxable_base == base
+
+
+def test_a_write_down_on_an_invoice_paid_since_is_reported_until_decided_again(late):
+    _decide(late, 2025, "1000", **TAXED)
+    assert open_items.inconsistencies(late) == []
+    open_items.settle_without_payment(
+        late, "inv1", settled_on="2026-01-20", reason="paid in cash, receipt 12", username=WHO
+    )
+
+    (finding,) = open_items.inconsistencies(late)
+    assert finding[0] == "2026-01-20" and finding[2] == "warning"
+    assert "write-down of 1000.00 on INV1" in finding[1] and "has 0.00 open" in finding[1]
+    assert [i.document_id for i in year_end.receivables_to_review(late, 2026)] == ["inv1"]
+
+    _decide(late, 2026, "0")
+    assert open_items.inconsistencies(late) == []
+    assert year_end.receivables_to_review(late, 2026) == []
+
+
+def test_a_write_down_above_what_was_open_at_its_closing_date_is_an_error(late):
+    _decide(late, 2025, "1000", **TAXED)
+    open_items.settle_without_payment(
+        late,
+        "inv1",
+        amount=Decimal("2500"),
+        settled_on="2025-12-31",
+        reason="set off against their invoice of December",
+        username=WHO,
+    )
+
+    (finding,) = open_items.inconsistencies(late)
+    assert finding[0] == "2025-12-31" and finding[2] == "error"
+    assert "had only 500.00 open on 2025-12-31" in finding[1]
+
+
+def test_a_provision_takes_text_never_a_null_or_a_number(books):
+    """A JSON null is no basis: it must not be stored as the word « None »."""
+    for broken, said in (
+        ({**LAWSUIT, "tax_basis": None}, "on what basis"),
+        ({**LAWSUIT, "label": None}, "needs a label"),
+        ({**LAWSUIT, "tax": None}, "on what basis"),
+        ({**LAWSUIT, "tax_basis": 12}, "is not text"),
+        ({**LAWSUIT, "label": ["a", "b"]}, "is not text"),
+    ):
+        with pytest.raises(ValidationError, match=said):
+            year_end.set_provisions(books, 2025, items=[broken], basis="reviewed", username=WHO)
+    assert year_end.get_answer(books, 2025, "provisions") is None

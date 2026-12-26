@@ -9,6 +9,9 @@ split + filing-data persistence):
   cadre 3 of the slip asks: per canonical beneficiary, the signed sum of the
   year's bank payments whose journal **expense leg** hits a fee-nature
   account, less the VAT of the invoices those payments settle, floored at €0.
+  A fee invoice booked unpaid at a closing date is paid on the supplier
+  account: its payment counts in the year it is made, for the fee account of
+  the closing entry (:func:`_settled_fees`).
   Payment-date FX (ECB daily rates in ``exchange_rates``; nearest on-or-before,
   then year-end fallback). Gates: nature, the art. 57 al. 3 exemption **per
   supply** (a payment linked to the invoice of an EEA-established payee is
@@ -812,6 +815,105 @@ def _invoice_coverage(conn: Connection, year: int) -> dict[int, tuple[Decimal, D
     return coverage
 
 
+def _settled_fees(
+    conn: Connection, year: int, accounts: FeeAccounts
+) -> tuple[list[dict], list[str]]:
+    """The fee invoices booked unpaid at a closing date and settled in ``year``.
+
+    Such an invoice is in the result of the year it was booked; the movement that
+    pays it later is booked on the supplier account (``open_items.settle``) and has
+    no fee line, so the payments' own entries never show it. The closing entry says
+    what the invoice was for, the settlement what was paid and when: 281.50 is on
+    what is paid (art. 57 CIR92), so the payment counts in the year it is made.
+
+    Returns the payments — the movement, the amount it settled, the part of the
+    closing entry that sits on fee accounts, the invoice's share of VAT — and one
+    warning per fee invoice closed in ``year`` without a bank movement: a set-off or
+    a payment in cash is a payment too, a loss is not, and nothing here tells which.
+    """
+    from komptine import open_items
+
+    try:
+        settlements = [
+            s for s in open_items.list_settlements(conn) if s["settled_on"][:4] == str(year)
+        ]
+        if not settlements:
+            return [], []
+        items = {
+            i.document_id: i
+            for i in open_items.open_items(conn, include_settled=True)
+            if i.document_type in _INVOICE_DOC_TYPES
+        }
+        wanted = sorted({s["document_id"] for s in settlements if s["document_id"] in items})
+        if not wanted:
+            return [], []
+        entry_ids = sorted({e for d in wanted for e in items[d].entry_ids})
+        marks = ",".join("?" * len(entry_ids))
+        of_entry: dict[int, list] = {}
+        for r in conn.execute(
+            f"SELECT entry_id, account_code, debit, credit FROM journal_entry_lines "
+            f"WHERE entry_id IN ({marks})",
+            entry_ids,
+        ).fetchall():
+            of_entry.setdefault(r["entry_id"], []).append(r)
+        marks = ",".join("?" * len(wanted))
+        vat_share = {}
+        for r in conn.execute(
+            f"SELECT id, vat_amount, amount_incl_vat FROM documents WHERE id IN ({marks})", wanted
+        ).fetchall():
+            gross = abs(_d(r["amount_incl_vat"]))
+            vat_share[r["id"]] = abs(_d(r["vat_amount"])) / gross if gross else Decimal(0)
+    except OperationalError:  # a hand-built schema without open items: none to count
+        return [], []
+
+    payments, warnings = [], []
+    for s in settlements:
+        item = items.get(s["document_id"])
+        if item is None:
+            continue
+        nature = [
+            (r["account_code"], _d(r["debit"]) - _d(r["credit"]))
+            for entry_id in item.entry_ids
+            for r in of_entry.get(entry_id, ())
+            if r["account_code"] != item.account_code
+        ]
+        fee = [(code, net) for code, net in nature if is_fee_account(code, accounts)]
+        total = sum(net for _, net in nature)
+        if not fee or not total:
+            continue
+        share = sum(net for _, net in fee) / total
+        if s["bank_transaction_id"] is None:
+            warnings.append(
+                f"{item.counterparty}: {item.document_number}, a fee booked unpaid on"
+                f" {item.booked_on}, was closed for {s['amount']} on {s['settled_on']}"
+                f" without a bank movement ({s['reason']}) — a set-off or a payment in cash"
+                " is a payment for the 281.50 and is NOT in the amounts here: add it by"
+                " hand if that is what it was"
+            )
+            continue
+        tx = conn.execute(
+            "SELECT tx_date, currency, entity_id, counterparty_name FROM bank_transactions "
+            "WHERE id = ?",
+            (s["bank_transaction_id"],),
+        ).fetchone()
+        paid = _d(s["amount"]) * share
+        payments.append(
+            {
+                "tx_id": s["bank_transaction_id"],
+                "tx_date": tx["tx_date"],
+                "currency": tx["currency"] or "EUR",
+                "entity_id": tx["entity_id"] if tx["entity_id"] is not None else item.entity_id,
+                "counterparty_name": tx["counterparty_name"] or item.counterparty,
+                # Money out for an invoice, money back for a credit note.
+                "contribution": paid if item.document_type == "purchase_invoice" else -paid,
+                "vat": vat_share[item.document_id],
+                "accounts": {code for code, _ in fee},
+                "invoice": item.document_id,
+            }
+        )
+    return payments, warnings
+
+
 def compute_fiches(
     conn: Connection,
     year: int,
@@ -900,6 +1002,39 @@ def compute_fiches(
             bucket["entity_ids"].add(entity_id)
         else:
             bucket["no_entity"].append(tx_id)
+
+    # A fee invoice booked unpaid at a closing date: its payment sits on the supplier
+    # account, and counts here for what it settles, wholly linked to its invoice.
+    settled_fees, not_by_bank = _settled_fees(conn, year, accounts)
+    result.warnings.extend(not_by_bank)
+    for fee in settled_fees:
+        entity_id = fee["entity_id"]
+        if entity_id is not None:
+            key = groups[entity_id][0]
+        else:
+            key = f"?{(fee['counterparty_name'] or 'unknown counterparty').casefold()}"
+        bucket = paid.setdefault(
+            key,
+            {
+                "payments": [],
+                "accounts": set(),
+                "entity_ids": set(),
+                "no_entity": [],
+                "invoices": set(),
+            },
+        )
+        contribution = fee["contribution"]
+        net = contribution * (1 - fee["vat"]) if contribution > 0 else contribution
+        covered_net = net if contribution > 0 else Decimal(0)
+        bucket["payments"].append(
+            (fee["tx_id"], fee["tx_date"], fee["currency"], contribution, net, covered_net)
+        )
+        bucket["invoices"].add(fee["invoice"])
+        bucket["accounts"].update(fee["accounts"])
+        if entity_id is not None:
+            bucket["entity_ids"].add(entity_id)
+        else:
+            bucket["no_entity"].append(fee["tx_id"])
 
     # --- supporting evidence: invoices on file + establishment country ------
     invoice_counts: dict[int, int] = {}

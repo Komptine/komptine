@@ -18,6 +18,16 @@ company's own accounts). For the rare mixed-nature
 entry the fee-leg portion is used and a warning emitted. Per-beneficiary
 totals are floored at €0 — a fiche amount is never negative.
 
+**A fee invoice booked unpaid at a closing date** (`design/year-end.md`) is paid on
+the supplier account: its payment has no fee leg, and before `_settled_fees` it was
+in neither year's slips. The closing entry says what the invoice was for, the
+settlement (`open_item_settlements`) what was paid and when. The payment counts in
+the year of the movement that settles it, for the part of the closing entry on fee
+accounts, excluding the invoice's own share of VAT, and as a payment linked to its
+invoice for the art. 57 al. 3 exemption. A fee invoice closed without a bank
+movement is not counted — a set-off or a payment in cash is a payment, a loss is
+not, and nothing recorded tells which: the computation names it in its warnings.
+
 **Which accounts are fees.** komptine's rule is the PCMN's
 603 « sous-traitances générales », the chart's 615 « sous-traitants » and 618, where
 komptine's chart books the fees (`data/pcmn_accounts.csv`: 6180 comptables, 6181

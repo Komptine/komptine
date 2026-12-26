@@ -262,12 +262,13 @@ booking-review-*.md
 # What an agent keeping a company's books writes (docs/playbook/, .claude/skills/komptine-*/):
 # it belongs in the company's workspace (~/komptine/<slug>/), but `uv run` runs from this
 # checkout, so a bare file name lands here. The tax advice, the batches of documents read,
-# the opening's assumptions, the VAT return and listings (customers' VAT numbers and
-# amounts), the 275U, the ISoc PDF, the SAF-T. The opening CSV is *.csv above, the
+# the opening's assumptions, the provisions list (the company's disputes), the VAT return and
+# listings (customers' VAT numbers and amounts), the 275U, the ISoc PDF, the SAF-T. The opening CSV is *.csv above, the
 # workbook /*.xlsx. tests/test_agent_skills.py checks every name the skills and the
 # playbook give.
 conseil-fiscal-*.md
 batch-*.json
+provisions-*.json
 opening-assumptions*.md
 tva-*.xml
 releve-*.xml

@@ -1390,7 +1390,9 @@ def _year_end_answers(conn: Connection, year: int) -> list[Finding]:
         asked = (
             f"the provisions on 31 December {year} are not recorded: ask the human which"
             " risks and charges call for one (a dispute, a warranty, a major repair), or"
-            " that none does"
+            " that none does, and how each is taxed: exempt only for an obligation the company"
+            " contracted or a legal one other than accounting law (art. 194 CIR92), never for"
+            " a repair that is only planned"
         )
         command = f"komptine year-end set-provisions --year {year} --none --basis <text>"
         opening = year_end.provisions_opening(conn, year)
@@ -1403,7 +1405,7 @@ def _year_end_answers(conn: Connection, year: int) -> list[Finding]:
                 " when they were exempt, form 204.3)"
             )
             command = (
-                f"komptine year-end set-provisions --year {year} --file <provisions.json>"
+                f"komptine year-end set-provisions --year {year} --file <file>"
                 " --opening-taxed <amount> --opening-basis <text> --basis <text>"
             )
         found.append(Finding("todo", asked, command + " --username <you>"))

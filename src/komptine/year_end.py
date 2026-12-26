@@ -70,6 +70,15 @@ WRITE_DOWN_REVERSAL = "6341"
 WRITE_DOWN_CONTRA = "409"
 TAX_TREATMENTS = ("exempt", "taxed")
 
+#: When a company's provision is exempt. komptine never judges it: the human states the
+#: treatment with its basis, and what asks for it says this.
+EXEMPT_PROVISION = (
+    "A company's provision is exempt only when it comes from an obligation the company"
+    " contracted, or from a legal or regulatory obligation other than accounting law (art."
+    " 194 CIR92), meets art. 48 CIR92 and art. 24 to 27 AR/CIR92, and is listed on form"
+    " 204.3: a repair that is only planned is not"
+)
+
 #: A customer invoice still open this many days after it fell due at the closing
 #: date is put to the human. A threshold of komptine's, not of the law: the law asks
 #: for a write-down when repayment is uncertain (AR 29/04/2019 art. 3:46).
@@ -436,23 +445,35 @@ class Provision:
     tax_basis: str
 
 
+def _text(raw: dict, key: str) -> str:
+    """The text ``raw`` gives for ``key``: empty when absent or null, never another type.
+
+    A JSON ``null`` read as text would be the word « None », and pass for a basis.
+    """
+    value = raw.get(key)
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValidationError(f"A provision's {key} is text: {value!r} is not text")
+    return value.strip()
+
+
 def _provision(raw: dict) -> Provision:
-    kind = str(raw.get("kind", "")).strip()
+    kind = _text(raw, "kind")
     if kind not in PROVISION_KINDS:
         raise ValidationError(
             f"Unknown kind of provision {kind!r}: one of {', '.join(PROVISION_KINDS)}"
         )
-    label = str(raw.get("label", "")).strip()
+    label = _text(raw, "label")
     if not label:
         raise ValidationError("A provision needs a label: the risk or charge it covers")
     amount = _money(raw.get("amount"), f"provision « {label} »")
-    tax = str(raw.get("tax", "")).strip()
-    tax_basis = str(raw.get("tax_basis", "")).strip()
+    tax = _text(raw, "tax")
+    tax_basis = _text(raw, "tax_basis")
     if amount > _ZERO and (tax not in TAX_TREATMENTS or not tax_basis):
         raise ValidationError(
             f"Provision « {label} »: say how it is taxed (exempt or taxed) and on what basis."
-            " Exempt needs every condition of art. 48 CIR92 and art. 24 to 27 AR/CIR92, and"
-            " the form 204.3; otherwise it is taxed"
+            f" {EXEMPT_PROVISION}; otherwise it is taxed"
         )
     return Provision(kind, label, amount, tax if amount > _ZERO else "", tax_basis)
 
@@ -652,13 +673,18 @@ def provisions_standing(conn: Connection, as_of: str) -> tuple[Provision, ...]:
     return provisions_of(get_answer(conn, row["year"], "provisions"))
 
 
-def provisions_at(conn: Connection, as_of: str) -> tuple[Decimal, Decimal] | None:
+def provisions_at(
+    conn: Connection, as_of: str, *, opening: bool = False
+) -> tuple[Decimal, Decimal] | None:
     """(total, taxed part) of the provisions on record on ``as_of``; None without a record.
 
-    From the latest answer whose closing date is on or before that day. Before the
-    first answer, from what that answer states the books opened with: no record says
-    how the provisions moved earlier, so every earlier day reads those figures and no
-    earlier year's tax base moves when the first answer is recorded.
+    From the latest answer whose closing date is on or before that day. ``opening``
+    asks for the position an exercise *starts* from: on the eve of the first answered
+    exercise, and on that day only, it is what that answer states the books opened
+    with. The same day read as the *end* of the exercise before, and every earlier
+    day, has no record: nothing says how the provisions moved before the first
+    answer, so no earlier year shows one or sees its tax base move when the first
+    answer is recorded.
     """
     if not _has_rows(conn, "year_end_answers"):
         return None
@@ -672,15 +698,22 @@ def provisions_at(conn: Connection, as_of: str) -> tuple[Decimal, Decimal] | Non
             sum((p.amount for p in standing), _ZERO).quantize(_CENT),
             sum((p.amount for p in standing if p.tax == "taxed"), _ZERO).quantize(_CENT),
         )
+    if not opening:
+        return None
     first = conn.execute(
         "SELECT MIN(year) AS year FROM year_end_answers WHERE question = 'provisions'"
     ).fetchone()
     if first is None or first["year"] is None:
         return None
-    opening = get_answer(conn, first["year"], "provisions").answer.get("opening")
-    if opening is None:
+    from komptine.open_items import closing_span
+
+    start, _closing = closing_span(conn, first["year"])
+    if as_of[:10] != f"{int(start[:4]) - 1}-12-31":
         return None
-    return Decimal(opening["balance"]), Decimal(opening["taxed"])
+    stated = get_answer(conn, first["year"], "provisions").answer.get("opening")
+    if stated is None:
+        return None
+    return Decimal(stated["balance"]), Decimal(stated["taxed"])
 
 
 def _closed_through(as_of: str) -> int:
@@ -968,9 +1001,50 @@ def _has_rows(conn: Connection, table: str) -> bool:
         return False
 
 
-def taxed_provisions(conn: Connection, as_of: str) -> Decimal:
-    """Return code 1009 on ``as_of``: the provisions recorded as taxed, standing then."""
-    recorded = provisions_at(conn, as_of)
+def recorded_entry_hold(conn: Connection, entry_id: int) -> str | None:
+    """Why entry ``entry_id`` is not deleted or rewritten by hand, when an answer owns it.
+
+    The entry was booked from a recorded answer. Deleted alone, the answer would
+    stand: a taxed provision or write-down still added to the tax base, a stock
+    still answered, with nothing in the books. The answer is recorded again or
+    withdrawn, and its entry follows.
+    """
+    from komptine.db import OperationalError
+
+    try:
+        answer = conn.execute(
+            "SELECT year, question FROM year_end_answers WHERE entry_id = ?", (entry_id,)
+        ).fetchone()
+        decision = conn.execute(
+            "SELECT document_id, year FROM receivable_write_downs WHERE entry_id = ?",
+            (entry_id,),
+        ).fetchone()
+    except OperationalError:  # a hand-built schema without the tables: nothing recorded
+        return None
+    if answer is not None:
+        year, question = answer["year"], answer["question"]
+        return (
+            f"Entry {entry_id} was booked from the {question} answer of {year}: record that"
+            f" answer again (komptine year-end set-{question} --year {year}) or withdraw it"
+            f" (komptine year-end clear --year {year} --{question}), and its entry follows"
+        )
+    if decision is not None:
+        year, document_id = decision["year"], decision["document_id"]
+        return (
+            f"Entry {entry_id} was booked from the write-down decision of {year} on document"
+            f" {document_id}: record it again (komptine year-end write-down {document_id}"
+            f" --year {year}) or withdraw it (komptine year-end clear --year {year}"
+            f" --write-down {document_id}), and its entry follows"
+        )
+    return None
+
+
+def taxed_provisions(conn: Connection, as_of: str, *, opening: bool = False) -> Decimal:
+    """Return code 1009 on ``as_of``: the provisions recorded as taxed, standing then.
+
+    ``opening``: the day is read as the start of an exercise (:func:`provisions_at`).
+    """
+    recorded = provisions_at(conn, as_of, opening=opening)
     return (recorded[1] if recorded else _ZERO).quantize(_CENT)
 
 

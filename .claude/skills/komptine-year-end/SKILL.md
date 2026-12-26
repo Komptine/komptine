@@ -24,7 +24,9 @@ komptine checkout: `uv run` runs there, and git would see the files.
      it. `docs/playbook/07-year-end.md` gives each command. Never estimate a stock or decide a
      tax treatment yourself: ask. Books that already carry a provision need, with the first
      answer, the part of it taxed when it was booked (the last return's code 1009): ask for
-     that return, never assume.
+     that return, never assume. Keep the provisions file in the workspace
+     (`~/komptine/<slug>/provisions-<year>.json`), never in the komptine checkout. An entry
+     booked from one of these answers is never deleted by hand: `year-end clear` withdraws it.
    - Check the depreciation (`uv run compta <slug> fa list`) and the payroll
      (`uv run compta <slug> wage status`).
 2. **Record each corporate-tax decision komptine cannot derive**, with its legal basis, through its

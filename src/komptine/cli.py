@@ -7483,9 +7483,13 @@ def year_end_set_provisions(
     The file lists every provision still needed, the ones of earlier years included:
     `kind` (pensions, major_repairs, environmental, other), `label` (what it covers),
     `amount`, `tax` (exempt or taxed) and `tax_basis`. A taxed provision enters the
-    corporate-tax base (return code 1009); an exempt one needs every condition of art.
-    48 CIR92 and art. 24 to 27 AR/CIR92, and the form 204.3. One entry on the closing
-    date brings 160 / 162 / 163 / 164 to the list. Recording again replaces it.
+    corporate-tax base (return code 1009). A company's provision is exempt only when it
+    comes from an obligation the company contracted, or from a legal or regulatory
+    obligation other than accounting law (art. 194 CIR92), meets art. 48 CIR92 and art.
+    24 to 27 AR/CIR92, and is listed on form 204.3: a repair that is only planned is
+    not. One entry on the closing date brings 160 / 162 / 163 / 164 to the list.
+    Recording again replaces it. Keep the file in the company's workspace, not in the
+    komptine checkout.
 
     Books that already carry a provision when the exercise starts, and have no answer
     for an earlier year, need --opening-taxed and --opening-basis with their first

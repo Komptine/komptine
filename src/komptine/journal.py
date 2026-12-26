@@ -365,6 +365,7 @@ def delete_entry_by_hand(conn: Connection, entry_id: int, *, username: str, reas
     entry = get_journal_entry(conn, entry_id)
     if entry is None:
         raise EntryNotFoundError(entry_id)
+    _check_not_held(conn, entry_id)
     delete_journal_entry(conn, entry_id, reason, deleted_by=username)
     log_audit(
         conn,
@@ -382,6 +383,23 @@ def delete_entry_by_hand(conn: Connection, entry_id: int, *, username: str, reas
     )
 
 
+def _check_not_held(conn: Connection, entry_id: int) -> None:
+    """Refuse to delete or rewrite by hand an entry a year-end record rests on.
+
+    An entry booked from a recorded answer (stock, provisions, a write-down) is
+    replaced or removed with that answer: deleted alone, the answer would stand in
+    the return with nothing in the books. A closing entry that booked an invoice
+    unpaid stays while a settlement or a write-down rests on it.
+    """
+    from komptine import open_items, year_end
+
+    hold = year_end.recorded_entry_hold(conn, entry_id) or open_items.closing_entry_hold(
+        conn, entry_id
+    )
+    if hold:
+        raise ValidationError(hold)
+
+
 def update_journal_entry(
     conn: Connection,
     entry_id: int,
@@ -393,7 +411,8 @@ def update_journal_entry(
     """Update an existing journal entry's metadata and lines.
 
     Replaces all lines and updates header fields.  The entry ID, bank
-    transaction link, and allocation references are preserved.
+    transaction link, and allocation references are preserved. An entry a year-end
+    record rests on is refused (:func:`_check_not_held`).
     """
     logger.info(
         "update_journal_entry: entry_id=%d date=%s code=%s lines=%d",
@@ -407,6 +426,7 @@ def update_journal_entry(
         raise EntryNotFoundError(entry_id)
 
     _check_year_closed(conn, entry.entry_date)
+    _check_not_held(conn, entry_id)
 
     if journal_code not in VALID_JOURNAL_CODES:
         msg = f"Invalid journal_code: {journal_code!r}. Must be one of {VALID_JOURNAL_CODES}"

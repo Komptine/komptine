@@ -28,11 +28,26 @@ accountant files.
 
   Next year's payment settles the invoice on `400` / `440`, never on the result a second time:
   `journal auto-book-bank-to-account` does it when the movement names the invoice (structured
-  communication, invoice number) or is the only one of that amount, and lists the others for
-  `year-end settle <tx_id> <document_id> --username agent`. `year-end open-items` shows what is
-  still open, with its age. An invoice booked unpaid is neither voided nor marked as no invoice
-  while that entry holds it: the refusal lists what to undo first (its write-down, its
-  settlements, then the entry).
+  communication, invoice number) or is the only one of that amount and names no other invoice,
+  and lists the others for `year-end settle <tx_id> <document_id> --username agent`.
+  `year-end open-items` shows what is still open, with its age. An invoice booked unpaid is
+  neither voided nor marked as no invoice while that entry holds it: the refusal lists what to
+  undo first (its write-down, its settlements, then the entry). What `settle` and `book-unpaid`
+  refuse, with the way out in the message:
+  - a movement dated on or before the day the invoice was booked unpaid: it did not pay an
+    invoice unpaid that day. If it did, delete the closing entry and match the movement;
+  - a movement larger than what is open (one payment for an invoice booked unpaid and another
+    document): book the other invoice on `400` / `440` too (`POST /journal/entries`, then
+    `POST /journal/entries/{id}/link-document`) and settle both, or split the movement's entry
+    by hand (`PUT /journal/entries/{id}`): `settle` then keeps it;
+  - a later payment whose implied VAT another movement reads: keep the match, and move the cost
+    or income to the year with an accrual (`POST /accruals`).
+
+  The entry of a year-end answer, and a closing entry that a settlement or a write-down rests
+  on, are never deleted or rewritten by hand: withdraw or record the answer again, and its
+  entry follows. The 281.50 slips count the payment of a fee invoice booked unpaid in the year
+  it is paid; one closed without a bank movement (`settle-without-payment`) is named in the
+  computation's warnings: add it by hand when it was a set-off or a payment in cash.
 - **Costs of the year paid next year** — social contributions for the last quarter, withholding
   tax, utilities, the accountant's fee: accrue them (`POST /journal/entries`, `45x`/`444`).
 - **Prepaid or accrued items** spanning two years: `POST /accruals` (deferral accounts 490–493).
@@ -60,20 +75,26 @@ accountant files.
   answer is the human's, with the paper that supports each amount:
 
   ```bash
-  uv run compta <slug> year-end set-provisions --year <year> --file provisions.json \
+  uv run compta <slug> year-end set-provisions --year <year> \
+      --file ~/komptine/<slug>/provisions-<year>.json \
       --basis "<who was asked, when>" --username agent
   uv run compta <slug> year-end set-provisions --year <year> --none --basis "<why>" --username agent
   ```
 
-  The file lists every provision standing at the closing date, the ones of earlier years
-  included (amount 0 to reverse one): `kind` (`pensions`, `major_repairs`, `environmental`,
-  `other`), `label`, `amount`, `tax` and `tax_basis`. komptine books the change `63x ↔ 16x`
-  (`160` pensions, `162` major repairs, `163` environmental obligations, `164` other risks).
-  `tax` is `exempt` or `taxed`: a provision is exempt only under art. 48 and 194 CIR92 and art.
-  22 to 27 AR/CIR92, with the statement to attach to the return (form 204.3); otherwise it is
-  taxed, and komptine adds it to the base (return code 1009). The human or their accountant
-  decides that: record their answer and its reason, never your own. A provision for taxes (`161`)
-  or a deferred tax (`168`) stays an entry by hand, and keeps the fill sheet's blocker.
+  Write the file in the company's workspace (`~/komptine/<slug>/`), never in the komptine
+  checkout: it names the company's disputes and their amounts. It lists every provision standing
+  at the closing date, the ones of earlier years included (amount 0 to reverse one): `kind`
+  (`pensions`, `major_repairs`, `environmental`, `other`), `label`, `amount`, `tax` and
+  `tax_basis`, each a text (a `null` is refused). komptine books the change `63x ↔ 16x` (`160`
+  pensions, `162` major repairs, `163` environmental obligations, `164` other risks).
+  `tax` is `exempt` or `taxed`. A company's provision is exempt only when it comes from an
+  obligation the company contracted, or from a legal or regulatory obligation other than
+  accounting law (art. 194 CIR92), and meets art. 48 CIR92 and art. 22 to 27 AR/CIR92, with the
+  statement to attach to the return (form 204.3). A repair that is only planned, on a quotation,
+  is not exempt. Otherwise the provision is taxed, and komptine adds it to the base (return code
+  1009). The human or their accountant decides that: record their answer and its reason, never
+  your own. A provision for taxes (`161`) or a deferred tax (`168`) stays an entry by hand, and
+  keeps the fill sheet's blocker.
 
   Books that already carry a provision when the exercise starts (in the opening balance, or
   booked by hand in an earlier year) need one more answer with the first list, and `doctor` says
@@ -82,7 +103,8 @@ accountant files.
   exempt; never assume either.
 
   ```bash
-  uv run compta <slug> year-end set-provisions --year <year> --file provisions.json \
+  uv run compta <slug> year-end set-provisions --year <year> \
+      --file ~/komptine/<slug>/provisions-<year>.json \
       --opening-taxed <amount> --opening-basis "<the return or form it is read from>" \
       --basis "<who was asked, when>" --username agent
   ```
@@ -114,7 +136,9 @@ accountant files.
   48 CIR92, art. 22 AR/CIR92) and the form 204.3; `--tax taxed` adds it to the base (return
   code 1020). The human's decision as well. The invoice stays on `400`: `407` is a
   presentation the balance sheet does not need. A receivable lost for good (a closed
-  bankruptcy) is an entry by hand, then `year-end settle-without-payment`.
+  bankruptcy) is an entry by hand, then `year-end settle-without-payment`. A write-down on an
+  invoice the customer paid since is reported by the audit until the next closing date's
+  decision, `--amount 0` to reverse it.
 - **Depreciation** is computed from the asset register; check it with
   `uv run compta <slug> fa list` and `fa show <asset_id>`.
 - **Payroll:** `uv run compta <slug> wage status`. When it shows class 62 activity that is not

@@ -780,7 +780,7 @@ def _provisions_explained(
 
     if not (start or end):
         return False
-    before = year_end.provisions_at(conn, prior_end) or (ZERO, ZERO)
+    before = year_end.provisions_at(conn, prior_end, opening=True) or (ZERO, ZERO)
     after = year_end.provisions_at(conn, to_date) or (ZERO, ZERO)
     if before[0] != start or after[0] != end:
         return False
@@ -794,13 +794,17 @@ def _provisions_explained(
             M_(
                 "Provisions recorded as exempt: start {start}, end {end} ({detail}). They stay"
                 " in the result as booked. Type them among the exempt reserves (codes 1101 to"
-                " 1140) and attach form 204.3: the exemption needs every condition of art. 48"
-                " CIR92 and of art. 24 to 27 AR/CIR92.",
+                " 1140) and attach form 204.3: for a company the exemption needs an obligation"
+                " it contracted, or a legal or regulatory one other than accounting law (art."
+                " 194 CIR92), and every condition of art. 48 CIR92 and of art. 24 to 27"
+                " AR/CIR92.",
                 fr="Provisions enregistrées comme exonérées : début {start}, fin {end}"
                 " ({detail}). Elles restent dans le résultat telles que comptabilisées. À"
                 " reprendre parmi les réserves exonérées (codes 1101 à 1140), avec le relevé"
-                " 204.3 : l'exonération suppose toutes les conditions de l'art. 48 CIR92 et des"
-                " art. 24 à 27 AR/CIR92.",
+                " 204.3 : pour une société, l'exonération suppose une obligation qu'elle a"
+                " contractée, ou une obligation légale ou réglementaire autre que comptable"
+                " (art. 194 CIR92), et toutes les conditions de l'art. 48 CIR92 et des art. 24"
+                " à 27 AR/CIR92.",
                 start=biztax_amount(exempt_start),
                 end=biztax_amount(exempt_end),
                 detail=" ; ".join(f"{p.label} {biztax_amount(p.amount)}" for p in exempt) or "—",

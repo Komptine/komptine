@@ -538,25 +538,32 @@ def exercise_taxed_reserve_parts(
             bond_write_down_reserve(conn, end_date, _cache=_cache),
         ),
         "receivables": (
-            _recorded_taxed(conn, eve, _cache)[0],
+            _recorded_taxed(conn, eve, _cache, opening=True)[0],
             _recorded_taxed(conn, end_date, _cache)[0],
         ),
         "provisions": (
-            _recorded_taxed(conn, eve, _cache)[1],
+            _recorded_taxed(conn, eve, _cache, opening=True)[1],
             _recorded_taxed(conn, end_date, _cache)[1],
         ),
     }
 
 
-def _recorded_taxed(conn: Connection, as_of: str, _cache: dict) -> tuple[Decimal, Decimal]:
-    """(write-downs on customer invoices, provisions) recorded as taxed, on ``as_of``."""
-    key = ("write_downs", "recorded_taxed", as_of)
+def _recorded_taxed(
+    conn: Connection, as_of: str, _cache: dict, *, opening: bool = False
+) -> tuple[Decimal, Decimal]:
+    """(write-downs on customer invoices, provisions) recorded as taxed, on ``as_of``.
+
+    ``opening``: the day is read as the start of an exercise, where the first
+    provisions answer states what the books opened with; read as the end of the
+    exercise before, the same day has no record (``year_end.provisions_at``).
+    """
+    key = ("write_downs", "recorded_taxed", as_of, opening)
     if key not in _cache:
         from komptine import year_end
 
         _cache[key] = (
             year_end.taxed_receivable_write_downs(conn, as_of),
-            year_end.taxed_provisions(conn, as_of),
+            year_end.taxed_provisions(conn, as_of, opening=opening),
         )
     return _cache[key]
 

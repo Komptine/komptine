@@ -26,7 +26,17 @@ appropriation account (classes 69 and 79, `accounts.is_appropriation_account`): 
 count the invoice a second time, in the wrong year. `book_unpaid` removes the allocation
 (`matching.delete_allocation`, audited on both sides), books the closing entry, and turns the
 payment into a settlement, in one transaction. It refuses, with the reason, when the payment sits
-in a closed or locked year, also pays other documents, or feeds the fixed-asset register.
+in a closed or locked year, also pays other documents, feeds the fixed-asset register, or is
+matched for part of its amount only (a settlement puts the whole movement on the trade account).
+
+It refuses as well a payment that is the **source of another movement's implied VAT**
+(`bank_transaction_implied_vat`). Unmatched, that payment carries no document, and the movement
+that reads its VAT from it would lose that VAT in its own year: a movement of 2024 that took 21
+of VAT from a payment of January 2026 would see the return of 2024, closed, go from 21 to 0. The
+closed-year guards of `matching.delete_allocation` look at the payment's year and the
+document's, not at the years of the movements that depend on the payment, so the check is made
+here, before anything is unmatched. The match stays, and the cost or income is moved to the year
+with an accrual.
 
 A payment that pays two invoices unpaid at the closing date is converted for both or for
 neither: a settled movement carries no match, so it cannot stay matched to the one and settle
@@ -44,21 +54,42 @@ listed with the movement and booked only when named (`--document`), which states
 `settle` books the movement on the invoice's trade account, or moves its entry there, and never
 writes an `allocations` row: the allocation is what makes VAT and result follow a payment, and
 both were taken at the closing date. `matching._remaining_bank_amount` and the match context
-subtract settlements, so a settled movement is offered to no other document. A row without a
+read a movement that settles as spent, whole, so it is offered to no document. A row without a
 movement closes an invoice paid otherwise (a set-off, a loss booked by hand):
 `settle_without_payment`, with a mandatory reason and a date that is a real day, not before
 the invoice was booked unpaid, and not in a closed year — the date decides at which closing
 dates the invoice reads as open.
 
-**One movement, one trade account.** A movement's entry has one line off the bank. `settle`
-moves that entry to the invoice's trade account when it sits elsewhere, but never once the
-movement already settles another invoice there: a receipt that settles a customer invoice on
-`400` cannot also settle a supplier's credit note on `440`. The second part is booked by hand.
+**Only a later movement settles.** The closing entry states the invoice was unpaid at the end
+of that day, so `settle` refuses a movement dated on or before it, and the automatic plan never
+proposes one: a receipt of June 2024 does not pay an invoice of December 2025. If such a
+movement did pay the invoice, the invoice was not unpaid: its closing entry is deleted and the
+movement matched to it. `settle` also refuses a movement that takes its VAT from another one
+(implied VAT): on a trade account it would carry none.
+
+**What a movement puts on the trade account is what it settles.** `settle` books the whole
+movement there. A payment of 242 for an invoice of 121 booked unpaid and another of the new
+year would leave 121 on `400` with no invoice: income never booked. So `settle` refuses a
+movement whose rest exceeds what the other invoices booked unpaid on that account can still
+take, and `matching._create_allocation` refuses a document on a movement that settles (a
+movement either settles open items or pays documents on the result, not both; the matching
+engine reads such a movement as spent, whole, and proposes no document for it). Two ways out,
+both named in the refusal: book the other invoice on the trade account too (an entry linked to
+it), then settle both; or split the movement's entry by hand. An entry that already has a line
+on the invoice's trade account is kept, and the movement settles with that line — which is
+also how one receipt settles a customer invoice on `400` and a supplier's credit note on `440`.
+An entry that sits wholly elsewhere is moved, but never once the movement already settles an
+invoice on another account.
 
 **Auto-book settles before any rule.** `auto_book_bank_to_account` asks
 `open_items.settlement_plan` first. A movement is settled when it identifies one open invoice:
 its structured communication, the invoice number in the free communication, or the only open
-invoice of that counterparty with exactly that amount. A movement of a counterparty with open
+invoice of that counterparty with exactly that amount. The amount never overrides a reference:
+a movement whose structured communication is not the invoice's own, or that quotes another
+invoice number (`matching._tx_reference_contradicts_doc`, the matching engine's rule), is not
+identified by its amount. A movement from before the invoice was booked unpaid settles nothing;
+one that names or fits such an invoice, dated from the invoice on, is listed all the same,
+since it may have paid it. A movement of a counterparty with open
 invoices that identifies none is **not booked by its rule** and is listed
 (`open_item_candidates`): the rule would put it in the result a second time. The human or the
 agent says which invoice it pays (`year-end settle`) or books it by hand. A movement in another
@@ -77,13 +108,31 @@ are read from live documents only, so books where a document was voided another 
 no open item, and the audit reports what was left behind.
 
 **The audit check `open_items`** (global, step 05) reads `open_items.inconsistencies`: a
-settlement that no longer ties to its entries, a settlement or a standing write-down whose
-invoice is no open item any more (errors), and a movement booked on the result with the amount
-and the counterparty of an invoice still open (warning: the same income or cost counted twice).
+settlement that no longer ties to its entries, a movement that puts on a trade account another
+amount than it settles, a settlement or a standing write-down whose invoice is no open item any
+more, a write-down above what its invoice had open at the closing date it was decided for
+(errors); a write-down above what its invoice has open now, paid since and to decide again, and
+a movement booked on the result with the amount and the counterparty of an invoice still open
+(warnings: the second is the same income or cost counted twice).
 
-**Limits.** Euro only. One closing entry per invoice. No reclassification `400 → 407`. The
-281.50 computation reads payments, so a fee invoice booked unpaid in one year and settled in the
-next is in neither year's slips: check such a payee by hand.
+**An entry a record rests on is not deleted or rewritten by hand.** `journal.delete_entry_by_hand`
+(`komptine journal delete`, `DELETE /journal/entries/{id}`) and `journal.update_journal_entry`
+(`PUT /journal/entries/{id}`) refuse the entry booked from a recorded answer or write-down
+decision (`year_end.recorded_entry_hold`): deleted alone, a taxed provision or write-down would
+stay in the tax base with nothing in the books. The answer is recorded again or withdrawn, and
+its entry follows. They refuse as well a closing entry while a settlement or a write-down rests
+on it, and the entry of a payment that settles such an invoice (`open_items.closing_entry_hold`):
+the settlement is removed first. The bank page's rebook and unbook are not held: the audit
+reports the movement whose entry no longer carries what it settles.
+
+**Fee slips 281.50.** The slips are on what is paid, read from the payments' own entries. The
+payment of a fee invoice booked unpaid sits on `440` and has no fee line, so
+`fiches._settled_fees` adds it: in the year of the movement that settles it, for the fee account
+of the closing entry, excluding the invoice's VAT, and as a payment linked to its invoice (art.
+57 al. 3 CIR92). A fee invoice closed without a bank movement — a set-off and a payment in cash
+are payments too, a loss is not — is named in the computation's warnings, to add by hand.
+
+**Limits.** Euro only. One closing entry per invoice. No reclassification `400 → 407`.
 
 ## The three questions (`komptine.year_end`)
 
@@ -122,8 +171,11 @@ how much of that balance stood among the taxed reserves that day, with its basis
 last return filed, or 0 with the form 204.3 when it was exempt. It is stored in the answer
 (`opening`: balance, taxed, basis) and is where the taxed reserve starts (`provisions_at`). The
 statement is refused where it is not due: an earlier answer is the start, and books that open
-with no provision have nothing to state. Before the first answer every day reads those opening
-figures, so recording it moves no earlier year's base.
+with no provision have nothing to state. It is read on one day and in one sense: the eve of the
+first answered exercise, as the position that exercise starts from (`provisions_at(…,
+opening=True)`). The same day read as the end of the exercise before, and every earlier day,
+has no record. An earlier year therefore shows no provision that nothing recorded for it, keeps
+its blocker on class 16, and its base does not move when the first answer is recorded.
 
 - **Stock** (`set_stock`): one value per kind, `300` raw materials, `310` supplies, `320` work in
   progress, `330` finished goods, `340` goods; the change against `609` (bought) or `712` / `713`
@@ -139,11 +191,16 @@ figures, so recording it moves no earlier year's base.
   to the human every such invoice still open more than `OVERDUE_DAYS` (90) after it fell due,
   and every one written down before. The 90 days are komptine's threshold for asking, not a rule
   of law: art. 3:46 of the royal decree of 29 April 2019 asks whether payment is uncertain, and
-  only the human knows.
+  only the human knows. A write-down on an invoice paid since stands until the next decision:
+  the audit reports it, and the next closing date asks again.
 
 **Tax.** A provision and a write-down on a receivable are exempt only under art. 48 CIR92 and
-art. 22 to 27 AR/CIR92. komptine never judges that: the human states `exempt` or `taxed` with a
-basis.
+art. 22 to 27 AR/CIR92. A company's provision must also come from an obligation the company
+contracted, or from a legal or regulatory obligation other than accounting law (art. 194
+CIR92): a repair that is only planned, on a quotation, is not exempt. komptine never judges
+that: the human states `exempt` or `taxed` with a basis, and every message that asks for it
+states the condition (`year_end.EXEMPT_PROVISION`). A `null` or a number where a text is due
+(label, treatment, basis) is refused, never read as text.
 - `taxed`: a taxed reserve. `write_downs.exercise_taxed_reserve_parts` adds the recorded amounts
   standing at the start and the end of the exercise to the bonds' (`design/biztax.md`), and
   their change enters the base through the one resolver, `exercise_taxed_write_downs`. The fill

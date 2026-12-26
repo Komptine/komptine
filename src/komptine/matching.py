@@ -325,9 +325,12 @@ def _build_match_context(
             effective = stored_amount
         tx_alloc_totals[r["bank_transaction_id"]] += effective
         doc_alloc_totals[r["document_id"]] += stored_amount
-    # A movement that settles an open item is spent to that extent, like a matched one.
+    # A movement that settles an open item is spent, whole: its entry sits on a trade
+    # account, and a document matched to what is left of it would reach no result line.
     for settled_tx, settled_amount in _settlement_totals(conn).items():
-        tx_alloc_totals[settled_tx] += settled_amount
+        tx_alloc_totals[settled_tx] = max(
+            tx_alloc_totals[settled_tx] + settled_amount, tx_abs.get(settled_tx, Decimal("0"))
+        )
 
     # ── Entry document links (for doc remaining) ──
     edl_rows = conn.execute(
@@ -477,7 +480,9 @@ def _offset_total_for_tx(conn: Connection, tx_id: int) -> Decimal:
 def _remaining_bank_amount(conn: Connection, bank_tx_id: int, bank_abs: Decimal) -> Decimal:
     """Return the unallocated portion of a bank transaction's amount.
 
-    Accounts for allocated amounts and offsets.
+    Accounts for allocated amounts and offsets. A movement that settles an open item
+    has nothing left for a document, whatever it settles: its entry sits on a trade
+    account (``_create_allocation`` refuses it for the same reason).
     """
     rows = conn.execute(
         "SELECT a.allocated_amount FROM allocations a WHERE a.bank_transaction_id = ?",
@@ -485,8 +490,23 @@ def _remaining_bank_amount(conn: Connection, bank_tx_id: int, bank_abs: Decimal)
     ).fetchall()
     alloc_total = sum((Decimal(r["allocated_amount"] or "0") for r in rows), Decimal("0"))
     off_total = _offset_total_for_tx(conn, bank_tx_id)
-    settled = _settlement_totals(conn, bank_tx_id).get(bank_tx_id, Decimal("0"))
-    return bank_abs - alloc_total - off_total - settled
+    if _settlement_totals(conn, bank_tx_id):
+        return Decimal("0")
+    return bank_abs - alloc_total - off_total
+
+
+def _check_not_settling(conn: Connection, bank_tx_id: int, document_id: str) -> None:
+    """Refuse a document on a movement that settles an invoice booked unpaid."""
+    if _settlement_totals(conn, bank_tx_id):
+        # Its entry sits on a trade account: a document matched to it would be income
+        # or a cost with no line on the result, and its VAT read from nothing.
+        raise ValidationError(
+            f"Bank transaction {bank_tx_id} settles an open item (an invoice booked unpaid):"
+            " a movement either settles open items or pays documents on the result, not"
+            " both. If it also pays this document, book the document on the trade account"
+            " (an entry linked to it), then settle it: komptine year-end settle"
+            f" {bank_tx_id} {document_id}"
+        )
 
 
 def _settlement_totals(conn: Connection, bank_tx_id: int | None = None) -> dict[int, Decimal]:
@@ -697,6 +717,8 @@ def _create_allocation(
 
     if tx_row and not allow_closed_year:
         check_year_closed_for_date(conn, tx_row["tx_date"])
+
+    _check_not_settling(conn, bank_tx_id, document_id)
 
     if tx_row and tx_row["account_code"] and tx_row["account_code"].startswith("580"):
         raise ValidationError(
@@ -2620,6 +2642,7 @@ def _match_manually(
 
     fx_doc = (doc_row["currency"] or _REPORTING_CURRENCY) != _REPORTING_CURRENCY
     bank_abs = abs(bank_amount)
+    _check_not_settling(conn, bank_tx_id, document_id)
     remaining_bank = _remaining_bank_amount(conn, bank_tx_id, bank_abs)
 
     if fx_doc:

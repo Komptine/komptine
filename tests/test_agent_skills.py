@@ -309,6 +309,8 @@ def _wrong_routes(text: str, routes) -> list[str]:
 #: Options that name a file the agent writes, and commands that read a file of the agent's own.
 _WRITES = ("--output", "--assumptions", "--xml")
 _READS_OWN = (("advice", "publish"), ("doc", "record"), ("opening", "load"))
+#: The same, handed with --file: the provisions list names the company's disputes.
+_READS_OWN_FILE = (("year-end", "set-provisions"),)
 #: Where those files go: the company's workspace.
 _WORKSPACE = ("<workspace>/", "~/komptine/<slug>/")
 
@@ -322,6 +324,10 @@ def _written_files(text: str) -> list[str]:
         ]
         if tuple(words[:2]) in _READS_OWN and len(words) > 2:
             files.append(words[2])
+        if tuple(words[:2]) in _READS_OWN_FILE:
+            files += [
+                value for option, value in zip(words, words[1:], strict=False) if option == "--file"
+            ]
     return [name.strip('"').replace(_GLUE, " ") for name in files]
 
 
@@ -546,6 +552,7 @@ def test_git_ignores_in_the_checkout_every_file_an_agent_writes():
         }
     )
     assert "conseil-fiscal-2025.md" in names and "tva-2025-q4.xml" in names
+    assert "provisions-2025.json" in names
     run = subprocess.run(
         [git, "check-ignore", "--no-index", *names], cwd=ROOT, capture_output=True, text=True
     )

@@ -332,3 +332,32 @@ def test_the_doctor_asks_how_an_opening_provision_was_taxed(books):
 
     assert "provisions of 5000.00" in asked.message and "1009" in asked.message
     assert "--opening-taxed <amount> --opening-basis <text>" in asked.command
+
+
+def test_a_null_in_the_provisions_file_is_refused_not_read_as_text(cli_conn, tmp_path):
+    listing = tmp_path / "provisions-2025.json"
+    listing.write_text(
+        json.dumps(
+            [
+                {
+                    "kind": "other",
+                    "label": "claim of a former supplier",
+                    "amount": "5000",
+                    "tax": "taxed",
+                    "tax_basis": None,
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    refused = _run(
+        "year-end", "set-provisions", "--year", "2025", "--file", str(listing), "--basis",
+        "reviewed with the manager", *WHO, ok=False,
+    )  # fmt: skip
+
+    assert refused.exit_code == 1 and "on what basis" in refused.output
+    assert "art. 194 CIR92" in refused.output
+    conn = cli_conn()
+    assert conn.execute("SELECT COUNT(*) FROM year_end_answers").fetchone()[0] == 0
+    conn.close()

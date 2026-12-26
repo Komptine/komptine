@@ -3740,7 +3740,12 @@ def create_app() -> FastAPI:
                     "Body: {date, journal_code, description, "
                     "lines: [{account_code, debit, credit}]}. "
                     "DELETE /journal/entries/{id} — hard-delete with audit snapshot. "
-                    "Body: {reason} (400 on blank)."
+                    "Body: {reason} (400 on blank). Both refuse the entry booked from a "
+                    "year-end answer (stock, provisions, a write-down: withdraw or record "
+                    "the answer again with komptine year-end, its entry follows), the "
+                    "closing entry of an invoice booked unpaid while a settlement or a "
+                    "write-down rests on it, and the entry of a payment that settles one "
+                    "(komptine year-end unsettle first)."
                 ),
                 "recalculate_vat": (
                     "POST /journal/recalculate-vat?dry_run=true — a migration, superuser "
@@ -7322,7 +7327,9 @@ def create_app() -> FastAPI:
         """Update a journal entry's metadata and lines.
 
         Preserves the entry ID, bank transaction link, and allocations.
-        Logs the change to the audit trail.
+        Logs the change to the audit trail. Refuses the entry booked from a year-end
+        answer (stock, provisions, a write-down), and the closing entry of an invoice
+        booked unpaid while a settlement or a write-down rests on it.
         """
         from komptine.audit import log_audit
         from komptine.auth import require_authenticated_user
@@ -7385,7 +7392,10 @@ def create_app() -> FastAPI:
     def api_delete_journal_entry(request: Request, entry_id: int, body: VoidRequest):
         """Hard-delete a journal entry; the original is snapshotted to entry_deletions.
 
-        A blank ``reason`` is refused (400); the deletion is audited.
+        A blank ``reason`` is refused (400); the deletion is audited. The entry booked
+        from a year-end answer (stock, provisions, a write-down) is refused: withdraw
+        or record the answer again, and its entry follows. So is the closing entry of
+        an invoice booked unpaid while a settlement or a write-down rests on it.
         """
         from komptine.auth import require_authenticated_user
         from komptine.journal import delete_entry_by_hand, get_journal_entry
