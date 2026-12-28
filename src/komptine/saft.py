@@ -450,6 +450,9 @@ def write_saft_xml(conn: Connection, output_path: str | Path, year: int) -> Saft
 
     Returns a :class:`SaftResult` summarising counts/totals and any warnings.
     """
+    from komptine.exercise import require_calendar_year
+
+    require_calendar_year(conn, "the SAF-T export")
     output_path = Path(output_path)
     result = SaftResult()
     ci = _company_info(conn)

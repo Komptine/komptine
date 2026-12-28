@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING
 from komptine.company import require_corporate
 from komptine.db import Connection, OperationalError, Row, sql_money_sum
 from komptine.exceptions import KomptineError, ValidationError
+from komptine.exercise import CALENDAR, Closing, load_closing
 from komptine.i18n import M_
 from komptine.locked_years import FILED_PROVISION_WAY_OUT, holds
 
@@ -94,6 +95,9 @@ class FixedAsset:
     #: books (art. 196 §2 CIR92). Written at registration, then by
     #: :func:`set_full_first_year` alone.
     full_first_year: bool = False
+    #: The company's closing date, set when the register is read: every « year » of the
+    #: schedule is an exercise, named after the year it closes in.
+    closing: Closing = CALENDAR
 
     @property
     def net_acquisition_cost(self) -> Decimal:
@@ -524,7 +528,7 @@ def _opt(row: Row, column: str) -> str | None:
         return None
 
 
-def _row_to_asset(row: Row) -> FixedAsset:
+def _row_to_asset(row: Row, closing: Closing) -> FixedAsset:
     return FixedAsset(
         id=row["id"],
         label=row["label"],
@@ -552,6 +556,7 @@ def _row_to_asset(row: Row) -> FixedAsset:
         recoverable_vat_override=_override_from_row(row),
         vehicle_id=_opt(row, "vehicle_id"),
         full_first_year=bool(_opt(row, "full_first_year")),
+        closing=closing,
     )
 
 
@@ -944,7 +949,8 @@ def _outside_grid_83(conn: Connection, bank_transaction_id: int) -> _OutsideGrid
     from komptine.year_close import year_lock
 
     accepted = {"83"} | set(NON_VAT_GRIDS)
-    locked: dict[str, bool] = {}
+    closing = load_closing(conn)
+    locked: dict[int, bool] = {}
     lines: list[tuple[str, str | None, Decimal]] = []
     for r in conn.execute(
         "SELECT d.id AS document_id, d.document_date, dvl.vat_grid_code, dvl.base_amount, "
@@ -958,10 +964,10 @@ def _outside_grid_83(conn: Connection, bank_transaction_id: int) -> _OutsideGrid
     ).fetchall():
         if r["vat_grid_code"] in accepted:
             continue
-        year = (r["document_date"] or "")[:4]
-        if year:
+        if r["document_date"]:
+            year = closing.year_of(r["document_date"])
             if year not in locked:
-                locked[year] = year_lock(conn, int(year)) is not None
+                locked[year] = year_lock(conn, year) is not None
             if locked[year]:
                 continue
         document = abs(Decimal(str(r["amount_incl_vat"])))
@@ -1160,14 +1166,20 @@ def _ensure_or_create_depreciation_accounts(
         )
 
 
-def starting_year_limits_first_annuity(started: str | None, acquisition_date: str) -> bool:
-    """Whether ``acquisition_date`` falls in the year the activity started, after January.
+def starting_year_limits_first_annuity(
+    started: str | None, acquisition_date: str, closing: Closing
+) -> bool:
+    """Whether the activity started in the exercise of ``acquisition_date``, past its first month.
 
     In the year a sole proprietor starts, the first annuity is limited to the months of
     activity, the starting month counted whole (Com.IR 92, n° 61/88 and 61/89): only a
-    start in January leaves the twelve months of a whole annuity.
+    start in the first month of the exercise (January for a calendar year) leaves the
+    twelve months of a whole annuity.
     """
-    return started is not None and started[:4] == acquisition_date[:4] and int(started[5:7]) > 1
+    if started is None:
+        return False
+    year = closing.year_of(started)
+    return year == closing.year_of(acquisition_date) and started[:7] != closing.start(year)[:7]
 
 
 def _check_full_first_year(
@@ -1205,7 +1217,7 @@ def _check_full_first_year(
             "A full first-year annuity does not apply to an asset that does not depreciate."
         )
     started = load_constitution_date(conn)
-    if starting_year_limits_first_annuity(started, acquisition_date):
+    if starting_year_limits_first_annuity(started, acquisition_date, load_closing(conn)):
         raise ValidationError(
             f"A full first-year annuity does not apply in the year the activity started "
             f"({started}): the first annuity is then limited to the months of activity "
@@ -1375,7 +1387,7 @@ def get_asset(conn: Connection, asset_id: int) -> FixedAsset | None:
     ).fetchone()
     if row is None:
         return None
-    asset = _row_to_asset(row)
+    asset = _row_to_asset(row, load_closing(conn))
     if asset.bank_transaction_id or asset.recoverable_vat_override is not None:
         return _inject_recoverable_vat(conn, [asset])[0]
     return asset
@@ -1416,7 +1428,11 @@ def list_assets(
     if conditions:
         query += " WHERE " + " AND ".join(conditions)
     query += " ORDER BY acquisition_date, id"
-    assets = [_row_to_asset(r) for r in conn.execute(query, params).fetchall()]
+    rows = conn.execute(query, params).fetchall()
+    if not rows:
+        return []
+    closing = load_closing(conn)
+    assets = [_row_to_asset(r, closing) for r in rows]
     return _inject_recoverable_vat(conn, assets)
 
 
@@ -1452,12 +1468,13 @@ def _years_an_asset_reaches(
     ).fetchone()
     if row is None:
         return frozenset()  # the writer says it is not found
-    years = {int(row["acquisition_date"][:4])}
+    closing = load_closing(conn)
+    years = {closing.year_of(row["acquisition_date"])}
     if row["prior_accumulated_through_year"]:
         years.add(int(row["prior_accumulated_through_year"]))
     for key in ("acquisition_date", "disposal_date"):
         if fields and fields.get(key):
-            years.add(int(str(fields[key])[:4]))
+            years.add(closing.year_of(str(fields[key])))
     return frozenset(years)
 
 
@@ -1686,7 +1703,7 @@ def _first_charge_year(asset: FixedAsset) -> int:
     ``prior_accumulated_through_year + 1`` for assets carried over from a
     prior bookkeeping system.
     """
-    acq_year = int(asset.acquisition_date[:4])
+    acq_year = asset.closing.year_of(asset.acquisition_date)
     if asset.prior_accumulated_through_year > 0:
         return max(acq_year, asset.prior_accumulated_through_year + 1)
     return acq_year
@@ -1695,7 +1712,7 @@ def _first_charge_year(asset: FixedAsset) -> int:
 def _pro_rata_fraction(asset: FixedAsset) -> Decimal:
     """Day-fraction of the acquisition year for pro rata temporis depreciation.
 
-    Belgian practice: count from acquisition date through Dec 31, inclusive.
+    Belgian practice: count from acquisition date through the closing date, inclusive.
     Returns 1 for carry-over assets (pro rata already handled by prior system),
     and for an asset that takes a whole first annuity (``full_first_year``, a sole
     proprietor's choice): every year then charges the same amount and the schedule
@@ -1705,11 +1722,10 @@ def _pro_rata_fraction(asset: FixedAsset) -> Decimal:
     if asset.prior_accumulated_through_year > 0 or asset.full_first_year:
         return Decimal("1")
     acq = _date.fromisoformat(asset.acquisition_date)
-    year_end = _date(acq.year, 12, 31)
-    year_start = _date(acq.year, 1, 1)
+    acq_year = asset.closing.year_of(asset.acquisition_date)
+    year_end = _date.fromisoformat(asset.closing.end(acq_year))
     days_remaining = (year_end - acq).days + 1
-    days_in_year = (year_end - year_start).days + 1
-    return Decimal(days_remaining) / Decimal(days_in_year)
+    return Decimal(days_remaining) / Decimal(asset.closing.days(acq_year))
 
 
 def _disposal_held_fraction(asset: FixedAsset) -> Decimal:
@@ -1718,21 +1734,20 @@ def _disposal_held_fraction(asset: FixedAsset) -> Decimal:
     Mirror of :func:`_pro_rata_fraction`: the buyer's acquisition-year
     proration counts the transfer day itself, so the seller's charge stops the
     day *before* — between them the transfer year is depreciated exactly once.
-    A January 1st disposal therefore charges nothing in the disposal year: the
+    A disposal on the first day of a year therefore charges nothing in it: the
     asset was on the books for zero days of it.
     """
     disp = _date.fromisoformat(asset.disposal_date)
-    year_start = _date(disp.year, 1, 1)
-    year_end = _date(disp.year, 12, 31)
+    disposal_year = asset.closing.year_of(asset.disposal_date)
+    year_start = _date.fromisoformat(asset.closing.start(disposal_year))
     acq = _date.fromisoformat(asset.acquisition_date)
     held_from = max(year_start, acq)
     days_held = max((disp - held_from).days, 0)
-    days_in_year = (year_end - year_start).days + 1
-    return Decimal(days_held) / Decimal(days_in_year)
+    return Decimal(days_held) / Decimal(asset.closing.days(disposal_year))
 
 
 def _last_charge_year(asset: FixedAsset) -> int:
-    """Last calendar year the system charges depreciation.
+    """Last year the system charges depreciation.
 
     Which field is authoritative depends on how the asset is described:
 
@@ -1763,7 +1778,7 @@ def _last_charge_year(asset: FixedAsset) -> int:
         if remaining <= Decimal("0"):
             return first - 1
         fraction = _pro_rata_fraction(asset)
-        acq_year = int(asset.acquisition_date[:4])
+        acq_year = asset.closing.year_of(asset.acquisition_date)
         years = 0
         if first == acq_year and asset.prior_accumulated_through_year == 0:
             # The acquisition year contributes only its prorated share.
@@ -1774,7 +1789,7 @@ def _last_charge_year(asset: FixedAsset) -> int:
         # Guard against a pathologically small rate producing a runaway schedule.
         return first + min(years, 500) - 1
 
-    last = int(asset.acquisition_date[:4]) + asset.useful_life_years - 1
+    last = asset.closing.year_of(asset.acquisition_date) + asset.useful_life_years - 1
     if _pro_rata_fraction(asset) < Decimal("1"):
         last += 1
     return last
@@ -1831,9 +1846,9 @@ def _yearly_charges(asset: FixedAsset) -> dict[int, Decimal]:
 
     annual = annual_depreciation(asset)
     fraction = _pro_rata_fraction(asset)
-    acq_year = int(asset.acquisition_date[:4])
+    acq_year = asset.closing.year_of(asset.acquisition_date)
     max_depreciable = asset.net_acquisition_cost - asset.residual_value
-    disposal_year = int(asset.disposal_date[:4]) if asset.disposal_date else None
+    disposal_year = asset.closing.year_of(asset.disposal_date) if asset.disposal_date else None
 
     charges: dict[int, Decimal] = {}
     accumulated = asset.prior_accumulated_depreciation
@@ -1869,7 +1884,7 @@ def _yearly_charges(asset: FixedAsset) -> dict[int, Decimal]:
 
 
 def depreciation_for_year(asset: FixedAsset, year: int) -> Decimal:
-    """Depreciation expense in a calendar year, pro rata temporis.
+    """Depreciation expense in a financial year, pro rata temporis.
 
     The acquisition year is prorated by the number of remaining days in the
     year; the last chargeable year absorbs the complement so total depreciation
@@ -1893,7 +1908,7 @@ def accumulated_depreciation(asset: FixedAsset, as_of_year: int) -> Decimal:
         return Decimal("0")
     if not asset.is_depreciable:
         return asset.prior_accumulated_depreciation
-    if as_of_year < int(asset.acquisition_date[:4]):
+    if as_of_year < asset.closing.year_of(asset.acquisition_date):
         return Decimal("0")
     max_depreciable = asset.net_acquisition_cost - asset.residual_value
     total = asset.prior_accumulated_depreciation + sum(
@@ -1951,24 +1966,23 @@ def depreciation_for_period(
     from_date: str,
     to_date: str,
 ) -> list[DepreciationPeriod]:
-    """Per-asset depreciation expense for a full calendar year.
+    """Per-asset depreciation expense for a full financial year.
 
-    The range must cover ``Jan 1`` through ``Dec 31`` of a single year.
+    The range must cover one exercise, from its first to its last day.
     Individual assets apply pro rata temporis in their acquisition year.
     """
-    from_year = int(from_date[:4])
-    to_year = int(to_date[:4])
-    covers_full_year = from_date.endswith("-01-01") and to_date.endswith("-12-31")
-    if not covers_full_year or from_year != to_year:
+    closing = load_closing(conn)
+    year = closing.year_of(to_date)
+    if (from_date, to_date) != closing.bounds(year):
         msg = (
-            "depreciation_for_period currently requires a single full calendar "
+            "depreciation_for_period currently requires a single full financial "
             f"year (got {from_date}..{to_date})."
         )
         raise ValidationError(msg)
 
     results: list[DepreciationPeriod] = []
     for asset in list_assets(conn):
-        expense = depreciation_for_year(asset, from_year)
+        expense = depreciation_for_year(asset, year)
         if expense != Decimal("0"):
             results.append(
                 DepreciationPeriod(
@@ -2038,7 +2052,7 @@ def depreciation_shortfall_by_account(
     full injection.  Per depreciation account:
     ``max(0, expected − max(0, booked))``, where ``expected`` is the
     per-account aggregation of :func:`depreciation_for_period` (same
-    full-calendar-year contract) and ``booked`` is the net non-OUV journal
+    full-financial-year contract) and ``booked`` is the net non-OUV journal
     debit on that account in the same window.
 
     With nothing booked this equals the per-account aggregation of
@@ -2117,11 +2131,12 @@ class DerivedDepreciationAtom:
     journal_code: str = DERIVED_DEPRECIATION_JOURNAL
 
 
-def _full_calendar_years_in_window(
+def _full_years_in_window(
+    closing: Closing,
     from_date: str | None,
     to_date: str | None,
 ) -> list[int]:
-    """Years whose full Jan 1–Dec 31 range sits inside ``[from_date, to_date]``.
+    """Financial years that lie wholly inside ``[from_date, to_date]``.
 
     Same contract as the P&L shortfall loop: a partial-year window injects
     nothing (depreciation is year-granular).  An open start (``from_date``
@@ -2130,20 +2145,14 @@ def _full_calendar_years_in_window(
     """
     if to_date is None:
         return []
-    end_year = int(to_date[:4])
-    if not to_date.endswith("-12-31"):
+    end_year = closing.year_of(to_date)
+    if closing.end(end_year) > to_date:
         end_year -= 1
     if end_year < 1900:
         return []
     if from_date is None:
-        start_year = end_year - 50
-    else:
-        start_year = int(from_date[:4])
-        if not from_date.endswith("-01-01"):
-            start_year += 1
-    if start_year > end_year:
-        return []
-    return list(range(start_year, end_year + 1))
+        return list(range(end_year - 50, end_year + 1))
+    return list(closing.exercises_within(from_date, to_date))
 
 
 def derived_depreciation_atoms(
@@ -2155,13 +2164,14 @@ def derived_depreciation_atoms(
 
     One atom per (year, account) with a positive shortfall — expense accounts
     as debits, accumulated accounts as credits.  Empty when the window covers
-    no full calendar year or the journal already carries the full register
+    no full financial year or the journal already carries the full register
     charge.  Shared by the ledger, trial balance, ledger index, journal page
     and every export that reads those surfaces.
     """
     atoms: list[DerivedDepreciationAtom] = []
-    for year in _full_calendar_years_in_window(from_date, to_date):
-        ys, ye = f"{year}-01-01", f"{year}-12-31"
+    closing = load_closing(conn)
+    for year in _full_years_in_window(closing, from_date, to_date):
+        ys, ye = closing.bounds(year)
         try:
             exp_short = depreciation_shortfall_by_account(conn, ys, ye)
             acc_short = accumulated_charge_shortfall_by_account(conn, ys, ye)
@@ -2234,11 +2244,12 @@ def accumulated_by_account(conn: Connection, as_of_date: str) -> dict[str, Decim
     corresponding GL disposal entry is a data error the "Fixed-asset register
     coverage" check surfaces (GL gross ≠ register).
     """
-    as_of_year = int(as_of_date[:4])
+    closing = load_closing(conn)
+    as_of_year = closing.year_of(as_of_date)
     # If date is mid-year, only assets fully depreciated up to end of previous
     # year count: the whole year's depreciation is counted if as_of_date
-    # covers Dec 31 of that year, else the prior year's.
-    if not as_of_date.endswith("-12-31"):
+    # is that year's closing date, else the prior year's.
+    if as_of_date < closing.end(as_of_year):
         as_of_year -= 1
 
     totals: dict[str, Decimal] = {}
@@ -2267,7 +2278,7 @@ def accumulated_by_account(conn: Connection, as_of_date: str) -> dict[str, Decim
     for account, pt in window_start.items():
         accounts_by_window.setdefault(pt, []).append(account)
     for pt, accounts in accounts_by_window.items():
-        from_date = f"{pt + 1}-01-01" if pt > 0 else None
+        from_date = closing.start(pt + 1) if pt > 0 else None
         booked.update(
             journal_net_debit_by_account(conn, accounts, from_date=from_date, to_date=as_of_date)
         )

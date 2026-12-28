@@ -27,6 +27,7 @@ from decimal import Decimal
 
 from komptine.db import Connection
 from komptine.exceptions import ValidationError
+from komptine.exercise import load_closing
 
 RECEIVABLE = "400"
 PAYABLE = "440"
@@ -318,13 +319,14 @@ def closing_span(conn: Connection, year: int) -> tuple[str, str]:
     """The first day and the closing date of the exercise that ends in ``year``."""
     from komptine.biztax import exercise_for_year
 
+    closing = load_closing(conn)
     exercise = exercise_for_year(conn, year)
     if exercise[-1] != year:
         raise ValidationError(
             f"{year} is a stub year of the exercise {exercise[0]}–{exercise[-1]}: its closing"
-            f" date is 31 December {exercise[-1]}"
+            f" date is {closing.end(exercise[-1])}"
         )
-    return f"{exercise[0]}-01-01", f"{year}-12-31"
+    return closing.start(exercise[0]), closing.end(year)
 
 
 def _booked_lines(conn: Connection, bank_tx_id: int) -> list[tuple[str, Decimal, Decimal]]:
@@ -361,15 +363,16 @@ def _payment_blocker(
 ) -> str | None:
     """Why the later payment ``bank_tx_id`` cannot be turned into a settlement."""
     from komptine.matching import _entry_protected_reason
-    from komptine.year_close import year_lock
+    from komptine.year_close import date_lock
 
     tx = conn.execute(
         "SELECT tx_date, amount, account_locked FROM bank_transactions WHERE id = ?",
         (bank_tx_id,),
     ).fetchone()
-    lock = year_lock(conn, int(tx["tx_date"][:4]))
-    if lock:
-        return f"its payment (movement {bank_tx_id}) is in {lock} year {tx['tx_date'][:4]}"
+    locked = date_lock(conn, tx["tx_date"])
+    if locked:
+        locked_year, lock = locked
+        return f"its payment (movement {bank_tx_id}) is in {lock} year {locked_year}"
     if tx["account_locked"]:
         return f"its payment (movement {bank_tx_id}) is locked on its account"
     protected = _entry_protected_reason(conn, bank_tx_id)
@@ -758,8 +761,8 @@ def book_unpaid(
     if not who:
         raise ValidationError("booking the unpaid invoices requires a username (audited)")
     start, closing = closing_span(conn, year)
-    for calendar_year in range(int(start[:4]), year + 1):
-        check_year_closed(conn, calendar_year)
+    for exercise_year in load_closing(conn).exercises_touched(start, closing):
+        check_year_closed(conn, exercise_year)
 
     result = BookUnpaidResult(year=year, closing=closing)
     ready = []
@@ -1409,7 +1412,7 @@ def inconsistencies(conn: Connection) -> list[tuple[str, str, str]]:
         if amount < _CENT:
             continue
         number = w["document_number"] or w["document_id"]
-        closing = f"{w['year']}-12-31"
+        closing = load_closing(conn).end(w["year"])
         item = items.get(w["document_id"])
         if item is None:
             found.append(

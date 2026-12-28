@@ -27,6 +27,7 @@ from komptine.branding import display_name
 from komptine.company import require_corporate
 from komptine.db import Connection, sql_money_sum
 from komptine.exceptions import ValidationError
+from komptine.exercise import exercise_end, exercise_start, load_closing
 from komptine.i18n import M_, join_messages
 
 ZERO = Decimal("0")
@@ -1689,7 +1690,7 @@ def passiva_rows_at_year_end(conn: Connection, year: int) -> list[tuple[str, Dec
         return [(r["account_code"], Decimal(str(r["balance"]))) for r in bs["liabilities_equity"]]
     from komptine.reports import balance_sheet
 
-    live = balance_sheet(conn, f"{year}-12-31")
+    live = balance_sheet(conn, exercise_end(conn, year))
     return [(r.account_code, r.balance) for r in live.liabilities_equity]
 
 
@@ -1837,7 +1838,7 @@ def stale_prior_override_warnings(
                 call=f"ensure_prior_override(conn, {year}, force=True)",
             )
         )
-    n1_end = f"{year - 1}-12-31"
+    n1_end = exercise_end(conn, year - 1)
     if (
         "source_file" not in prior_override
         and year not in bnb_filed_calendar_years(conn)
@@ -1939,7 +1940,7 @@ def debt_maturity_status(
                     fr="{section}: échéance des dettes non réexaminée au {date} "
                     "(17 = {r17}, 42/48 = {r4248}) — enregistrer la décision",
                     section="debt_maturity",
-                    date=f"{year}-12-31",
+                    date=exercise_end(conn, year),
                     r17=f"{r17:.2f}",
                     r4248=f"{r4248:.2f}",
                 )
@@ -1956,7 +1957,7 @@ def debt_maturity_status(
                     section="debt_maturity",
                     split=f"{split:.2f}",
                     r17=f"{r17:.2f}",
-                    date=f"{year}-12-31",
+                    date=exercise_end(conn, year),
                 )
             )
         if abs(decision.within_one_year - r42) > tol:
@@ -2471,7 +2472,7 @@ def exercise_window(conn: Connection, year: int) -> tuple[str, str]:
     from komptine.biztax import exercise_for_year
 
     exercise = exercise_for_year(conn, year)
-    return f"{exercise[0]}-01-01", f"{exercise[-1]}-12-31"
+    return exercise_start(conn, exercise[0]), exercise_end(conn, exercise[-1])
 
 
 def mandate_covers(director: dict, start: str, end: str) -> bool:
@@ -2566,7 +2567,7 @@ def default_fy_start(conn: Connection, year: int) -> str | None:
         )
     if len(exercise) == 1:
         return None
-    return f"{exercise[0]}-01-01"
+    return exercise_start(conn, exercise[0])
 
 
 def _is_first_exercise(conn: Connection, year: int, fy_start: str) -> bool:
@@ -2577,12 +2578,12 @@ def _is_first_exercise(conn: Connection, year: int, fy_start: str) -> bool:
     (``biztax.load_constitution_date``). Neither has a previous exercise: no N-1
     column, no comparatives to import or derive.
     """
-    if int(fy_start[:4]) < year:
+    if load_closing(conn).year_of(fy_start) < year:
         return True
     from komptine.biztax import load_constitution_date
 
     constitution = load_constitution_date(conn)
-    return constitution is not None and fy_start <= constitution <= f"{year}-12-31"
+    return constitution is not None and fy_start <= constitution <= exercise_end(conn, year)
 
 
 def _declared_exercise_start(conn: Connection, start: str, end_year: int) -> str:
@@ -2599,7 +2600,7 @@ def _declared_exercise_start(conn: Connection, start: str, end_year: int) -> str
     from komptine.biztax import load_constitution_date
 
     constitution = load_constitution_date(conn)
-    if constitution and start < constitution <= f"{end_year}-12-31":
+    if constitution and start < constitution <= exercise_end(conn, end_year):
         return constitution
     return start
 
@@ -2684,7 +2685,7 @@ def bnb_identification_status(
 
     # prior figures (only for a non-first fiscal year)
     if fy_start is None:
-        fy_start = f"{year}-01-01"
+        fy_start = exercise_start(conn, year)
     first_fiscal_year = _is_first_exercise(conn, year, fy_start)
     from komptine.year_close import is_bnb_filed
 
@@ -2721,7 +2722,7 @@ def bnb_identification_status(
                 debts_note=load_filing_data(conn, year, "debts"),
             ).missing
         )
-        apport_rows = apport_rows_at(conn, f"{year}-12-31")
+        apport_rows = apport_rows_at(conn, exercise_end(conn, year))
         if legal_form == "app" and not _is_partnership(conn):
             if legacy_apport is None:
                 legacy_apport = legacy_capital_apport(apport_rows)
@@ -2819,7 +2820,7 @@ def ensure_prior_override(
     if fy_start is None:
         fy_start = default_fy_start(conn, year)
     if fy_start is None:
-        fy_start = f"{year}-01-01"
+        fy_start = exercise_start(conn, year)
     if _is_first_exercise(conn, year, fy_start):
         return {"action": "first_fiscal_year", "warnings": warnings}
     if not force and load_filing_data(conn, year, "prior_override") is not None:
@@ -3166,9 +3167,9 @@ def _fa_atom_netting(
     from komptine.fixed_assets import list_assets
     from komptine.journal import vat_expansion_atoms
 
-    window_start = f"{fy_start_year}-01-01"
-    window_end = f"{year}-12-31"
-    prior_end = f"{fy_start_year - 1}-12-31"
+    window_start = exercise_start(conn, fy_start_year)
+    window_end = exercise_end(conn, year)
+    prior_end = exercise_end(conn, fy_start_year - 1)
 
     atoms = [a for a in vat_expansion_atoms(conn) if _fa_note_group(a.account_code)]
     prior: dict[str, Decimal] = {"iva": ZERO, "mva": ZERO, "fva": ZERO}
@@ -3260,7 +3261,7 @@ def _fa_atom_netting(
         claimants = claims.get((atom.entry_id, atom.account_code), [])
         if claimants:
             disposed_before = [
-                c for c in claimants if c.disposal_date and int(c.disposal_date[:4]) < fy_start_year
+                c for c in claimants if c.disposal_date and c.disposal_date < window_start
             ]
             if len(disposed_before) == len(claimants):
                 continue  # the asset(s) already left the schedule — so does the atom
@@ -3317,8 +3318,8 @@ def _compute_fa_movements(
             continue
 
         m = groups[grp]
-        acq_year = int(asset.acquisition_date[:4])
-        disp_year = int(asset.disposal_date[:4]) if asset.disposal_date else None
+        acq_year = asset.closing.year_of(asset.acquisition_date)
+        disp_year = asset.closing.year_of(asset.disposal_date) if asset.disposal_date else None
 
         if disp_year is not None and disp_year < fy_start_year:
             # Disposed before this fiscal year: the asset left the schedule in
@@ -3533,8 +3534,8 @@ def fa_note_movements(
     if fy_start is None:
         fy_start = default_fy_start(conn, year)
     if fy_start is None:
-        fy_start = f"{year}-01-01"
-    fy_start_year = int(fy_start[:4])
+        fy_start = exercise_start(conn, year)
+    fy_start_year = load_closing(conn).year_of(fy_start)
     first_fiscal_year = _is_first_exercise(conn, year, fy_start)
 
     fa = _compute_fa_movements(
@@ -3580,7 +3581,7 @@ def fa_note_movements(
         codes = sorted(accounts)
         placeholders = ",".join("?" for _ in codes)
         date_clause = "je.entry_date < ?" if opening else "je.entry_date <= ?"
-        boundary = fy_start if opening else f"{year}-12-31"
+        boundary = fy_start if opening else exercise_end(conn, year)
         rows = conn.execute(
             "SELECT jel.debit, jel.credit "
             "FROM journal_entry_lines jel "
@@ -3661,32 +3662,34 @@ def compute_annual_accounts(
         end), a plain year at "{year}-01-01".  Raises ``ValueError`` for a
         stub year.
     """
+    from komptine.exercise import require_calendar_year
     from komptine.reports import balance_sheet, journal_trial_balance, profit_and_loss
 
     require_corporate(conn)
+    require_calendar_year(conn, "the annual accounts for the BNB")
     if fy_start is None:
         fy_start = default_fy_start(conn, year)
     if fy_start is None:
-        fy_start = f"{year}-01-01"
-    fy_start_year = int(fy_start[:4])
+        fy_start = exercise_start(conn, year)
+    fy_start_year = load_closing(conn).year_of(fy_start)
     first_fiscal_year = _is_first_exercise(conn, year, fy_start)
 
     # Balance sheet — already includes VAT expansion, depreciation,
     # position adjustments, and P&L result carried to equity.
-    bs_current = balance_sheet(conn, f"{year}-12-31")
+    bs_current = balance_sheet(conn, exercise_end(conn, year))
 
     # P&L — already includes VAT expansion, depreciation, position P&L.
-    pnl_current = profit_and_loss(conn, fy_start, f"{year}-12-31")
+    pnl_current = profit_and_loss(conn, fy_start, exercise_end(conn, year))
 
     if first_fiscal_year:
         bs_prior = balance_sheet(conn, "1970-01-01")
         pnl_prior = profit_and_loss(conn, "1970-01-01", "1970-01-02")
     else:
-        bs_prior = balance_sheet(conn, f"{year - 1}-12-31")
+        bs_prior = balance_sheet(conn, exercise_end(conn, year - 1))
         pnl_prior = profit_and_loss(
             conn,
-            f"{year - 1}-01-01",
-            f"{year - 1}-12-31",
+            exercise_start(conn, year - 1),
+            exercise_end(conn, year - 1),
         )
 
     # Aggregate BS into BNB rubrics
@@ -3910,8 +3913,8 @@ def compute_annual_accounts(
             for code, parts in sums_map.items():
                 rubrics[code] = _sum_components(rubrics, parts)
 
-    _reclass_wrong_side(assets_current, passiva_current, bs_current, f"{year}-12-31")
-    _reclass_wrong_side(assets_prior, passiva_prior, bs_prior, f"{year - 1}-12-31")
+    _reclass_wrong_side(assets_current, passiva_current, bs_current, exercise_end(conn, year))
+    _reclass_wrong_side(assets_prior, passiva_prior, bs_prior, exercise_end(conn, year - 1))
 
     # Aggregate P&L into BNB rubrics
     # An exercise already deposited keeps the 66/76 split it was deposited with.
@@ -3963,17 +3966,17 @@ def compute_annual_accounts(
     # form (OUV opening + the year's movements), with which every filed exercise's
     # appropriation and its 14 fallback were computed: the carried opening of
     # reports.trial_balance must not move a deposited figure.
-    tb_current = journal_trial_balance(conn, fy_start, f"{year}-12-31")
+    tb_current = journal_trial_balance(conn, fy_start, exercise_end(conn, year))
     if first_fiscal_year:
         tb_prior = []
     else:
         tb_prior = journal_trial_balance(
             conn,
-            f"{year - 1}-01-01",
-            f"{year - 1}-12-31",
+            exercise_start(conn, year - 1),
+            exercise_end(conn, year - 1),
         )
     if prior_14_override is None and not tb_prior:
-        prior_14_override = _opening_14_stated_at(conn, f"{year - 1}-12-31", fy_start)
+        prior_14_override = _opening_14_stated_at(conn, exercise_end(conn, year - 1), fy_start)
     approp_current = _compute_approp_rubrics(
         pnl_rubrics_current,
         tb_current,
@@ -3993,8 +3996,8 @@ def compute_annual_accounts(
     elif not first_fiscal_year:
         tb_prior_prior = journal_trial_balance(
             conn,
-            f"{year - 2}-01-01",
-            f"{year - 2}-12-31",
+            exercise_start(conn, year - 2),
+            exercise_end(conn, year - 2),
         )
         # When prior year data comes from an imported XBRL, back-compute the
         # opening retained earnings (14P) from the imported closing balance
@@ -4003,7 +4006,9 @@ def compute_annual_accounts(
         if prior_override:
             prior_prior_14 = passiva_prior.get("14", ZERO) - pnl_rubrics_prior.get("9905", ZERO)
         elif not tb_prior_prior:
-            prior_prior_14 = _opening_14_stated_at(conn, f"{year - 2}-12-31", f"{year - 1}-01-01")
+            prior_prior_14 = _opening_14_stated_at(
+                conn, exercise_end(conn, year - 2), exercise_start(conn, year - 1)
+            )
         approp_prior = _compute_approp_rubrics(
             pnl_rubrics_prior,
             tb_prior,
@@ -4377,7 +4382,7 @@ def compute_annual_accounts(
     # balance anywhere else is in 11 but in neither 1100/10 nor 1109/19, and 11
     # no longer foots.  Read, like the SRL's 10x apport below, through
     # `apport_rows_at` — the same live source `bnb_identification_status` reads.
-    apport_rows = apport_rows_at(conn, f"{year}-12-31")
+    apport_rows = apport_rows_at(conn, exercise_end(conn, year))
     warnings.extend(class_11_off_leaf_warnings(apport_rows, legal_form))
 
     # Appropriation (14) is the canonical closing retained earnings for BNB.
@@ -4606,8 +4611,10 @@ def compute_annual_accounts(
         prior_exercise = exercise_for_year(conn, fy_start_year - 1)
         prior_end = prior_exercise[-1]
         prior_year = {
-            "from": _declared_exercise_start(conn, f"{prior_exercise[0]}-01-01", prior_end),
-            "to": f"{prior_end}-12-31",
+            "from": _declared_exercise_start(
+                conn, exercise_start(conn, prior_exercise[0]), prior_end
+            ),
+            "to": exercise_end(conn, prior_end),
         }
 
     # Whether the N-1 column is the one published (the identification's dcl:m1).  An
@@ -4655,7 +4662,7 @@ def compute_annual_accounts(
         "identification": identification,
         "directors": directors,
         "accountant_verified": accountant_verified,
-        "financial_year": {"from": declared_from, "to": f"{year}-12-31"},
+        "financial_year": {"from": declared_from, "to": exercise_end(conn, year)},
         "prior_year": prior_year,
         "prior_year_identical": prior_year_identical,
         "prior_year_gaps": prior_year_gaps,

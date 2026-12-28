@@ -418,6 +418,7 @@ def _check_vat_decision_dependencies(
 ) -> None:
     """A later invoice can feed a locked acquisition, posting or booked VAT loss."""
     from komptine.exceptions import ValidationError
+    from komptine.exercise import exercise_end
     from komptine.fixed_assets import _allocated_document_vat
     from komptine.journal import expansion_document_shares
     from komptine.vat import (
@@ -449,7 +450,7 @@ def _check_vat_decision_dependencies(
         rate == 1 or has_dated_vat_decision(code, overrides, start)
     ):
         return
-    cutoff = f"{year}-12-31" if year else ""
+    cutoff = exercise_end(conn, year) if year else ""
     if year and code.startswith("2"):
         ids = [
             row[0]

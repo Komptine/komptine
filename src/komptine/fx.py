@@ -7,6 +7,7 @@ from decimal import Decimal
 
 from komptine.db import Connection
 from komptine.exceptions import MissingRateError, ValidationError
+from komptine.exercise import exercise_of, load_closing
 
 
 @dataclass(frozen=True)
@@ -121,7 +122,7 @@ def set_rate(
     unchanged = existing is not None and Decimal(str(existing["rate"])) == rate
     if not unchanged:
         locked_year = _latest_locked_year(conn)
-        if int(rate_date[:4]) <= locked_year:
+        if exercise_of(conn, rate_date) <= locked_year:
             raise YearClosedError(locked_year)
 
     if existing:
@@ -413,7 +414,8 @@ def _bulk_upsert_rates(conn: Connection, rows: list[tuple[str, str, str, str, st
     rates, whatever the file says.
     """
     locked_year = _latest_locked_year(conn)
-    kept = [r for r in rows if int(r[2][:4]) > locked_year]
+    closing = load_closing(conn)
+    kept = [r for r in rows if closing.year_of(r[2]) > locked_year]
     left_out = len(rows) - len(kept)
     rows = kept
     chunk_size = 400

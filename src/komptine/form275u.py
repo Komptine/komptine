@@ -320,8 +320,10 @@ def compute_275u(conn: Connection, year: int, *, tax_return=None) -> Form275URes
     most expensive computation komptine has, so it is passed, never redone.
     """
     from komptine.biztax import compute_tax_return, exercise_for_year
+    from komptine.exercise import require_calendar_year
 
     require_corporate(conn)
+    require_calendar_year(conn, "the 275U form")
     if tax_return is None:
         tax_return = compute_tax_return(conn, year)
     elif tax_return.year != year:

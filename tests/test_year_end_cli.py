@@ -294,10 +294,10 @@ def test_the_mark_of_books_without_an_answer_is_unchanged(books, monkeypatch):
     books.commit()
     with_tables = doctor.books_fingerprint(books, 2025, "09")
 
-    def before(start, end):
+    def before(closing, start, end):
         return tuple(
             q
-            for q in doctor._tax_input_queries(start, end)
+            for q in doctor._tax_input_queries(closing, start, end)
             if q[0] not in doctor._COVERED_WHEN_PRESENT
         )
 

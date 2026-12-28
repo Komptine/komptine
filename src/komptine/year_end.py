@@ -37,12 +37,13 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 
 from komptine.company import is_sole_proprietor
 from komptine.db import Connection, sql_money_sum
 from komptine.exceptions import ValidationError
+from komptine.exercise import load_closing
 
 _CENT = Decimal("0.01")
 _ZERO = Decimal("0")
@@ -354,7 +355,7 @@ def stock_question_due(conn: Connection, year: int) -> bool:
     ).fetchone()
     if bought:
         return True
-    eve = f"{int(start[:4]) - 1}-12-31"
+    eve = _eve(start)
     stocked = ("30", "31", "32", "33", "34", "35", "36", "37")
     return any(_balance(conn, stocked, day, credit=False) != _ZERO for day in (eve, closing))
 
@@ -504,7 +505,7 @@ def provisions_opening(conn: Connection, year: int) -> Decimal | None:
     if _earlier_provisions(conn, year) is not None:
         return None
     start, _closing = closing_span(conn, year)
-    eve = f"{int(start[:4]) - 1}-12-31"
+    eve = _eve(start)
     balance = sum(
         (
             _booked_balance(conn, prefix, eve)
@@ -685,7 +686,7 @@ def provisions_standing(conn: Connection, as_of: str) -> tuple[Provision, ...]:
     row = conn.execute(
         "SELECT MAX(year) AS year FROM year_end_answers "
         "WHERE question = 'provisions' AND year <= ?",
-        (_closed_through(as_of),),
+        (_closed_through(conn, as_of),),
     ).fetchone()
     if row is None or row["year"] is None:
         return ()
@@ -710,7 +711,7 @@ def provisions_at(
     standing = provisions_standing(conn, as_of)
     covered = conn.execute(
         "SELECT 1 FROM year_end_answers WHERE question = 'provisions' AND year <= ? LIMIT 1",
-        (_closed_through(as_of),),
+        (_closed_through(conn, as_of),),
     ).fetchone()
     if covered is not None:
         return (
@@ -727,7 +728,7 @@ def provisions_at(
     from komptine.open_items import closing_span
 
     start, _closing = closing_span(conn, first["year"])
-    if as_of[:10] != f"{int(start[:4]) - 1}-12-31":
+    if as_of[:10] != _eve(start):
         return None
     stated = get_answer(conn, first["year"], "provisions").answer.get("opening")
     if stated is None:
@@ -735,10 +736,16 @@ def provisions_at(
     return Decimal(stated["balance"]), Decimal(stated["taxed"])
 
 
-def _closed_through(as_of: str) -> int:
-    """The last year whose 31 December is on or before ``as_of``."""
-    day = date.fromisoformat(as_of[:10])
-    return day.year if (day.month, day.day) == (12, 31) else day.year - 1
+def _eve(start: str) -> str:
+    """The day before the exercise that starts on ``start``: the previous closing date."""
+    return (date.fromisoformat(start) - timedelta(days=1)).isoformat()
+
+
+def _closed_through(conn: Connection, as_of: str) -> int:
+    """The last exercise whose closing date is on or before ``as_of``."""
+    closing = load_closing(conn)
+    year = closing.year_of(as_of[:10])
+    return year if closing.end(year) == as_of[:10] else year - 1
 
 
 # ---------------------------------------------------------------------------
@@ -783,7 +790,7 @@ def write_downs_standing(conn: Connection, as_of: str) -> tuple[WriteDown, ...]:
         "  SELECT MAX(l.year) FROM receivable_write_downs l "
         "  WHERE l.document_id = w.document_id AND l.year <= ?) "
         "ORDER BY document_id",
-        (_closed_through(as_of),),
+        (_closed_through(conn, as_of),),
     ).fetchall()
     return tuple(_write_down(r) for r in rows)
 
@@ -998,7 +1005,9 @@ def receivables_to_review(conn: Connection, year: int) -> list:
         ).fetchall()
     }
     carried = {
-        w.document_id for w in write_downs_standing(conn, f"{year - 1}-12-31") if w.amount > _ZERO
+        w.document_id
+        for w in write_downs_standing(conn, load_closing(conn).end(year - 1))
+        if w.amount > _ZERO
     }
     due = []
     for item in open_items(conn, at=closing, include_settled=True):

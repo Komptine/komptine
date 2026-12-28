@@ -594,6 +594,10 @@ def _locked_period_check(conn: Connection) -> Callable[[str], bool]:
     if not locked_years and not filed_quarters and not filed_months:
         return lambda _date: False
 
+    from komptine.exercise import load_closing
+
+    closing = load_closing(conn)
+
     def _is_locked(doc_date: str) -> bool:
         if not doc_date or len(doc_date) < 4:
             return False
@@ -601,7 +605,7 @@ def _locked_period_check(conn: Connection) -> Callable[[str], bool]:
             y = int(doc_date[:4])
         except ValueError:
             return False
-        if y in locked_years:
+        if locked_years and closing.year_of(doc_date) in locked_years:
             return True
         if (filed_quarters or filed_months) and len(doc_date) >= 7:
             try:
@@ -2028,7 +2032,7 @@ def delete_document_file(
             BNB-filed year.
     """
     from komptine.audit import log_audit, require_audit_identity
-    from komptine.year_close import year_lock
+    from komptine.year_close import date_lock
 
     username, reason = require_audit_identity(
         "delete_document_file", username=username, reason=reason
@@ -2049,11 +2053,12 @@ def delete_document_file(
         if doc["file_key"] != file_id:
             continue  # its evidence is another file now: this one is a superseded scan
         date = doc["document_date"] or ""
-        lock = year_lock(conn, int(date[:4])) if date[:4].isdigit() else None
-        if lock:
+        locked = date_lock(conn, date)
+        if locked:
+            year, lock = locked
             msg = (
                 f"File {file_id} is the evidence of document {doc['id']}, dated {date} "
-                f"in {lock} year {date[:4]}: it stays with that year's books."
+                f"in {lock} year {year}: it stays with that year's books."
             )
             raise ValidationError(msg)
 
@@ -2521,7 +2526,7 @@ def dedup_void(conn: Connection, *, dry_run: bool = False, username: str) -> Ded
     from komptine.implied_vat import document_refusal
     from komptine.journal import delete_journal_entry
     from komptine.open_items import booked_unpaid_hold
-    from komptine.year_close import year_lock
+    from komptine.year_close import date_lock
 
     if not username:
         raise ValidationError("dedup_void requires a username for the audit trail")
@@ -2564,14 +2569,15 @@ def dedup_void(conn: Connection, *, dry_run: bool = False, username: str) -> Ded
             docs.sort(key=lambda d: d["duplicate_of"] is not None)
         for doc in docs[1:]:
             if is_locked(doc["document_date"]):
-                year = int(doc["document_date"][:4])
-                lock = year_lock(conn, year)
+                locked = date_lock(conn, doc["document_date"])
                 skipped.append(
                     {
                         "id": doc["id"],
                         "date": doc["document_date"],
                         "kept": docs[0]["id"],
-                        "reason": f"year {year} is {lock}" if lock else "filed VAT period",
+                        "reason": (
+                            f"year {locked[0]} is {locked[1]}" if locked else "filed VAT period"
+                        ),
                     }
                 )
                 continue

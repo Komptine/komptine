@@ -55,6 +55,7 @@ from decimal import Decimal
 
 from komptine.accounts import is_contra_account
 from komptine.db import Connection
+from komptine.exercise import load_closing
 from komptine.i18n import M_
 
 ZERO = Decimal("0")
@@ -308,8 +309,8 @@ def share_losses(conn: Connection, from_date: str, to_date: str, *, _cache: dict
         REALIZATION_LOSS_ACCOUNT,
     )
 
-    year = int(from_date[:4])
-    full_year = from_date == f"{year}-01-01" and to_date == f"{year}-12-31"
+    closing = load_closing(conn)
+    full_year = (from_date, to_date) == closing.bounds(closing.year_of(to_date))
 
     def register_of() -> _Register:
         return _register(conn, _cache)
@@ -531,7 +532,7 @@ def exercise_taxed_reserve_parts(
     zero = (ZERO.quantize(_Q), ZERO.quantize(_Q))
     if not rule_applies(conn, year, _cache=_cache):
         return {"bonds": zero, "receivables": zero, "provisions": zero}
-    eve = f"{exercise_years[0] - 1}-12-31"
+    eve = load_closing(conn).end(exercise_years[0] - 1)
     return {
         "bonds": (
             bond_write_down_reserve(conn, eve, _cache=_cache),

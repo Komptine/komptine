@@ -18,6 +18,7 @@ from komptine.branding import display_name
 from komptine.company import require_corporate
 from komptine.db import Connection
 from komptine.exceptions import KomptineError, ValidationError
+from komptine.exercise import exercise_end, exercise_start
 
 TAX_FACTS_FORMAT = "komptine-tax-facts/1"
 MAX_ADVICE_CHARS = 100_000
@@ -55,7 +56,7 @@ def exercise_with_books(conn: Connection, year: int) -> tuple[int, ...]:
     from komptine.biztax import exercise_for_year
 
     exercise = exercise_for_year(conn, year)
-    start, end = f"{exercise[0]}-01-01", f"{exercise[-1]}-12-31"
+    start, end = exercise_start(conn, exercise[0]), exercise_end(conn, exercise[-1])
     if not conn.execute(
         "SELECT 1 FROM journal_entries WHERE entry_date >= ? AND entry_date <= ? LIMIT 1",
         (start, end),
@@ -132,6 +133,9 @@ def tax_facts(conn: Connection, year: int, *, linked_conn: Connection | None) ->
     A year whose exercise holds no journal entry raises :class:`NoBooksError`; a year
     inside a long first exercise raises ``ValueError`` naming the exercise's end year.
     """
+    from komptine.exercise import require_calendar_year
+
+    require_calendar_year(conn, "the facts for the tax advice")
     from komptine.biztax import (
         VA_QUARTER_DEADLINES,
         check_sme_remuneration,
@@ -152,7 +156,7 @@ def tax_facts(conn: Connection, year: int, *, linked_conn: Connection | None) ->
     fiscal = tax_return.fiscal_tax
     if fiscal is None:  # compute_tax_return always sets it
         raise ValueError(f"{year}: the tax return carries no fiscal computation")
-    start, end = f"{exercise[0]}-01-01", f"{year}-12-31"
+    start, end = exercise_start(conn, exercise[0]), exercise_end(conn, year)
     try:
         blockers = list(compute_fill_sheet(conn, year, linked_conn=linked_conn).blockers)
     except (ValueError, KomptineError) as exc:

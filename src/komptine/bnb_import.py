@@ -671,7 +671,9 @@ def import_prior_xbrl(
     from komptine.audit import log_audit
     from komptine.bnb_identity import refuse_change_inherited_by_filed_year
     from komptine.company import load_company, set_company
+    from komptine.exercise import require_calendar_year
 
+    require_calendar_year(conn, "the import of a previous deposit")
     who = _username(username, "import_prior_xbrl")
     filed = parse_cbso_xbrl(xbrl_path)
     check_filing(conn, filed, exercise=None)

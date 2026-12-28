@@ -20,6 +20,13 @@ from komptine.db import (
     sql_money_sum,
 )
 from komptine.exceptions import KomptineError, ValidationError
+from komptine.exercise import (
+    Closing,
+    exercise_end,
+    exercise_of,
+    exercise_start,
+    load_closing,
+)
 from komptine.journal import (
     JournalEntryLine,
     create_journal_entry,
@@ -200,6 +207,8 @@ class MatchContext:
     # Read once per run: years closed / BNB-filed, VAT periods filed
     closed_years: set[int]
     filed_years: set[int]
+    #: The company's closing date: the two sets above name exercises.
+    closing: Closing
     submitted_vat_periods: set[tuple[str, int, int]]
 
     def remaining_bank(self, tx_id: int) -> Decimal:
@@ -275,7 +284,7 @@ def _build_match_context(
     tx_params: list = []
     if year is not None:
         tx_sql += "AND tx_date >= ? AND tx_date <= ? "
-        tx_params.extend([f"{year}-01-01", f"{year}-12-31"])
+        tx_params.extend([exercise_start(conn, year), exercise_end(conn, year)])
     txs = conn.execute(tx_sql, tx_params).fetchall()
 
     # ── Documents ──
@@ -459,6 +468,7 @@ def _build_match_context(
         docs_by_entity=docs_by_entity,
         docs_by_amount=docs_by_amount,
         intermediary_entities=intermediary_entities,
+        closing=load_closing(conn),
         closed_years={
             r["year"]
             for r in conn.execute(
@@ -645,10 +655,11 @@ def check_document_year_not_filed(
     """
     if allow_filed_year:
         return
-    doc_year = int(doc_date[:4]) if doc_date and doc_date[:4].isdigit() else None
+    closing = load_closing(conn)
+    doc_year = closing.year_of(doc_date) if doc_date and doc_date[:4].isdigit() else None
     if doc_year is None:
         return
-    tx_year = int(tx_date[:4])
+    tx_year = closing.year_of(tx_date)
     if doc_year != tx_year and is_bnb_filed(conn, doc_year):
         raise ValidationError(
             f"Document {document_id} is dated {doc_date}, in BNB-filed year "
@@ -676,8 +687,9 @@ def check_document_year_not_closed(
     BNB-filed year, or one before a filed year, cannot be. A filed document year
     is left to the filed-year check and its override.
     """
-    doc_year = int(doc_date[:4]) if doc_date and doc_date[:4].isdigit() else None
-    if doc_year is None or doc_year == int(tx_date[:4]):
+    closing = load_closing(conn)
+    doc_year = closing.year_of(doc_date) if doc_date and doc_date[:4].isdigit() else None
+    if doc_year is None or doc_year == closing.year_of(tx_date):
         return
     if year_lock(conn, doc_year) == "closed":
         raise ValidationError(
@@ -703,7 +715,7 @@ def _check_attachment_moves_nothing(
     Raises:
         ValidationError: with the year and the way out.
     """
-    year = int(tx_date[:4])
+    year = exercise_of(conn, tx_date)
     lock = year_lock(conn, year)
     if not lock:
         return
@@ -747,7 +759,7 @@ def _year_the_override_answers_for(
     row = conn.execute(
         "SELECT document_date FROM documents WHERE id = ?", (document_id,)
     ).fetchone()
-    return frozenset() if row is None else frozenset({int(row["document_date"][:4])})
+    return frozenset() if row is None else frozenset({exercise_of(conn, row["document_date"])})
 
 
 def _years_an_unlink_reaches(
@@ -1739,24 +1751,26 @@ def filter_blocked_year_results(
 
     def _tx_blocked(tx_id: int) -> bool:
         d = ctx.tx_dates.get(tx_id)
-        return d is not None and d.year in blocked_years
+        return d is not None and ctx.closing.year_of(d.isoformat()) in blocked_years
 
     def _doc_blocked(doc_id: str) -> bool:
         d = ctx.doc_dates.get(doc_id)
-        return d is not None and d.year in blocked_years
+        return d is not None and ctx.closing.year_of(d.isoformat()) in blocked_years
 
     for sr in results:
         kept: list[MatchCandidate] = []
         for c in sr.candidates:
             tx_date = ctx.tx_dates[c.bank_tx_id]
             doc_date = ctx.doc_dates.get(c.document_id)
-            if tx_date.year in closed_years:
+            tx_year = ctx.closing.year_of(tx_date.isoformat())
+            doc_year = ctx.closing.year_of(doc_date.isoformat()) if doc_date is not None else None
+            if tx_year in closed_years:
                 sr.warnings.append(
                     {
                         "text": (
                             f"Skipped candidate: bank TX {c.bank_tx_id} dated "
                             f"{tx_date.isoformat()} falls in closed fiscal year "
-                            f"{tx_date.year} — allocating is blocked; reopen the "
+                            f"{tx_year} — allocating is blocked; reopen the "
                             f"year for a deliberate correction"
                         ),
                         "bank_tx_id": c.bank_tx_id,
@@ -1764,17 +1778,13 @@ def filter_blocked_year_results(
                     }
                 )
                 continue
-            if (
-                doc_date is not None
-                and doc_date.year != tx_date.year
-                and doc_date.year in filed_years
-            ):
+            if doc_date is not None and doc_year != tx_year and doc_year in filed_years:
                 sr.warnings.append(
                     {
                         "text": (
                             f"Skipped candidate: document {c.document_id} dated "
                             f"{doc_date.isoformat()} falls in BNB-filed year "
-                            f"{doc_date.year} (bank TX {c.bank_tx_id} is "
+                            f"{doc_year} (bank TX {c.bank_tx_id} is "
                             f"{tx_date.isoformat()}) — allocating would change "
                             f"filed-year figures; use a manual match with the "
                             f"allow_filed_year override for a deliberate correction"
@@ -1784,17 +1794,13 @@ def filter_blocked_year_results(
                     }
                 )
                 continue
-            if (
-                doc_date is not None
-                and doc_date.year != tx_date.year
-                and doc_date.year in closed_years
-            ):
+            if doc_date is not None and doc_year != tx_year and doc_year in closed_years:
                 sr.warnings.append(
                     {
                         "text": (
                             f"Skipped candidate: document {c.document_id} dated "
                             f"{doc_date.isoformat()} falls in closed year "
-                            f"{doc_date.year} (bank TX {c.bank_tx_id} is "
+                            f"{doc_year} (bank TX {c.bank_tx_id} is "
                             f"{tx_date.isoformat()}) — allocating would change the "
                             f"closed year's figures; a superuser reopens it first "
                             f"(manual match with reopen_closed_year and a reason)"
@@ -2112,8 +2118,8 @@ def _check_unmapped_bank_counterparties(conn: Connection, *, year: int | None = 
     )
     params: list = []
     if year is not None:
-        sql += "AND strftime('%Y', bt.tx_date) = ? "
-        params.append(str(year))
+        sql += f"AND {load_closing(conn).sql_year('bt.tx_date')} = ? "
+        params.append(year)
     sql += "ORDER BY bt.tx_date"
     rows = conn.execute(sql, params).fetchall()
     if rows:
@@ -2145,7 +2151,7 @@ def count_live_duplicate_documents(conn: Connection) -> tuple[int, int]:
     year_filter = ""
     if blocked_years:
         year_list = ",".join(str(int(y)) for y in sorted(blocked_years))
-        year_filter = f"AND CAST(substr(document_date, 1, 4) AS INTEGER) NOT IN ({year_list}) "
+        year_filter = f"AND {load_closing(conn).sql_year('document_date')} NOT IN ({year_list}) "
     rows = conn.execute(
         "SELECT COUNT(*) AS n FROM documents "
         "WHERE is_void = 0 AND not_invoice_or_assimilated = 0 "
@@ -2170,7 +2176,7 @@ def _check_unmapped_documents(conn: Connection) -> list[dict]:
     blocked_doc = ""
     if blocked_years:
         year_list = ",".join(str(int(y)) for y in sorted(blocked_years))
-        blocked_doc = f"AND CAST(substr(document_date, 1, 4) AS INTEGER) NOT IN ({year_list}) "
+        blocked_doc = f"AND {load_closing(conn).sql_year('document_date')} NOT IN ({year_list}) "
     rows = conn.execute(
         "SELECT id, supplier_or_customer FROM documents "
         "WHERE is_void = 0 AND not_invoice_or_assimilated = 0 AND entity_id IS NULL " + blocked_doc
@@ -2287,17 +2293,17 @@ def matchable_entities(
     params_doc: list = []
     if year is not None:
         year_filter_tx = "AND bt.tx_date >= ? AND bt.tx_date < ? "
-        params_tx = [f"{year}-01-01", f"{year + 1}-01-01"]
+        params_tx = [exercise_start(conn, year), exercise_start(conn, year + 1)]
         year_filter_doc = "AND d.document_date >= ? AND d.document_date < ? "
-        params_doc = [f"{year}-01-01", f"{year + 1}-01-01"]
+        params_doc = [exercise_start(conn, year), exercise_start(conn, year + 1)]
 
     blocked_years = _blocked_match_years(conn)
     blocked_tx = ""
     blocked_doc = ""
     if blocked_years:
         year_list = ",".join(str(int(y)) for y in sorted(blocked_years))
-        blocked_tx = f"AND CAST(substr(bt.tx_date, 1, 4) AS INTEGER) NOT IN ({year_list}) "
-        blocked_doc = f"AND CAST(substr(d.document_date, 1, 4) AS INTEGER) NOT IN ({year_list}) "
+        blocked_tx = f"AND {load_closing(conn).sql_year('bt.tx_date')} NOT IN ({year_list}) "
+        blocked_doc = f"AND {load_closing(conn).sql_year('d.document_date')} NOT IN ({year_list}) "
 
     tx_entity_ids = {
         r["entity_id"]
@@ -2548,10 +2554,11 @@ def delete_allocation(
         "SELECT document_date FROM documents WHERE id = ?", (document_id,)
     ).fetchone()
     doc_date = doc["document_date"] if doc else None
-    doc_year = int(doc_date[:4]) if doc_date and doc_date[:4].isdigit() else None
+    closing = load_closing(conn)
+    doc_year = closing.year_of(doc_date) if doc_date and doc_date[:4].isdigit() else None
     lock = (
         year_lock(conn, doc_year)
-        if doc_year is not None and doc_year != int(row["tx_date"][:4])
+        if doc_year is not None and doc_year != closing.year_of(row["tx_date"])
         else None
     )
     if lock:
@@ -2649,9 +2656,10 @@ def _reopen_closed_years(
     doc = conn.execute(
         "SELECT document_date FROM documents WHERE id = ?", (document_id,)
     ).fetchone()
-    years = {int(tx["tx_date"][:4])}
+    closing = load_closing(conn)
+    years = {closing.year_of(tx["tx_date"])}
     if doc is not None and (doc["document_date"] or "")[:4].isdigit():
-        years.add(int(doc["document_date"][:4]))
+        years.add(closing.year_of(doc["document_date"]))
     closed = sorted(y for y in years if year_lock(conn, y) == "closed")
     if closed:
         reopen_year(conn, closed[0], reopened_by=username, reason=reason)
@@ -2796,7 +2804,7 @@ def _match_manually(
         from komptine.audit import log_audit
         from komptine.year_close import is_year_closed
 
-        if is_year_closed(conn, int(tx_row["tx_date"][:4])):
+        if is_year_closed(conn, exercise_of(conn, tx_row["tx_date"])):
             log_audit(
                 conn,
                 username=username,
@@ -3128,9 +3136,9 @@ def unmatched_by_entity(conn: Connection, *, year: int | None = None) -> list[di
     params_tx: list = []
     if year is not None:
         year_filter_doc = "AND d.document_date >= ? AND d.document_date < ? "
-        params_doc = [f"{year}-01-01", f"{year + 1}-01-01"]
+        params_doc = [exercise_start(conn, year), exercise_start(conn, year + 1)]
         year_filter_tx = "AND bt.tx_date >= ? AND bt.tx_date < ? "
-        params_tx = [f"{year}-01-01", f"{year + 1}-01-01"]
+        params_tx = [exercise_start(conn, year), exercise_start(conn, year + 1)]
 
     # Years that can no longer accept allocations: closed (current snapshot) or
     # BNB-filed. Mirrors the candidate-engine filters in
@@ -3167,7 +3175,7 @@ def unmatched_by_entity(conn: Connection, *, year: int | None = None) -> list[di
 
     docs_by_entity: dict[int, list[dict]] = {}
     for d in docs_rows:
-        if blocked_years and int(d["document_date"][:4]) in blocked_years:
+        if blocked_years and exercise_of(conn, d["document_date"]) in blocked_years:
             continue
         docs_by_entity.setdefault(d["entity_id"], []).append(
             {
@@ -3186,7 +3194,7 @@ def unmatched_by_entity(conn: Connection, *, year: int | None = None) -> list[di
     # Exclude TXs fully explained by offsets
     txs_by_entity: dict[int, list[dict]] = {}
     for t in txs_rows:
-        if blocked_years and int(t["tx_date"][:4]) in blocked_years:
+        if blocked_years and exercise_of(conn, t["tx_date"]) in blocked_years:
             continue
         off = _offset_total_for_tx(conn, t["id"])
         if off >= abs(Decimal(t["amount"])):
@@ -3757,8 +3765,8 @@ def auto_book_bank_to_account(
         )
         _p1_params: list = [own_entity_id]
         if year is not None:
-            _p1_sql += "AND strftime('%Y', bt.tx_date) = ? "
-            _p1_params.append(str(year))
+            _p1_sql += f"AND {load_closing(conn).sql_year('bt.tx_date')} = ? "
+            _p1_params.append(year)
         if tx_ids is not None:
             ph1 = ",".join("?" * len(tx_ids))
             _p1_sql += f"AND bt.id IN ({ph1}) "
@@ -3800,8 +3808,8 @@ def auto_book_bank_to_account(
     )
     _p2_params: list = []
     if year is not None:
-        _p2_sql += "AND strftime('%Y', bt.tx_date) = ? "
-        _p2_params.append(str(year))
+        _p2_sql += f"AND {load_closing(conn).sql_year('bt.tx_date')} = ? "
+        _p2_params.append(year)
     if tx_ids is not None:
         ph2 = ",".join("?" * len(tx_ids))
         _p2_sql += f"AND bt.id IN ({ph2}) "
@@ -4291,7 +4299,7 @@ def _booked_account_practice(
     params: list[str] = []
     if year is not None:
         date_clause = "AND bt.tx_date >= ? AND bt.tx_date <= ? "
-        params = [f"{year}-01-01", f"{year}-12-31"]
+        params = [exercise_start(conn, year), exercise_end(conn, year)]
     lock_clause = "" if include_locked else "AND COALESCE(bt.account_locked, 0) = 0 "
 
     return conn.execute(
@@ -4334,7 +4342,7 @@ def attribution_audit(
     params: list[str] = []
     if year is not None:
         date_clause = "AND bt.tx_date >= ? AND bt.tx_date <= ? "
-        params = [f"{year}-01-01", f"{year}-12-31"]
+        params = [exercise_start(conn, year), exercise_end(conn, year)]
 
     # --- Section 1: booked transactions grouped by (entity, target_account) ---
     booked_rows = _booked_account_practice(conn, year=year, include_locked=False)

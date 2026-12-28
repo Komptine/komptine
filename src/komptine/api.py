@@ -41,6 +41,7 @@ from komptine.db import (
     sql_money_sum,
 )
 from komptine.exceptions import KomptineError
+from komptine.exercise import exercise_end, exercise_of, exercise_start, load_closing
 from komptine.locked_years import hold, years_read_through
 from komptine.utils import export_file, export_response
 
@@ -260,6 +261,8 @@ class CompanyInfoIn(BaseModel):
     """Request body for setting a company_info value."""
 
     value: str
+    #: Required for ``financial_year_end``: the article of the statutes.
+    basis: str | None = None
 
 
 class EntityIn(BaseModel):
@@ -1505,27 +1508,37 @@ def create_app() -> FastAPI:
     def _validate_export_window(from_date: str | None, to_date: str | None) -> None:
         """Refuse partial-year windows on date-windowed exports (400).
 
-        Exports cover whole calendar years only: ``from_date`` on a January 1st,
-        ``to_date`` on a December 31st (either end may be omitted for an
-        open-ended full-history window; multi-year spans are fine — a merged
-        long first exercise exports as 20XX-01-01..20YY-12-31).  A partial-year
+        Exports cover whole financial years only: ``from_date`` on the first day of
+        one, ``to_date`` on its last (January 1st and December 31st, unless the company
+        closes on another date). Either end may be omitted for an open-ended
+        full-history window; multi-year spans are fine — a merged long first exercise
+        exports as 20XX-01-01..20YY-12-31.  A partial-year
         window would silently drop the year-granular read-time layers (position
         P&L) and export a misleading file, so it is refused
         outright.  Also turns a malformed date into a 400 instead of a 500.
         """
         fd = _parse_export_date("from_date", from_date) if from_date is not None else None
         td = _parse_export_date("to_date", to_date) if to_date is not None else None
-        if fd is not None and (fd.month, fd.day) != (1, 1):
-            raise HTTPException(
-                400,
-                "Partial-year exports are not allowed: from_date must be a "
-                "January 1st (YYYY-01-01).",
+        conn = _conn()
+        try:
+            closing = load_closing(conn)
+        finally:
+            conn.close()
+        if from_date is not None and from_date != closing.start(closing.year_of(from_date)):
+            first = (
+                "January 1st (YYYY-01-01)" if closing.is_calendar else "financial year's first day"
             )
-        if td is not None and (td.month, td.day) != (12, 31):
             raise HTTPException(
                 400,
-                "Partial-year exports are not allowed: to_date must be a "
-                "December 31st (YYYY-12-31).",
+                f"Partial-year exports are not allowed: from_date must be a {first}.",
+            )
+        if to_date is not None and to_date != closing.end(closing.year_of(to_date)):
+            last = (
+                "December 31st (YYYY-12-31)" if closing.is_calendar else "financial year's last day"
+            )
+            raise HTTPException(
+                400,
+                f"Partial-year exports are not allowed: to_date must be a {last}.",
             )
         if fd is not None and td is not None and fd > td:
             raise HTTPException(400, "from_date must not be after to_date.")
@@ -1661,7 +1674,7 @@ def create_app() -> FastAPI:
                     ),
                 )
             if key in SETTING_KEYS:
-                set_company(conn, {key: body.value}, username=username)
+                set_company(conn, {key: body.value}, username=username, basis=body.basis)
             else:
                 # A setting has no date: the figures of every year read it.
                 with hold(conn, f"Setting {key}") as conn:
@@ -4025,8 +4038,9 @@ def create_app() -> FastAPI:
                     "{value} — superuser only: a company setting (name, numbers, legal "
                     "form, address, contact) is validated by company.set_company, which "
                     "refuses a new enterprise or VAT number or model once something was "
-                    "filed under them; any other key is stored as given; audited with its "
-                    "previous value."
+                    "filed under them; financial_year_end (MM-DD) also needs a basis and is "
+                    "refused once data exists by exercise; any other key is stored as "
+                    "given; audited with its previous value."
                 ),
                 "api_tokens": (
                     "GET /auth/tokens?username=... — the API tokens: everyone's for a "
@@ -5991,12 +6005,12 @@ def create_app() -> FastAPI:
                         )
             conn.commit()
 
-            from komptine.year_close import year_lock
+            from komptine.year_close import date_lock
 
             if (
                 ("supplier_or_customer" in updates or "supplier_vat" in updates)
                 and "entity_id" not in updates
-                and year_lock(conn, int(get_document(conn, doc_id).document_date[:4])) is None
+                and date_lock(conn, get_document(conn, doc_id).document_date) is None
             ):
                 # The counterparty follows the new name, except in a closed or filed
                 # year, where it would move figures.
@@ -7841,7 +7855,7 @@ def create_app() -> FastAPI:
                 )
 
             vat_year = (
-                int(body.vat_date[:4])
+                exercise_of(conn, body.vat_date)
                 if len(body.vat_date) >= 4 and body.vat_date[:4].isdigit()
                 else None
             )
@@ -7957,7 +7971,7 @@ def create_app() -> FastAPI:
         """
         from komptine.audit import log_audit, require_audit_identity
         from komptine.auth import require_authenticated_user
-        from komptine.year_close import year_lock
+        from komptine.year_close import date_lock
 
         username, reason = require_audit_identity(
             "unlink_document",
@@ -7980,12 +7994,13 @@ def create_app() -> FastAPI:
                     detail="Link not found",
                 )
             vat_date = row["vat_date"] or ""
-            lock = year_lock(conn, int(vat_date[:4])) if vat_date[:4].isdigit() else None
-            if lock:
+            locked = date_lock(conn, vat_date)
+            if locked:
+                year, lock = locked
                 raise HTTPException(
                     status_code=409,
                     detail=(
-                        f"vat_date {vat_date} falls in {lock} year {vat_date[:4]}: "
+                        f"vat_date {vat_date} falls in {lock} year {year}: "
                         f"unlinking would change that year's figures. "
                         + (
                             "Withdraw the BNB filing first."
@@ -10473,15 +10488,17 @@ def create_app() -> FastAPI:
         from komptine.excel import write_balance_sheet_xlsx
         from komptine.reports import filed_balance_sheet
 
-        parsed = _parse_export_date("date", date)
-        if (parsed.month, parsed.day) != (12, 31):
-            raise HTTPException(
-                400,
-                "Partial-year exports are not allowed: the balance-sheet date "
-                "must be a December 31st (YYYY-12-31).",
-            )
+        _parse_export_date("date", date)
         conn = _conn()
         try:
+            closing = load_closing(conn)
+            if date != closing.end(closing.year_of(date)):
+                last = "December 31st (YYYY-12-31)" if closing.is_calendar else "closing date"
+                raise HTTPException(
+                    400,
+                    "Partial-year exports are not allowed: the balance-sheet date "
+                    f"must be a {last}.",
+                )
             # The balance sheet as filed (reports.filed_balance_sheet).
             bs = filed_balance_sheet(conn, date)
             tmp = export_file(".xlsx")
@@ -10547,12 +10564,12 @@ def create_app() -> FastAPI:
             position_ledger_overlay,
         )
 
-        from_date = f"{year}-01-01"
-        to_date = f"{year}-12-31"
         # Read-through cache: one account_ledger() call per account is a separate
         # query, but the underlying per-line reads overlap and benefit from it.
         conn = RenderCacheConnection(_conn())
         try:
+            from_date = exercise_start(conn, year)
+            to_date = exercise_end(conn, year)
             acct_rows = [
                 dict(code=r["code"], label=r["label"], account_type=r["account_type"])
                 for r in conn.execute(
@@ -10645,8 +10662,8 @@ def create_app() -> FastAPI:
         try:
             rows = _journal_rows(
                 conn,
-                f"{year}-01-01",
-                f"{year}-12-31",
+                exercise_start(conn, year),
+                exercise_end(conn, year),
                 code.upper() if code and code.upper() != "ALL" else None,
             )
             tmp = export_file(".xlsx")
@@ -10680,7 +10697,7 @@ def create_app() -> FastAPI:
             tx_rows = conn.execute(
                 _BANK_TX_BASE_SQL + "WHERE bt.tx_date >= ? AND bt.tx_date <= ? "
                 "GROUP BY bt.id ORDER BY bt.tx_date, bt.id",
-                [f"{year}-01-01", f"{year}-12-31"],
+                [exercise_start(conn, year), exercise_end(conn, year)],
             ).fetchall()
             enriched = _enrich_bank_txs(
                 tx_rows, _bank_account_names(conn), get_doc_exempt_info(conn)

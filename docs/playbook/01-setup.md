@@ -132,9 +132,16 @@ prevent a change. If the owner incorporates, create a **new workspace** for the 
 - **Constitution date** (used by the advance-payment rules for young companies):
   `uv run compta <slug> biztax set-constitution-date YYYY-MM-DD --basis "<the deed, or the KBO>"
   --username agent`.
-- **Financial year**: komptine works with calendar years. A long first financial year is supported
-  (`pnl_year_groups`, see `design/biztax.md`); any other non-calendar year is not — stop and tell
-  the human.
+- **Financial year**: a company closing on 31 December sets nothing. For another closing date, read
+  it in the statutes and record it **now**, before any other step: it is refused once data exists
+  by exercise.
+  `uv run compta <slug> company set --year-end 06-30 --basis "<the article of the statutes>"
+  --username agent`. An exercise is then named after the year it closes in. The books, the result,
+  the balance sheet and the year-close follow it; the annual accounts for the BNB, the BizTax fill
+  sheet, 275U, 275F, SAF-T, vehicles and foreign-currency positions are **refused** for such a
+  company (`design/financial-year.md`): tell the human before going on. A long first financial
+  year is supported for a 31 December closing (`pnl_year_groups`, see `design/biztax.md`); a
+  shortened or extended year after a change of closing date is not — stop and tell the human.
 - **SME reduced rate** (art. 215 CIR92) is a per-year decision with a recorded basis, taken in
   step 07, not now.
 

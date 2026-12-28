@@ -2240,6 +2240,9 @@ def compute_fill_sheet(
     :func:`linked_company_connection`): read only when ``year``'s recorded
     1871 decision is « linked », to sum the size codes 1872–1874.
     """
+    from komptine.exercise import require_calendar_year
+
+    require_calendar_year(conn, "the BizTax fill sheet")
     from komptine.biztax import (
         compute_tax_return,
         fiscal_exercises_through,

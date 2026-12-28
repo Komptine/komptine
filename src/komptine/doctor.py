@@ -33,6 +33,7 @@ from komptine.branding import display_name
 from komptine.company import is_sole_proprietor
 from komptine.db import Connection
 from komptine.exceptions import KomptineError, ValidationError
+from komptine.exercise import Closing, exercise_end, exercise_start, load_closing
 
 if TYPE_CHECKING:
     from komptine.vat_filing import FilingMode
@@ -199,7 +200,7 @@ def _exercise_span(conn: Connection, year: int) -> tuple[tuple[int, ...], str, s
     from komptine.biztax import exercise_for_year
 
     exercise = exercise_for_year(conn, year)
-    return exercise, f"{exercise[0]}-01-01", f"{exercise[-1]}-12-31"
+    return exercise, exercise_start(conn, exercise[0]), exercise_end(conn, exercise[-1])
 
 
 def _exercise_label(exercise: tuple[int, ...]) -> str:
@@ -211,7 +212,7 @@ def _quoted(*cols: str) -> str:
     return ", ".join(f"quote({c})" for c in cols)
 
 
-def _books_queries(start: str, end: str) -> tuple[tuple[str, str, tuple], ...]:
+def _books_queries(closing: Closing, start: str, end: str) -> tuple[tuple[str, str, tuple], ...]:
     """What a review or a handover of the exercise ``start``–``end`` covered: one query
     per table, rows in a stable order, each value through SQLite's ``quote()`` so the
     digest is the same on every transport.
@@ -230,7 +231,7 @@ def _books_queries(start: str, end: str) -> tuple[tuple[str, str, tuple], ...]:
     entries = "SELECT id FROM journal_entries WHERE entry_date >= ? AND entry_date <= ?"
     txs = "SELECT id FROM bank_transactions WHERE tx_date >= ? AND tx_date <= ?"
     docs = "SELECT id FROM documents WHERE document_date >= ? AND document_date <= ?"
-    years = tuple(range(int(start[:4]), int(end[:4]) + 1))
+    years = tuple(closing.exercises_touched(start, end))
     marks = ",".join("?" * len(years))
     return (
         (
@@ -354,7 +355,9 @@ def _books_queries(start: str, end: str) -> tuple[tuple[str, str, tuple], ...]:
 _TAX_SETTINGS = ("constitution_date", "constituted_before", "is_sme")
 
 
-def _tax_input_queries(start: str, end: str) -> tuple[tuple[str, str, tuple], ...]:
+def _tax_input_queries(
+    closing: Closing, start: str, end: str
+) -> tuple[tuple[str, str, tuple], ...]:
     """What the tax of the exercise ``start``–``end`` reads beside the books — its return
     (``biztax.compute_tax_return``) and its tax advice (``tax_advice.tax_facts``): one
     query per table, as :func:`_books_queries`.
@@ -370,7 +373,7 @@ def _tax_input_queries(start: str, end: str) -> tuple[tuple[str, str, tuple], ..
     from komptine.vat import DEDUCTION_WINDOW_YEARS
 
     q = _quoted
-    years = tuple(range(int(start[:4]), int(end[:4]) + 1))
+    years = tuple(closing.exercises_touched(start, end))
     marks = ",".join("?" * len(years))
     settings = ",".join("?" * len(_TAX_SETTINGS))
     return (
@@ -475,7 +478,7 @@ def _tax_input_queries(start: str, end: str) -> tuple[tuple[str, str, tuple], ..
     )
 
 
-def _handover_queries(start: str, end: str) -> tuple[tuple[str, str, tuple], ...]:
+def _handover_queries(closing: Closing, start: str, end: str) -> tuple[tuple[str, str, tuple], ...]:
     """What the handover tells the human to do with the annual accounts, beside the
     figures: deposit them, or — a partnership with a recorded « no deposit » decision
     (art. 3:9 CSA) — have the partners approve them and attach them to the return.
@@ -486,7 +489,7 @@ def _handover_queries(start: str, end: str) -> tuple[tuple[str, str, tuple], ...
     from komptine.bnb import LEGAL_FORMS, NO_DEPOSIT_SECTION
 
     q = _quoted
-    years = tuple(range(int(start[:4]), int(end[:4]) + 1))
+    years = tuple(closing.exercises_within(start, end))
     codes = tuple(form.code for form in LEGAL_FORMS if form.partnership)
     decision = q("year", "json_extract(data, '$.ground')")
     return (
@@ -593,7 +596,7 @@ def books_fingerprint(conn: Connection, year: int, step: str) -> str:
     if step == "09" and is_sole_proprietor(conn):
         digest.update(b"\x1dsole_proprietor")
     for queries in _COVERS[step]:
-        for table, sql, params in queries(start, end):
+        for table, sql, params in queries(load_closing(conn), start, end):
             rows = conn.execute(sql, params).fetchall()
             if not rows and table in _COVERED_WHEN_PRESENT:
                 continue
@@ -734,7 +737,7 @@ def _kept(conn: Connection, year: int, constituted: str | None) -> str | None:
         reopened = conn.execute(
             "SELECT 1 FROM journal_entries WHERE journal_code = 'OUV'"
             " AND entry_date >= ? AND entry_date <= ? LIMIT 1",
-            (f"{following}-01-01", f"{following}-12-31"),
+            (exercise_start(conn, following), exercise_end(conn, following)),
         ).fetchone()
         return None if reopened else "open"
     if conn.execute(
@@ -759,12 +762,12 @@ def _earliest_pending(conn: Connection, today: datetime.date, *, before: int) ->
     years = [
         row["y"]
         for row in conn.execute(
-            "SELECT DISTINCT CAST(substr(entry_date, 1, 4) AS INTEGER) AS y FROM journal_entries"
+            f"SELECT DISTINCT {load_closing(conn).sql_year('entry_date')} AS y FROM journal_entries"
             " ORDER BY y"
         ).fetchall()
     ]
     for y in years:
-        if y >= before or y >= today.year:
+        if y >= before or exercise_end(conn, y) >= today.isoformat():
             break
         if exercise_for_year(conn, y)[-1] != y:
             continue  # a stub year: its exercise ends later, and so does its year end
@@ -856,7 +859,7 @@ def _prior_year(conn: Connection, year: int, *, books_only: bool) -> Step:
 
     exercise, start, _ = _exercise_span(conn, year)
     first = exercise[0]  # the exercise opens on 1 January of its first year
-    end = f"{first}-12-31"
+    end = exercise_end(conn, first)
     constituted = load_constitution_date(conn)
     if constituted is not None and constituted >= start:
         event = "the business started" if books_only else "the company was constituted"
@@ -917,7 +920,7 @@ def _prior_year(conn: Connection, year: int, *, books_only: bool) -> Step:
                 " in place first (its OUV entry, or the constitution date); if not, they are"
                 f" part of {prior}'s closing balance and count twice once the opening of"
                 f" {first} is loaded — remove them",
-                f"komptine journal list --to {prior}-12-31",
+                f"komptine journal list --to {exercise_end(conn, prior)}",
             )
         )
     opening = [
@@ -1057,8 +1060,14 @@ def _statement_months(conn: Connection, account: tuple[str, str], start: str, en
             first += datetime.timedelta(days=1)
         since, until = max(first.isoformat(), start), min(last.isoformat(), end)
         if since <= until:
-            months.update(range(int(since[5:7]), int(until[5:7]) + 1))
+            count = (int(until[:4]) - int(since[:4])) * 12 + int(until[5:7]) - int(since[5:7])
+            months.update((int(since[5:7]) - 1 + i) % 12 + 1 for i in range(count + 1))
     return months
+
+
+def _calendar_year(closing: Closing, year: int, month: int) -> int:
+    """The calendar year ``month`` falls in within the exercise closing in ``year``."""
+    return year if month <= closing.month else year - 1
 
 
 def _bank(conn: Connection, year: int, today: datetime.date) -> list[Finding]:
@@ -1073,14 +1082,17 @@ def _bank(conn: Connection, year: int, today: datetime.date) -> list[Finding]:
                 'komptine bank add-account <IBAN> 550 --label "…"',
             )
         ]
-    start, end = f"{year}-01-01", f"{year}-12-31"
-    # The months that are over: the whole year once it has ended.
-    if today.year > year:
-        last_month = 12
-    elif today.year == year:
-        last_month = today.month - 1
-    else:
-        last_month = 0
+    start, end = exercise_start(conn, year), exercise_end(conn, year)
+    closing = load_closing(conn)
+    # The months that are over, in the exercise's order: all of them once it has ended.
+    first_of_month = today.replace(day=1).isoformat()
+    in_order = [(closing.month + i) % 12 + 1 for i in range(12)]
+    months_over = [
+        month
+        for month in in_order
+        if f"{_calendar_year(closing, year, month)}-{month:02d}-01" < first_of_month
+    ]
+    named = str(year) if closing.is_calendar else f"of the year closing on {end}"
     found = []
     for acc in accounts:
         label = f"{acc['account_code']} {acc['iban']}"
@@ -1100,20 +1112,20 @@ def _bank(conn: Connection, year: int, today: datetime.date) -> list[Finding]:
         seen = {int(d[5:7]) for d in dates}
         seen |= _statement_months(conn, (acc["iban"], acc["currency"]), start, end)
         if not seen:
-            if last_month:
+            if months_over:
                 found.append(Finding("todo", f"{label}: no movement imported for {year}", command))
             continue
-        missing = [m for m in range(1, last_month + 1) if m not in seen]
+        missing = [m for m in months_over if m not in seen]
         if missing:
             found.append(
                 Finding(
                     "check",
-                    f"{label}: no movement in {_months(missing)} {year} — a statement"
+                    f"{label}: no movement in {_months(missing)} {named} — a statement"
                     " missing, or a quiet month?",
                     command,
                 )
             )
-    if today.year > year:
+    if today.isoformat() > end:
         for code in sorted({a["account_code"] for a in accounts if a["currency"] == "EUR"}):
             balance = _ledger_balance(conn, code, end)
             found.append(
@@ -1131,7 +1143,7 @@ def _bank(conn: Connection, year: int, today: datetime.date) -> list[Finding]:
 def _documents(conn: Connection, year: int) -> list[Finding]:
     from komptine.documents import list_unparsed_files
 
-    start, end = f"{year}-01-01", f"{year}-12-31"
+    start, end = exercise_start(conn, year), exercise_end(conn, year)
     found = []
     counts = {
         r["document_type"]: r["n"]
@@ -1233,7 +1245,7 @@ def _bookings(conn: Connection, year: int, coverage: dict) -> list[Finding]:
     found = []
     if not conn.execute(
         "SELECT 1 FROM bank_transactions WHERE tx_date >= ? AND tx_date <= ? LIMIT 1",
-        (f"{year}-01-01", f"{year}-12-31"),
+        (exercise_start(conn, year), exercise_end(conn, year)),
     ).fetchone():
         found.append(
             Finding(
@@ -1282,7 +1294,8 @@ def _year_end(
         found.append(
             Finding(
                 "todo",
-                f"{len(unpaid)} invoice(s) of {year} unpaid on 31 December are not booked in the"
+                f"{len(unpaid)} invoice(s) of {year} unpaid on {load_closing(conn).end_label(year)}"
+                " are not booked in the"
                 f" year{paid_since}: book them on 400 / 440 at the closing date",
                 f"komptine year-end unpaid --year {year}, then komptine year-end book-unpaid"
                 f" --year {year} --username <you>",
@@ -1483,11 +1496,12 @@ def _year_end_answers(conn: Connection, year: int) -> list[Finding]:
     if is_year_closed(conn, year):
         return []
     found = []
+    closing_day = load_closing(conn).end_label(year)
     if year_end.get_answer(conn, year, "stock") is None and year_end.stock_question_due(conn, year):
         found.append(
             Finding(
                 "todo",
-                f"the stock on 31 December {year} is not recorded: the books show purchases of"
+                f"the stock on {closing_day} is not recorded: the books show purchases of"
                 " goods or a stock, ask the human for the inventory (or that there is none)",
                 f"komptine year-end set-stock --year {year} --goods <value> --basis <text>"
                 " --username <you>",
@@ -1495,7 +1509,7 @@ def _year_end_answers(conn: Connection, year: int) -> list[Finding]:
         )
     if year_end.get_answer(conn, year, "provisions") is None:
         asked = (
-            f"the provisions on 31 December {year} are not recorded: ask the human which"
+            f"the provisions on {closing_day} are not recorded: ask the human which"
             " risks and charges call for one (a dispute, a warranty, a major repair), or"
             " that none does"
         )
@@ -1526,7 +1540,7 @@ def _year_end_answers(conn: Connection, year: int) -> list[Finding]:
         found.append(
             Finding(
                 "todo",
-                f"{len(doubtful)} customer invoice(s) still open on 31 December {year}, more than"
+                f"{len(doubtful)} customer invoice(s) still open on {closing_day}, more than"
                 f" {year_end.OVERDUE_DAYS} days after they fell due or already written down: ask"
                 " the human what will not be paid, and record the answer for each (0 = nothing"
                 " lost)",
@@ -1600,7 +1614,13 @@ def _vat(conn: Connection, year: int, today: datetime.date) -> tuple[Step, list[
             ),
             [],
         )
-    found = _accountant_quarters(conn, year, mode, today)
+    closing = load_closing(conn)
+    # The returns follow the calendar: the quarters closing inside the exercise.
+    found: list[Finding] = []
+    quarters = closing.quarters_ending_in(year)
+    for vat_year in sorted({y for y, _ in quarters}):
+        own = [q for y, q in quarters if y == vat_year]
+        found += _accountant_quarters(conn, vat_year, own, mode, today)
     urgent: list[tuple[int, int]] = []
     for q in quarters_overview(conn, today):
         label = f"{q.year}-Q{q.quarter}"
@@ -1619,14 +1639,14 @@ def _vat(conn: Connection, year: int, today: datetime.date) -> tuple[Step, list[
             found.append(
                 Finding("info", f"{label} is in progress, due by {q.due_date}{so_far}", command)
             )
-    if today.year > year and mode.covers(year, 4, "quarter"):
+    listing_year = year if closing.is_calendar else year - 1  # its 31 December is in the exercise
+    if today.year > listing_year and mode.covers(listing_year, 4, "quarter"):
         found.append(
             Finding(
                 "info",
-                f"the {year} client listing is due by {year + 1}-03-31 ({display_name()} does not"
-                " record"
-                " it: say in decisions.md when it is filed)",
-                f"komptine vat client-listing --year {year}",
+                f"the {listing_year} client listing is due by {listing_year + 1}-03-31"
+                f" ({display_name()} does not record it: say in decisions.md when it is filed)",
+                f"komptine vat client-listing --year {listing_year}",
             )
         )
     return _step("10", found), urgent
@@ -1650,9 +1670,9 @@ def _quarter_has_statements(conn: Connection, year: int, quarter: int) -> bool:
 
 
 def _accountant_quarters(
-    conn: Connection, year: int, mode: FilingMode, today: datetime.date
+    conn: Connection, year: int, quarters: list[int], mode: FilingMode, today: datetime.date
 ) -> list[Finding]:
-    """The quarters of ``year`` komptine does not prepare: the accountant filed them.
+    """Those of ``year``'s ``quarters`` komptine does not prepare: the accountant filed them.
 
     Those before komptine's returns start, and those from the end of its filing on
     (``vat end-filing``). They are examined like the returns of a company whose
@@ -1666,7 +1686,7 @@ def _accountant_quarters(
     def over(q: int) -> bool:
         return today >= datetime.date(year + q // 4, q % 4 * 3 + 1, 1)
 
-    ended = [q for q in (1, 2, 3, 4) if not mode.covers(year, q, "quarter") and over(q)]
+    ended = [q for q in quarters if not mode.covers(year, q, "quarter") and over(q)]
     if not ended:
         return []
     command = "komptine vat import-submission <file>, then komptine vat reconcile"
@@ -1792,9 +1812,9 @@ def diagnose(
     books_only = settings["legal_form"] == "pp"
     audit = _audit_findings(conn, year)
     coverage = _coverage(conn, year)
-    exercise, _, exercise_end = _exercise_span(conn, year)
-    year_over = today.year > year
-    exercise_over = today.isoformat() > exercise_end
+    exercise, _, last_day = _exercise_span(conn, year)
+    exercise_over = today.isoformat() > last_day
+    year_over = today.isoformat() > exercise_end(conn, year)
     not_over = Finding("info", f"{year} is not over")
     digests: dict[str, str] = {}
 
@@ -1924,7 +1944,8 @@ def default_year(conn: Connection, today: datetime.date) -> int:
     year end comes before the next year's work, so the compass never moves on while it
     waits. Otherwise :func:`busiest_open_year`.
     """
-    pending = _earliest_pending(conn, today, before=today.year)
+    current = load_closing(conn).year_of(today.isoformat())
+    pending = _earliest_pending(conn, today, before=current)
     if pending is not None:
         return pending
     return busiest_open_year(conn, today)
@@ -1946,23 +1967,26 @@ def busiest_open_year(conn: Connection, today: datetime.date) -> int:
         r["year"]
         for r in conn.execute("SELECT year FROM year_snapshots WHERE superseded_at IS NULL")
     }
+    closing = load_closing(conn)
+    current = closing.year_of(today.isoformat())
     # Bank movements first: they define the year; without any, the documents.
     for query in (
-        "SELECT substr(tx_date, 1, 4) AS y, COUNT(*) AS n FROM bank_transactions GROUP BY y",
-        "SELECT substr(document_date, 1, 4) AS y, COUNT(*) AS n FROM documents"
+        f"SELECT {closing.sql_year('tx_date')} AS y, COUNT(*) AS n FROM bank_transactions"
+        " GROUP BY y",
+        f"SELECT {closing.sql_year('document_date')} AS y, COUNT(*) AS n FROM documents"
         " WHERE is_void = 0 GROUP BY y",
     ):
         counts = {
             int(r["y"]): r["n"]
             for r in conn.execute(query)
-            if r["y"] and int(r["y"]) not in closed and int(r["y"]) <= today.year
+            if r["y"] and int(r["y"]) not in closed and int(r["y"]) <= current
         }
         if counts:
             return max(counts, key=lambda y: (counts[y], -y))  # a tie goes to the earlier year
     constituted = load_constitution_date(conn)
-    if constituted is not None and int(constituted[:4]) == today.year:
-        return today.year
-    return today.year - 1
+    if constituted is not None and closing.year_of(constituted) == current:
+        return current
+    return current - 1
 
 
 def diagnosis_text(diagnosis: Diagnosis) -> str:

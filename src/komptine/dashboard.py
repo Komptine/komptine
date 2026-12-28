@@ -30,6 +30,7 @@ from komptine.db import (
     sql_cents,
     sql_money_sum,
 )
+from komptine.exercise import exercise_end, exercise_start, load_closing
 from komptine.i18n import N_
 from komptine.utils import export_file, export_response
 
@@ -162,19 +163,19 @@ def _conn(request: Request) -> Connection:
 
 
 def _available_years(conn: Connection) -> list[int]:
-    """Get years that have any data (journal entries or bank transactions)."""
+    """Get the exercises that have any data (journal entries or bank transactions)."""
+    closing = load_closing(conn)
     rows = conn.execute(
-        "SELECT DISTINCT CAST(SUBSTR(entry_date, 1, 4) AS INTEGER) AS year "
+        f"SELECT DISTINCT {closing.sql_year('entry_date')} AS year "
         "FROM journal_entries "
         "UNION "
-        "SELECT DISTINCT CAST(SUBSTR(tx_date, 1, 4) AS INTEGER) AS year "
+        f"SELECT DISTINCT {closing.sql_year('tx_date')} AS year "
         "FROM bank_transactions "
         "ORDER BY year DESC"
     ).fetchall()
     years = [r["year"] for r in rows]
     if not years:
-        current = datetime.date.today().year
-        years = [current]
+        years = [closing.year_of(datetime.date.today().isoformat())]
     return years
 
 
@@ -227,7 +228,21 @@ def _base_context(
 
     auth_user = get_authenticated_user(request)
 
+    closing = load_closing(conn)
+
+    def first_day(of: int | str) -> str:
+        """The first day of an exercise, for a page's dates and links."""
+        return closing.start(int(of)) if str(of).isdigit() else f"{of}-01-01"
+
+    def last_day(of: int | str) -> str:
+        """The closing date of an exercise, for a page's dates and links."""
+        return closing.end(int(of)) if str(of).isdigit() else f"{of}-12-31"
+
     return {
+        "first_day": first_day,
+        # MM-DD when the company closes on another date than 31 December, else None.
+        "other_closing": None if closing.is_calendar else closing.month_day,
+        "last_day": last_day,
         "company": _company_name(conn),
         "sole_proprietor": is_sole_proprietor(conn),
         "year": year,
@@ -328,9 +343,9 @@ def _get_linked_documents(
 ) -> list[LinkedDocument]:
     """Query documents for a year with their journal entry and allocation links."""
     if from_date is None:
-        from_date = f"{year}-01-01"
+        from_date = exercise_start(conn, year)
     if to_date is None:
-        to_date = f"{year}-12-31"
+        to_date = exercise_end(conn, year)
 
     # Base document query with optional type filter
     type_clause = ""
@@ -520,13 +535,13 @@ def dashboard_index(request: Request):
 
         # Empty books compute too (zero figures, step 00 next): an error here is a real
         # one and surfaces, as it does on the pages these figures come from.
-        ctx["pnl"] = profit_and_loss(conn, f"{year}-01-01", f"{year}-12-31")
+        ctx["pnl"] = profit_and_loss(conn, exercise_start(conn, year), exercise_end(conn, year))
         ctx["diagnosis"] = diagnose(conn, year, today=datetime.date.today(), linked_conn=None)
         ctx["vat_filing_mode"] = filing_mode(conn)
 
         # Quick actionable counts for the selected year
-        year_start = f"{year}-01-01"
-        year_end = f"{year}-12-31"
+        year_start = exercise_start(conn, year)
+        year_end = exercise_end(conn, year)
         tx_rows = conn.execute(
             _BANK_TX_BASE_SQL + "WHERE bt.tx_date >= ? AND bt.tx_date <= ? "
             "GROUP BY bt.id ORDER BY bt.tx_date, bt.id",
@@ -599,7 +614,7 @@ def dashboard_balance_sheet(request: Request):
     try:
         ctx = _base_context(conn, request, "balance-sheet")
         year = ctx["year"] if ctx["year"] != "all" else ctx["years"][0]
-        year_end = f"{year}-12-31"
+        year_end = exercise_end(conn, year)
         ctx["bs"] = filed_balance_sheet(conn, year_end)
         ctx["cc_rows"] = compte_courant_by_currency(conn, year_end)
         return templates.TemplateResponse(request, "balance_sheet.html", context=ctx)
@@ -607,13 +622,13 @@ def dashboard_balance_sheet(request: Request):
         conn.close()
 
 
-def _parse_fy_start(request: Request, year: int) -> str | None:
-    """Resolve the ``fy_start`` query param to ``YYYY-01-01``, or None.
+def _parse_fy_start(conn: Connection, request: Request, year: int) -> str | None:
+    """Resolve the ``fy_start`` query param to the first day of that year, or None.
 
     A long first exercise is opened by passing ``fy_start=YYYY`` — **a year,
-    nothing else**.  A fiscal exercise always starts on 1 January here: the
-    year-group model (``company_info.pnl_year_groups``) is calendar-year
-    granular, so a mid-year start has no meaning in the accounts and would
+    nothing else**.  The day is the closing date's (1 January unless the company
+    closes on another one): the year-group model (``company_info.pnl_year_groups``)
+    is whole-year granular, so a mid-year start has no meaning in the accounts and would
     silently disagree with every other view (Cadre I, the by-year matrix, the
     XBRL contexts).  A full date would be pasted into ``f"{fy_start}-01-01"``,
     producing the malformed ``2018-10-01-01-01`` which, compared as TEXT
@@ -631,14 +646,14 @@ def _parse_fy_start(request: Request, year: int) -> str | None:
         raise HTTPException(
             400,
             f"Invalid fy_start {raw!r} — expected a year (YYYY). A fiscal exercise "
-            "starts on 1 January; a mid-year start is not supported.",
+            "starts on 1 January, or the day after the company's closing date.",
         )
     if int(raw) > year:
         raise HTTPException(400, f"fy_start {raw} is after {year} — the period would be empty.")
-    return f"{raw}-01-01"
+    return exercise_start(conn, int(raw))
 
 
-def _fy_start_link_year(from_date: str, year: int) -> int | None:
+def _fy_start_link_year(conn: Connection, from_date: str, year: int) -> int | None:
     """The ``fy_start=YYYY`` a template must emit to reproduce ``from_date``.
 
     Templates link between pages by re-emitting the range start, and
@@ -648,7 +663,7 @@ def _fy_start_link_year(from_date: str, year: int) -> int | None:
     fired with no user input at all, the range being auto-derived).  None when
     the range is the plain calendar year and no parameter is needed.
     """
-    start_year = int(from_date[:4])
+    start_year = load_closing(conn).year_of(from_date)
     return start_year if start_year != year else None
 
 
@@ -672,18 +687,18 @@ def dashboard_pnl(request: Request):
     try:
         ctx = _base_context(conn, request, "pnl")
         year = ctx["year"] if ctx["year"] != "all" else ctx["years"][0]
-        override = _parse_fy_start(request, year)
+        override = _parse_fy_start(conn, request, year)
         if override is None and isinstance(ctx["year"], int):
             exercise = exercise_for_year(conn, year)
             if exercise[-1] != year:
                 return RedirectResponse(f"/dashboard/pnl?year={exercise[-1]}", status_code=303)
-            from_date = f"{exercise[0]}-01-01"
+            from_date = exercise_start(conn, exercise[0])
         else:
-            from_date = override or f"{year}-01-01"
-        pnl = profit_and_loss(conn, from_date, f"{year}-12-31")
+            from_date = override or exercise_start(conn, year)
+        pnl = profit_and_loss(conn, from_date, exercise_end(conn, year))
         ctx["pnl"] = pnl
         ctx["fy_start"] = from_date
-        ctx["fy_start_year"] = _fy_start_link_year(from_date, year)
+        ctx["fy_start_year"] = _fy_start_link_year(conn, from_date, year)
         ctx["income_rows"] = [r for r in pnl.rows if r.account_code.startswith("7")]
         ctx["expense_rows"] = [r for r in pnl.rows if r.account_code.startswith("6")]
         return templates.TemplateResponse(request, "pnl.html", context=ctx)
@@ -708,7 +723,9 @@ def _pnl_by_entity_matrix(conn: Connection, years: list[int]) -> dict:
     # replay (profit_and_loss → prior years) runs once, not once per year.
     pnl_cache: dict = {}
     reports = {
-        year: pnl_by_entity(conn, f"{year}-01-01", f"{year}-12-31", _pnl_cache=pnl_cache)
+        year: pnl_by_entity(
+            conn, exercise_start(conn, year), exercise_end(conn, year), _pnl_cache=pnl_cache
+        )
         for year in years
     }
 
@@ -769,19 +786,19 @@ def dashboard_pnl_by_entity(request: Request):
             ctx["matrix"] = _pnl_by_entity_matrix(conn, ctx["years"])
             return templates.TemplateResponse(request, "pnl_by_entity_all.html", context=ctx)
         year = ctx["year"]
-        override = _parse_fy_start(request, year)
+        override = _parse_fy_start(conn, request, year)
         if override is None:
             exercise = exercise_for_year(conn, year)
             if exercise[-1] != year:
                 return RedirectResponse(
                     f"/dashboard/pnl-by-entity?year={exercise[-1]}", status_code=303
                 )
-            from_date = f"{exercise[0]}-01-01"
+            from_date = exercise_start(conn, exercise[0])
         else:
             from_date = override
-        ctx["report"] = pnl_by_entity(conn, from_date, f"{year}-12-31")
+        ctx["report"] = pnl_by_entity(conn, from_date, exercise_end(conn, year))
         ctx["fy_start"] = from_date
-        ctx["fy_start_year"] = _fy_start_link_year(from_date, year)
+        ctx["fy_start_year"] = _fy_start_link_year(conn, from_date, year)
         return templates.TemplateResponse(request, "pnl_by_entity.html", context=ctx)
     finally:
         conn.close()
@@ -819,8 +836,8 @@ def _pnl_year_columns(conn: Connection, years: list[int]) -> list[dict]:
                 "key": str(members[-1]),
                 "label": label,
                 "years": members,
-                "start": f"{members[0]}-01-01",
-                "end": f"{members[-1]}-12-31",
+                "start": exercise_start(conn, members[0]),
+                "end": exercise_end(conn, members[-1]),
             }
         )
     return columns
@@ -942,7 +959,7 @@ def dashboard_journal(request: Request):
             "LEFT JOIN journal_entry_lines jel ON jel.entry_id = je.id "
             "WHERE je.entry_date >= ? AND je.entry_date <= ?"
         )
-        params: list = [f"{year}-01-01", f"{year}-12-31"]
+        params: list = [exercise_start(conn, year), exercise_end(conn, year)]
         if code_filter != "ALL":
             query += " AND je.journal_code = ?"
             params.append(code_filter)
@@ -965,7 +982,7 @@ def dashboard_journal(request: Request):
         counts_rows = conn.execute(
             "SELECT journal_code, COUNT(*) AS n FROM journal_entries "
             "WHERE entry_date >= ? AND entry_date <= ? GROUP BY journal_code",
-            (f"{year}-01-01", f"{year}-12-31"),
+            (exercise_start(conn, year), exercise_end(conn, year)),
         ).fetchall()
         counts = {r["journal_code"]: r["n"] for r in counts_rows}
         total_count = sum(counts.values())
@@ -977,7 +994,7 @@ def dashboard_journal(request: Request):
             "FROM entry_deletions "
             "WHERE entry_date >= ? AND entry_date <= ? "
             "ORDER BY deleted_at DESC LIMIT 50",
-            (f"{year}-01-01", f"{year}-12-31"),
+            (exercise_start(conn, year), exercise_end(conn, year)),
         ).fetchall()
 
         # Active accounts for the "add entry" modal dropdown
@@ -1003,7 +1020,9 @@ def dashboard_journal(request: Request):
             try:
                 from komptine.fixed_assets import derived_depreciation_atoms
 
-                for atom in derived_depreciation_atoms(conn, f"{year}-01-01", f"{year}-12-31"):
+                for atom in derived_depreciation_atoms(
+                    conn, exercise_start(conn, year), exercise_end(conn, year)
+                ):
                     acct_row = conn.execute(
                         "SELECT label FROM accounts WHERE code = ?",
                         (atom.account_code,),
@@ -1058,7 +1077,7 @@ def dashboard_fixed_assets(request: Request):
         # balance sheet.  The
         # year-agnostic "all years" view deliberately keeps the whole register.
         assets = list_assets(
-            conn, acquired_through=f"{year}-12-31" if isinstance(year, int) else None
+            conn, acquired_through=exercise_end(conn, year) if isinstance(year, int) else None
         )
 
         # Batch-fetch document IDs linked to bank transactions via allocations
@@ -1156,10 +1175,11 @@ def dashboard_fixed_assets(request: Request):
 
         reg_cost: dict[str, Decimal] = {}
         reg_accum: dict[str, Decimal] = {}
-        ouv_year = int(ouv_date[:4]) if ouv_date else 0
+        ouv_year = load_closing(conn).year_of(ouv_date) if ouv_date else 0
+        ouv_start = exercise_start(conn, ouv_year) if ouv_date else ""
         for a in assets:
             # Carry-over = acquired before the OUV year
-            if a.acquisition_date >= f"{ouv_year}-01-01":
+            if a.acquisition_date >= ouv_start:
                 continue
             reg_cost[a.asset_account] = (
                 reg_cost.get(a.asset_account, Decimal("0")) + a.acquisition_cost
@@ -1340,7 +1360,7 @@ def dashboard_positions(request: Request):
         ctx = _base_context(conn, request, "positions")
         year = int(ctx["year"] if ctx["year"] != "all" else ctx["years"][0])
         ctx["year"] = year
-        valuation_date = f"{year}-12-31"
+        valuation_date = exercise_end(conn, year)
 
         # ── Positions ──────────────────────────────────────────
         show_closed = request.query_params.get("show_closed", "0") == "1"
@@ -1411,8 +1431,8 @@ def dashboard_positions(request: Request):
         # Non-EUR P&L is sourced SOLELY from the register and settlement
         # anchors (position_pnl_breakdown): real class 6-7 accounts at their
         # anchor value, pure revaluation on 655/755, realisations on 752/652.
-        from_date = f"{year}-01-01"
-        to_date = f"{year}-12-31"
+        from_date = exercise_start(conn, year)
+        to_date = exercise_end(conn, year)
         breakdown = position_pnl_breakdown(conn, from_date, to_date)
         is_account_rows = []
         net_fx = Decimal("0")
@@ -1523,8 +1543,8 @@ def _compute_wage_debug(conn, year: int, wage_redist: dict | None) -> dict | Non
 
     redist_entry_id = wage_redist["entry_id"]
     exercise = exercise_for_year(conn, year)
-    start = f"{exercise[0]}-01-01"
-    end = f"{exercise[-1]}-12-31"
+    start = exercise_start(conn, exercise[0])
+    end = exercise_end(conn, exercise[-1])
 
     zero = Decimal("0")
 
@@ -1700,7 +1720,9 @@ def dashboard_year_end(request: Request):
             # shows the other half's residual as a gap.
             exercise = exercise_for_year(conn, year)
             ctx["balance_62"] = str(
-                _class62_balance(conn, f"{exercise[0]}-01-01", f"{exercise[-1]}-12-31")
+                _class62_balance(
+                    conn, exercise_start(conn, exercise[0]), exercise_end(conn, exercise[-1])
+                )
             )
             try:
                 # No from_date: wage_reconciliation resolves the same exercise
@@ -2389,8 +2411,8 @@ def dashboard_vehicles(request: Request):
         vehicles = list_vehicles(
             conn,
             include_inactive=True,
-            held_from=f"{year}-01-01" if isinstance(year, int) else None,
-            held_through=f"{year}-12-31" if isinstance(year, int) else None,
+            held_from=exercise_start(conn, year) if isinstance(year, int) else None,
+            held_through=exercise_end(conn, year) if isinstance(year, int) else None,
         )
         vehicle_data = []
         for v in vehicles:
@@ -3289,16 +3311,16 @@ def dashboard_documents(request: Request):
         from_date: str | None = None
         to_date: str | None = None
         if date_range == "all":
-            from_date = f"{min(years)}-01-01"
-            to_date = f"{max(years)}-12-31"
+            from_date = exercise_start(conn, min(years))
+            to_date = exercise_end(conn, max(years))
         elif date_range == "custom" and custom_from and custom_to:
             from_date = custom_from
             to_date = custom_to
         elif date_range != "custom":
             try:
                 range_year = int(date_range)
-                from_date = f"{range_year}-01-01"
-                to_date = f"{range_year}-12-31"
+                from_date = exercise_start(conn, range_year)
+                to_date = exercise_end(conn, range_year)
             except ValueError:
                 pass
 
@@ -3347,8 +3369,8 @@ def dashboard_documents_search(request: Request):
             return JSONResponse([])
 
         years = _available_years(conn)
-        from_date = f"{min(years)}-01-01"
-        to_date = f"{max(years)}-12-31"
+        from_date = exercise_start(conn, min(years))
+        to_date = exercise_end(conn, max(years))
 
         all_docs = _get_linked_documents(
             conn, min(years), "all", from_date=from_date, to_date=to_date
@@ -3812,7 +3834,7 @@ def dashboard_bank(request: Request):
             tx_rows = conn.execute(
                 _BANK_TX_BASE_SQL + "WHERE bt.tx_date >= ? AND bt.tx_date <= ? "
                 "GROUP BY bt.id ORDER BY bt.tx_date, bt.id",
-                [f"{year}-01-01", f"{year}-12-31"],
+                [exercise_start(conn, year), exercise_end(conn, year)],
             ).fetchall()
 
         iban_to_bank = _bank_account_names(conn)
@@ -4023,7 +4045,7 @@ def dashboard_bank_sorted(request: Request):
             tx_rows = conn.execute(
                 _BANK_TX_BASE_SQL + "WHERE bt.tx_date >= ? AND bt.tx_date <= ? "
                 "GROUP BY bt.id " + order_clause,
-                [f"{year}-01-01", f"{year}-12-31"],
+                [exercise_start(conn, year), exercise_end(conn, year)],
             ).fetchall()
 
         iban_to_bank = _bank_account_names(conn)
@@ -4058,7 +4080,7 @@ def dashboard_bank_page(request: Request):
             params: list = []
         else:
             where = "WHERE bt.tx_date >= ? AND bt.tx_date <= ? "
-            params = [f"{year}-01-01", f"{year}-12-31"]
+            params = [exercise_start(conn, year), exercise_end(conn, year)]
         if iban:
             where += ("AND " if where else "WHERE ") + "bt.bank_account = ? "
             params.append(iban)
@@ -4121,7 +4143,7 @@ def dashboard_bank_export(request: Request):
         extra_joins = ""
         if year != "all":
             where_parts.append("bt.tx_date >= ? AND bt.tx_date <= ?")
-            params += [f"{year}-01-01", f"{year}-12-31"]
+            params += [exercise_start(conn, year), exercise_end(conn, year)]
         if iban:
             where_parts.append("bt.bank_account = ?")
             params.append(iban)
@@ -4251,8 +4273,8 @@ def _bank_opening_balances(
     convention) exist only for journal-anchored keys — the caller renders the
     "Δ vs GL" cross-check only for those.
     """
-    start = f"{year}-01-01"
-    end = f"{year}-12-31"
+    start = exercise_start(conn, year)
+    end = exercise_end(conn, year)
     zero = Decimal("0")
 
     opening_by_key: dict[tuple[str, str], Decimal] = {}
@@ -4372,7 +4394,7 @@ def dashboard_sanity(request: Request):
             "WHERE tx_date >= ? AND tx_date <= ? "
             "GROUP BY bank_account, currency "
             "ORDER BY bank_account, currency",
-            (f"{year}-01-01", f"{year}-12-31"),
+            (exercise_start(conn, year), exercise_end(conn, year)),
         ).fetchall()
 
         # Opening balances per (IBAN, currency), anchored on the journal (with
@@ -4559,7 +4581,7 @@ def dashboard_sanity(request: Request):
             ") sub "
             "GROUP BY doc_status, bank_account "
             "ORDER BY doc_status, bank_account",
-            (f"{year}-01-01", f"{year}-12-31"),
+            (exercise_start(conn, year), exercise_end(conn, year)),
         ).fetchall()
 
         status_order = ["Documented", "Offset", "Implied", "N/A", "Partial", "Undocumented"]
@@ -4633,7 +4655,7 @@ def dashboard_sanity(request: Request):
             "WHERE bt.tx_date >= ? AND bt.tx_date <= ? "
             "AND je.id IS NULL "
             "GROUP BY bt.bank_account ORDER BY bt.bank_account",
-            (f"{year}-01-01", f"{year}-12-31"),
+            (exercise_start(conn, year), exercise_end(conn, year)),
         ).fetchall()
         ctx["unbooked_by_account"], ctx["unbooked_total_count"] = _build_tally(unbooked_rows)
 
@@ -4662,7 +4684,7 @@ def dashboard_sanity_checks(request: Request, year: int):
         audit_result = run_audit(conn, year=year, skip_checks={"balance_sheet_equation"})
         # The balance sheet as filed: the equation it shows is the same (every
         # presentation move is debit/credit neutral), the totals are the BNB's.
-        bs = filed_balance_sheet(conn, f"{year}-12-31")
+        bs = filed_balance_sheet(conn, exercise_end(conn, year))
         checks = [
             {
                 "name": c.name,
@@ -4866,7 +4888,7 @@ def _coverage_data(conn: Connection, year: int) -> dict:
     tx_rows = conn.execute(
         _BANK_TX_BASE_SQL + "WHERE bt.tx_date >= ? AND bt.tx_date <= ? "
         "GROUP BY bt.id ORDER BY bt.tx_date, bt.id",
-        [f"{year}-01-01", f"{year}-12-31"],
+        [exercise_start(conn, year), exercise_end(conn, year)],
     ).fetchall()
     enriched = _enrich_bank_txs(tx_rows, iban_to_bank, exempt)
 
@@ -6146,7 +6168,7 @@ def dashboard_entity_accounts(request: Request):
     try:
         ctx = _base_context(conn, request, "entity-accounts")
         year = ctx["year"] if ctx["year"] != "all" else ctx["years"][0]
-        date_start, date_end = f"{year}-01-01", f"{year}-12-31"
+        date_start, date_end = exercise_start(conn, year), exercise_end(conn, year)
 
         # Two lighter queries instead of one 7-table JOIN.
         # Bank-transaction entity path (3 joins, no document table).
@@ -6391,7 +6413,7 @@ def dashboard_ledger(request: Request, account_code: str):
         # not a balance this year's ledger builds on.  Only balance-sheet
         # accounts carry one.
         is_pnl_account = acct is not None and acct["account_type"] in ("income", "expense")
-        from_date = request.query_params.get("from_date", f"{year}-01-01")
+        from_date = request.query_params.get("from_date", exercise_start(conn, year))
         ctx["from_date"] = from_date
 
         native_ccy = detect_account_currency(conn, account_code)
@@ -6402,7 +6424,7 @@ def dashboard_ledger(request: Request, account_code: str):
             conn,
             account_code,
             from_date=from_date,
-            to_date=f"{year}-12-31",
+            to_date=exercise_end(conn, year),
             fx_convert=fx_convert,
         )
         ctx["rows"] = ledger_rows
@@ -6416,7 +6438,7 @@ def dashboard_ledger(request: Request, account_code: str):
             opening_balance = Decimal("0")
         else:
             prior_rows = account_ledger(
-                conn, account_code, to_date=f"{int(year) - 1}-12-31", fx_convert=fx_convert
+                conn, account_code, to_date=exercise_end(conn, int(year) - 1), fx_convert=fx_convert
             )
             opening_balance = prior_rows[-1].balance if prior_rows else Decimal("0")
         ctx["prior_rows"] = prior_rows
@@ -6426,7 +6448,7 @@ def dashboard_ledger(request: Request, account_code: str):
         # : the native ledger above (BTC quantities, USD
         # nominals) bridges to the euro balance-sheet line through the
         # position register.  None for EUR accounts / position-free ledgers.
-        recon = ledger_position_reconciliation(conn, account_code, f"{year}-12-31")
+        recon = ledger_position_reconciliation(conn, account_code, exercise_end(conn, year))
         if recon is not None:
             ctx["position_reconciliation"] = recon
         all_rows_currencies = {
@@ -6439,7 +6461,7 @@ def dashboard_ledger(request: Request, account_code: str):
         fx_currencies = {r.original_currency for r in ledger_rows if r.original_currency}
         ctx["has_fx"] = bool(fx_currencies) and fx_convert
         if ctx["has_fx"]:
-            rate_date = f"{year}-12-31"
+            rate_date = exercise_end(conn, year)
             fx_rates: dict[str, str] = {}
             for ccy in sorted(fx_currencies):
                 rate_row = conn.execute(
@@ -6455,8 +6477,8 @@ def dashboard_ledger(request: Request, account_code: str):
             ctx["derived_vat_rows"] = computed_vat_detail(
                 conn,
                 account_code,
-                from_date=f"{year}-01-01",
-                to_date=f"{year}-12-31",
+                from_date=exercise_start(conn, year),
+                to_date=exercise_end(conn, year),
             )
         # Fixed-asset depreciation shortfall is materialised as synthetic AMO
         # rows inside account_ledger (source="depreciation") — the same rows
@@ -6487,7 +6509,9 @@ def dashboard_ledger(request: Request, account_code: str):
             from komptine.positions import position_pnl_breakdown
 
             try:
-                breakdown = position_pnl_breakdown(conn, f"{year}-01-01", f"{year}-12-31")
+                breakdown = position_pnl_breakdown(
+                    conn, exercise_start(conn, year), exercise_end(conn, year)
+                )
             except Exception:
                 breakdown = {}
             ctx["derived_fx_amount"] = breakdown.get(account_code, Decimal("0"))
@@ -6662,8 +6686,8 @@ def dashboard_entry_links(request: Request):
         year = ctx["year"]
 
         if isinstance(year, int):
-            year_start = f"{year}-01-01"
-            year_end = f"{year}-12-31"
+            year_start = exercise_start(conn, year)
+            year_end = exercise_end(conn, year)
             date_filter = "AND je.entry_date >= ? AND je.entry_date <= ?"
             date_params: tuple = (year_start, year_end)
             orphan_filter = "AND d.document_date >= ? AND d.document_date <= ?"
@@ -6860,10 +6884,12 @@ def dashboard_export(request: Request):
         ctx["schema"] = schema
         ctx["legal_form"] = legal_form
         ctx["display_map"] = {k: d for k, d, _, _, _ in _get_sections_for_schema(schema)}
-        if isinstance(year, int):
+        # The annual accounts are not computed for another closing date yet: the tab says
+        # so, and the page keeps its other exports.
+        if isinstance(year, int) and ctx["other_closing"] is None:
             from komptine.biztax import exercise_for_year
 
-            fy_start_r = _parse_fy_start(request, year)
+            fy_start_r = _parse_fy_start(conn, request, year)
             if fy_start_r is None and exercise_for_year(conn, year)[-1] != year:
                 end_year = exercise_for_year(conn, year)[-1]
                 return RedirectResponse(
@@ -7238,7 +7264,7 @@ def dashboard_export_xbrl(request: Request):
         # date and silently shifts the exported filing period.
         # No override → compute_annual_accounts derives the exercise window
         # itself (default_fy_start); a stub year redirects to the end year.
-        fy_start = _parse_fy_start(request, year)
+        fy_start = _parse_fy_start(conn, request, year)
         try:
             data = compute_annual_accounts(
                 conn,
@@ -7313,7 +7339,7 @@ def dashboard_export_ixbrl(request: Request):
         # date and silently shifts the exported filing period.
         # No override → compute_annual_accounts derives the exercise window
         # itself (default_fy_start); a stub year redirects to the end year.
-        fy_start = _parse_fy_start(request, year)
+        fy_start = _parse_fy_start(conn, request, year)
         try:
             data = compute_annual_accounts(
                 conn,

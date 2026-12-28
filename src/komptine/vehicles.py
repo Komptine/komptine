@@ -263,6 +263,9 @@ def add_vehicle(
     _commit: bool = True,
 ) -> str:
     """Create a vehicle; callers using ``_commit=False`` commit with their audit row."""
+    from komptine.exercise import require_calendar_year
+
+    require_calendar_year(conn, "the vehicle register")
     _check_fuel_and_co2(fuel_type, co2_gkm)
     _check_order_date(order_date, acquisition_date)
 

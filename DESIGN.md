@@ -57,6 +57,9 @@ use account 109. There is no corporate filing stage or derived income tax.
 ### [Partnerships that owe no deposit](design/partnerships.md)
 An SNC/VOF or SComm/CommV that owes no deposit of its annual accounts (art. 3:9 CSA) finishes its year end: the form recorded by its name beside the model (`legal_form_code`, `company.is_partnership`), a recorded yearly « no deposit » decision with its ground and basis, and stage 1 of `annual_filings` recording the partners' approval through the same row, so every filed-year guard holds. Indicative: no real partnership's year has been run through it. What is not covered: a partnership that must deposit, the annual accounts in the legal layout, the partners' side.
 
+### [A financial year that does not close on 31 December](design/financial-year.md)
+What an exercise is, what follows the closing date, what stays on the calendar year, and what is refused for now.
+
 ### [Names: the program and the display name](design/naming.md)
 Why the program is komptine everywhere one types or parses a name, while what a person sees takes the display name (`KOMPTINE_DISPLAY_NAME`, « Komptine » by default): pages, messages, the generated files' software fields, and the browser's cookie and storage names, so that a deployment keeps its name, and its users their sessions, across an upgrade.
 

@@ -145,7 +145,7 @@ entry keeps its snapshot). Every writer is audited and refuses a closed year. A 
 writes nothing, the accounts it would have added to the chart included.
 
 **The answer is the state at the closing date, never a movement.** The human gives what stands
-on 31 December — the inventory, the provisions still needed, what is judged lost on an invoice —
+on the closing date (31 December, or the company's own: `design/financial-year.md`) — the inventory, the provisions still needed, what is judged lost on an invoice —
 and komptine books the difference with the books. A state can be checked against a paper; a
 movement cannot, and an agent asked for « the change » would compute it from books that may be
 wrong. For the same reason an answer must mention everything already in the books: a stock

@@ -37,6 +37,10 @@ def _setup_db():
             notes TEXT
         );
 
+        CREATE TABLE company_info (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
         CREATE TABLE year_snapshots (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             year INTEGER NOT NULL,

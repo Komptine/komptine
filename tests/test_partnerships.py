@@ -600,6 +600,7 @@ def test_legacy_handover_of_a_company_that_deposits(srl, registered):
     """With no partnership or deposit decision, an old mark still stands if VAT
     eligibility is unchanged. An enterprise number alone now means gross costs."""
     from komptine.doctor import _COVERED_WHEN_PRESENT, _books_queries, _tax_input_queries
+    from komptine.exercise import CALENDAR
 
     if registered:
         set_company(srl, {"vat_number": f"BE{ENTERPRISE}"}, username="tester")
@@ -607,7 +608,7 @@ def test_legacy_handover_of_a_company_that_deposits(srl, registered):
     _hand_over(srl)
     before = hashlib.sha256()
     for queries in (_books_queries, _tax_input_queries):
-        for table, sql, params in queries("2025-01-01", "2025-12-31"):
+        for table, sql, params in queries(CALENDAR, "2025-01-01", "2025-12-31"):
             rows = srl.execute(sql, params).fetchall()
             if not rows and table in _COVERED_WHEN_PRESENT:
                 continue  # a year-end table nothing was recorded in writes nothing either

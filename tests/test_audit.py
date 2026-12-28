@@ -2893,13 +2893,16 @@ def test_a_normal_number_is_not_flagged(db_conn):
 # years its subjects fall in.
 
 
-def test_years_from_extracts_and_sorts_distinct_years():
-    assert audit._years_from(["2023-05-01", "2021-12-31", "2023-01-01"]) == ["2021", "2023"]
+def test_years_from_extracts_and_sorts_distinct_years(db_conn):
+    assert audit._years_from(db_conn, ["2023-05-01", "2021-12-31", "2023-01-01"]) == [
+        "2021",
+        "2023",
+    ]
 
 
-def test_years_from_marks_an_undated_subject():
+def test_years_from_marks_an_undated_subject(db_conn):
     """A missing or unparseable date is reported as "?", never dropped."""
-    assert audit._years_from([None, "", "not-a-date", "2022-03-01"]) == ["2022", "?"]
+    assert audit._years_from(db_conn, [None, "", "not-a-date", "2022-03-01"]) == ["2022", "?"]
 
 
 def test_a_passing_global_check_carries_no_years(clean_db):

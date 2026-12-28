@@ -1,0 +1,83 @@
+# A financial year that does not close on 31 December
+
+A Belgian company chooses its closing date in its statutes: 30 June and 30 September are common.
+This note says what an « exercise » is in komptine, what follows it, what stays on the calendar
+year, and what is refused for now.
+
+## The rule
+
+- `company_info.financial_year_end` holds the closing date as `MM-DD`, always the last day of a
+  month. **Absent means 31 December**: a calendar company sets nothing and nothing changes for it.
+- An exercise is named after the **calendar year it closes in**. For a company closing on 30 June,
+  exercise 2026 runs from 2025-07-01 to 2026-06-30. Every stored `year` that names an exercise
+  (snapshots, filings, tax decisions, accruals) keeps its column and its type.
+- `exercise.Closing` is the only place that turns an exercise into dates and a date into its
+  exercise. Never write `f"{year}-12-31"`, `date.year` or `date[:4]` for an exercise: use
+  `closing.bounds(year)`, `closing.year_of(date)`, and `closing.sql_year(column)` in SQL.
+- The six closed-year triggers read the setting themselves (migration 507), so that raw SQL is
+  refused on the right side of the closing date too. They compare **months** only: since a closing
+  date is the last day of a month, 29 February needs no special case.
+
+## Setting it
+
+`komptine company set --year-end 06-30 --basis "art. 10 of the statutes" --username …`
+
+- The basis is mandatory and audited.
+- The setting is **refused once data exists by exercise**: a closed or filed year, recorded filing
+  data, tax advice, accruals, wage redistributions, a long first exercise, an asset with earlier
+  depreciation, a vehicle, a position. Those rows name an exercise by its number, and changing the
+  closing date would silently move them to other dates. It is a setting to make at setup.
+
+## What follows the exercise
+
+The result, the balance sheet, retained earnings, depreciation (pro rata in days of the exercise),
+the corporate tax computation and its loss carryforward, year-close snapshots, the integrity check,
+closed-year locks, accruals, write-downs, the audit checks, the doctor and the dashboard's periods.
+
+- **The year end** (`design/year-end.md`): the invoices unpaid at the closing date are booked on
+  that date and settled in the next exercise; the stock, the provisions and the write-downs on
+  customer invoices are answered for the closing date, and the taxed reserve of an exercise starts
+  on the eve of its first day. Those answers, write-downs and settlements are held by exercise, so
+  they refuse a change of closing date too.
+
+- **The hold on locked years** (`locked_years.py`): the dates a write reaches are read as
+  exercises, and so are the years a caller answers for (`exempt`). VAT years stay calendar years
+  there: a calendar year is never later than the exercise of its dates, and the hold watches every
+  locked year from the earliest one named, so none is missed.
+- **A whole first annuity** (`design/sole-proprietors.md`): one per exercise; « the year the
+  activity starts » is the exercise of the start date, whole only from its first month.
+
+- **Assessment year**: the closing year for a closing before 31 December, the year after it for a
+  31 December closing (`Closing.assessment_year`).
+- **VAT quarters in a snapshot**: the four quarters that end inside the exercise.
+
+## What stays on the calendar year
+
+VAT returns and listings, the 281.xx slips, and the time limit to deduct input VAT: the law sets
+them on the calendar year whatever the statutes say.
+
+## What is refused
+
+A part that was not converted calls `require_calendar_year(conn, what)` and raises. A refusal is
+better than a figure over the wrong twelve months. Refused today:
+
+| Part | Why it is not a change of dates only |
+|---|---|
+| BNB annual accounts (XBRL/iXBRL), import of a filed XBRL | contexts and comparatives name calendar periods |
+| BizTax fill sheet and PDF, 275 U, 275 F, the tax-advice facts | advance-payment dates and per-year rates follow the exercise |
+| Vehicle register | rates are set by calendar year of use |
+| Foreign-currency positions | revalued at 31 December rates |
+| SAF-T | periods are numbered from January |
+
+Two foreign-currency helpers keep the 31 December rate of the calendar year, and feed no booked
+figure: the size check that suggests a match between two currencies, and the EUR reference column
+of `reports.compte_courant_by_currency`.
+
+Also not supported: a **transitional exercise**, shorter or longer than twelve months, when a
+company changes its closing date.
+
+## Tests
+
+`tests/test_exercise.py`: a synthetic company closing on 30 June, on both sides of the date, in
+Python, in SQL and under the raw triggers; its year end (unpaid invoices, stock, write-downs); every dashboard page answers for it as for a
+31 December company, except the refused ones.

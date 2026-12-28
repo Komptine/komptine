@@ -67,6 +67,7 @@ SETTINGS: tuple[Setting, ...] = (
     Setting("contact_email", "Contact e-mail"),
     Setting("contact_phone", "Contact phone"),
     Setting("card_payment_ibans", "Card-payment processors' IBANs (comma-separated)"),
+    Setting("financial_year_end", "Closing date of the financial year (MM-DD, default 12-31)"),
     Setting(
         "journal_source", "Tag of the accountants' journal archive (default accountant_journal)"
     ),
@@ -269,6 +270,10 @@ def _clean(key: str, value: str) -> str:
         raise ValidationError(f"contact_email {value!r} is not an e-mail address")
     if key == "card_payment_ibans":
         return _card_payment_ibans(value)
+    if key == "financial_year_end":
+        from komptine.exercise import parse_closing
+
+        return parse_closing(text).month_day
     if key == "ticket_item_natures":
         from komptine.stripe_payouts import parse_item_natures
 
@@ -561,10 +566,11 @@ def _latest_locked_vat_date(conn: Connection) -> str | None:
     """Latest ISO calendar date (inclusive) whose VAT treatment is locked by a close,
     BNB/BizTax filing, or filed VAT period.
 
-    Closed and BNB/BizTax-filed years lock through ``YYYY-12-31``; a filed VAT
+    Closed and BNB/BizTax-filed years lock through their closing date; a filed VAT
     quarter or month locks only through that period's own end date (e.g. ``2026-03-31``
     for 2026-Q1), allowing mid-year regime transitions from the next quarter onward.
     """
+    from komptine.exercise import exercise_end
     from komptine.vat import submission_is_filed
 
     dates: list[str] = []
@@ -575,7 +581,7 @@ def _latest_locked_vat_date(conn: Connection) -> str | None:
     ):
         row = conn.execute(sql).fetchone()
         if row and row[0] is not None:
-            dates.append(f"{int(row[0]):04d}-12-31")
+            dates.append(exercise_end(conn, int(row[0])))
     for r in conn.execute("SELECT period_type, year, period FROM vat_filings").fetchall():
         dates.append(_period_end_date(r["period_type"], int(r["year"]), int(r["period"])))
     for r in conn.execute(
@@ -833,12 +839,58 @@ def preserve_legacy_vat_policy(conn: Connection, *, username: str) -> None:
     )
 
 
+#: What is recorded per exercise, or valued at its closing date: ``(what, query)``. Another
+#: closing date would give it to other dates.
+_HELD_PER_EXERCISE = (
+    ("closed years", "SELECT 1 FROM year_snapshots WHERE superseded_at IS NULL"),
+    ("filed years", "SELECT 1 FROM annual_filings"),
+    ("data for the annual accounts", "SELECT 1 FROM bnb_filing_data"),
+    ("data for the corporate tax return", "SELECT 1 FROM biztax_filing_data"),
+    ("a published tax advice", "SELECT 1 FROM tax_advice"),
+    ("playbook steps marked done", "SELECT 1 FROM playbook_steps"),
+    ("prepaid or deferred amounts", "SELECT 1 FROM accruals"),
+    ("a yearly breakdown of the wages", "SELECT 1 FROM wage_redistributions"),
+    ("a long first exercise", "SELECT 1 FROM company_info WHERE key = 'pnl_year_groups'"),
+    (
+        "assets with an earlier depreciation",
+        "SELECT 1 FROM fixed_assets WHERE is_void = 0 AND prior_accumulated_through_year > 0",
+    ),
+    ("stock or provisions answered at a year end", "SELECT 1 FROM year_end_answers"),
+    ("write-downs of customer invoices", "SELECT 1 FROM receivable_write_downs"),
+    ("invoices booked unpaid and settled", "SELECT 1 FROM open_item_settlements"),
+    ("vehicles", "SELECT 1 FROM vehicles"),
+    ("positions in other currencies", "SELECT 1 FROM positions WHERE is_void = 0"),
+)
+
+
+def _check_closing_change(conn: Connection, old: str | None, new: str | None) -> None:
+    """Refuse another closing date once something is recorded under the present one.
+
+    A company that changes its closing date has one transitional exercise, shorter or
+    longer than a year, which komptine does not compute yet: the setting is for a company
+    that always closed on that date, recorded before its first year end.
+    """
+    if (old or "12-31") == (new or "12-31"):
+        return
+    held = [
+        what
+        for what, query in _HELD_PER_EXERCISE
+        if conn.execute(f"{query} LIMIT 1").fetchone() is not None
+    ]
+    if held:
+        raise ValidationError(
+            f"the closing date cannot change: {display_name()} holds {', '.join(held)}, by"
+            f" exercises closing on {old or '12-31'}"
+        )
+
+
 def set_company(
     conn: Connection,
     changes: dict[str, str | None],
     *,
     username: str,
     effective_from: str | None = None,
+    basis: str | None = None,
 ) -> dict[str, tuple[str | None, str | None]]:
     """Record company settings, audited; returns ``{key: (old, new)}`` for what changed.
 
@@ -855,6 +907,10 @@ def set_company(
     record its enterprise number first, with VAT identification still outstanding.
     Explicitly removing a registered number clears a non-exempt regime unless the
     caller supplies the regime again. Only quarterly filing can remain active.
+
+    ``financial_year_end`` needs a ``basis`` (the article of the statutes), kept in the
+    audit log, and is refused once something is recorded by exercise
+    (:func:`_check_closing_change`).
 
     Every check runs before the first write, and nothing is committed here — the
     own entity and its VAT numbers included (audited too): the caller commits, so a
@@ -922,6 +978,13 @@ def set_company(
     ):
         changed["vat_regime"] = (current["vat_regime"], None)
     _check_identity_changes(conn, current, changed)
+    ground = (basis or "").strip()
+    if "financial_year_end" in changed:
+        if not ground:
+            raise ValidationError(
+                "the closing date needs a basis: the article of the statutes that sets it"
+            )
+        _check_closing_change(conn, *changed["financial_year_end"])
 
     from komptine.vat import deductible_for_identity, load_company_vat_policy
 
@@ -1013,7 +1076,10 @@ def set_company(
                 "INSERT OR REPLACE INTO company_info (key, value) VALUES (?, ?)", (key, new)
             )
             action = "update" if old is not None else "create"
-        log_audit(conn, who, action, "company_info", key, {"value": {"old": old, "new": new}})
+        detail = {"value": {"old": old, "new": new}}
+        if key == "financial_year_end":
+            detail["basis"] = {"old": None, "new": ground}
+        log_audit(conn, who, action, "company_info", key, detail)
     if needs_hist_write:
         hist_change = _update_vat_deductibility_history(
             conn,

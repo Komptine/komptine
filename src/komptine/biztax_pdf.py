@@ -533,8 +533,10 @@ def write_biztax_pdf_file(conn: Connection, path: str | Path, year: int) -> None
         load_all_biztax_filing_data,
         load_constitution_date,
     )
+    from komptine.exercise import require_calendar_year
     from komptine.form275f import company_275f_info
 
+    require_calendar_year(conn, "the corporate tax calculation as a PDF")
     tax_return = compute_tax_return(conn, year)
     filing_data = load_all_biztax_filing_data(conn, year)
     company = company_275f_info(conn)

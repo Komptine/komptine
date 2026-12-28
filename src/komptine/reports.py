@@ -11,6 +11,7 @@ from komptine.accounts import is_contra_account
 from komptine.company import is_sole_proprietor
 from komptine.db import Connection, sql_money_sum
 from komptine.exceptions import KomptineError
+from komptine.exercise import exercise_of, load_closing
 from komptine.i18n import M_, join_messages
 
 logger = logging.getLogger("komptine.reports")
@@ -837,7 +838,8 @@ def _appropriation_split(
 
         _cache[key] = bnb_filed_calendar_years(conn)
     filed: frozenset[int] = _cache[key]
-    window_years = set(range(int(from_date[:4]), int(to_date[:4]) + 1))
+    closing = load_closing(conn)
+    window_years = set(closing.exercises_touched(from_date, to_date))
 
     zero = Decimal("0")
     # Per code: (open debit, open credit, filed debit, filed credit).
@@ -854,7 +856,7 @@ def _appropriation_split(
     elif window_years - filed:
         ph = ",".join("?" for _ in codes)
         for r in conn.execute(
-            "SELECT jel.account_code AS code, CAST(SUBSTR(je.entry_date, 1, 4) AS INTEGER) AS yr, "
+            f"SELECT jel.account_code AS code, {closing.sql_year('je.entry_date')} AS yr, "
             f"COALESCE({sql_money_sum('jel.debit')}, 0) AS d, "
             f"COALESCE({sql_money_sum('jel.credit')}, 0) AS c "
             "FROM journal_entry_lines jel "
@@ -917,7 +919,7 @@ def _pretax_pnl(
     booked in the journal (shortfall-aware — see
     :func:`komptine.fixed_assets.depreciation_shortfall_by_account`): register-only
     books get the full injection, booked ODs flow through the journal rows
-    and suppress it.  Requires a full calendar year range to include
+    and suppress it.  Requires a full financial year range to include
     depreciation.
     """
     if _cache is None:
@@ -1013,19 +1015,17 @@ def _pretax_pnl(
     # net of any dotation OD already booked in the journal for the same
     # window (booked-OD convention) — the journal rows above carry the booked
     # part, so injecting the full register expectation would double-count.
-    # depreciation_shortfall_by_account requires a single full calendar year,
+    # depreciation_shortfall_by_account requires a single full financial year,
     # so loop per-year when the period spans multiple years.
     from komptine.fixed_assets import depreciation_shortfall_by_account
 
+    closing = load_closing(conn)
     dep_by_account: dict[str, Decimal] = {}
-    for _yr in range(int(from_date[:4]), int(to_date[:4]) + 1):
-        _yr_start = f"{_yr}-01-01"
-        _yr_end = f"{_yr}-12-31"
-        if _yr_start >= from_date and _yr_end <= to_date:
-            for _acct, _shortfall in depreciation_shortfall_by_account(
-                conn, _yr_start, _yr_end
-            ).items():
-                dep_by_account[_acct] = dep_by_account.get(_acct, Decimal("0")) + _shortfall
+    for _yr in closing.exercises_within(from_date, to_date):
+        for _acct, _shortfall in depreciation_shortfall_by_account(
+            conn, *closing.bounds(_yr)
+        ).items():
+            dep_by_account[_acct] = dep_by_account.get(_acct, Decimal("0")) + _shortfall
     for account_code, amount in sorted(dep_by_account.items()):
         if amount == Decimal("0"):
             continue
@@ -1043,11 +1043,10 @@ def _pretax_pnl(
     # total equals Δ(net_position_carrying) − funding_into_positions, so the
     # books balance by construction.
     pos_pnl: dict[str, Decimal] = {}
-    for _yr in range(int(from_date[:4]), int(to_date[:4]) + 1):
-        _ys, _ye = f"{_yr}-01-01", f"{_yr}-12-31"
-        if _ye <= to_date and _ys >= from_date:
-            for code, amount in _position_pnl_breakdown_cached(conn, _ys, _ye, _cache).items():
-                pos_pnl[code] = pos_pnl.get(code, Decimal("0")) + amount
+    for _yr in closing.exercises_within(from_date, to_date):
+        _ys, _ye = closing.bounds(_yr)
+        for code, amount in _position_pnl_breakdown_cached(conn, _ys, _ye, _cache).items():
+            pos_pnl[code] = pos_pnl.get(code, Decimal("0")) + amount
     for account_code, amount in sorted(pos_pnl.items()):
         if amount == Decimal("0"):
             continue
@@ -1122,7 +1121,7 @@ def _pretax_pnl(
             from komptine.year_close import bnb_filed_calendar_years
 
             _cache[filed_key] = bnb_filed_calendar_years(conn)
-        window_years = set(range(int(from_date[:4]), int(to_date[:4]) + 1))
+        window_years = set(closing.exercises_touched(from_date, to_date))
         net_as_deposited = window_years <= _cache[filed_key]
     if net_as_deposited:
         rows = non_realized
@@ -1536,7 +1535,8 @@ def pnl_by_entity(
         from komptine.year_close import bnb_filed_calendar_years
 
         filed_years = bnb_filed_calendar_years(conn)
-    entry_year = {row["entry_id"]: int(row["entry_date"][:4]) for row in gross_rows}
+    closing = load_closing(conn)
+    entry_year = {row["entry_id"]: closing.year_of(row["entry_date"]) for row in gross_rows}
 
     def _appropriated(entry_id: int, account_code: str) -> bool:
         """A 69/79 line outside a filed exercise: not part of the result."""
@@ -1911,31 +1911,18 @@ def balance_sheet(
     # Per-year net result (class 6/7) broken down by fiscal year.
     # Must cover all years through as_of_date — years without P&L entries
     # still need depreciation/position deltas to keep the B/S balanced.
-    pnl_years = conn.execute(
-        "SELECT DISTINCT CAST(SUBSTR(je.entry_date, 1, 4) AS INTEGER) AS yr "
-        "FROM journal_entry_lines jel "
-        "JOIN journal_entries je ON jel.entry_id = je.id "
-        "JOIN accounts a ON a.code = jel.account_code "
-        "WHERE je.entry_date <= ? "
-        "AND a.account_type IN ('income', 'expense') "
-        "ORDER BY yr",
-        (as_of_date,),
-    ).fetchall()
-    year_set = {yr_row["yr"] for yr_row in pnl_years}
-    as_of_year = int(as_of_date[:4])
     # Anchor at the first journal entry year, not the first P&L year: derived
     # charges (depreciation, position deltas) can hit years whose journal
     # activity touches only balance-sheet accounts, and skipping such a year
     # would drop its result row and unbalance the B/S.
+    closing = load_closing(conn)
     first_entry = conn.execute(
-        "SELECT MIN(CAST(SUBSTR(entry_date, 1, 4) AS INTEGER)) AS yr "
-        "FROM journal_entries WHERE entry_date <= ?",
+        "SELECT MIN(entry_date) AS d FROM journal_entries WHERE entry_date <= ?",
         (as_of_date,),
     ).fetchone()
-    if first_entry and first_entry["yr"]:
-        year_set.add(first_entry["yr"])
-    if year_set:
-        year_set.update(range(min(year_set), as_of_year + 1))
+    result_years = (
+        closing.exercises_touched(first_entry["d"], as_of_date) if first_entry["d"] else range(0)
+    )
 
     # Each year's P&L is converted at its own year-end FX rate so that
     # closed-year "Résultat YYYY" figures are stable across successive B/Ses.
@@ -1946,9 +1933,9 @@ def balance_sheet(
     # estimate — an enrolled assessment never lands here.
     tax_subrows: list[BalanceSheetRow] = []
 
-    for yr in sorted(year_set):
-        yr_end = min(f"{yr}-12-31", as_of_date)
-        pnl_yr = profit_and_loss(conn, f"{yr}-01-01", yr_end, _cache=pnl_cache)
+    for yr in result_years:
+        yr_start, yr_close = closing.bounds(yr)
+        pnl_yr = profit_and_loss(conn, yr_start, min(yr_close, as_of_date), _cache=pnl_cache)
         # REAL-cast SUMs leave float tails on the P&L atoms; the true values
         # are cent-exact, so quantize here to keep rows and totals exact.
         yr_pretax = pnl_yr.result_before_tax.quantize(Decimal("0.01"))
@@ -2171,7 +2158,7 @@ def filed_wrong_side_rule(conn: Connection, as_of_date: str | None) -> bool:
         return False
     from komptine.year_close import bnb_filed_calendar_years
 
-    return int(as_of_date[:4]) in bnb_filed_calendar_years(conn)
+    return exercise_of(conn, as_of_date) in bnb_filed_calendar_years(conn)
 
 
 def present_balance_sheet(
@@ -2466,8 +2453,9 @@ def _position_ledger_details(
     if not position_tracked_accounts(conn):
         return []
 
+    closing = load_closing(conn)
     if from_date:
-        start_year = int(from_date[:4])
+        start_year = closing.year_of(from_date)
     else:
         first = conn.execute(
             "SELECT MIN(d) AS d FROM ("
@@ -2478,12 +2466,12 @@ def _position_ledger_details(
         ).fetchone()
         if first is None or first["d"] is None:
             return []
-        start_year = int(first["d"][:4])
-    end_year = int(to_date[:4]) if to_date else datetime.date.today().year
+        start_year = closing.year_of(first["d"])
+    end_year = closing.year_of(to_date or datetime.date.today().isoformat())
 
     details: list = []
     for yr in range(start_year, end_year + 1):
-        ys, ye = f"{yr}-01-01", f"{yr}-12-31"
+        ys, ye = closing.bounds(yr)
         if (from_date and ys < from_date) or (to_date and ye > to_date):
             continue  # partial year — position P&L is year-granular
         details.extend(position_pnl_details(conn, ys, ye))
@@ -2670,7 +2658,7 @@ def ledger_index_accounts(conn: Connection, year: int | str) -> list[dict]:
     """
     from komptine.journal import vat_expansion_atoms
 
-    ys, ye = f"{year}-01-01", f"{year}-12-31"
+    ys, ye = load_closing(conn).bounds(int(year))
     zero = Decimal("0")
     cent = Decimal("0.01")
 
@@ -3368,8 +3356,7 @@ def dna_report(
     )
     from komptine.vehicles import vehicle_income_deductibility_overrides
 
-    from_date = f"{year}-01-01"
-    year_end = f"{year}-12-31"
+    from_date, year_end = load_closing(conn).bounds(year)
     to_date = year_end if to_date is None or to_date > year_end else to_date
 
     if _cache is None:
@@ -3431,9 +3418,9 @@ def dna_report(
             has_foreign_lines = True
             continue
         raw_balances[row["account_code"]] = Decimal(str(row["balance"])).quantize(Decimal("0.01"))
-    # The anchors exist only for a full calendar year — exactly the windows in
+    # The anchors exist only for a full year — exactly the windows in
     # which the P&L carries non-EUR lines at all (``_pretax_pnl``).
-    if has_foreign_lines and from_date == f"{year}-01-01" and to_date == year_end:
+    if has_foreign_lines and to_date == year_end:
         anchors = _position_pnl_breakdown_cached(conn, from_date, to_date, _cache)
         for acct, amount in anchors.items():
             if any(acct.startswith(p) for p in all_prefixes) or acct in extra_accts:
@@ -3518,7 +3505,7 @@ def dna_report(
     # a full calendar year carries it: the P&L injects register depreciation
     # for whole years only (``depreciation_for_period``), and a mid-year window
     # must not limit a charge its P&L does not contain.
-    if from_date == f"{year}-01-01" and to_date == year_end:
+    if to_date == year_end:
         from komptine.vehicles import vehicle_depreciation_charges
 
         for charge in vehicle_depreciation_charges(conn, year):

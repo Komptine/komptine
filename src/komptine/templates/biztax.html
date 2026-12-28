@@ -24,6 +24,14 @@
 </div>
 {{ tax_tabs(year, 'biztax', is_superuser) }}
 
+{% if other_closing %}
+<div style="padding: 0 32px">
+  <div class="bt-exercise-banner">
+    {{ _("The company closes its financial year on {date} (month-day): the figures below cover that year. Its advance payments follow its own quarters, not the dates written here. The fill sheet, the PDF and the 275 U and 275 F forms are only available for a year closing on 31 December.", date=other_closing) }}
+  </div>
+</div>
+{% endif %}
+
 {% if tax_return and exercise_years is defined and exercise_years | length > 1 %}
 {# A merged long first exercise: every cadre below spans BOTH calendar years,
    which the figures alone do not reveal. Say it once, loudly. #}
