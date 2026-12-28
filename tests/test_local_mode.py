@@ -339,7 +339,24 @@ def test_setup_records_the_vat_regime_and_files_only_quarterly(tmp_path):
         _setup(tmp_path, vat_regime=None)
     assert not (tmp_path / "demo").exists()
     with pytest.raises(ValidationError, match="go with the company's VAT number"):
-        _setup(tmp_path, vat_number=None, enterprise_number=ENTERPRISE, vat_regime="exempt")
+        _setup(tmp_path, vat_number=None, enterprise_number=ENTERPRISE, vat_regime="quarterly")
+    with pytest.raises(ValidationError, match="go with the company's VAT number"):
+        _setup(tmp_path, vat_number=None, enterprise_number=ENTERPRISE, vat_regime="franchise")
+    from komptine.workspace import create_workspace
+
+    exempt = create_workspace(
+        "exempt-demo",
+        company_name="Exemple SRL",
+        legal_form="app",
+        vat_number=None,
+        enterprise_number=ENTERPRISE,
+        vat_regime="exempt",
+        vat_filing=False,
+        username="admin",
+        root=tmp_path,
+    )
+    assert (exempt.vat_number, exempt.vat_regime, exempt.vat_filing_start) == (None, "exempt", None)
+    assert _company_info(exempt.workspace.db_path)["vat_regime"] == "exempt"
     with pytest.raises(ValidationError, match="first VAT quarter"):
         _setup(tmp_path, vat_regime="monthly", vat_start="2027-Q1")
 

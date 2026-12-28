@@ -30,7 +30,7 @@ import re
 from dataclasses import dataclass
 
 from komptine.branding import display_name
-from komptine.db import Connection
+from komptine.db import Connection, OperationalError
 from komptine.exceptions import ValidationError
 
 
@@ -391,8 +391,283 @@ def _check_identity_changes(
         )
 
 
+def _period_end_date(period_type: str, year: int, period: int) -> str:
+    """Last ISO calendar day (YYYY-MM-DD) of a VAT quarter or month."""
+    import calendar
+
+    month = period * 3 if period_type == "quarter" else period
+    last_day = calendar.monthrange(year, month)[1]
+    return f"{year:04d}-{month:02d}-{last_day:02d}"
+
+
+def _next_iso_day(iso_date: str) -> str:
+    import datetime
+
+    return (datetime.date.fromisoformat(iso_date) + datetime.timedelta(days=1)).isoformat()
+
+
+def _latest_locked_vat_date(conn: Connection) -> str | None:
+    """Latest ISO calendar date (inclusive) whose VAT treatment is locked by a close,
+    BNB/BizTax filing, or filed VAT period.
+
+    Closed and BNB/BizTax-filed years lock through ``YYYY-12-31``; a filed VAT
+    quarter or month locks only through that period's own end date (e.g. ``2026-03-31``
+    for 2026-Q1), allowing mid-year regime transitions from the next quarter onward.
+    """
+    from komptine.vat import submission_is_filed
+
+    dates: list[str] = []
+    for sql in (
+        "SELECT MAX(year) FROM year_snapshots WHERE superseded_at IS NULL",
+        "SELECT MAX(year) FROM annual_filings"
+        " WHERE bnb_filed_at IS NOT NULL OR biztax_filed_at IS NOT NULL",
+    ):
+        row = conn.execute(sql).fetchone()
+        if row and row[0] is not None:
+            dates.append(f"{int(row[0]):04d}-12-31")
+    for r in conn.execute("SELECT period_type, year, period FROM vat_filings").fetchall():
+        dates.append(_period_end_date(r["period_type"], int(r["year"]), int(r["period"])))
+    for r in conn.execute(
+        "SELECT period_type, year, period, grid_data, submission_date FROM vat_submissions"
+    ).fetchall():
+        if submission_is_filed(r["grid_data"], submission_date=r["submission_date"]):
+            dates.append(_period_end_date(r["period_type"], int(r["year"]), int(r["period"])))
+    return max(dates) if dates else None
+
+
+def _check_non_deductible_transition_conflicts(
+    conn: Connection,
+    anchor: str | None,
+) -> None:
+    """Refuse switching input VAT from deductible to non-deductible over periods that
+    already hold payroll 411 VAT, expired VAT write-offs, or positive fixed-asset
+    recoverable-VAT overrides.
+
+    Without this guard, switching eligibility retroactively would leave real 411
+    postings on the ledger or double-count non-recoverable VAT alongside an existing
+    write-off entry.
+    """
+    from komptine.vat import DEDUCTION_WINDOW_YEARS
+
+    # 1. Existing payroll redistribution VAT on 411
+    if anchor is None:
+        payroll_row = conn.execute(
+            "SELECT wr.id, je.entry_date, wrv.vat_amount "
+            "FROM wage_redistribution_vat wrv "
+            "JOIN wage_redistributions wr ON wr.id = wrv.redistribution_id "
+            "JOIN journal_entries je ON je.id = wr.entry_id "
+            "WHERE CAST(wrv.vat_amount AS REAL) != 0 "
+            "ORDER BY je.entry_date LIMIT 1"
+        ).fetchone()
+    else:
+        payroll_row = conn.execute(
+            "SELECT wr.id, je.entry_date, wrv.vat_amount "
+            "FROM wage_redistribution_vat wrv "
+            "JOIN wage_redistributions wr ON wr.id = wrv.redistribution_id "
+            "JOIN journal_entries je ON je.id = wr.entry_id "
+            "WHERE CAST(wrv.vat_amount AS REAL) != 0 AND je.entry_date >= ? "
+            "ORDER BY je.entry_date LIMIT 1",
+            (anchor,),
+        ).fetchone()
+    if payroll_row is not None:
+        raise ValidationError(
+            f"cannot switch to non-deductible input VAT"
+            f"{f' from {anchor}' if anchor else ''}: payroll redistribution #{payroll_row['id']}"
+            f" on {payroll_row['entry_date']} posts recoverable VAT ({payroll_row['vat_amount']}"
+            " EUR) to account 411 — delete or re-post it without 411 VAT first, or pass a"
+            " later effective_from date"
+        )
+
+    # 2. Existing expired-VAT write-offs covering documents turning non-deductible
+    try:
+        wo_rows = conn.execute(
+            "SELECT id, expiry_year, entry_id, amount, breakdown_json FROM vat_write_offs "
+            "ORDER BY expiry_year"
+        ).fetchall()
+    except OperationalError:
+        wo_rows = []
+    for wo in wo_rows:
+        conflict_date: str | None = None
+        doc_ids: list[str] = []
+        try:
+            for item in json.loads(wo["breakdown_json"] or "[]"):
+                if isinstance(item, dict) and item.get("document_id"):
+                    doc_ids.append(str(item["document_id"]))
+        except ValueError:
+            pass
+        if doc_ids:
+            marks = ",".join("?" * len(doc_ids))
+            dates = [
+                r["document_date"]
+                for r in conn.execute(
+                    f"SELECT document_date FROM documents WHERE id IN ({marks})", doc_ids
+                ).fetchall()
+                if r["document_date"]
+            ]
+            if dates:
+                latest_doc = max(dates)
+                if anchor is None or latest_doc >= anchor:
+                    conflict_date = latest_doc
+        else:
+            charge_end = f"{int(wo['expiry_year']) - DEDUCTION_WINDOW_YEARS:04d}-12-31"
+            if anchor is None or charge_end >= anchor:
+                conflict_date = charge_end
+        if conflict_date is not None:
+            raise ValidationError(
+                f"cannot switch to non-deductible input VAT"
+                f"{f' from {anchor}' if anchor else ''}: expired-VAT write-off for expiry year"
+                f" {wo['expiry_year']} (entry #{wo['entry_id']}, {wo['amount']} EUR) covers"
+                f" documents dated through {conflict_date} and would double-count expenses —"
+                " delete the write-off first or pass a later effective_from date"
+            )
+
+    # 3. Positive fixed-asset recoverable_vat_override in periods turning non-deductible
+    try:
+        fa_rows = conn.execute(
+            "SELECT fa.id, fa.acquisition_date, fa.recoverable_vat_override, "
+            "fa.bank_transaction_id "
+            "FROM fixed_assets fa "
+            "WHERE fa.is_void = 0 AND fa.recoverable_vat_override IS NOT NULL "
+            "AND CAST(fa.recoverable_vat_override AS REAL) > 0"
+        ).fetchall()
+    except OperationalError:
+        fa_rows = []
+    for fa in fa_rows:
+        eff_date = fa["acquisition_date"]
+        if fa["bank_transaction_id"] is not None:
+            doc_row = conn.execute(
+                "SELECT MAX(d.document_date) AS d FROM allocations a "
+                "JOIN documents d ON d.id = a.document_id AND d.is_void = 0 "
+                "WHERE a.bank_transaction_id = ?",
+                (fa["bank_transaction_id"],),
+            ).fetchone()
+            if doc_row and doc_row["d"]:
+                eff_date = doc_row["d"]
+        if anchor is None or (eff_date and eff_date >= anchor):
+            raise ValidationError(
+                f"cannot switch to non-deductible input VAT"
+                f"{f' from {anchor}' if anchor else ''}: fixed asset #{fa['id']} on {eff_date}"
+                f" carries a positive recoverable_vat_override ({fa['recoverable_vat_override']}"
+                " EUR) — clear the override first or pass a later effective_from date"
+            )
+
+
+def _resolve_transition_anchor(
+    conn: Connection,
+    *,
+    before_deductible: bool,
+    after_deductible: bool,
+    effective_from: str | None,
+) -> tuple[bool, str | None]:
+    """Validate ``effective_from`` and return ``(needs_write, anchor)``."""
+    import datetime
+
+    if effective_from is not None:
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", effective_from):
+            raise ValidationError(
+                f"effective_from {effective_from!r}: expected an ISO date YYYY-MM-DD"
+            )
+        try:
+            datetime.date.fromisoformat(effective_from)
+        except ValueError as exc:
+            raise ValidationError(
+                f"effective_from {effective_from!r}: not a valid calendar date"
+            ) from exc
+
+    if before_deductible == after_deductible:
+        # Ensure a fresh non-deductible setup always records vat_deductibility_history so
+        # later closes/filings are never misread as pre-upgrade legacy deductible years.
+        if not after_deductible:
+            row = conn.execute(
+                "SELECT value FROM company_info WHERE key = 'vat_deductibility_history'"
+            ).fetchone()
+            if row is None:
+                return True, None
+        return False, None
+
+    locked_through = _latest_locked_vat_date(conn)
+    if effective_from is not None:
+        if locked_through is not None and effective_from <= locked_through:
+            raise ValidationError(
+                f"effective_from {effective_from} falls on or before locked period end"
+                f" {locked_through}: historical closed or filed periods keep their prior VAT"
+                " eligibility"
+            )
+        anchor: str | None = effective_from
+    elif locked_through is not None:
+        anchor = _next_iso_day(locked_through)
+    else:
+        anchor = None
+    return True, anchor
+
+
+def _update_vat_deductibility_history(
+    conn: Connection,
+    *,
+    before_policy,
+    before_deductible: bool,
+    after_deductible: bool,
+    anchor: str | None,
+    username: str,
+) -> tuple[str | None, str | None] | None:
+    """Persist ``vat_deductibility_history`` for an eligibility change or fresh exempt setup."""
+    from komptine.audit import log_audit
+
+    row = conn.execute(
+        "SELECT value FROM company_info WHERE key = 'vat_deductibility_history'"
+    ).fetchone()
+    old_raw = row["value"] if row else None
+
+    if anchor is None:
+        if after_deductible:
+            if old_raw is None:
+                return None
+            conn.execute("DELETE FROM company_info WHERE key = 'vat_deductibility_history'")
+            log_audit(
+                conn,
+                username,
+                "delete",
+                "company_info",
+                "vat_deductibility_history",
+                {"value": {"old": old_raw, "new": None}},
+            )
+            return (old_raw, None)
+        entries = [{"from": None, "deductible": False}]
+    else:
+        entries = [
+            {"from": start, "deductible": flag}
+            for start, flag in before_policy.periods
+            if start is None or start < anchor
+        ]
+        if not entries:
+            entries = [{"from": None, "deductible": before_deductible}]
+        if entries[-1]["deductible"] != after_deductible:
+            entries.append({"from": anchor, "deductible": after_deductible})
+
+    new_raw = json.dumps(entries)
+    if new_raw == old_raw:
+        return None
+    conn.execute(
+        "INSERT OR REPLACE INTO company_info (key, value) VALUES ('vat_deductibility_history', ?)",
+        (new_raw,),
+    )
+    log_audit(
+        conn,
+        username,
+        "update" if old_raw is not None else "create",
+        "company_info",
+        "vat_deductibility_history",
+        {"value": {"old": old_raw, "new": new_raw}},
+    )
+    return (old_raw, new_raw)
+
+
 def set_company(
-    conn: Connection, changes: dict[str, str | None], *, username: str
+    conn: Connection,
+    changes: dict[str, str | None],
+    *,
+    username: str,
+    effective_from: str | None = None,
 ) -> dict[str, tuple[str | None, str | None]]:
     """Record company settings, audited; returns ``{key: (old, new)}`` for what changed.
 
@@ -405,11 +680,13 @@ def set_company(
     longer change (:func:`_check_identity_changes`); recording one that was empty
     stays possible.
 
-    ``vat_number`` may be None: the company has no VAT number. It is removed with its
-    VAT regime, and if komptine prepared the company's VAT returns it stops
-    (``vat_filing_start`` in the result; refused once a return or a regularisation is
-    recorded). ``vat_regime`` (:data:`VAT_REGIMES`) goes with a VAT number; a regime
-    other than quarterly stops komptine's VAT returns the same way.
+    ``vat_number`` may be None: the company has no VAT number. It is removed with any
+    VAT regime other than ``exempt`` (art. 44 CTVA exempt entities may hold an enterprise
+    number without a Belgian VAT number, art. 50 §1, 1° CTVA), and if komptine prepared
+    the company's VAT returns it stops (``vat_filing_start`` in the result; refused once a
+    return or a regularisation is recorded). Every other ``vat_regime``
+    (:data:`VAT_REGIMES`) goes with a VAT number; a regime other than quarterly stops
+    komptine's VAT returns the same way.
 
     Every check runs before the first write, and nothing is committed here — the
     own entity and its VAT numbers included (audited too): the caller commits, so a
@@ -464,11 +741,38 @@ def set_company(
         key: (current[key], value) for key, value in cleaned.items() if current[key] != value
     }
     vat_after = cleaned["vat_number"] if "vat_number" in cleaned else current["vat_number"]
-    if cleaned.get("vat_regime") is not None and vat_after is None:
+    if (
+        cleaned.get("vat_regime") is not None
+        and cleaned["vat_regime"] != "exempt"
+        and vat_after is None
+    ):
         raise ValidationError("the VAT regime goes with a VAT number: record the number first")
-    if vat_after is None and current["vat_regime"] is not None:
+    if (
+        vat_after is None
+        and "vat_regime" not in cleaned
+        and current["vat_regime"] not in (None, "exempt")
+    ):
         changed["vat_regime"] = (current["vat_regime"], None)  # no VAT number, no VAT regime
     _check_identity_changes(conn, current, changed)
+
+    from komptine.vat import deductible_for_identity, load_company_vat_policy
+
+    before_policy = load_company_vat_policy(conn)
+    after_state = {key: changed[key][1] if key in changed else current[key] for key in current}
+    before_deductible = deductible_for_identity(
+        current["vat_regime"], current["vat_number"], current["enterprise_number"]
+    )
+    after_deductible = deductible_for_identity(
+        after_state["vat_regime"], after_state["vat_number"], after_state["enterprise_number"]
+    )
+    needs_hist_write, transition_anchor = _resolve_transition_anchor(
+        conn,
+        before_deductible=before_deductible,
+        after_deductible=after_deductible,
+        effective_from=effective_from,
+    )
+    if before_deductible and not after_deductible:
+        _check_non_deductible_transition_conflicts(conn, transition_anchor)
 
     # The own entity follows the VAT number: decided here, written below.
     new_vat = changed["vat_number"][1] if "vat_number" in changed else None
@@ -495,12 +799,28 @@ def set_company(
     else:
         stop_basis = None
 
-    # Writes.  disable_vat_filing goes first: it may still refuse, before anything else.
+    # Writes.  Stopping or ending vat_filing goes first: it may still refuse, before anything else.
     ended = None
+    ended_from_quarter: tuple[str | None, str] | None = None
     if stop_basis is not None:
-        from komptine.vat_filing import disable_vat_filing
+        from komptine.vat_filing import disable_vat_filing, end_vat_filing, filing_mode
 
-        ended = disable_vat_filing(conn, basis=stop_basis, username=who)
+        active_mode = filing_mode(conn)
+        if active_mode is not None:
+            has_filing_records = (
+                conn.execute("SELECT 1 FROM vat_filings LIMIT 1").fetchone() is not None
+                or conn.execute("SELECT 1 FROM vat_exports LIMIT 1").fetchone() is not None
+            )
+            if has_filing_records and transition_anchor is not None:
+                ay = int(transition_anchor[:4])
+                aq = (int(transition_anchor[5:7]) - 1) // 3 + 1
+                end_label = f"{ay}-Q{aq}"
+                old_end = active_mode.end_label
+                end_vat_filing(conn, from_quarter=end_label, basis=stop_basis, username=who)
+                if old_end != end_label:
+                    ended_from_quarter = (old_end, end_label)
+            else:
+                ended = disable_vat_filing(conn, basis=stop_basis, username=who)
     if new_vat is not None and holder is None:
         if own_id is None:
             own_id = create_own_entity(conn, name, username=who)
@@ -528,8 +848,21 @@ def set_company(
             )
             action = "update" if old is not None else "create"
         log_audit(conn, who, action, "company_info", key, {"value": {"old": old, "new": new}})
+    if needs_hist_write:
+        hist_change = _update_vat_deductibility_history(
+            conn,
+            before_policy=before_policy,
+            before_deductible=before_deductible,
+            after_deductible=after_deductible,
+            anchor=transition_anchor,
+            username=who,
+        )
+        if hist_change is not None:
+            changed["vat_deductibility_history"] = hist_change
     if ended is not None:
         changed["vat_filing_start"] = (ended.start_label, None)
+    if ended_from_quarter is not None:
+        changed["vat_filing_end"] = ended_from_quarter
     return changed
 
 

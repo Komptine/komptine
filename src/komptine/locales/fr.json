@@ -595,6 +595,7 @@
     "Comment must not be empty": "Le commentaire ne peut pas être vide",
     "Communication": "Communication",
     "Company & bank setup": "Société et comptes bancaires",
+    "Company has 0% input VAT deductibility (exempt/franchise/non-VAT-registered); per-account VAT caps do not apply": "La société a 0 % de déductibilité TVA en amont (exonérée / franchise / non assujettie) ; les plafonds TVA par compte ne s'appliquent pas",
     "Company name": "Dénomination",
     "Compare grid 59 with the documents and the journal.": "Comparez la grille 59 aux pièces et au journal.",
     "Compares FX positions on mapped intercompany accounts. Positions are matched by (currency, quantity, cost in EUR). For each matched pair, verifies that the revaluation rule (frozen for loans, mark-to-market for interest) and remaining quantity (for partial closures) are consistent. Unmatched positions indicate missing or extra positions on one side.": "Compare les positions en devises sur les comptes intragroupe mis en correspondance. Les positions sont appariées par (devise, quantité, coût en EUR). Pour chaque paire, vérifie que la règle de réévaluation (figée pour les prêts, valeur de marché pour les intérêts) et la quantité restante (en cas de clôture partielle) concordent. Une position non appariée signale une position manquante ou en trop d'un côté.",

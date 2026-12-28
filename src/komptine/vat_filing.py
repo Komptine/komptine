@@ -852,34 +852,44 @@ def _bookings(conn: Connection, document_ids: list[str]) -> dict[str, _Booking]:
     by default.
     """
     from komptine.journal import expansion_document_shares
-    from komptine.vat import load_vat_deductibility_overrides, resolve_vat_deductibility
+    from komptine.vat import (
+        load_company_vat_policy,
+        load_vat_deductibility_overrides,
+        resolve_vat_deductibility,
+    )
 
     if not document_ids:
         return {}
     marks = ",".join("?" * len(document_ids))
     links = conn.execute(
-        "SELECT je.id AS je_id, a.document_id, a.allocated_amount AS amount"
+        "SELECT je.id AS je_id, a.document_id, d.document_date, a.allocated_amount AS amount"
         " FROM allocations a"
+        " JOIN documents d ON d.id = a.document_id"
         " JOIN journal_entries je ON je.bank_transaction_id = a.bank_transaction_id"
         f" WHERE a.document_id IN ({marks})"
         " UNION ALL"
-        " SELECT edl.entry_id AS je_id, edl.document_id, edl.allocated_amount AS amount"
-        f" FROM entry_document_links edl WHERE edl.document_id IN ({marks})",
+        " SELECT edl.entry_id AS je_id, edl.document_id, d.document_date,"
+        " edl.allocated_amount AS amount"
+        " FROM entry_document_links edl"
+        " JOIN documents d ON d.id = edl.document_id"
+        f" WHERE edl.document_id IN ({marks})",
         (*document_ids, *document_ids),
     ).fetchall()
     if not links:
         return {}
+    policy = load_company_vat_policy(conn)
     overrides = load_vat_deductibility_overrides(conn)
     shares = expansion_document_shares(conn, {r["je_id"] for r in links})
     weights: dict[str, list[tuple[Decimal, Decimal]]] = {}
     accounts: dict[str, dict[str, Decimal]] = {}
     for r in links:
         weight = abs(Decimal(str(r["amount"]))) or Decimal("1")
+        deductible = policy.deductible_on(r["document_date"])
         for share, account in shares.get((r["je_id"], r["document_id"]), ()):
             if not _states_the_purchase(account):
                 continue
             part = share * weight
-            rate = resolve_vat_deductibility(account, overrides)
+            rate = resolve_vat_deductibility(account, overrides, company_deductible=deductible)
             weights.setdefault(r["document_id"], []).append((part, rate))
             per_doc = accounts.setdefault(r["document_id"], {})
             per_doc[account] = per_doc.get(account, _ZERO) + part
@@ -895,14 +905,20 @@ def _bookings(conn: Connection, document_ids: list[str]) -> dict[str, _Booking]:
     return result
 
 
-def _rule_booking(conn: Connection, entity_id: int | None) -> _Booking | None:
+def _rule_booking(
+    conn: Connection, entity_id: int | None, *, on_date: str | None = None
+) -> _Booking | None:
     """The deduction rate of the account the counterparty's rule books it to.
 
     None without a rule, or when the rule's account does not say what was bought (a
     settlement account, see :data:`_PURCHASE_ACCOUNT_CLASSES`).
     """
     from komptine.matching import get_rule_for_entity
-    from komptine.vat import load_vat_deductibility_overrides, resolve_vat_deductibility
+    from komptine.vat import (
+        company_input_vat_deductible,
+        load_vat_deductibility_overrides,
+        resolve_vat_deductibility,
+    )
 
     if entity_id is None:
         return None
@@ -912,7 +928,11 @@ def _rule_booking(conn: Connection, entity_id: int | None) -> _Booking | None:
     account = rule.resolve(Decimal("-1"))  # a purchase is money going out
     if not _states_the_purchase(account):
         return None
-    rate = resolve_vat_deductibility(account, load_vat_deductibility_overrides(conn))
+    rate = resolve_vat_deductibility(
+        account,
+        load_vat_deductibility_overrides(conn),
+        company_deductible=company_input_vat_deductible(conn, on_date=on_date),
+    )
     return _Booking(rate=rate, account=account)
 
 
@@ -1104,7 +1124,9 @@ def _documents(conn: Connection, start: str, end: str) -> _Documents:
             continue
         booking = None
         if doc_type in PURCHASE_TYPES:
-            booking = booked.get(doc_id) or _rule_booking(conn, d["entity_id"])
+            booking = booked.get(doc_id) or _rule_booking(
+                conn, d["entity_id"], on_date=d["document_date"]
+            )
         blocked = False
         reverse_charged = False
         for line in lines:

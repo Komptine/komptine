@@ -525,6 +525,16 @@ def books_fingerprint(conn: Connection, year: int, step: str) -> str:
             digest.update(f"\x1d{table}".encode())
             for row in rows:
                 digest.update(("\x1e" + "\x1f".join(row)).encode())
+    from komptine.vat import load_company_vat_policy
+
+    span_policy = load_company_vat_policy(conn).for_span(start, end)
+    # Normal uniformly-deductible exercises emit nothing so existing marks stand;
+    # any non-deductible period or mid-exercise transition enters the digest so
+    # changing VAT eligibility invalidates steps 06 and 09 for affected years only.
+    if span_policy != ((None, True),):
+        digest.update(b"\x1dvat_eligibility")
+        for day, flag in span_policy:
+            digest.update(f"\x1e{day or ''}\x1f{int(flag)}".encode())
     return digest.hexdigest()
 
 
@@ -1450,11 +1460,6 @@ def _vat(conn: Connection, year: int, today: datetime.date) -> tuple[Step, list[
     from komptine.vat_filing import filing_mode, quarters_overview
 
     company = load_company(conn)
-    if not company["vat_number"]:
-        return (
-            _step("10", [Finding("info", "no VAT number recorded")], "not_applicable"),
-            [],
-        )
     regime = company["vat_regime"]
     if regime in ("franchise", "exempt"):
         return (
@@ -1463,6 +1468,11 @@ def _vat(conn: Connection, year: int, today: datetime.date) -> tuple[Step, list[
                 [Finding("info", f"VAT regime {regime}: the company files no periodic return")],
                 "not_applicable",
             ),
+            [],
+        )
+    if not company["vat_number"]:
+        return (
+            _step("10", [Finding("info", "no VAT number recorded")], "not_applicable"),
             [],
         )
     mode = filing_mode(conn)

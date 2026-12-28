@@ -641,6 +641,7 @@
     "Comment must not be empty": "De opmerking mag niet leeg zijn",
     "Communication": "Mededeling",
     "Company & bank setup": "Vennootschap & bankrekeningen",
+    "Company has 0% input VAT deductibility (exempt/franchise/non-VAT-registered); per-account VAT caps do not apply": "De vennootschap heeft 0 % recht op aftrek van voorbelasting (vrijgesteld / vrijstellingsregeling / niet-btw-plichtig); btw-plafonds per rekening zijn niet van toepassing",
     "Company name": "Naam",
     "Compare grid 59 with the documents and the journal.": "Vergelijk rooster 59 met de stukken en het dagboek.",
     "Compares FX positions on mapped intercompany accounts. Positions are matched by (currency, quantity, cost in EUR). For each matched pair, verifies that the revaluation rule (frozen for loans, mark-to-market for interest) and remaining quantity (for partial closures) are consistent. Unmatched positions indicate missing or extra positions on one side.": "Vergelijkt de valutaposities op de gekoppelde intragroepsrekeningen. Posities worden gekoppeld op (valuta, hoeveelheid, kostprijs in EUR). Controleert voor elk paar dat de herwaarderingsregel (bevroren voor leningen, marktwaarde voor interesten) en de resterende hoeveelheid (bij gedeeltelijke afsluiting) overeenstemmen. Een niet-gekoppelde positie wijst op een ontbrekende of overtollige positie aan één kant.",

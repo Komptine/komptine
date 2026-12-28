@@ -397,6 +397,8 @@ def vat_mode_text(result: SetupResult) -> str:
             f"VAT returns prepared by {display_name()} from {result.vat_filing_start} (quarterly)"
         )
     if result.vat_number is None:
+        if result.vat_regime == "exempt":
+            return _REGIME_TEXT["exempt"].format(name=display_name())
         return "no VAT number: no VAT return"
     if result.vat_regime is None:
         return f"VAT returns filed outside {display_name()}: {display_name()} only checks them"
@@ -473,8 +475,11 @@ def _record_identity(
     if vat is not None:
         changes["vat_number"] = vat
         changes["vat_regime"] = regime
-    elif recorded is not None and re.sub(r"\D", "", recorded).zfill(10) != number:
-        changes["vat_number"] = None
+    else:
+        if recorded is not None and re.sub(r"\D", "", recorded).zfill(10) != number:
+            changes["vat_number"] = None
+        if regime is not None:
+            changes["vat_regime"] = regime
     changed = set_company(conn, changes, username=username)
     if vat is not None:  # a run interrupted earlier may have recorded it without the entity
         own_id = ensure_own_entity(conn, name)
@@ -597,9 +602,12 @@ def create_workspace(
     vat, number = belgian_identity(vat_number, enterprise_number)
     if vat_regime is not None and vat_regime not in VAT_REGIMES:
         raise ValidationError(f"VAT regime {vat_regime!r}: one of {', '.join(VAT_REGIMES)}")
-    if vat is None and (vat_regime is not None or vat_start is not None):
+    if vat is None and (
+        vat_start is not None or (vat_regime is not None and vat_regime != "exempt")
+    ):
         raise ValidationError(
-            "--vat-regime and --vat-start go with the company's VAT number (--vat-number)"
+            "--vat-regime (other than exempt) and --vat-start go with the company's VAT number"
+            " (--vat-number)"
         )
     if vat is not None and vat_regime is None:
         raise ValidationError(

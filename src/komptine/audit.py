@@ -1092,6 +1092,7 @@ def _recoverable_vat_on_asset_debits(
     from komptine.journal import split_entry_document_weights
     from komptine.vat import (
         NON_VAT_GRIDS,
+        load_company_vat_policy,
         load_vat_deductibility_overrides,
         resolve_vat_deductibility,
     )
@@ -1099,7 +1100,7 @@ def _recoverable_vat_on_asset_debits(
     yc, yp = _year_clause("je", "entry_date", year)
     rows = conn.execute(
         "SELECT jel.id AS line_id, jel.account_code, "
-        "  dvl.vat_amount, dvl.vat_grid_code, d.id AS doc_id, "
+        "  dvl.vat_amount, dvl.vat_grid_code, d.id AS doc_id, d.document_date, "
         "  d.amount_incl_vat, a.allocated_amount "
         "FROM journal_entry_lines jel "
         "JOIN journal_entries je ON je.id = jel.entry_id "
@@ -1116,6 +1117,7 @@ def _recoverable_vat_on_asset_debits(
 
     weights = split_entry_document_weights(conn)
     overrides = load_vat_deductibility_overrides(conn)
+    policy = load_company_vat_policy(conn)
 
     out: dict[str, Decimal] = defaultdict(Decimal)
     for r in rows:
@@ -1128,7 +1130,11 @@ def _recoverable_vat_on_asset_debits(
         alloc_abs = abs(Decimal(str(r["allocated_amount"])))
         proportion = alloc_abs / doc_abs if doc_abs else Decimal("1")
         weight = weights.get((r["line_id"], r["doc_id"]), Decimal("1"))
-        deductibility = resolve_vat_deductibility(r["account_code"], overrides)
+        deductibility = resolve_vat_deductibility(
+            r["account_code"],
+            overrides,
+            company_deductible=policy.deductible_on(r["document_date"]),
+        )
         out[r["account_code"]] += (vat * proportion * weight * deductibility).quantize(
             Decimal("0.01")
         )
@@ -1905,7 +1911,26 @@ def _check_vat_cap_inheritance(conn: Connection, year: int | None = None) -> Aud
         severity="warning",
         description=desc,
     )
-    from komptine.vat import DNA_VAT_DEDUCTIBILITY, load_vat_deductibility_overrides
+    from komptine.vat import (
+        DNA_VAT_DEDUCTIBILITY,
+        load_company_vat_policy,
+        load_vat_deductibility_overrides,
+    )
+
+    policy = load_company_vat_policy(conn)
+    no_deduction = (
+        not policy.any_deductible_in(f"{year}-01-01", f"{year}-12-31")
+        if year is not None
+        else policy.never_deductible
+    )
+    if no_deduction:
+        return check(
+            passed=True,
+            details=M_(
+                "Company has 0% input VAT deductibility (exempt/franchise/non-VAT-registered); "
+                "per-account VAT caps do not apply"
+            ),
+        )
 
     yc, yp = _year_clause("je", "entry_date", year)
     rows = conn.execute(

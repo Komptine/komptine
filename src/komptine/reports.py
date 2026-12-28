@@ -1488,15 +1488,7 @@ def pnl_by_entity(
     computing several years (e.g. the all-years matrix) shares the recursive
     carried-loss replay across years instead of repeating it per year.
     """
-    from komptine.journal import (
-        _PURCHASE_TYPES,
-        _payroll_entity_id,
-        split_entry_document_weights,
-    )
-    from komptine.vat import load_vat_deductibility_overrides, resolve_vat_deductibility
-
     entry_entity = _entry_entity_map(conn, from_date, to_date)
-    vat_overrides = load_vat_deductibility_overrides(conn)
 
     income_by_entity: dict[int | None, Decimal] = {}
     expense_by_entity: dict[int | None, Decimal] = {}
@@ -1551,115 +1543,36 @@ def pnl_by_entity(
         else:
             income_by_entity[eid] = income_by_entity.get(eid, Decimal("0")) + credit - debit
 
-    # 2. VAT to net out per entry — same three-branch source and proportion/DNA
-    #    logic as vat_expansion_adjustments, but carrying je.id so the VAT can
-    #    be attributed to the entry's entity.  Reducing a debit (credit) line by
-    #    the deductible VAT lowers (raises) the expense magnitude, and the
-    #    converse for income — exactly how profit_and_loss applies the per
-    #    account adjustment.
-    payroll_eid = _payroll_entity_id(conn)
-    payroll_filter = ""
-    payroll_params: list = []
-    if payroll_eid is not None:
-        payroll_filter = "AND bt.entity_id != ? "
-        payroll_params = [payroll_eid]
+    # 2. VAT to net out per entry — consumes the shared vat_expansion_atoms so
+    #    effective-dated deductibility, reverse-charge rounding, overrides and
+    #    payroll exclusions stay identical to profit_and_loss, trial_balance and ledgers.
+    from komptine.journal import vat_expansion_atoms
 
-    # Accrual basis — mirror vat_expansion_adjustments() exactly so the
-    # per-entity P&L reconciles to the total P&L: direct allocations recognise
-    # VAT on the document_date, OD links on edl.vat_date, implied VAT on the
-    # target's je.entry_date. (See vat_expansion_adjustments for the
-    # gross-vs-VAT period-skew caveat.)
-    base_where = "WHERE je.journal_code != 'OUV' "
-    direct_clause = "AND d.document_date >= ? AND d.document_date <= ? "
-    implied_clause = "AND je.entry_date >= ? AND je.entry_date <= ? "
-    edl_clause = "AND edl.vat_date >= ? AND edl.vat_date <= ? "
-    date_params = [from_date, to_date]
-
-    weights = split_entry_document_weights(conn)
-    vat_rows = conn.execute(
-        "SELECT entry_id, line_id, document_id, account_code, vat_amount, is_debit, "
-        "document_type, account_type, allocated_amount, amount_incl_vat FROM ("
-        "SELECT je.id AS entry_id, jel.id AS line_id, d.id AS document_id, "
-        "jel.account_code, dvl.vat_amount, "
-        "CASE WHEN jel.debit > '0' THEN 1 ELSE 0 END AS is_debit, "
-        "d.document_type, acc.account_type, "
-        "a.allocated_amount, d.amount_incl_vat "
-        "FROM journal_entry_lines jel "
-        "JOIN journal_entries je ON jel.entry_id = je.id "
-        "JOIN accounts acc ON acc.code = jel.account_code "
-        "JOIN bank_transactions bt ON bt.id = je.bank_transaction_id "
-        "JOIN allocations a ON a.bank_transaction_id = je.bank_transaction_id "
-        "JOIN documents d ON d.id = a.document_id AND d.is_void = 0 "
-        "JOIN document_vat_lines dvl ON dvl.document_id = d.id "
-        f"{base_where}{direct_clause}"
-        "AND jel.account_code != bt.account_code "
-        f"{payroll_filter}"
-        "UNION ALL "
-        "SELECT je.id AS entry_id, jel.id AS line_id, d.id AS document_id, "
-        "jel.account_code, dvl.vat_amount, "
-        "CASE WHEN jel.debit > '0' THEN 1 ELSE 0 END AS is_debit, "
-        "d.document_type, acc.account_type, "
-        "a.allocated_amount, d.amount_incl_vat "
-        "FROM journal_entry_lines jel "
-        "JOIN journal_entries je ON jel.entry_id = je.id "
-        "JOIN accounts acc ON acc.code = jel.account_code "
-        "JOIN bank_transactions bt ON bt.id = je.bank_transaction_id "
-        "JOIN bank_transaction_implied_vat iv "
-        "  ON iv.bank_transaction_id = je.bank_transaction_id "
-        "JOIN allocations a ON a.bank_transaction_id = iv.source_bank_transaction_id "
-        "JOIN documents d ON d.id = a.document_id AND d.is_void = 0 "
-        "JOIN document_vat_lines dvl ON dvl.document_id = d.id "
-        f"{base_where}{implied_clause}"
-        "AND jel.account_code != bt.account_code "
-        f"{payroll_filter}"
-        "UNION ALL "
-        "SELECT je.id AS entry_id, jel.id AS line_id, d.id AS document_id, "
-        "jel.account_code, dvl.vat_amount, "
-        "CASE WHEN jel.debit > '0' THEN 1 ELSE 0 END AS is_debit, "
-        "d.document_type, acc.account_type, "
-        "edl.allocated_amount, d.amount_incl_vat "
-        "FROM journal_entry_lines jel "
-        "JOIN journal_entries je ON jel.entry_id = je.id "
-        "JOIN accounts acc ON acc.code = jel.account_code "
-        "JOIN entry_document_links edl ON edl.entry_id = je.id "
-        "JOIN documents d ON d.id = edl.document_id AND d.is_void = 0 "
-        "JOIN document_vat_lines dvl ON dvl.document_id = d.id "
-        f"{base_where}{edl_clause}"
-        "AND substr(jel.account_code, 1, 1) IN ('6', '7')"
-        ")",
-        date_params + payroll_params + date_params + payroll_params + date_params,
-    ).fetchall()
-
-    for row in vat_rows:
-        if row["account_type"] not in ("expense", "income"):
-            continue
-        if _appropriated(row["entry_id"], row["account_code"]):
-            continue
-        doc_abs = abs(Decimal(str(row["amount_incl_vat"])))
-        alloc_abs = abs(Decimal(str(row["allocated_amount"])))
-        proportion = alloc_abs / doc_abs if doc_abs else Decimal("1")
-        weight = weights.get((row["line_id"], row["document_id"]), Decimal("1"))
-        if weight == Decimal("0"):
-            continue
-        vat = (Decimal(str(row["vat_amount"])) * proportion * weight).quantize(Decimal("0.01"))
-        is_purchase = row["document_type"] in _PURCHASE_TYPES
-        deductibility = (
-            resolve_vat_deductibility(row["account_code"], vat_overrides)
-            if is_purchase
-            else Decimal("1")
+    atoms = [
+        atom
+        for atom in vat_expansion_atoms(
+            conn, from_date=from_date, to_date=to_date, exclude_ouv=True
         )
-        deductible_vat = (vat * deductibility).quantize(Decimal("0.01"))
-        if deductible_vat == Decimal("0"):
-            continue
-
-        eid = entry_entity.get(row["entry_id"])
-        is_debit = bool(row["is_debit"])
-        if row["account_type"] == "expense":
-            delta = -deductible_vat if is_debit else deductible_vat
-            expense_by_entity[eid] = expense_by_entity.get(eid, Decimal("0")) + delta
-        else:
-            delta = deductible_vat if is_debit else -deductible_vat
-            income_by_entity[eid] = income_by_entity.get(eid, Decimal("0")) + delta
+        if atom.is_pnl and not _appropriated(atom.entry_id, atom.account_code)
+    ]
+    if atoms:
+        acct_codes = sorted({atom.account_code for atom in atoms})
+        ph = ",".join("?" for _ in acct_codes)
+        acct_types = {
+            r["code"]: r["account_type"]
+            for r in conn.execute(
+                f"SELECT code, account_type FROM accounts WHERE code IN ({ph})",
+                acct_codes,
+            ).fetchall()
+        }
+        for atom in atoms:
+            eid = entry_entity.get(atom.entry_id)
+            if acct_types.get(atom.account_code) == "expense":
+                delta = -atom.deductible_vat if atom.is_debit else atom.deductible_vat
+                expense_by_entity[eid] = expense_by_entity.get(eid, Decimal("0")) + delta
+            else:
+                delta = atom.deductible_vat if atom.is_debit else -atom.deductible_vat
+                income_by_entity[eid] = income_by_entity.get(eid, Decimal("0")) + delta
 
     # Resolve entity names in one pass.
     eids = {e for e in (income_by_entity.keys() | expense_by_entity.keys()) if e is not None}
@@ -3223,6 +3136,8 @@ def _vat_account_ledger(
     merged: list[dict] = []
     for a in atoms:
         journal_code, description = headers[a.entry_id]
+        vat_on_debit = a.is_debit if a.deductible_vat > Decimal("0") else not a.is_debit
+        abs_vat = abs(a.deductible_vat)
         merged.append(
             {
                 "entry_date": a.recognition_date,
@@ -3230,8 +3145,8 @@ def _vat_account_ledger(
                 "entry_id": a.entry_id,
                 "description": description,
                 "document_id": a.document_id,
-                "debit": a.deductible_vat if a.is_debit else Decimal("0"),
-                "credit": Decimal("0") if a.is_debit else a.deductible_vat,
+                "debit": abs_vat if vat_on_debit else Decimal("0"),
+                "credit": Decimal("0") if vat_on_debit else abs_vat,
                 "source": "vat_expansion",
             }
         )
@@ -3414,6 +3329,7 @@ def dna_report(
     from komptine.vat import (
         DNA_INCOME_DEDUCTIBILITY,
         DNA_VAT_DEDUCTIBILITY,
+        company_input_vat_deductible,
         load_income_deductibility_overrides,
         load_vat_deductibility_overrides,
         resolve_income_deductibility,
@@ -3432,6 +3348,7 @@ def dna_report(
         return _cache[cache_key]
 
     vehicle_overrides = vehicle_income_deductibility_overrides(conn, year)
+    company_deductible = company_input_vat_deductible(conn, on_date=to_date)
     vat_overrides = load_vat_deductibility_overrides(conn)
     income_overrides = load_income_deductibility_overrides(conn)
 
@@ -3536,7 +3453,9 @@ def dna_report(
             income_pct = vehicle_overrides[acct]
         else:
             income_pct = resolve_income_deductibility(acct, income_overrides)
-        vat_pct = resolve_vat_deductibility(acct, vat_overrides)
+        vat_pct = resolve_vat_deductibility(
+            acct, vat_overrides, company_deductible=company_deductible
+        )
         deductible = (expense * income_pct).quantize(Decimal("0.01"))
         non_deductible = expense - deductible
 

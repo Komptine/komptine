@@ -9,7 +9,7 @@ from dataclasses import fields
 from decimal import Decimal
 
 from komptine.db import Connection, sql_money_sum
-from komptine.exceptions import KomptineError, YearClosedError
+from komptine.exceptions import KomptineError, ValidationError, YearClosedError
 from komptine.i18n import M_, Message
 
 logger = logging.getLogger("komptine.year_close")
@@ -1630,6 +1630,17 @@ def create_wage_redistribution(
 
     start = from_date or f"{year}-01-01"
     end = f"{year}-12-31"
+
+    if total_vat > zero:
+        from komptine.vat import load_company_vat_policy
+
+        if not load_company_vat_policy(conn).deductible_on(end):
+            raise ValidationError(
+                f"Cannot book recoverable payroll VAT (411) for {year}: the company has 0% "
+                f"input VAT deductibility on {end} (art. 45 §1 / art. 56bis §4 CTVA, "
+                "art. 3:14 AR/CSA). Include the VAT in the gross management-fee expense line "
+                "and omit vat_lines."
+            )
 
     je_lines: list[JournalEntryLine] = []
     total_debit = Decimal("0")

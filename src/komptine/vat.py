@@ -205,7 +205,8 @@ def compute_vat_return(
     # including implied VAT links and entry_document_links (OD entries).
     rows = conn.execute(
         "SELECT dvl.id AS dvl_id, dvl.document_id, dvl.vat_rate, dvl.base_amount, dvl.vat_amount, "
-        "dvl.vat_grid_code, d.document_type, d.document_date, je.id AS je_id, "
+        "dvl.vat_grid_code, d.document_type, d.document_date, d.document_date AS recognition_date, "
+        "je.id AS je_id, "
         "a.allocated_amount, d.amount_incl_vat, bt.currency AS bank_currency "
         "FROM document_vat_lines dvl "
         "JOIN documents d ON dvl.document_id = d.id "
@@ -221,7 +222,8 @@ def compute_vat_return(
         f"{payroll_filter}"
         "UNION ALL "
         "SELECT dvl.id AS dvl_id, dvl.document_id, dvl.vat_rate, dvl.base_amount, dvl.vat_amount, "
-        "dvl.vat_grid_code, d.document_type, d.document_date, je.id AS je_id, "
+        "dvl.vat_grid_code, d.document_type, d.document_date, je.entry_date AS recognition_date, "
+        "je.id AS je_id, "
         "a.allocated_amount, d.amount_incl_vat, bt.currency AS bank_currency "
         "FROM document_vat_lines dvl "
         "JOIN documents d ON dvl.document_id = d.id "
@@ -238,7 +240,8 @@ def compute_vat_return(
         f"{payroll_filter}"
         "UNION ALL "
         "SELECT dvl.id AS dvl_id, dvl.document_id, dvl.vat_rate, dvl.base_amount, dvl.vat_amount, "
-        "dvl.vat_grid_code, d.document_type, d.document_date, je.id AS je_id, "
+        "dvl.vat_grid_code, d.document_type, d.document_date, edl.vat_date AS recognition_date, "
+        "je.id AS je_id, "
         "edl.allocated_amount, d.amount_incl_vat, NULL AS bank_currency "
         "FROM document_vat_lines dvl "
         "JOIN documents d ON dvl.document_id = d.id "
@@ -264,9 +267,15 @@ def compute_vat_return(
     rc_deductible_base_55 = Decimal("0")  # grids 86 + 88 (intra-EU)
     rc_deductible_base_56 = Decimal("0")  # grid 87 (co-contractor / other)
 
-    # Deductibility follows the account each document was booked to — per line
-    # for a split entry, exactly as the trial balance derives it.
-    rates = document_deductibility_rates(conn, overrides, _cache=_cache)
+    # Deductibility follows the company's effective-dated VAT regime (0% during
+    # exempt/franchise or non-VAT-registered periods) and, when deductible, the
+    # account each document was booked to — per line for a split entry.
+    policy = load_company_vat_policy(conn)
+    rates = (
+        {}
+        if policy.never_deductible
+        else document_deductibility_rates(conn, overrides, _cache=_cache)
+    )
     # A year deposited before the line rules took effect keeps the earlier ones.
     new_rules = year not in vat_line_rules_legacy_years(conn, _cache=_cache)
 
@@ -301,7 +310,11 @@ def compute_vat_return(
         is_credit = doc_type in ("credit_note_purchase_reversal", "credit_note_sale_reversal")
         sign = Decimal("-1") if is_credit else Decimal("1")
 
-        deductibility = rates.get((row["je_id"], row["document_id"]), Decimal("1"))
+        deductibility = (
+            rates.get((row["je_id"], row["document_id"]), Decimal("1"))
+            if policy.deductible_on(row["recognition_date"])
+            else Decimal("0")
+        )
 
         if is_purchase and grid_code in ("81", "82", "83"):
             grids[grid_code] += base * sign
@@ -329,7 +342,7 @@ def compute_vat_return(
     # source of that input VAT. Management fees are fully deductible, so the
     # stored vat_amount goes straight to grid 59.
     for wrow in conn.execute(
-        "SELECT wrv.vat_grid_code, wrv.base_amount, wrv.vat_amount "
+        "SELECT wrv.vat_grid_code, wrv.base_amount, wrv.vat_amount, je.entry_date "
         "FROM wage_redistribution_vat wrv "
         "JOIN wage_redistributions wr ON wr.id = wrv.redistribution_id "
         "JOIN journal_entries je ON je.id = wr.entry_id "
@@ -337,7 +350,8 @@ def compute_vat_return(
         (start_date, end_date),
     ).fetchall():
         grids[wrow["vat_grid_code"]] += Decimal(wrow["base_amount"])
-        grids["59"] += Decimal(wrow["vat_amount"])
+        if policy.deductible_on(wrow["entry_date"]):
+            grids["59"] += Decimal(wrow["vat_amount"])
 
     # NOTE: standalone 411/451 entries (VAT payments/refunds to the state) are
     # intentionally excluded — they settle balance sheet liabilities, not return
@@ -356,6 +370,7 @@ def _accumulate_vat_grids(
     rates: dict[tuple[int, str], Decimal] | None = None,
     *,
     new_rules: bool = True,
+    company_deductible: bool = True,
 ) -> tuple[Decimal, Decimal]:
     """Apply VAT grid logic to rows and accumulate into grids dict.
 
@@ -402,7 +417,11 @@ def _accumulate_vat_grids(
         )
         sign = Decimal("-1") if is_credit else Decimal("1")
 
-        deductibility = rates.get((row["je_id"], row["document_id"]), Decimal("1"))
+        deductibility = (
+            rates.get((row["je_id"], row["document_id"]), Decimal("1"))
+            if company_deductible
+            else Decimal("0")
+        )
 
         if is_purchase and grid_code in ("81", "82", "83"):
             grids[grid_code] += base * sign
@@ -524,7 +543,12 @@ def compute_vat_accrual_comparison(conn: Connection) -> VatBasisComparison:
         "WHERE d.is_void = 0 AND d.not_invoice_or_assimilated = 0",
     ).fetchall()
 
-    rates = document_deductibility_rates(conn, load_vat_deductibility_overrides(conn))
+    policy = load_company_vat_policy(conn)
+    rates = (
+        {}
+        if policy.never_deductible
+        else document_deductibility_rates(conn, load_vat_deductibility_overrides(conn))
+    )
     legacy = vat_line_rules_legacy_years(conn)
 
     # Dedup (same key as compute_vat_return), by the rules of the document's year
@@ -561,11 +585,21 @@ def compute_vat_accrual_comparison(conn: Connection) -> VatBasisComparison:
             accrual_rc[accrual_q] = (Decimal("0"), Decimal("0"))
 
         rc55, rc56 = _accumulate_vat_grids(
-            cash_by_q[cash_q], [row], conn, rates, new_rules=int(cash_q[:4]) not in legacy
+            cash_by_q[cash_q],
+            [row],
+            conn,
+            rates,
+            new_rules=int(cash_q[:4]) not in legacy,
+            company_deductible=policy.deductible_on(row["entry_date"]),
         )
         cash_rc[cash_q] = (cash_rc[cash_q][0] + rc55, cash_rc[cash_q][1] + rc56)
         rc55, rc56 = _accumulate_vat_grids(
-            accrual_by_q[accrual_q], [row], conn, rates, new_rules=int(accrual_q[:4]) not in legacy
+            accrual_by_q[accrual_q],
+            [row],
+            conn,
+            rates,
+            new_rules=int(accrual_q[:4]) not in legacy,
+            company_deductible=policy.deductible_on(doc_date or row["entry_date"]),
         )
         accrual_rc[accrual_q] = (accrual_rc[accrual_q][0] + rc55, accrual_rc[accrual_q][1] + rc56)
 
@@ -914,14 +948,158 @@ def document_deductibility_rates(
     return rates
 
 
+#: Belgian VAT regimes with 0% right to deduct input VAT:
+#: ``exempt`` (art. 44 & art. 45 §1 CTVA) and ``franchise`` (art. 56bis §4 CTVA,
+#: introduced by art. 15 of the law of 10 February 2026).
+NO_INPUT_VAT_REGIMES: frozenset[str] = frozenset({"exempt", "franchise"})
+
+
+def deductible_for_identity(
+    vat_regime: str | None,
+    vat_number: str | None,
+    enterprise_number: str | None,
+) -> bool:
+    """Whether a company identity snapshot carries input-VAT deductibility.
+
+    Returns ``False`` when:
+    1. ``vat_regime`` is ``exempt`` (art. 44 & art. 45 §1 CTVA) or ``franchise``
+       (art. 56bis §4 CTVA, law of 10 February 2026, art. 15); or
+    2. ``enterprise_number`` is recorded without a ``vat_number``
+       (non-VAT-registered entity, art. 50 §1, 1° CTVA).
+
+    Returns ``True`` otherwise (deductible regimes or unconfigured databases).
+    """
+    regime = (vat_regime or "").strip()
+    if regime in NO_INPUT_VAT_REGIMES:
+        return False
+    return not ((enterprise_number or "").strip() and not (vat_number or "").strip())
+
+
+@dataclass(frozen=True)
+class VatDeductibilityPolicy:
+    """Effective-dated company input-VAT deductibility policy.
+
+    ``periods`` is a non-empty ascending tuple of ``(effective_from, deductible)``
+    pairs where ``effective_from`` is ``None`` (from the beginning of time) or an
+    ISO date ``YYYY-MM-DD`` from which ``deductible`` applies inclusive.
+    """
+
+    periods: tuple[tuple[str | None, bool], ...]
+
+    @property
+    def always_deductible(self) -> bool:
+        return all(flag for _, flag in self.periods)
+
+    @property
+    def never_deductible(self) -> bool:
+        return all(not flag for _, flag in self.periods)
+
+    def deductible_on(self, on_date: str | None) -> bool:
+        """Whether input VAT is deductible on ``on_date`` (ISO ``YYYY-MM-DD``)."""
+        if not on_date:
+            return self.periods[-1][1]
+        day = str(on_date)[:10]
+        result = self.periods[0][1]
+        for start, flag in self.periods:
+            if start is None or start <= day:
+                result = flag
+            else:
+                break
+        return result
+
+    def for_span(self, start: str, end: str) -> tuple[tuple[str | None, bool], ...]:
+        """Effective eligibility over ``[start, end]``, independent of later transitions."""
+        out: list[tuple[str | None, bool]] = [(None, self.deductible_on(start))]
+        for day, flag in self.periods:
+            if day is not None and start < day <= end and flag != out[-1][1]:
+                out.append((day, flag))
+        return tuple(out)
+
+    def any_deductible_in(self, start: str, end: str) -> bool:
+        """True if input VAT is deductible on at least one day in ``[start, end]``."""
+        return any(flag for _, flag in self.for_span(start, end))
+
+
+def load_company_vat_policy(conn: Connection) -> VatDeductibilityPolicy:
+    """Load the company's effective-dated input-VAT deductibility policy (one query).
+
+    Reads ``vat_deductibility_history`` (recorded by ``company.set_company`` whenever
+    a non-deductible identity is configured or eligibility transitions across locked
+    periods or with an explicit ``effective_from``).
+
+    When ``vat_deductibility_history`` is absent on an **upgraded** database that
+    already holds a closed (``year_snapshots``) or BNB/BizTax-filed (``annual_filings``)
+    year under an exempt/franchise/non-VAT-registered identity, those pre-upgrade
+    closed/filed years keep their historical ``deductible=True`` treatment so upgrading
+    komptine never retroactively invalidates filed accounts, while open years from the
+    next January 1 onward use the current identity's ``deductible=False``.
+    """
+    try:
+        rows = conn.execute(
+            "SELECT key, value FROM company_info "
+            "WHERE key IN "
+            "('vat_regime', 'vat_number', 'enterprise_number', 'vat_deductibility_history')"
+        ).fetchall()
+    except OperationalError:
+        return VatDeductibilityPolicy(((None, True),))
+    info = {r["key"]: (r["value"] or "").strip() for r in rows}
+    raw_history = info.get("vat_deductibility_history")
+    if raw_history:
+        try:
+            parsed = json.loads(raw_history)
+            if isinstance(parsed, list) and parsed:
+                periods = tuple(
+                    (item["from"] if item.get("from") else None, bool(item["deductible"]))
+                    for item in parsed
+                )
+                return VatDeductibilityPolicy(periods)
+        except (ValueError, KeyError, TypeError):
+            pass
+    current = deductible_for_identity(
+        info.get("vat_regime"), info.get("vat_number"), info.get("enterprise_number")
+    )
+    if not current:
+        legacy_years: list[int] = []
+        for sql in (
+            "SELECT MAX(year) FROM year_snapshots WHERE superseded_at IS NULL",
+            "SELECT MAX(year) FROM annual_filings"
+            " WHERE bnb_filed_at IS NOT NULL OR biztax_filed_at IS NOT NULL",
+        ):
+            try:
+                r = conn.execute(sql).fetchone()
+                if r and r[0] is not None:
+                    legacy_years.append(int(r[0]))
+            except OperationalError:
+                pass
+        if legacy_years:
+            cutoff = f"{max(legacy_years) + 1}-01-01"
+            return VatDeductibilityPolicy(((None, True), (cutoff, False)))
+    return VatDeductibilityPolicy(((None, current),))
+
+
+def company_input_vat_deductible(conn: Connection, *, on_date: str | None = None) -> bool:
+    """Whether the company has a right to deduct Belgian input VAT on ``on_date``.
+
+    When ``on_date`` is omitted, returns the company's current (latest) eligibility.
+    """
+    return load_company_vat_policy(conn).deductible_on(on_date)
+
+
 def resolve_vat_deductibility(
     account_code: str | None,
     overrides: dict[str, Decimal] | None = None,
+    *,
+    company_deductible: bool = True,
 ) -> Decimal:
     """VAT deductibility rate for a full account code — the single resolver.
 
     Resolution order:
 
+    0. ``company_deductible=False`` → 0 (the company is VAT-exempt under art. 44
+       CTVA, under the small-business franchise of art. 56bis §4 CTVA — law of
+       10 February 2026, art. 15 — or holds no Belgian VAT registration: zero
+       right to deduct input VAT on any account, art. 45 §1 CTVA & art. 3:14
+       AR/CSA).
     1. ``None`` account → 1.0 (fully deductible; no restriction).
     2. An explicit per-account ``overrides[account_code]`` WINS over the prefix
        cap — this is how a service account (e.g. a six-digit fees account under 6131)
@@ -932,9 +1110,11 @@ def resolve_vat_deductibility(
        accounts (e.g. a car on 241) by the rate the VAT return actually deducts.
     4. Uncapped account → 1.0.
 
-    With no overrides this is byte-identical to the previous pure-prefix
-    behaviour.
+    With ``company_deductible=True`` and no overrides this is byte-identical to
+    the previous pure-prefix behaviour.
     """
+    if not company_deductible:
+        return Decimal("0")
     if account_code is None:
         return Decimal("1")
     if overrides and account_code in overrides:
@@ -1145,7 +1325,7 @@ def vat_grid_detail(
         "SELECT dvl.id AS dvl_id, dvl.vat_rate, dvl.base_amount, dvl.vat_amount, "
         "dvl.vat_grid_code, "
         "d.id AS document_id, d.document_type, d.supplier_or_customer, "
-        "d.document_number, d.document_date, "
+        "d.document_number, d.document_date, d.document_date AS recognition_date, "
         "je.id AS journal_entry_id, je.entry_date, "
         "a.allocated_amount, d.amount_incl_vat, bt.currency AS bank_currency "
         "FROM document_vat_lines dvl "
@@ -1164,7 +1344,7 @@ def vat_grid_detail(
         "SELECT dvl.id AS dvl_id, dvl.vat_rate, dvl.base_amount, dvl.vat_amount, "
         "dvl.vat_grid_code, "
         "d.id AS document_id, d.document_type, d.supplier_or_customer, "
-        "d.document_number, d.document_date, "
+        "d.document_number, d.document_date, je.entry_date AS recognition_date, "
         "je.id AS journal_entry_id, je.entry_date, "
         "a.allocated_amount, d.amount_incl_vat, bt.currency AS bank_currency "
         "FROM document_vat_lines dvl "
@@ -1184,7 +1364,7 @@ def vat_grid_detail(
         "SELECT dvl.id AS dvl_id, dvl.vat_rate, dvl.base_amount, dvl.vat_amount, "
         "dvl.vat_grid_code, "
         "d.id AS document_id, d.document_type, d.supplier_or_customer, "
-        "d.document_number, d.document_date, "
+        "d.document_number, d.document_date, edl.vat_date AS recognition_date, "
         "je.id AS journal_entry_id, je.entry_date, "
         "edl.allocated_amount, d.amount_incl_vat, NULL AS bank_currency "
         "FROM document_vat_lines dvl "
@@ -1205,7 +1385,8 @@ def vat_grid_detail(
         ),
     ).fetchall()
 
-    rates = document_deductibility_rates(conn, overrides)
+    policy = load_company_vat_policy(conn)
+    rates = {} if policy.never_deductible else document_deductibility_rates(conn, overrides)
 
     new_rules = year not in vat_line_rules_legacy_years(conn)
     seen = set()
@@ -1238,7 +1419,11 @@ def vat_grid_detail(
         )
         sign = Decimal("-1") if is_credit else Decimal("1")
 
-        deductibility = rates.get((row["journal_entry_id"], row["document_id"]), Decimal("1"))
+        deductibility = (
+            rates.get((row["journal_entry_id"], row["document_id"]), Decimal("1"))
+            if policy.deductible_on(row["recognition_date"])
+            else Decimal("0")
+        )
 
         contributes_to: dict[str, Decimal] = {}
         if is_purchase and grid_code in ("81", "82", "83"):
@@ -1306,7 +1491,7 @@ def vat_grid_detail(
         base = Decimal(wrow["base_amount"])
         vat_amt = Decimal(wrow["vat_amount"])
         wage_contributes: dict[str, Decimal] = {gc: base}
-        if vat_amt:
+        if vat_amt and policy.deductible_on(wrow["entry_date"]):
             wage_contributes["59"] = vat_amt
         if grid in wage_contributes:
             items.append(
@@ -2655,11 +2840,17 @@ def _timebar_documents(conn, today, quarters, parents=None):
     rows, canonical_of = _canonical_copies(conn, rows, parents)
     facts = _deduction_facts(conn, canonical_of, scoped=parents is not None)
 
+    policy = load_company_vat_policy(conn)
     documents: list[TimebarDocument] = []
     for r in rows:
         vat = Decimal(str(r["vat"])).quantize(Decimal("0.01"))
         year = None
         date_text = (r["document_date"] or "")[:10]
+        # Purchases from periods with 0% input-VAT deductibility (exempt, franchise
+        # or non-VAT-registered) were already expensed/capitalised gross (art. 3:14
+        # AR/CSA) and never had a 411 receivable or an art. 4 AR n° 3 deduction window.
+        if not policy.deductible_on(date_text):
+            continue
         if date_text[:4].isdigit():
             year = int(date_text[:4])
         deadline = deduction_deadline(year) if year is not None else None

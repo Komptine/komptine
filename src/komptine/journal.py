@@ -28,7 +28,9 @@ from komptine.exceptions import (
     ValidationError,
 )
 from komptine.vat import (
+    AUTOLIQUIDATION_GRIDS,
     document_is_vat_neutral,
+    load_company_vat_policy,
     load_vat_deductibility_overrides,
     resolve_vat_deductibility,
 )
@@ -1187,20 +1189,22 @@ def _render_entry_vat(
         amounts = vat_by_line.get(line_id, {})
         total_vat = sum(amounts.values(), _ZERO)
         is_debit = line.debit > _ZERO
-        new_lines.append(
-            replace(
-                line,
-                debit=line.debit - total_vat if is_debit else line.debit,
-                credit=line.credit if is_debit else line.credit - total_vat,
-            )
-        )
+        if is_debit:
+            net = line.debit - total_vat
+            new_debit, new_credit = (net, _ZERO) if net >= _ZERO else (_ZERO, -net)
+        else:
+            net = line.credit - total_vat
+            new_debit, new_credit = (_ZERO, net) if net >= _ZERO else (-net, _ZERO)
+        new_lines.append(replace(line, debit=new_debit, credit=new_credit))
         for (vat_account, _rate), vat in amounts.items():
             if vat != _ZERO:
+                vat_on_debit = is_debit if vat > _ZERO else not is_debit
+                abs_vat = abs(vat)
                 new_lines.append(
                     JournalEntryLine(
                         account_code=vat_account,
-                        debit=vat if is_debit else _ZERO,
-                        credit=_ZERO if is_debit else vat,
+                        debit=abs_vat if vat_on_debit else _ZERO,
+                        credit=_ZERO if vat_on_debit else abs_vat,
                         description=line.description,
                     )
                 )
@@ -1428,12 +1432,13 @@ def _vat_expansion_atoms(
     # not mention (every entry with a single expandable line) weighs 1.
     weights = _split_entry_document_weights(conn, entry_ids)
     rows = conn.execute(
-        "SELECT line_id, entry_id, entry_date, recognition_date, document_id, "
-        "account_code, vat_amount, is_debit, document_type, "
+        "SELECT line_id, entry_id, entry_date, recognition_date, document_id, dvl_id, "
+        "account_code, base_amount, vat_amount, vat_grid_code, is_debit, document_type, "
         "account_type, allocated_amount, amount_incl_vat, vat_rate FROM ("
         "SELECT jel.id AS line_id, je.id AS entry_id, je.entry_date AS entry_date, "
         "d.document_date AS recognition_date, "
-        "d.id AS document_id, jel.account_code, dvl.vat_amount, "
+        "d.id AS document_id, dvl.id AS dvl_id, jel.account_code, dvl.base_amount, dvl.vat_amount, "
+        "dvl.vat_grid_code, "
         "CASE WHEN jel.debit > '0' THEN 1 ELSE 0 END AS is_debit, "
         "d.document_type, acc.account_type, "
         "a.allocated_amount, d.amount_incl_vat, dvl.vat_rate "
@@ -1450,7 +1455,8 @@ def _vat_expansion_atoms(
         "UNION ALL "
         "SELECT jel.id AS line_id, je.id AS entry_id, je.entry_date AS entry_date, "
         "je.entry_date AS recognition_date, "
-        "d.id AS document_id, jel.account_code, dvl.vat_amount, "
+        "d.id AS document_id, dvl.id AS dvl_id, jel.account_code, dvl.base_amount, dvl.vat_amount, "
+        "dvl.vat_grid_code, "
         "CASE WHEN jel.debit > '0' THEN 1 ELSE 0 END AS is_debit, "
         "d.document_type, acc.account_type, "
         "a.allocated_amount, d.amount_incl_vat, dvl.vat_rate "
@@ -1469,7 +1475,8 @@ def _vat_expansion_atoms(
         "UNION ALL "
         "SELECT jel.id AS line_id, je.id AS entry_id, je.entry_date AS entry_date, "
         "edl.vat_date AS recognition_date, "
-        "d.id AS document_id, jel.account_code, dvl.vat_amount, "
+        "d.id AS document_id, dvl.id AS dvl_id, jel.account_code, dvl.base_amount, dvl.vat_amount, "
+        "dvl.vat_grid_code, "
         "CASE WHEN jel.debit > '0' THEN 1 ELSE 0 END AS is_debit, "
         "d.document_type, acc.account_type, "
         "edl.allocated_amount, d.amount_incl_vat, dvl.vat_rate "
@@ -1494,8 +1501,12 @@ def _vat_expansion_atoms(
     if not rows:
         return []
 
+    policy = load_company_vat_policy(conn)
     vat_overrides = load_vat_deductibility_overrides(conn)
     atoms: list[VatExpansionAtom] = []
+    # Collect non-deductible reverse-charge slices per (document_id, dvl_id) so
+    # multiple instalments reconcile to the VAT return's rounded 21% total (no 1c drift).
+    rc_groups: dict[tuple[str, int], list[tuple[object, Decimal]]] = {}
     for row in rows:
         acct = row["account_code"]
         doc_abs = abs(Decimal(str(row["amount_incl_vat"])))
@@ -1504,11 +1515,25 @@ def _vat_expansion_atoms(
         weight = weights.get((row["line_id"], row["document_id"]), _ONE)
         if weight == _ZERO:
             continue
-        vat = (Decimal(str(row["vat_amount"])) * proportion * weight).quantize(Decimal("0.01"))
         is_purchase = row["document_type"] in _PURCHASE_TYPES
+        company_deductible = policy.deductible_on(row["recognition_date"])
 
+        # Reverse-charge purchases (grids 86/87/88) during a non-deductible period:
+        # self-assessed 21% Belgian VAT is owed on 451 (art. 51 §2 CTVA) with 0%
+        # input deduction, so the non-deductible VAT increases the cost/asset
+        # (art. 3:14 AR/CSA) and creates the matching 451 liability.
+        if is_purchase and not company_deductible and row["vat_grid_code"] in AUTOLIQUIDATION_GRIDS:
+            raw_base = Decimal(str(row["base_amount"])) * proportion * weight
+            rc_groups.setdefault((row["document_id"], int(row["dvl_id"])), []).append(
+                (row, raw_base)
+            )
+            continue
+
+        vat = (Decimal(str(row["vat_amount"])) * proportion * weight).quantize(Decimal("0.01"))
         deductibility = (
-            resolve_vat_deductibility(acct, vat_overrides) if is_purchase else Decimal("1")
+            resolve_vat_deductibility(acct, vat_overrides, company_deductible=company_deductible)
+            if is_purchase
+            else Decimal("1")
         )
         deductible_vat = (vat * deductibility).quantize(Decimal("0.01"))
 
@@ -1531,6 +1556,45 @@ def _vat_expansion_atoms(
             )
         )
 
+    for items in rc_groups.values():
+        cent = Decimal("0.01")
+        total_base = sum((b.quantize(cent) for _r, b in items), _ZERO)
+        target_vat = (total_base * Decimal("0.21")).quantize(cent)
+        exact_vats = [b * Decimal("0.21") for _r, b in items]
+        rounded_vats = [v.quantize(cent) for v in exact_vats]
+        diff_cents = int((target_vat - sum(rounded_vats, _ZERO)) * 100)
+        if diff_cents != 0:
+            step = cent if diff_cents > 0 else -cent
+            order = sorted(
+                range(len(items)),
+                key=lambda i: (
+                    (exact_vats[i] - rounded_vats[i], -i)
+                    if diff_cents > 0
+                    else (rounded_vats[i] - exact_vats[i], -i)
+                ),
+                reverse=True,
+            )
+            for idx in order[: abs(diff_cents)]:
+                rounded_vats[idx] += step
+        for (row, _raw_base), rc_vat_due in zip(items, rounded_vats, strict=True):
+            if rc_vat_due == _ZERO:
+                continue
+            atoms.append(
+                VatExpansionAtom(
+                    line_id=row["line_id"],
+                    entry_id=row["entry_id"],
+                    entry_date=row["entry_date"],
+                    account_code=row["account_code"],
+                    document_id=row["document_id"],
+                    deductible_vat=-rc_vat_due,
+                    is_debit=bool(row["is_debit"]),
+                    is_pnl=row["account_type"] in ("expense", "income"),
+                    recognition_date=row["recognition_date"],
+                    vat_rate="0.21",
+                    vat_account=VAT_OUTPUT_ACCOUNT,
+                )
+            )
+
     # The fixed-asset register's recoverable_vat_override governs its own
     # booking lines (see _register_override_lines): the stated figure replaces
     # the computed netting — 0 drops the line's atoms entirely, a positive
@@ -1540,13 +1604,15 @@ def _vat_expansion_atoms(
     if override_lines:
         computed: dict[tuple[int, str], Decimal] = {}
         for atom in atoms:
+            if atom.vat_account != VAT_INPUT_ACCOUNT:
+                continue
             key = (atom.entry_id, atom.account_code)
             if key in override_lines:
                 computed[key] = computed.get(key, Decimal("0")) + abs(atom.deductible_vat)
         kept: list[VatExpansionAtom] = []
         for atom in atoms:
             key = (atom.entry_id, atom.account_code)
-            target = override_lines.get(key)
+            target = override_lines.get(key) if atom.vat_account == VAT_INPUT_ACCOUNT else None
             if target is None:
                 kept.append(atom)
                 continue
@@ -1602,14 +1668,18 @@ def vat_expansion_adjustments(
             adjustments[acct] = [Decimal("0"), Decimal("0")]
         if atom.is_debit:
             adjustments[acct][0] += atom.deductible_vat
-            d411 += atom.deductible_vat
-            if atom.is_pnl:
-                pnl_d411 += atom.deductible_vat
         else:
             adjustments[acct][1] += atom.deductible_vat
-            c411 += atom.deductible_vat
+        vat_on_debit = atom.is_debit if atom.deductible_vat > _ZERO else not atom.is_debit
+        abs_vat = abs(atom.deductible_vat)
+        if vat_on_debit:
+            d411 += abs_vat
             if atom.is_pnl:
-                pnl_c411 += atom.deductible_vat
+                pnl_d411 += abs_vat
+        else:
+            c411 += abs_vat
+            if atom.is_pnl:
+                pnl_c411 += abs_vat
 
     adj_tuples = {k: (v[0], v[1]) for k, v in adjustments.items()}
     return adj_tuples, d411, c411, pnl_d411, pnl_c411

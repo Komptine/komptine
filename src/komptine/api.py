@@ -1625,6 +1625,14 @@ def create_app() -> FastAPI:
         conn = _conn()
         try:
             username = require_authenticated_user(request)
+            if key == "vat_deductibility_history":
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "vat_deductibility_history is managed automatically by "
+                        "company.set_company and cannot be overwritten directly"
+                    ),
+                )
             if key in SETTING_KEYS:
                 set_company(conn, {key: body.value}, username=username)
             else:
