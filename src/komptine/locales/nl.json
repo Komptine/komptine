@@ -3111,6 +3111,7 @@
     "tx ID": "ID verr.",
     "unbooked": "niet geboekt",
     "unknown treatment, <strong>not a recoverable amount</strong>: most often a gap in the journal, not an omitted deduction": "onbekende behandeling, <strong>geen terugvorderbaar bedrag</strong>: meestal een leemte in het dagboek, geen vergeten aftrek",
+    "unnumbered sale shares date, customer and amount with {other}: set its invoice number or mark the duplicate before filing": "een ongenummerde verkoop deelt datum, klant en bedrag met {other}: vul het factuurnummer in of markeer het duplicaat vóór indiening",
     "until {date}": "tot {date}",
     "user\u0004Account": "Mijn account",
     "vat\u0004Accrual": "Toerekening",

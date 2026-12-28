@@ -10,6 +10,7 @@ files of one invoice created through the API are not both live.
 from __future__ import annotations
 
 import sqlite3
+from decimal import Decimal
 
 import pytest
 from fastapi.testclient import TestClient
@@ -311,7 +312,7 @@ def test_a_copy_of_a_void_original_is_not_marked(connect):
     assert _value(connect, "SELECT duplicate_of FROM documents WHERE id = 'kept'") is None
 
 
-# --- own sales sequential numbering (art. 5 §1, 2° & art. 12 AR n° 1 CTVA) -----------
+# --- own sales sequential numbering (art. 5 §1, 1° & art. 12 AR n° 1 CTVA) -----------
 
 
 def _sale_parsed(**overrides) -> dict:
@@ -529,3 +530,195 @@ def test_earlier_blank_sale_never_swallows_two_numbered_sales_on_rescan(connect)
     assert _value(connect, "SELECT duplicate_of FROM documents WHERE id = 's1'") is None
     assert _value(connect, "SELECT duplicate_of FROM documents WHERE id = 's2'") is None
     assert _value(connect, "SELECT duplicate_of FROM documents WHERE id = 'blank'") == "s1"
+
+
+def _enable_filing(conn):
+    from komptine.company import set_company
+    from komptine.vat_filing import enable_vat_filing
+
+    set_company(
+        conn,
+        {
+            "name": "Alpha Construct SRL",
+            "vat_number": "BE0123456749",
+            "vat_regime": "quarterly",
+            "legal_form": "SRL",
+        },
+        username="marie",
+    )
+    enable_vat_filing(conn, start="2026-Q3", basis="test company", username="marie")
+    own_id = int(
+        conn.execute("SELECT value FROM company_info WHERE key = 'own_entity_id'").fetchone()[0]
+    )
+    conn.execute("UPDATE documents SET addressee_entity_id = ?", (own_id,))
+    conn.commit()
+    return own_id
+
+
+def test_linked_unnumbered_sale_preserved_when_numbered_copy_arrives_later(connect):
+    """Import order regression: importing an unnumbered PDF, matching its payment, then
+    importing the numbered copy must preserve the payment-linked original and mark the
+    numbered copy as duplicate so output VAT stays €210 (never €420) across rescans too."""
+    from komptine.vat_filing import prepare_return
+
+    scan1 = _read_sale(connect, FIRST, document_number=None)
+    assert scan1["duplicate_of"] is None
+
+    # Match scan1 to a bank payment
+    conn = connect()
+    conn.execute(
+        "INSERT OR IGNORE INTO accounts (code, label, account_type) "
+        "VALUES ('550', 'Banque', 'asset')"
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO bank_accounts (iban, currency, account_code, label) "
+        "VALUES ('BE68539007547034', 'EUR', '550', 'Main')"
+    )
+    conn.execute(
+        "INSERT INTO bank_transactions (bank_account, currency, bank_ref, tx_date, "
+        "booking_date, amount, counterparty_name, account_code, import_batch) "
+        "VALUES ('BE68539007547034', 'EUR', 'REF-LINK-1', '2026-08-26', '2026-08-26', "
+        "'1210.00', 'Client Exemple SRL', '550', 'b1')"
+    )
+    tx_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+    conn.execute(
+        "INSERT INTO allocations (bank_transaction_id, document_id, allocated_amount) "
+        "VALUES (?, ?, '1210.00')",
+        (tx_id, FIRST),
+    )
+    conn.commit()
+    conn.close()
+
+    # Now import the numbered version of the same invoice
+    numbered = _read_sale(connect, SECOND, document_number="2026-001")
+    assert numbered["duplicate_of"] == FIRST
+    assert _value(connect, "SELECT duplicate_of FROM documents WHERE id = ?", FIRST) is None
+
+    # Rescanning keeps the payment-linked original and the duplicate flag intact
+    conn = connect()
+    res = detect_duplicates(conn)
+    assert (res.duplicates_marked, res.duplicates_cleared) == (0, 0)
+    assert _value(connect, "SELECT duplicate_of FROM documents WHERE id = ?", FIRST) is None
+    assert _value(connect, "SELECT duplicate_of FROM documents WHERE id = ?", SECOND) == FIRST
+
+    # VAT return counts €210 once (not €420)
+    _enable_filing(conn)
+    prepared = prepare_return(conn, 2026, 3)
+    conn.close()
+    assert not prepared.blockers, prepared.blockers
+    assert prepared.grids["54"] == Decimal("210.00")
+
+
+def test_ambiguous_unnumbered_live_sale_blocks_vat_filing_until_resolved(connect):
+    """When an unnumbered sale and a numbered sale of the same customer/date/amount are both
+    live (e.g. imported unnumbered first without matching or rescanning, or linked alongside
+    two distinct numbered invoices), vat_filing.prepare_return blocks before filing so output
+    VAT can never silently double."""
+    from komptine.vat_filing import prepare_return
+
+    scan1 = _read_sale(connect, FIRST, document_number=None)
+    numbered = _read_sale(connect, SECOND, document_number="2026-001")
+    assert scan1["duplicate_of"] is None
+    assert numbered["duplicate_of"] is None
+
+    conn = connect()
+    _enable_filing(conn)
+    blocked = prepare_return(conn, 2026, 3)
+    assert ("ambiguous_unnumbered_sale_duplicate", FIRST) in {
+        (b.code, b.document_id) for b in blocked.blockers
+    }
+
+    # Rescanning resolves the unlinked unnumbered scan -> clean €210 return
+    detect_duplicates(conn)
+    assert _value(connect, "SELECT duplicate_of FROM documents WHERE id = ?", FIRST) == SECOND
+    clean = prepare_return(conn, 2026, 3)
+    conn.close()
+    assert not clean.blockers, clean.blockers
+    assert clean.grids["54"] == Decimal("210.00")
+
+
+def test_detect_duplicates_never_modifies_closed_bnb_or_vat_filed_periods(connect):
+    """Filed-year integrity: detect_duplicates must neither clear nor mark documents in a
+    closed/BNB-filed year or a filed VAT quarter."""
+    conn = connect()
+    # Two differently-numbered sales in 2024 with a pre-existing duplicate_of flag
+    _document(conn, "s24_a", "sale_invoice", day="2024-06-15")
+    _document(conn, "s24_b", "sale_invoice", day="2024-06-15")
+    conn.execute("UPDATE documents SET document_number = '2024-001' WHERE id = 's24_a'")
+    conn.execute(
+        "UPDATE documents SET document_number = '2024-002', duplicate_of = 's24_a' "
+        "WHERE id = 's24_b'"
+    )
+    # Mark 2024 as closed + BNB-filed
+    conn.execute(
+        "INSERT INTO year_snapshots (year, closed_at, closed_by, trial_balance_json, "
+        "pnl_json, balance_sheet_json, vat_snapshots_json) "
+        "VALUES (2024, '2025-03-01', 'marie', '[]', '{}', '{}', '{}')"
+    )
+    conn.execute(
+        "INSERT INTO annual_filings (year, bnb_filed_at, bnb_filed_by) "
+        "VALUES (2024, '2025-05-01', 'marie')"
+    )
+
+    # Also two duplicates in a filed VAT quarter (2025-Q2)
+    _document(conn, "s25_a", "sale_invoice", day="2025-05-10")
+    _document(conn, "s25_b", "sale_invoice", day="2025-05-10")
+    conn.execute("UPDATE documents SET document_number = '2025-001' WHERE id = 's25_a'")
+    conn.execute("UPDATE documents SET document_number = '2025-001' WHERE id = 's25_b'")
+    cur = conn.execute(
+        "INSERT INTO vat_submissions (period_type, year, period, submission_date, grid_data) "
+        "VALUES ('quarter', 2025, 2, '2025-07-20', '{}')"
+    )
+    conn.execute(
+        "INSERT INTO vat_filings (submission_id, period_type, year, period, xml_sha256, "
+        "restitution, client_listing_nihil, filed_on, recorded_by) "
+        "VALUES (?, 'quarter', 2025, 2, 'sha-2025q2', 0, 0, '2025-07-20', 'marie')",
+        (cur.lastrowid,),
+    )
+    conn.commit()
+
+    res = detect_duplicates(conn)
+    conn.close()
+    assert (res.duplicates_marked, res.duplicates_cleared) == (0, 0)
+    # 2024 BNB-filed duplicate flag was NOT cleared
+    assert _value(connect, "SELECT duplicate_of FROM documents WHERE id = 's24_b'") == "s24_a"
+    # 2025-Q2 VAT-filed live pair was NOT marked
+    assert _value(connect, "SELECT duplicate_of FROM documents WHERE id = 's25_b'") is None
+
+
+def test_unicode_case_accents_and_whitespace_normalize_consistently(connect):
+    """Number normalization: accented characters (É vs é, NFD vs NFC) and Unicode/internal
+    whitespace (NBSP, tabs, extra spaces) must normalize identically across creation,
+    detect_duplicates and dedup_void."""
+    from komptine.documents import normalize_document_number
+
+    assert normalize_document_number("FAC-É\u00a0001") == normalize_document_number("fac-é\t  001")
+    assert normalize_document_number("F\u0065\u0301v-1") == normalize_document_number("FÉV-1")
+
+    first = _read_sale(connect, FIRST, document_number="FAC-É\u00a0001")
+    second = _read_sale(connect, SECOND, document_number="fac-é\t 001")
+    assert first["duplicate_of"] is None
+    assert second["duplicate_of"] == FIRST
+
+    # Rescanning keeps the flag and dedup_void groups both copies
+    conn = connect()
+    res = detect_duplicates(conn)
+    assert (res.duplicates_marked, res.duplicates_cleared) == (0, 0)
+    assert _value(connect, "SELECT duplicate_of FROM documents WHERE id = ?", SECOND) == FIRST
+
+    # Also check detect_duplicates & dedup_void on two initially-unflagged accented copies
+    conn.execute("UPDATE documents SET duplicate_of = NULL WHERE id = ?", (SECOND,))
+    conn.execute(
+        "UPDATE documents SET document_number = 'F\u0065\u0301v-01' WHERE id = ?", (FIRST,)
+    )
+    conn.execute("UPDATE documents SET document_number = 'FÉV-01' WHERE id = ?", (SECOND,))
+    conn.commit()
+
+    res2 = detect_duplicates(conn)
+    assert res2.duplicates_marked == 1
+    assert _value(connect, "SELECT duplicate_of FROM documents WHERE id = ?", SECOND) == FIRST
+
+    voided = dedup_void(conn, username="marie")
+    conn.close()
+    assert voided.voided == 1
+    assert _value(connect, "SELECT is_void FROM documents WHERE id = ?", SECOND) == 1

@@ -7,6 +7,7 @@ import json
 import logging
 import re
 import time
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
@@ -475,29 +476,108 @@ _SALE_DOCUMENT_TYPES = ("sale_invoice", "credit_note_sale_reversal")
 _SALE_TYPES_SQL = "('sale_invoice', 'credit_note_sale_reversal')"
 
 
-def _unknown_number_sql(alias: str) -> str:
-    """SQL predicate: ``alias`` has no real document number (blank or file-hash placeholder).
+def normalize_document_number(document_number: str | None, doc_id: str | None = None) -> str:
+    """Canonical comparable form of a document number, or ``''`` when unknown.
 
-    Placeholder detection compares ``document_number`` to ``id`` case-sensitively
-    because ``create_document_from_parsed`` and ``POST /documents`` store ``doc_id``
-    verbatim when no number is given, whereas a short test or synthetic id whose
-    uppercase form is an invoice number (e.g. ``id='s1'``, ``document_number='S1'``)
-    is a real number.
+    One single normalization rule used across creation-time duplicate lookup,
+    batch rescanning (:func:`detect_duplicates`), :func:`dedup_void`, and
+    ``vat_filing`` so Python and SQLite can never disagree on Unicode case
+    (e.g. ``É`` vs ``é``), combining accents, tabs/NBSP/internal whitespace, or
+    file-hash placeholders (exact verbatim match to ``doc_id``).
     """
-    return (
-        f"(TRIM(COALESCE({alias}.document_number, '')) = '' "
-        f"OR TRIM({alias}.document_number) = TRIM({alias}.id))"
-    )
-
-
-def _known_number(document_number: str | None, doc_id: str | None = None) -> str:
-    """Normalized document number, or ``''`` when missing or equal to the file-hash placeholder."""
-    raw = (document_number or "").strip()
+    if not document_number:
+        return ""
+    raw = document_number.strip()
     if not raw:
         return ""
     if doc_id and raw == doc_id.strip():
         return ""
-    return raw.lower()
+    return " ".join(unicodedata.normalize("NFKC", raw).split()).casefold()
+
+
+def _linked_document_ids(conn: Connection, doc_ids: list[str] | None = None) -> set[str]:
+    """Document IDs currently linked to a payment (``allocations`` or ``entry_document_links``)."""
+    if doc_ids is not None:
+        if not doc_ids:
+            return set()
+        linked: set[str] = set()
+        for start in range(0, len(doc_ids), 400):
+            batch = doc_ids[start : start + 400]
+            marks = ",".join("?" * len(batch))
+            for r in conn.execute(
+                f"SELECT DISTINCT document_id FROM allocations WHERE document_id IN ({marks}) "
+                "UNION "
+                "SELECT DISTINCT document_id FROM entry_document_links "
+                f"WHERE document_id IN ({marks})",
+                batch + batch,
+            ).fetchall():
+                linked.add(r["document_id"])
+        return linked
+    return {
+        r["document_id"]
+        for r in conn.execute(
+            "SELECT DISTINCT document_id FROM allocations "
+            "UNION "
+            "SELECT DISTINCT document_id FROM entry_document_links"
+        ).fetchall()
+    }
+
+
+def _locked_period_check(conn: Connection) -> Callable[[str], bool]:
+    """Predicate returning True for any ``YYYY-MM-DD`` date in a locked period.
+
+    Locked periods are years with an active ``year_snapshots`` row (closed),
+    years with a BNB or BizTax filing in ``annual_filings``, and quarters or
+    months recorded in ``vat_filings``. ``detect_duplicates`` never clears or
+    marks documents inside a locked period.
+    """
+    locked_years: set[int] = set()
+    for sql in (
+        "SELECT DISTINCT year FROM year_snapshots WHERE superseded_at IS NULL",
+        "SELECT DISTINCT year FROM annual_filings "
+        "WHERE bnb_filed_at IS NOT NULL OR biztax_filed_at IS NOT NULL",
+    ):
+        try:
+            for r in conn.execute(sql).fetchall():
+                locked_years.add(int(r["year"]))
+        except OperationalError:
+            pass
+
+    filed_quarters: set[tuple[int, int]] = set()
+    filed_months: set[tuple[int, int]] = set()
+    try:
+        for r in conn.execute(
+            "SELECT DISTINCT period_type, year, period FROM vat_filings"
+        ).fetchall():
+            if r["period_type"] == "quarter":
+                filed_quarters.add((int(r["year"]), int(r["period"])))
+            elif r["period_type"] == "month":
+                filed_months.add((int(r["year"]), int(r["period"])))
+    except OperationalError:
+        pass
+
+    if not locked_years and not filed_quarters and not filed_months:
+        return lambda _date: False
+
+    def _is_locked(doc_date: str) -> bool:
+        if not doc_date or len(doc_date) < 4:
+            return False
+        try:
+            y = int(doc_date[:4])
+        except ValueError:
+            return False
+        if y in locked_years:
+            return True
+        if (filed_quarters or filed_months) and len(doc_date) >= 7:
+            try:
+                m = int(doc_date[5:7])
+            except ValueError:
+                return False
+            if (y, m) in filed_months or (y, (m - 1) // 3 + 1) in filed_quarters:
+                return True
+        return False
+
+    return _is_locked
 
 
 def _find_duplicate_original(
@@ -521,14 +601,22 @@ def _find_duplicate_original(
     purchase (see :func:`detect_duplicates`).
 
     For the company's own sales (``sale_invoice`` and
-    ``credit_note_sale_reversal``), Belgian VAT law (art. 5 §1, 2° and art. 12
+    ``credit_note_sale_reversal``), Belgian VAT law (art. 5 §1, 1° and art. 12
     of Royal Decree n° 1 of 29 December 1992) requires every issued invoice or
-    credit note to carry a unique sequential number: a numbered own sale matches
-    only another numbered own sale carrying the same number (never an unnumbered
-    row or a differently-numbered invoice). A missing number (blank, or the
-    file-hash placeholder stored when no number was extracted) is treated as
-    unknown: an unnumbered sale matches any live original of the same customer,
-    date, amount, side and polarity.
+    credit note to carry a unique sequential number:
+
+    - A numbered own sale matches another live numbered own sale carrying the
+      same :func:`normalize_document_number` (Unicode case- and
+      whitespace-insensitive), never a differently-numbered invoice.
+    - If no exact numbered match exists, a numbered own sale also matches a
+      **payment-linked** unnumbered live original (preserving the linked
+      original when an unnumbered PDF was matched to a payment before the
+      numbered copy arrived), provided that linked original is not already
+      paired with a differently-numbered sale.
+    - A missing number (blank, or the exact file-hash placeholder stored when
+      no number was extracted) is treated as unknown: an unnumbered sale
+      matches any live original of the same customer, date, amount, side and
+      polarity (preferring a numbered original).
 
     It is the one duplicate predicate of every creation path: the CSV import,
     ``create_document_from_parsed`` (every reading path) and
@@ -546,21 +634,17 @@ def _find_duplicate_original(
     Only matches against documents that are not themselves duplicates.
     """
     is_sale = document_type in _SALE_DOCUMENT_TYPES
-    norm_number = _known_number(document_number, exclude_id)
-    # Live originals of the same polarity and side, other than the document being created.
+    norm_number = normalize_document_number(document_number, exclude_id)
     same = (
         "AND is_void = 0 AND duplicate_of IS NULL "
         "AND (document_type LIKE 'credit_note%') = ? "
         f"AND (document_type IN {_SALE_TYPES_SQL}) = ? "
     )
     tail: list[object] = [int(document_type.startswith("credit_note")), int(is_sale)]
-    if is_sale and norm_number:
-        same += f"AND NOT {_unknown_number_sql('documents')} AND LOWER(TRIM(document_number)) = ? "
-        tail.append(norm_number)
     if exclude_id is not None:
         same += "AND id != ? "
         tail.append(exclude_id)
-    same += "ORDER BY created_at LIMIT 1"
+    same += "ORDER BY created_at, rowid"
 
     keys: list[tuple[str, object]] = []
     if entity_id is not None:
@@ -568,14 +652,62 @@ def _find_duplicate_original(
     keys.append(("supplier_or_customer = ?", supplier))
     if structured_comm:
         keys.append(("structured_comm = ?", structured_comm))
+
+    # Collect matching live originals in key-priority order without SQLite LOWER/TRIM.
+    candidates: list[Row] = []
+    seen_ids: set[str] = set()
     for key, value in keys:
-        row = conn.execute(
-            f"SELECT id FROM documents WHERE {key} AND document_date = ? "
+        for row in conn.execute(
+            f"SELECT id, document_number FROM documents WHERE {key} AND document_date = ? "
             f"AND amount_incl_vat = ? {same}",
             (value, document_date, amount_incl_vat, *tail),
-        ).fetchone()
-        if row:
-            return row["id"]
+        ).fetchall():
+            if row["id"] not in seen_ids:
+                seen_ids.add(row["id"])
+                candidates.append(row)
+
+    if not candidates:
+        return None
+    if not is_sale:
+        return candidates[0]["id"]
+
+    cand_nums = [
+        (r["id"], normalize_document_number(r["document_number"], r["id"])) for r in candidates
+    ]
+    if not norm_number:
+        # Unnumbered own sale: prefer a numbered original over another unnumbered scan.
+        for cid, cnum in cand_nums:
+            if cnum:
+                return cid
+        return cand_nums[0][0]
+
+    # Numbered own sale — Pass 1: exact normalized number match.
+    for cid, cnum in cand_nums:
+        if cnum == norm_number:
+            return cid
+
+    # Pass 2: if a payment-linked unnumbered original exists (and no other live numbered
+    # sale with a different number already competes for it), preserve that linked original.
+    other_numbered = [cid for cid, cnum in cand_nums if cnum and cnum != norm_number]
+    if other_numbered:
+        return None
+    unnumbered_ids = [cid for cid, cnum in cand_nums if not cnum]
+    if not unnumbered_ids:
+        return None
+    linked_unnumbered = _linked_document_ids(conn, unnumbered_ids)
+    for cid in unnumbered_ids:
+        if cid not in linked_unnumbered:
+            continue
+        existing_dups = conn.execute(
+            "SELECT id, document_number FROM documents WHERE duplicate_of = ? AND is_void = 0",
+            (cid,),
+        ).fetchall()
+        conflict = any(
+            (dn := normalize_document_number(d["document_number"], d["id"])) and dn != norm_number
+            for d in existing_dups
+        )
+        if not conflict:
+            return cid
     return None
 
 
@@ -1332,182 +1464,238 @@ def detect_duplicates(conn: Connection) -> DuplicateDetectionResult:
     passes only ever touch rows where ``duplicate_of IS NULL``: clearing first
     lets the same pass re-point it at its group's real original.
 
-    Uses single UPDATE statements to avoid N+1 round-trips over remote DB.
+    Uses bulk SELECTs + batched UPDATEs (no N+1 round-trips over remote DB)
+    and evaluates :func:`normalize_document_number` in Python so Unicode case
+    and whitespace are normalized identically everywhere. Documents whose date
+    falls in a locked period (closed year, BNB/BizTax-filed year, or filed VAT
+    quarter/month) are never modified.
     """
     import time as _time
 
     t_start = _time.monotonic()
+    is_locked = _locked_period_check(conn)
 
-    def _same_polarity(other: str) -> str:
-        """SQL: *other* is a valid duplicate original for ``documents``.
+    rows = conn.execute(
+        "SELECT rowid, id, document_type, entity_id, supplier_or_customer, "
+        "structured_comm, document_date, amount_incl_vat, document_number, duplicate_of "
+        "FROM documents WHERE is_void = 0 ORDER BY rowid"
+    ).fetchall()
+    if not rows:
+        return DuplicateDetectionResult(duplicates_marked=0, duplicates_cleared=0)
 
-        Own sales (``sale_invoice`` / ``credit_note_sale_reversal``) carry unique
-        sequential numbers (art. 5 §1, 2° and art. 12 AR n° 1 CTVA):
-        - a numbered own sale matches only another numbered own sale with the
-          exact same number (never an unnumbered row or another number);
-        - an unnumbered own sale (blank or file-hash placeholder) matches any
-          live own sale of the same polarity (numbered or unnumbered).
-        """
-        doc_unknown = _unknown_number_sql("documents")
-        other_unknown = _unknown_number_sql(other)
-        return (
-            f"({other}.document_type LIKE 'credit_note%') "
-            "= (documents.document_type LIKE 'credit_note%') "
-            f"AND ({other}.document_type IN {_SALE_TYPES_SQL}) "
-            f"= (documents.document_type IN {_SALE_TYPES_SQL}) "
-            f"AND (documents.document_type NOT IN {_SALE_TYPES_SQL} "
-            f"OR {doc_unknown} "
-            f"OR (NOT {other_unknown} "
-            f"AND LOWER(TRIM(documents.document_number)) = LOWER(TRIM({other}.document_number)))) "
-        )
+    linked_ids = _linked_document_ids(conn)
+    manual_audit: dict[str, list[str]] = {}
+    try:
+        for ar in conn.execute(
+            "SELECT entity_id, changes FROM audit_log "
+            "WHERE entity_type = 'document' AND changes LIKE '%\"duplicate_of\"%'"
+        ).fetchall():
+            manual_audit.setdefault(ar["entity_id"], []).append(ar["changes"] or "")
+    except OperationalError:
+        pass
 
-    def _precedes(other: str) -> str:
-        """SQL: *other* ranks ahead of ``documents`` as canonical original.
+    by_id: dict[str, dict] = {}
+    ordered_docs: list[dict] = []
+    for r in rows:
+        doc_type = r["document_type"]
+        doc = {
+            "rowid": r["rowid"],
+            "id": r["id"],
+            "is_credit": doc_type.startswith("credit_note"),
+            "is_sale": doc_type in _SALE_DOCUMENT_TYPES,
+            "entity_id": r["entity_id"],
+            "supplier_or_customer": r["supplier_or_customer"],
+            "structured_comm": r["structured_comm"] or "",
+            "document_date": r["document_date"],
+            "amount_incl_vat": r["amount_incl_vat"],
+            "norm_num": normalize_document_number(r["document_number"], r["id"]),
+            "duplicate_of": r["duplicate_of"],
+            "orig_duplicate_of": r["duplicate_of"],
+            "locked": is_locked(r["document_date"]),
+        }
+        by_id[doc["id"]] = doc
+        ordered_docs.append(doc)
 
-        Normally by insertion order (``other.rowid < documents.rowid``), plus a
-        numbered own sale always outranks an unnumbered copy so an earlier blank
-        scan never swallows numbered invoices.
-        """
-        doc_unknown = _unknown_number_sql("documents")
-        other_unknown = _unknown_number_sql(other)
-        return (
-            f"({other}.rowid < documents.rowid "
-            f"OR (documents.document_type IN {_SALE_TYPES_SQL} "
-            f"AND {doc_unknown} AND NOT {other_unknown})) "
-        )
+    def _keys_match(a: dict, b: dict) -> bool:
+        if a["document_date"] != b["document_date"] or a["amount_incl_vat"] != b["amount_incl_vat"]:
+            return False
+        if a["entity_id"] is not None and a["entity_id"] == b["entity_id"]:
+            return True
+        if a["supplier_or_customer"] == b["supplier_or_customer"]:
+            return True
+        return bool(a["structured_comm"] and a["structured_comm"] == b["structured_comm"])
 
-    def _original_order(other: str) -> str:
-        """SQL ORDER BY choosing the canonical original (numbered own sale first, then rowid)."""
-        return (
-            f"ORDER BY (CASE WHEN {other}.document_type IN {_SALE_TYPES_SQL} "
-            f"AND {_unknown_number_sql(other)} THEN 1 ELSE 0 END), {other}.rowid LIMIT 1"
-        )
+    # Clear pass: preserve locked-period documents and audited manual marks.
+    # Otherwise keep a flag only when its named original is non-void, is itself
+    # live (orig_duplicate_of is None), matches on key/side/polarity, and obeys
+    # the own-sale sequential-number rule (art. 5 §1, 1° & art. 12 AR n° 1 CTVA).
+    to_clear: list[str] = []
+    # Track distinct known numbers kept on each payment-linked unnumbered sale original
+    # so two differently-numbered sales cannot both remain attached to one blank original.
+    linked_unnumbered_kept_num: dict[str, str] = {}
+    for doc in ordered_docs:
+        dup_of = doc["duplicate_of"]
+        if dup_of is None or doc["locked"]:
+            continue
+        if any(dup_of in ch for ch in manual_audit.get(doc["id"], ())):
+            continue
+        orig = by_id.get(dup_of)
+        keep = False
+        if (
+            orig is not None
+            and orig["orig_duplicate_of"] is None
+            and doc["is_credit"] == orig["is_credit"]
+            and doc["is_sale"] == orig["is_sale"]
+            and _keys_match(doc, orig)
+        ):
+            if not doc["is_sale"] or not doc["norm_num"]:
+                keep = True
+            elif orig["norm_num"]:
+                keep = doc["norm_num"] == orig["norm_num"]
+            elif orig["id"] in linked_ids:
+                prev_num = linked_unnumbered_kept_num.get(orig["id"])
+                if prev_num is None or prev_num == doc["norm_num"]:
+                    linked_unnumbered_kept_num[orig["id"]] = doc["norm_num"]
+                    keep = True
+        if not keep:
+            to_clear.append(doc["id"])
+            doc["duplicate_of"] = None
 
-    # Clear flags whose named original is void, is itself a duplicate, or is no
-    # longer a duplicate partner of this document.  An audited manual mark
-    # (:func:`mark_duplicate` — the escape hatch for the same pièce scanned twice
-    # with dates a day apart, which by construction matches none of the three
-    # strategies) is a curation decision with a stated reason, so a re-scan must
-    # not silently undo it, exactly as a deliberate void survives a re-import.
-    cleared = conn.execute(
-        "UPDATE documents SET duplicate_of = NULL "
-        "WHERE duplicate_of IS NOT NULL "
-        "AND NOT EXISTS ("
-        "  SELECT 1 FROM audit_log al"
-        "  WHERE al.entity_type = 'document'"
-        "  AND al.entity_id = documents.id"
-        "  AND al.changes LIKE '%\"duplicate_of\"%'"
-        "  AND al.changes LIKE '%' || documents.duplicate_of || '%'"
-        ") AND NOT EXISTS ("
-        "  SELECT 1 FROM documents o"
-        "  WHERE o.id = documents.duplicate_of"
-        "  AND o.is_void = 0"
-        "  AND o.duplicate_of IS NULL"
-        "  AND " + _same_polarity("o") + "AND ("
-        "    (o.entity_id = documents.entity_id AND documents.entity_id IS NOT NULL"
-        "     AND o.document_date = documents.document_date"
-        "     AND o.amount_incl_vat = documents.amount_incl_vat)"
-        "    OR (o.supplier_or_customer = documents.supplier_or_customer"
-        "        AND o.document_date = documents.document_date"
-        "        AND o.amount_incl_vat = documents.amount_incl_vat)"
-        "    OR (o.structured_comm = documents.structured_comm"
-        "        AND documents.structured_comm IS NOT NULL"
-        "        AND documents.structured_comm != ''"
-        "        AND o.document_date = documents.document_date"
-        "        AND o.amount_incl_vat = documents.amount_incl_vat)"
-        "  )"
-        ")"
-    ).rowcount
+    # Track any known numbers already duplicated onto each payment-linked unnumbered original
+    # (from locked or audited rows kept above) so the mark pass respects them too.
+    existing_dup_nums: dict[str, set[str]] = {}
+    for doc in ordered_docs:
+        if doc["duplicate_of"] and doc["is_sale"] and doc["norm_num"]:
+            existing_dup_nums.setdefault(doc["duplicate_of"], set()).add(doc["norm_num"])
 
-    # The pièce that carries a payment survives, whatever its rowid: marking it
-    # would contradict the guard :func:`mark_duplicate` enforces (the link must
-    # stay on the surviving copy) — and it did: copies made canonical by an
-    # audited curation were re-marked by the next scan because they were
-    # imported last, forming mutual duplicate cycles, and the document pages
-    # showed a "Duplicate" badge on the pièces that carry the payments.
-    not_linked = (
-        "AND NOT EXISTS (SELECT 1 FROM allocations pa WHERE pa.document_id = documents.id) "
-        "AND NOT EXISTS ("
-        "  SELECT 1 FROM entry_document_links pe WHERE pe.document_id = documents.id) "
+    # Mark pass: Strategies 1 (entity), 2 (supplier), 3 (structured_comm) in order.
+    # Never mark a locked-period document or a payment-linked document, and never
+    # allow an already-flagged duplicate to serve as another document's original.
+    to_mark: dict[str, list[str]] = {}
+
+    def _assign(doc: dict, orig_id: str) -> None:
+        doc["duplicate_of"] = orig_id
+        to_mark.setdefault(orig_id, []).append(doc["id"])
+        if doc["is_sale"] and doc["norm_num"]:
+            existing_dup_nums.setdefault(orig_id, set()).add(doc["norm_num"])
+
+    def _mark_group(group: list[dict]) -> None:
+        if len(group) < 2:
+            return
+        if not group[0]["is_sale"]:
+            # Purchases: broad number-blind rule; earliest live rowid is canonical,
+            # linked or locked rows survive untouched.
+            orig_id = group[0]["id"]
+            for doc in group[1:]:
+                if (
+                    doc["duplicate_of"] is None
+                    and not doc["locked"]
+                    and doc["id"] not in linked_ids
+                ):
+                    _assign(doc, orig_id)
+            return
+
+        # Own sales (art. 5 §1, 1° & art. 12 AR n° 1 CTVA):
+        numbered_by_num: dict[str, list[dict]] = {}
+        unnumbered: list[dict] = []
+        for doc in group:
+            if doc["duplicate_of"] is not None:
+                continue
+            if doc["norm_num"]:
+                numbered_by_num.setdefault(doc["norm_num"], []).append(doc)
+            else:
+                unnumbered.append(doc)
+
+        # 1. Deduplicate identical normalized numbers within each bucket.
+        numbered_canonicals: list[dict] = []
+        for docs_for_num in numbered_by_num.values():
+            # Prefer a payment-linked doc if present? Keep rowid order while never marking linked.
+            orig = docs_for_num[0]
+            numbered_canonicals.append(orig)
+            for doc in docs_for_num[1:]:
+                if not doc["locked"] and doc["id"] not in linked_ids:
+                    _assign(doc, orig["id"])
+
+        if not unnumbered:
+            return
+
+        if numbered_canonicals:
+            numbered_canonicals.sort(key=lambda d: d["rowid"])
+            first_numbered = numbered_canonicals[0]
+            linked_unnumbered: list[dict] = []
+            for doc in unnumbered:
+                if doc["id"] in linked_ids:
+                    linked_unnumbered.append(doc)
+                elif not doc["locked"]:
+                    _assign(doc, first_numbered["id"])
+
+            # If a payment-linked unnumbered original survived alongside exactly ONE
+            # distinct live numbered invoice (and has no conflicting duplicate number),
+            # mark the unlinked numbered copy as duplicate of that linked original so
+            # output VAT never doubles while preserving the payment link. If 2+ distinct
+            # numbers compete, leave them untouched for vat_filing to block ambiguously.
+            if len(linked_unnumbered) == 1 and len(numbered_by_num) == 1:
+                u = linked_unnumbered[0]
+                only_num, docs_for_num = next(iter(numbered_by_num.items()))
+                prev_nums = existing_dup_nums.get(u["id"], set())
+                if not prev_nums or prev_nums == {only_num}:
+                    for doc in docs_for_num:
+                        if (
+                            doc["duplicate_of"] is None
+                            and not doc["locked"]
+                            and doc["id"] not in linked_ids
+                        ):
+                            _assign(doc, u["id"])
+        else:
+            # Only unnumbered sales in this group: earliest rowid wins.
+            orig = unnumbered[0]
+            for doc in unnumbered[1:]:
+                if not doc["locked"] and doc["id"] not in linked_ids:
+                    _assign(doc, orig["id"])
+
+    strategy_extractors: tuple[Callable[[dict], object | None], ...] = (
+        lambda d: d["entity_id"],
+        lambda d: d["supplier_or_customer"],
+        lambda d: d["structured_comm"] or None,
     )
+    for key_fn in strategy_extractors:
+        groups: dict[tuple, list[dict]] = {}
+        for doc in ordered_docs:
+            if doc["duplicate_of"] is not None:
+                continue
+            k = key_fn(doc)
+            if k is None:
+                continue
+            gkey = (
+                k,
+                doc["document_date"],
+                doc["amount_incl_vat"],
+                doc["is_credit"],
+                doc["is_sale"],
+            )
+            groups.setdefault(gkey, []).append(doc)
+        for group in groups.values():
+            _mark_group(group)
 
-    # Strategy 1: same entity + date + amount (entity-based, catches name variations)
-    marked1 = conn.execute(
-        "UPDATE documents SET duplicate_of = ("
-        "  SELECT d2.id FROM documents d2"
-        "  WHERE d2.entity_id = documents.entity_id"
-        "  AND d2.document_date = documents.document_date"
-        "  AND d2.amount_incl_vat = documents.amount_incl_vat"
-        "  AND d2.is_void = 0"
-        "  AND d2.duplicate_of IS NULL"
-        "  AND d2.id != documents.id"
-        "  AND " + _same_polarity("d2") + "  " + _original_order("d2") + ") "
-        "WHERE is_void = 0 "
-        "AND duplicate_of IS NULL " + not_linked + "AND entity_id IS NOT NULL "
-        "AND EXISTS ("
-        "  SELECT 1 FROM documents d3"
-        "  WHERE d3.entity_id = documents.entity_id"
-        "  AND d3.document_date = documents.document_date"
-        "  AND d3.amount_incl_vat = documents.amount_incl_vat"
-        "  AND d3.is_void = 0"
-        "  AND d3.duplicate_of IS NULL"
-        "  AND d3.id != documents.id"
-        "  AND " + _same_polarity("d3") + "  AND " + _precedes("d3") + ")"
-    ).rowcount
+    cleared = 0
+    for start in range(0, len(to_clear), 400):
+        batch = to_clear[start : start + 400]
+        marks = ",".join("?" * len(batch))
+        cleared += conn.execute(
+            f"UPDATE documents SET duplicate_of = NULL WHERE id IN ({marks})", batch
+        ).rowcount
 
-    # Strategy 2: same supplier + date + amount (fallback for unmapped entities)
-    marked2 = conn.execute(
-        "UPDATE documents SET duplicate_of = ("
-        "  SELECT d2.id FROM documents d2"
-        "  WHERE d2.supplier_or_customer = documents.supplier_or_customer"
-        "  AND d2.document_date = documents.document_date"
-        "  AND d2.amount_incl_vat = documents.amount_incl_vat"
-        "  AND d2.is_void = 0"
-        "  AND d2.duplicate_of IS NULL"
-        "  AND d2.id != documents.id"
-        "  AND " + _same_polarity("d2") + "  " + _original_order("d2") + ") "
-        "WHERE is_void = 0 "
-        "AND duplicate_of IS NULL " + not_linked + "AND EXISTS ("
-        "  SELECT 1 FROM documents d3"
-        "  WHERE d3.supplier_or_customer = documents.supplier_or_customer"
-        "  AND d3.document_date = documents.document_date"
-        "  AND d3.amount_incl_vat = documents.amount_incl_vat"
-        "  AND d3.is_void = 0"
-        "  AND d3.duplicate_of IS NULL"
-        "  AND d3.id != documents.id"
-        "  AND " + _same_polarity("d3") + "  AND " + _precedes("d3") + ")"
-    ).rowcount
-
-    # Strategy 3: same structured_comm + date + amount — only set if not already
-    # marked.  Date and amount are what stop a permanent payer reference (an SPF
-    # OGM, a policy number) from welding a whole correspondence together.
-    marked3 = conn.execute(
-        "UPDATE documents SET duplicate_of = ("
-        "  SELECT d2.id FROM documents d2"
-        "  WHERE d2.structured_comm = documents.structured_comm"
-        "  AND d2.document_date = documents.document_date"
-        "  AND d2.amount_incl_vat = documents.amount_incl_vat"
-        "  AND d2.is_void = 0"
-        "  AND d2.duplicate_of IS NULL"
-        "  AND d2.id != documents.id"
-        "  AND " + _same_polarity("d2") + "  " + _original_order("d2") + ") "
-        "WHERE is_void = 0 "
-        "AND duplicate_of IS NULL "
-        + not_linked
-        + "AND structured_comm IS NOT NULL AND structured_comm != '' "
-        "AND EXISTS ("
-        "  SELECT 1 FROM documents d3"
-        "  WHERE d3.structured_comm = documents.structured_comm"
-        "  AND d3.document_date = documents.document_date"
-        "  AND d3.amount_incl_vat = documents.amount_incl_vat"
-        "  AND d3.is_void = 0"
-        "  AND d3.duplicate_of IS NULL"
-        "  AND d3.id != documents.id"
-        "  AND " + _same_polarity("d3") + "  AND " + _precedes("d3") + ")"
-    ).rowcount
+    marked = 0
+    for orig_id, dup_ids in to_mark.items():
+        for start in range(0, len(dup_ids), 400):
+            batch = dup_ids[start : start + 400]
+            marks = ",".join("?" * len(batch))
+            marked += conn.execute(
+                f"UPDATE documents SET duplicate_of = ? WHERE id IN ({marks})",
+                [orig_id, *batch],
+            ).rowcount
 
     conn.commit()
-    marked = marked1 + marked2 + marked3
     logger.info(
         "detect_duplicates: %.1fs (marked=%d, cleared=%d)",
         _time.monotonic() - t_start,
@@ -2256,46 +2444,37 @@ def dedup_void(conn: Connection, *, dry_run: bool = False, username: str) -> Ded
     if not username:
         raise ValidationError("dedup_void requires a username for the audit trail")
 
-    reversal = "(document_type LIKE 'credit_note%')"
-    is_sale = f"(document_type IN {_SALE_TYPES_SQL})"
-    # Own sales carry sequential numbers (art. 5 §1, 2° & art. 12 AR n° 1 CTVA):
+    # Own sales carry sequential numbers (art. 5 §1, 1° & art. 12 AR n° 1 CTVA):
     # distinct numbers on own sales are separate documents, never voided together.
-    # Missing numbers (blank or file-hash placeholder) normalize to '' so two
-    # unnumbered scans of the same sale still group together.
-    sale_number = (
-        f"(CASE WHEN document_type IN {_SALE_TYPES_SQL} THEN "
-        f"CASE WHEN {_unknown_number_sql('documents')} THEN '' "
-        "ELSE LOWER(TRIM(document_number)) END "
-        "ELSE '' END)"
-    )
-    groups = conn.execute(
-        f"SELECT supplier_or_customer, document_date, amount_incl_vat, "
-        f"{reversal} AS reversal, {is_sale} AS is_sale, {sale_number} AS sale_number "
-        "FROM documents WHERE is_void = 0 "
-        "GROUP BY supplier_or_customer, document_date, amount_incl_vat, "
-        "reversal, is_sale, sale_number "
-        "HAVING COUNT(*) > 1"
+    # Grouped in Python with normalize_document_number so Unicode case, accents,
+    # whitespace and file-hash placeholders behave identically to detect_duplicates.
+    all_rows = conn.execute(
+        "SELECT id, supplier_or_customer, document_date, amount_incl_vat, "
+        "document_type, document_number "
+        "FROM documents WHERE is_void = 0 ORDER BY rowid"
     ).fetchall()
+    grouped: dict[tuple, list[Row]] = {}
+    for row in all_rows:
+        is_sale_row = row["document_type"] in _SALE_DOCUMENT_TYPES
+        sale_num = (
+            normalize_document_number(row["document_number"], row["id"]) if is_sale_row else ""
+        )
+        gkey = (
+            row["supplier_or_customer"],
+            row["document_date"],
+            row["amount_incl_vat"],
+            row["document_type"].startswith("credit_note"),
+            is_sale_row,
+            sale_num,
+        )
+        grouped.setdefault(gkey, []).append(row)
 
     voided = 0
     details: list[dict] = []
     skipped: list[dict] = []
-    for g in groups:
-        docs = conn.execute(
-            "SELECT id, document_date FROM documents "
-            "WHERE supplier_or_customer = ? AND document_date = ? "
-            f"AND amount_incl_vat = ? AND is_void = 0 "
-            f"AND {reversal} = ? AND {is_sale} = ? AND {sale_number} = ? "
-            "ORDER BY rowid",
-            (
-                g["supplier_or_customer"],
-                g["document_date"],
-                g["amount_incl_vat"],
-                g["reversal"],
-                g["is_sale"],
-                g["sale_number"],
-            ),
-        ).fetchall()
+    for docs in grouped.values():
+        if len(docs) < 2:
+            continue
         for doc in docs[1:]:
             lock = year_lock(conn, int(doc["document_date"][:4]))
             if lock is not None:
@@ -2345,8 +2524,8 @@ def dedup_void(conn: Connection, *, dry_run: bool = False, username: str) -> Ded
                     "voided_date": doc["document_date"],
                     "kept": docs[0]["id"],
                     "kept_date": docs[0]["document_date"],
-                    "supplier": g["supplier_or_customer"],
-                    "amount": g["amount_incl_vat"],
+                    "supplier": doc["supplier_or_customer"],
+                    "amount": doc["amount_incl_vat"],
                 }
             )
             voided += 1

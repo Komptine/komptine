@@ -1026,6 +1026,7 @@ def _documents(conn: Connection, start: str, end: str) -> _Documents:
 
     docs = conn.execute(
         "SELECT d.id, d.document_type, d.document_date, d.currency, d.entity_id,"
+        " d.supplier_or_customer, d.amount_incl_vat, d.structured_comm,"
         " d.addressee_entity_id, d.duplicate_of, d.document_number,"
         " orig.document_number AS duplicate_original_number"
         " FROM documents d"
@@ -1048,23 +1049,21 @@ def _documents(conn: Connection, start: str, end: str) -> _Documents:
             )
         }
 
+    from komptine.documents import normalize_document_number
+
     counted = []
     for d in docs:
         if payroll_id is not None and (d["entity_id"] == payroll_id or d["id"] in payroll_docs):
             continue  # payroll VAT comes from the wage redistribution records
         if d["duplicate_of"]:
-            doc_num = (d["document_number"] or "").strip()
-            orig_num = (d["duplicate_original_number"] or "").strip()
-            if doc_num == d["id"].strip():
-                doc_num = ""
-            if orig_num == d["duplicate_of"].strip():
-                orig_num = ""
-            if doc_num and orig_num and doc_num.lower() != orig_num.lower():
+            norm_doc = normalize_document_number(d["document_number"], d["id"])
+            norm_orig = normalize_document_number(d["duplicate_original_number"], d["duplicate_of"])
+            if norm_doc and norm_orig and norm_doc != norm_orig:
                 msg = M_(
                     "duplicate of {original} ({number} vs {original_number}): not counted",
                     original=d["duplicate_of"],
-                    number=doc_num,
-                    original_number=orig_num,
+                    number=(d["document_number"] or "").strip(),
+                    original_number=(d["duplicate_original_number"] or "").strip(),
                 )
             else:
                 msg = M_("duplicate of {original}: not counted", original=d["duplicate_of"])
@@ -1079,6 +1078,53 @@ def _documents(conn: Connection, start: str, end: str) -> _Documents:
             warnings.append(Issue("other_addressee", M_("addressed to another entity"), d["id"]))
             continue
         counted.append(d)
+
+    # Guard against ambiguous live unnumbered own sales sharing date, customer and
+    # amount with another live own sale of the same polarity (e.g. an unnumbered scan
+    # imported alongside a numbered invoice before detect_duplicates, or a payment-linked
+    # unnumbered scan alongside two differently-numbered invoices): block before filing
+    # so output VAT can never silently double.
+    sale_groups: dict[tuple[bool, str, str], list] = {}
+    for d in counted:
+        if d["document_type"] in SALE_TYPES:
+            gkey = (
+                d["document_type"].startswith("credit_note"),
+                d["document_date"],
+                d["amount_incl_vat"],
+            )
+            sale_groups.setdefault(gkey, []).append(d)
+    ambiguous_unnumbered: set[str] = set()
+    for group in sale_groups.values():
+        if len(group) < 2:
+            continue
+        for i, a in enumerate(group):
+            a_num = normalize_document_number(a["document_number"], a["id"])
+            if a_num:
+                continue
+            for j, b in enumerate(group):
+                if i == j:
+                    continue
+                same_party = (
+                    (a["entity_id"] is not None and a["entity_id"] == b["entity_id"])
+                    or a["supplier_or_customer"] == b["supplier_or_customer"]
+                    or bool(a["structured_comm"] and a["structured_comm"] == b["structured_comm"])
+                )
+                if same_party:
+                    ambiguous_unnumbered.add(a["id"])
+                    blockers.append(
+                        Issue(
+                            "ambiguous_unnumbered_sale_duplicate",
+                            M_(
+                                "unnumbered sale shares date, customer and amount with {other}:"
+                                " set its invoice number or mark the duplicate before filing",
+                                other=b["id"],
+                            ),
+                            a["id"],
+                        )
+                    )
+                    break
+    if ambiguous_unnumbered:
+        counted = [d for d in counted if d["id"] not in ambiguous_unnumbered]
 
     purchase_ids = [d["id"] for d in counted if d["document_type"] in PURCHASE_TYPES]
     booked = _bookings(conn, purchase_ids)
