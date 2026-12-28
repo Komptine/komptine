@@ -745,6 +745,19 @@ def _bis3_party(role: str, party: tuple | None) -> str:
     )
 
 
+def _tax_subtotal(base, vat, percent, category) -> str:
+    return (
+        "<cac:TaxSubtotal>"
+        f'<cbc:TaxableAmount currencyID="EUR">{base}</cbc:TaxableAmount>'
+        f'<cbc:TaxAmount currencyID="EUR">{vat}</cbc:TaxAmount>'
+        "<cac:TaxCategory>"
+        + (f"<cbc:ID>{category}</cbc:ID>" if category else "")
+        + (f"<cbc:Percent>{percent}</cbc:Percent>" if percent is not None else "")
+        + "<cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme>"
+        "</cac:TaxCategory></cac:TaxSubtotal>"
+    )
+
+
 def _bis3(
     *,
     root="Invoice",
@@ -755,20 +768,15 @@ def _bis3(
     buyer=ALPHA,
     payable="121.00",
     subtotals=(("100.00", "21.00", "21", "S"),),
+    line_subtotals=(),
 ) -> bytes:
     """A Peppol BIS Billing 3 invoice or credit note; a subtotal is (base, VAT, percent,
     tax category)."""
     code_tag, code = _TYPE_CODE[root]
+    breakdown = "".join(_tax_subtotal(*subtotal) for subtotal in subtotals)
     lines = "".join(
-        "<cac:TaxSubtotal>"
-        f'<cbc:TaxableAmount currencyID="EUR">{base}</cbc:TaxableAmount>'
-        f'<cbc:TaxAmount currencyID="EUR">{vat}</cbc:TaxAmount>'
-        "<cac:TaxCategory>"
-        + (f"<cbc:ID>{category}</cbc:ID>" if category else "")
-        + (f"<cbc:Percent>{percent}</cbc:Percent>" if percent is not None else "")
-        + "<cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme>"
-        "</cac:TaxCategory></cac:TaxSubtotal>"
-        for base, vat, percent, category in subtotals
+        f"<cac:{root}Line><cac:TaxTotal>{_tax_subtotal(*subtotal)}</cac:TaxTotal></cac:{root}Line>"
+        for subtotal in line_subtotals
     )
     return (
         '<?xml version="1.0" encoding="utf-8"?>'
@@ -780,10 +788,10 @@ def _bis3(
         f"<cbc:{code_tag}>{type_code or code}</cbc:{code_tag}>"
         + _bis3_party("Supplier", seller)
         + _bis3_party("Customer", buyer)
-        + f"<cac:TaxTotal>{lines}</cac:TaxTotal>"
+        + f"<cac:TaxTotal>{breakdown}</cac:TaxTotal>"
         "<cac:LegalMonetaryTotal>"
         f'<cbc:PayableAmount currencyID="EUR">{payable}</cbc:PayableAmount>'
-        f"</cac:LegalMonetaryTotal></{root}>"
+        f"</cac:LegalMonetaryTotal>{lines}</{root}>"
     ).encode("utf-8")
 
 
@@ -837,6 +845,39 @@ def _sale(**overrides) -> bytes:
     arguments = {"seller": ALPHA, "buyer": BETA}
     arguments.update(overrides)
     return _bis3(**arguments)
+
+
+_EFFF_LINES = (("60.00", "12.60", "21", "S"), ("40.00", "8.40", "21", "S"))
+
+
+@pytest.mark.parametrize(
+    ("make_invoice", "kind", "grid"),
+    [(_bis3, "purchase_invoice", "82"), (_sale, "sale_invoice", "03")],
+)
+def test_efff_line_subtotals_do_not_repeat_the_invoice_vat(make_invoice, kind, grid):
+    res = parse_ubl_invoice(make_invoice(line_subtotals=_EFFF_LINES), own_company=_alpha())
+    assert res.ok, res.review_reasons
+    assert res.parsed["document_type"] == kind
+    assert res.parsed["amount_incl_vat"] == "121.00"
+    assert res.parsed["vat_lines"] == [
+        {"vat_rate": "0.21", "base_amount": "100.00", "vat_amount": "21.00", "vat_grid_code": grid}
+    ]
+
+
+@pytest.mark.parametrize("root", ["Invoice", "CreditNote"])
+def test_efff_discount_is_already_in_the_document_subtotal(root):
+    detail = (("110.00", "23.10", "21", "S"), ("-10.00", "-2.10", "21", "S"))
+    res = parse_ubl_invoice(_bis3(root=root, line_subtotals=detail))
+    assert res.ok, res.review_reasons
+    assert res.parsed["vat_lines"] == [
+        {"vat_rate": "0.21", "base_amount": "100.00", "vat_amount": "21.00", "vat_grid_code": "82"}
+    ]
+
+
+def test_efff_line_subtotals_cannot_replace_a_missing_document_breakdown():
+    res = parse_ubl_invoice(_bis3(subtotals=(), line_subtotals=_EFFF_LINES))
+    assert res.status == "review"
+    assert any("no usable VAT breakdown" in reason for reason in res.review_reasons)
 
 
 def test_the_company_s_own_invoice_is_a_sale_on_the_grid_of_its_rate():
@@ -1061,6 +1102,24 @@ def _documents(factory) -> list[tuple]:
         return [tuple(r) for r in rows]
     finally:
         c.close()
+
+
+def test_efff_batch_records_one_subtotal_per_document(batch_env):
+    factory, store = batch_env
+    _the_company(factory, vat=f"BE{OWN_KBO}")
+    _register(factory, store, "a" * 32, _sale(line_subtotals=_EFFF_LINES), "sale.xml")
+    purchase = _bis3(doc_id="INV-9", line_subtotals=_EFFF_LINES)
+    _register(factory, store, "b" * 32, purchase, "purchase.xml")
+
+    plan = import_ubl_batch(factory, dry_run=True)
+    assert (plan.created, plan.sales, plan.review) == (2, 1, 0)
+    assert _documents(factory) == []
+    done = import_ubl_batch(factory, dry_run=False)
+    assert (done.created, done.sales, done.review) == (2, 1, 0)
+    assert [(row[1], row[-1]) for row in _documents(factory)] == [
+        ("sale_invoice", "03"),
+        ("purchase_invoice", "82"),
+    ]
 
 
 def test_the_batch_reads_the_company_s_own_e_invoices_as_sales(batch_env):

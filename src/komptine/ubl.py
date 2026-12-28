@@ -398,7 +398,7 @@ def _reverse_charge_grid(
 
 
 def _build_vat_lines(
-    root: ET.Element,
+    subtotals: list[ET.Element],
     *,
     default_grid: str,
     belgian_supplier: bool,
@@ -420,7 +420,6 @@ def _build_vat_lines(
     flags: list[str] = []
     reasons: list[str] = []
     grid_defaulted = False
-    subtotals = root.findall(".//cac:TaxSubtotal", _NS)
     for sub in subtotals:
         base = _dec(_text(sub.find("cbc:TaxableAmount", _NS)))
         vat = _dec(_text(sub.find("cbc:TaxAmount", _NS)))
@@ -550,7 +549,7 @@ def _sale_grid(
 
 
 def _build_sale_vat_lines(
-    root: ET.Element, *, belgian_customer: bool
+    subtotals: list[ET.Element], *, belgian_customer: bool
 ) -> tuple[list[dict], list[str]]:
     """The VAT lines of a sale, each on the grid its tax category names.
 
@@ -560,7 +559,7 @@ def _build_sale_vat_lines(
     """
     lines: list[dict] = []
     reasons: list[str] = []
-    for sub in root.findall(".//cac:TaxSubtotal", _NS):
+    for sub in subtotals:
         base = _dec(_text(sub.find("cbc:TaxableAmount", _NS))) or Decimal("0")
         vat = _dec(_text(sub.find("cbc:TaxAmount", _NS))) or Decimal("0")
         if base == 0 and vat == 0:
@@ -588,11 +587,11 @@ def _build_sale_vat_lines(
     return lines, reasons
 
 
-def _has_negative_amount(root: ET.Element, payable: Decimal | None) -> bool:
+def _has_negative_amount(subtotals: list[ET.Element], payable: Decimal | None) -> bool:
     """The total, or a subtotal's base or VAT, is below zero."""
     amounts = [payable] + [
         _dec(_text(sub.find(f"cbc:{name}", _NS)))
-        for sub in root.findall(".//cac:TaxSubtotal", _NS)
+        for sub in subtotals
         for name in ("TaxableAmount", "TaxAmount")
     ]
     return any(amount is not None and amount < 0 for amount in amounts)
@@ -652,6 +651,10 @@ def parse_ubl_invoice(
     if payable_amount is None:
         payable_amount = _dec(_text(tax_incl))
 
+    # e-FFF exports can repeat the VAT breakdown under each InvoiceLine or
+    # CreditNoteLine. Only the document totals determine the amounts and signs.
+    subtotals = root.findall("cac:TaxTotal/cac:TaxSubtotal", _NS)
+
     reasons: list[str] = []
     flags: list[str] = []
 
@@ -670,7 +673,7 @@ def parse_ubl_invoice(
         reasons.append("no monetary total")
     elif payable_amount <= 0:
         reasons.append(f"payable amount {payable_amount} ≤ 0")
-    if is_credit and _has_negative_amount(root, payable_amount):
+    if is_credit and _has_negative_amount(subtotals, payable_amount):
         # Peppol's CreditNote states what it credits as positive amounts. A negative one
         # is a credit of a credit, or a sender that negates twice: a human reads it.
         reasons.append(
@@ -698,10 +701,10 @@ def parse_ubl_invoice(
     # The other party has a Belgian VAT number: its tax scheme's, else its enterprise number.
     belgian = party_vat is not None and (party.tax_vat or "BE").startswith("BE")
     if is_sale:
-        vat_lines, no_grid = _build_sale_vat_lines(root, belgian_customer=belgian)
+        vat_lines, no_grid = _build_sale_vat_lines(subtotals, belgian_customer=belgian)
     else:
         vat_lines, vat_flags, no_grid = _build_vat_lines(
-            root, default_grid=default_purchase_grid, belgian_supplier=belgian
+            subtotals, default_grid=default_purchase_grid, belgian_supplier=belgian
         )
         flags.extend(vat_flags)
         if no_grid:
