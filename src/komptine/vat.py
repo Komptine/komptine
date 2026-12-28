@@ -161,11 +161,14 @@ def compute_vat_return(
     period_type: str = "quarter",
     *,
     _cache: dict | None = None,
+    _for_year_close: bool = False,
 ) -> VatReturn:
     """Compute Belgian VAT return grids for a given period.
 
     ``_cache`` (a plain dict) is threaded by callers computing several periods
     in a row so the period-independent deductibility map is resolved once.
+    ``_for_year_close`` refuses to freeze unresolved duplicate sales in a new
+    snapshot. Recomputing a prior snapshot for an integrity check stays possible.
     """
     check_vat_period(year, period, period_type)
     logger.info("compute_vat_return: year=%d period=%d type=%s", year, period, period_type)
@@ -180,7 +183,7 @@ def compute_vat_return(
             year=year,
             period=period,
             period_type=period_type,
-            grids=prepared_grids(conn, year, period),
+            grids=prepared_grids(conn, year, period, for_year_close=_for_year_close),
         )
     start_date, end_date = _get_period_dates(year, period, period_type)
 

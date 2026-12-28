@@ -9,6 +9,7 @@ files of one invoice created through the API are not both live.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from decimal import Decimal
 
@@ -412,10 +413,8 @@ def test_two_sales_through_api_with_different_numbers_are_not_duplicates(client,
         assert resp.json()["duplicate_of"] is None
 
 
-def test_detect_duplicates_clears_stale_auto_mark_on_distinct_numbered_sales(connect):
-    """A stale auto-mark from before the number check is cleared on re-scan, while a
-    same-number copy of the second invoice still points at the second invoice."""
-    conn = connect()
+def _legacy_sale_copies(conn):
+    """Two distinct sales and a copy, with an old automatic mark from before number checks."""
     _document(conn, "s1", "sale_invoice", day="2026-08-26")
     _document(conn, "s2", "sale_invoice", day="2026-08-26")
     _document(conn, "s2_copy", "sale_invoice", day="2026-08-26")
@@ -426,12 +425,67 @@ def test_detect_duplicates_clears_stale_auto_mark_on_distinct_numbered_sales(con
     conn.execute("UPDATE documents SET document_number = '2026-002' WHERE id = 's2_copy'")
     conn.commit()
 
+
+def test_detect_duplicates_clears_stale_auto_mark_on_distinct_numbered_sales(connect):
+    """A stale auto-mark from before the number check is cleared on re-scan, while a
+    same-number copy of the second invoice still points at the second invoice."""
+    conn = connect()
+    _legacy_sale_copies(conn)
     result = detect_duplicates(conn)
     conn.close()
     assert result.duplicates_cleared == 1
     assert result.duplicates_marked == 1
     assert _value(connect, "SELECT duplicate_of FROM documents WHERE id = 's2'") is None
     assert _value(connect, "SELECT duplicate_of FROM documents WHERE id = 's2_copy'") == "s2"
+
+
+@pytest.mark.parametrize(
+    ("kind", "period", "submitted", "grids", "locked"),
+    [
+        ("quarter", 3, "2026-10-20", {"54": "21.00"}, True),
+        ("month", 8, "2026-09-20", {}, True),  # A dated nil return is filed.
+        ("month", 7, "2026-08-20", {}, False),  # Same quarter, different month.
+        ("quarter", 3, "", {}, False),  # Explicitly unfiled placeholder.
+    ],
+)
+def test_rescan_respects_imported_vat_returns(
+    connect, tmp_path, kind, period, submitted, grids, locked
+):
+    from komptine.vat import import_submission
+
+    conn = connect()
+    _legacy_sale_copies(conn)
+    receipt = tmp_path / "receipt.json"
+    receipt.write_text(
+        json.dumps(
+            {
+                "year": 2026,
+                "period_type": kind,
+                "period": period,
+                "submission_date": submitted,
+                "grids": grids,
+            }
+        ),
+        encoding="utf-8",
+    )
+    import_submission(conn, receipt, username="marie")
+    conn.commit()
+    result = detect_duplicates(conn)
+    conn.close()
+    expected = (0, 0) if locked else (1, 1)
+    assert (result.duplicates_cleared, result.duplicates_marked) == expected
+    assert _value(connect, "SELECT duplicate_of FROM documents WHERE id = 's2'") == (
+        "s1" if locked else None
+    )
+    assert _value(connect, "SELECT duplicate_of FROM documents WHERE id = 's2_copy'") == (
+        None if locked else "s2"
+    )
+    if locked:
+        conn = connect()
+        sweep = dedup_void(conn, username="marie")
+        conn.close()
+        assert sweep.voided == 0
+        assert len(sweep.skipped) == 1
 
 
 def test_dedup_void_never_voids_distinct_numbered_sales(connect):
@@ -511,6 +565,20 @@ def test_blank_numbered_duplicate_never_bridges_two_numbered_sales(connect):
     assert _value(connect, "SELECT duplicate_of FROM documents WHERE id = ?", FIRST) is None
     assert _value(connect, "SELECT duplicate_of FROM documents WHERE id = ?", SECOND) == FIRST
     assert _value(connect, "SELECT duplicate_of FROM documents WHERE id = ?", third) is None
+
+
+def test_scans_point_straight_to_the_numbered_sale_in_one_pass(connect):
+    third = "c" * 32
+    _read_sale(connect, FIRST, document_number=None)
+    _read_sale(connect, SECOND, document_number=None)
+    _read_sale(connect, third, document_number="A")
+    conn = connect()
+    detect_duplicates(conn)
+    targets = dict(conn.execute("SELECT id, duplicate_of FROM documents"))
+    assert targets == {FIRST: third, SECOND: third, third: None}
+    repeat = detect_duplicates(conn)
+    conn.close()
+    assert (repeat.duplicates_cleared, repeat.duplicates_marked) == (0, 0)
 
 
 def test_earlier_blank_sale_never_swallows_two_numbered_sales_on_rescan(connect):

@@ -4054,13 +4054,16 @@ def create_app() -> FastAPI:
                 ),
                 "duplicate_documents": (
                     "After document import, duplicate detection runs automatically. "
-                    "Documents with the same supplier + date + amount are marked "
-                    "with duplicate_of pointing to the oldest. Duplicates are "
+                    "The scan compares the party, date, amount, currency, side and polarity. "
+                    "Distinct numbered sales stay separate. After correcting an invoice "
+                    "number, run POST /documents/detect-duplicates before filing. The "
+                    "scan skips closed years and filed VAT periods, including imported "
+                    "returns. Duplicates are "
                     "hidden from matching and list queries (but NOT voided). "
                     "A document carrying an allocation or entry-document link is "
                     "never marked by the scan — the surviving pièce carries the "
                     "link. To void duplicates: POST /documents/dedup-void. "
-                    "If you void the canonical document (the oldest), its "
+                    "If you void the surviving original, its "
                     "duplicates are promoted — duplicate_of is cleared and they "
                     "become visible again. A wrong mark is undone with the "
                     "audited CLI `komptine doc clear-duplicate <id> --reason ...`."
@@ -5508,6 +5511,7 @@ def create_app() -> FastAPI:
                 norm_structured_comm,
                 entity_id=entity.id,
                 document_type=document_type,
+                currency=currency,
                 document_number=raw_document_number,
                 exclude_id=doc_id,
             )

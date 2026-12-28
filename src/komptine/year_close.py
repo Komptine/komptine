@@ -144,8 +144,8 @@ def close_year(
 ) -> dict:
     """Close a fiscal year: compute and snapshot BS/IS/TB/VAT.
 
-    Runs readiness checks first. Raises KomptineError if errors are found or if
-    warnings are found and ``force_warnings`` is False.
+    Runs readiness checks first. Raises KomptineError for errors, unresolved sale
+    duplicates on an invoice-basis return, or warnings when ``force_warnings`` is False.
     """
     from komptine.company import preserve_legacy_vat_policy
     from komptine.reports import filed_balance_sheet, profit_and_loss, trial_balance
@@ -188,7 +188,9 @@ def close_year(
     vat_snapshots = []
     vat_cache: dict = {}
     for quarter in range(1, 5):
-        vat = compute_vat_return(conn, year, quarter, "quarter", _cache=vat_cache)
+        vat = compute_vat_return(
+            conn, year, quarter, "quarter", _cache=vat_cache, _for_year_close=True
+        )
         vat_snapshots.append(_serialize_dataclass(vat))
 
     now = datetime.datetime.now(datetime.UTC).isoformat()

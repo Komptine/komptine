@@ -44,7 +44,7 @@ from decimal import Decimal
 from komptine.audit import log_audit
 from komptine.branding import display_name
 from komptine.db import Connection
-from komptine.exceptions import ValidationError
+from komptine.exceptions import KomptineError, ValidationError
 from komptine.i18n import M_
 from komptine.vat import _quarter_dates, check_vat_period, check_vat_year
 
@@ -56,6 +56,9 @@ INTERVAT_GRIDS = (
 )  # fmt: skip
 
 SALE_TYPES = ("sale_invoice", "credit_note_sale_reversal")
+_SALE_DUPLICATE_BLOCKERS = frozenset(
+    {"ambiguous_unnumbered_sale_duplicate", "ambiguous_numbered_sale_duplicate"}
+)
 PURCHASE_TYPES = ("purchase_invoice", "credit_note_purchase_reversal")
 CREDIT_NOTE_TYPES = ("credit_note_sale_reversal", "credit_note_purchase_reversal")
 
@@ -1044,6 +1047,57 @@ class _Documents:
     selected: dict[str, str]
 
 
+def _number_conflict(doc_id: str, other: str) -> Issue:
+    return Issue(
+        "ambiguous_numbered_sale_duplicate",
+        M_(
+            "check the invoice numbers and duplicate status of this sale and {other} "
+            "before filing. Rescan duplicates after correcting a number.",
+            other=other,
+        ),
+        doc_id,
+    )
+
+
+def _sale_duplicate_issues(counted: list) -> list[Issue]:
+    """Check live sales after edits, even if nobody has rerun duplicate detection."""
+    from komptine.documents import duplicate_amount_key, normalize_document_number
+
+    # Each party key is independently sufficient. Index the numbers for that
+    # day, amount and polarity so many sales at one price take a single pass.
+    groups: dict[tuple, dict[str, str]] = {}
+    issues: dict[str, Issue] = {}
+    for d in counted:
+        if d["document_type"] not in SALE_TYPES:
+            continue
+        doc_id = d["id"]
+        number = normalize_document_number(d["document_number"], doc_id)
+        amount = duplicate_amount_key(d["amount_incl_vat"], d["currency"])
+        for party_key in ("entity_id", "supplier_or_customer", "structured_comm"):
+            if not d[party_key]:
+                continue
+            key = (d["document_type"], d["document_date"], amount, party_key, d[party_key])
+            numbers = groups.setdefault(key, {})
+            if number and number in numbers:
+                issues[doc_id] = _number_conflict(doc_id, numbers[number])
+            if numbers and (not number or "" in numbers):
+                if number:
+                    unknown, other = numbers[""], doc_id
+                else:
+                    unknown, other = doc_id, next(iter(numbers.values()))
+                issues[unknown] = Issue(
+                    "ambiguous_unnumbered_sale_duplicate",
+                    M_(
+                        "unnumbered sale shares date, customer and amount with {other}. "
+                        "Mark the duplicate or enter the invoice number and rescan before filing.",
+                        other=other,
+                    ),
+                    unknown,
+                )
+            numbers.setdefault(number, doc_id)
+    return list(issues.values())
+
+
 def _documents(conn: Connection, start: str, end: str) -> _Documents:
     """Every countable document dated from ``start`` to ``end``, placed in its own right."""
     from komptine.journal import _payroll_entity_id
@@ -1084,9 +1138,10 @@ def _documents(conn: Connection, start: str, end: str) -> _Documents:
             )
         }
 
-    from komptine.documents import normalize_document_number
+    from komptine.documents import _manual_duplicate_marks, normalize_document_number
 
     counted = []
+    manual_marks = None
     for d in docs:
         if payroll_id is not None and (d["entity_id"] == payroll_id or d["id"] in payroll_docs):
             continue  # payroll VAT comes from the wage redistribution records
@@ -1094,6 +1149,13 @@ def _documents(conn: Connection, start: str, end: str) -> _Documents:
             norm_doc = normalize_document_number(d["document_number"], d["id"])
             norm_orig = normalize_document_number(d["duplicate_original_number"], d["duplicate_of"])
             if norm_doc and norm_orig and norm_doc != norm_orig:
+                # Correcting an original's missing number can invalidate a copy's
+                # automatic mark. A deliberate, audited override still wins.
+                if d["document_type"] in SALE_TYPES and d["addressee_entity_id"] == own_id:
+                    if manual_marks is None:
+                        manual_marks = _manual_duplicate_marks(conn)
+                    if manual_marks.get(d["id"]) != d["duplicate_of"]:
+                        blockers.append(_number_conflict(d["id"], d["duplicate_of"]))
                 msg = M_(
                     "duplicate of {original} ({number} vs {original_number}): not counted",
                     original=d["duplicate_of"],
@@ -1114,52 +1176,9 @@ def _documents(conn: Connection, start: str, end: str) -> _Documents:
             continue
         counted.append(d)
 
-    # Guard against ambiguous live unnumbered own sales sharing date, customer and
-    # amount with another live own sale of the same polarity (e.g. an unnumbered scan
-    # imported alongside a numbered invoice before detect_duplicates, or a payment-linked
-    # unnumbered scan alongside two differently-numbered invoices): block before filing
-    # so output VAT can never silently double.
-    sale_groups: dict[tuple[bool, str, str], list] = {}
-    for d in counted:
-        if d["document_type"] in SALE_TYPES:
-            gkey = (
-                d["document_type"].startswith("credit_note"),
-                d["document_date"],
-                d["amount_incl_vat"],
-            )
-            sale_groups.setdefault(gkey, []).append(d)
-    ambiguous_unnumbered: set[str] = set()
-    for group in sale_groups.values():
-        if len(group) < 2:
-            continue
-        for i, a in enumerate(group):
-            a_num = normalize_document_number(a["document_number"], a["id"])
-            if a_num:
-                continue
-            for j, b in enumerate(group):
-                if i == j:
-                    continue
-                same_party = (
-                    (a["entity_id"] is not None and a["entity_id"] == b["entity_id"])
-                    or a["supplier_or_customer"] == b["supplier_or_customer"]
-                    or bool(a["structured_comm"] and a["structured_comm"] == b["structured_comm"])
-                )
-                if same_party:
-                    ambiguous_unnumbered.add(a["id"])
-                    blockers.append(
-                        Issue(
-                            "ambiguous_unnumbered_sale_duplicate",
-                            M_(
-                                "unnumbered sale shares date, customer and amount with {other}:"
-                                " set its invoice number or mark the duplicate before filing",
-                                other=b["id"],
-                            ),
-                            a["id"],
-                        )
-                    )
-                    break
-    if ambiguous_unnumbered:
-        counted = [d for d in counted if d["id"] not in ambiguous_unnumbered]
+    # A blocker prevents export and new year closes. It must not remove a live
+    # sale from the books when recomputing a previously closed year's grids.
+    blockers.extend(_sale_duplicate_issues(counted))
 
     purchase_ids = [d["id"] for d in counted if d["document_type"] in PURCHASE_TYPES]
     booked = _bookings(conn, purchase_ids)
@@ -1986,9 +2005,21 @@ def _deduction_lapsed(document_date: str, period_end: str) -> bool:
     return period_end > deduction_deadline(int(document_date[:4]))
 
 
-def prepared_grids(conn: Connection, year: int, quarter: int) -> dict[str, Decimal]:
+def prepared_grids(
+    conn: Connection, year: int, quarter: int, *, for_year_close: bool = False
+) -> dict[str, Decimal]:
     """The grids of a covered quarter: the filed ones, else the return to file."""
-    return prepare_return(conn, year, quarter).grids
+    prepared = prepare_return(conn, year, quarter)
+    if for_year_close:
+        # A preview can keep both live amounts for review and historical comparison.
+        # A new snapshot cannot settle which of the sales belongs in the books.
+        for issue in prepared.blockers:
+            if issue.code in _SALE_DUPLICATE_BLOCKERS:
+                raise KomptineError(
+                    f"Year {year} cannot be closed — {year}-Q{quarter}, "
+                    f"document {issue.document_id}: {issue.message}"
+                )
+    return prepared.grids
 
 
 #: The grids as the periodic return names them (SPF form 625), for the dashboard.

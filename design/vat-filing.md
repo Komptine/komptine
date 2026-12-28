@@ -85,6 +85,14 @@ once. That avoids the payment-linked engine's de-duplication key, which has no l
   its entry, as in the other engine.
 - Blockers: an addressee still unknown, a VAT line without a grid, a negative line (it is a
   credit note), and a missing or stale exchange rate.
+- For sales of the same kind to the same customer on the same day for the same
+  amount and currency, two live copies with the same normalized number or a missing number block export.
+  Correct the number and run `komptine doc detect-dupes` or mark the verified copy.
+  If a correction leaves an automatic duplicate pointing to a different known number,
+  it also blocks export until reviewed. An audited manual mark still stands.
+  The preview keeps all live sales so earlier snapshots can be compared on the same
+  basis. A new year close refuses unresolved sale duplicates even with `force_warnings`.
+  Already filed returns continue to supply their recorded grids.
 - A purchase whose deductible share is unknown is also a blocker. The share is that of its
   booking or, when the booking does not say what was bought, that of the account of its
   counterparty's rule. With neither, it blocks — never a full deduction by default.
