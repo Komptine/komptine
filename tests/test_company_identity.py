@@ -358,6 +358,14 @@ def _run(*args: str):
     return result.output
 
 
+def test_cli_franchise_before_vat_number_warns_until_recorded(cli_conn):
+    command = ("company", "set", "--username", "agent")
+    _run(*command, "--name", "Exemple SRL", "--enterprise-number", ENTERPRISE)
+    pending = _run(*command, "--vat-regime", "franchise")
+    assert "VAT identification number" in pending
+    assert "VAT identification number" not in _run(*command, "--vat-number", f"BE{ENTERPRISE}")
+
+
 def test_cli_company(cli_conn):
     out = _run(
         "company", "set", "--name", "Exemple SRL", "--legal-form", "app",

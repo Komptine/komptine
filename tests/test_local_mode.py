@@ -334,6 +334,26 @@ def test_a_rerun_cannot_stop_returns_komptine_recorded(tmp_path):
     assert _company_info(db)["vat_filing_start"] == "2027-Q1"
 
 
+def test_setup_franchise_can_record_the_enterprise_before_the_vat_number(tmp_path):
+    result = _setup_cli(tmp_path, "--enterprise-number", ENTERPRISE, "--vat-regime", "franchise")
+    assert result.exit_code == 0, result.output
+    assert "franchise" in result.output and "VAT identification number" in result.output
+    repeat = _setup(tmp_path, vat_number=None, enterprise_number=ENTERPRISE, vat_regime="franchise")
+    assert (repeat.vat_number, repeat.vat_regime, repeat.vat_filing_start) == (
+        None,
+        "franchise",
+        None,
+    )
+    with pytest.raises(ValidationError, match="go with the company's VAT number"):
+        _setup(
+            tmp_path,
+            vat_number=None,
+            enterprise_number=ENTERPRISE,
+            vat_regime="franchise",
+            vat_start="2026-Q3",
+        )
+
+
 def test_setup_records_the_vat_regime_and_files_only_quarterly(tmp_path):
     with pytest.raises(ValidationError, match="--vat-regime"):
         _setup(tmp_path, vat_regime=None)
@@ -341,7 +361,7 @@ def test_setup_records_the_vat_regime_and_files_only_quarterly(tmp_path):
     with pytest.raises(ValidationError, match="go with the company's VAT number"):
         _setup(tmp_path, vat_number=None, enterprise_number=ENTERPRISE, vat_regime="quarterly")
     with pytest.raises(ValidationError, match="go with the company's VAT number"):
-        _setup(tmp_path, vat_number=None, enterprise_number=ENTERPRISE, vat_regime="franchise")
+        _setup(tmp_path, vat_number=None, enterprise_number=ENTERPRISE, vat_regime="mixed")
     from komptine.workspace import create_workspace
 
     exempt = create_workspace(

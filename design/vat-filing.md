@@ -33,7 +33,10 @@ argument is checked before anything is created. `enable_vat_filing` is refused:
 The same start again changes nothing. A mode under which nothing was recorded stops through
 the audited `vat_filing.disable_vat_filing` (`vat disable-filing`, `DELETE /vat/filing-mode`, a
 `setup` re-run with `--no-vat-filing`, and `company.set_company` removing the VAT number or
-recording another regime), refused once komptine has recorded a filing or a regularisation.
+recording another regime). A filing, an export, a regularisation or a closed year in the
+interval prevents its removal. A dated change to an exempt regime ends filing at the
+transition quarter, preserving earlier quarters on the invoice basis even when no
+return has been exported yet. An earlier recorded end stays in place.
 
 **The end:** once komptine filed a return, the way out is dated. The audited
 `vat_filing.end_vat_filing` (`vat end-filing --from <year>-Q<n> --basis … --username …`,

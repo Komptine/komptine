@@ -1078,6 +1078,57 @@ def test_net_acquisition_cost_property(fa_vat_db):
     assert asset.net_acquisition_cost == Decimal("1000.00")
 
 
+def test_asset_override_cannot_recover_the_exempt_share_of_a_mixed_payment(fa_vat_db):
+    """One payment settles half of each of two invoices across a regime change."""
+    from komptine.company import set_company
+
+    conn, tx = fa_vat_db
+    conn.execute(
+        "INSERT INTO documents (id, composite_hash, document_type, amount_excl_vat, "
+        "vat_amount, amount_incl_vat, supplier_or_customer, document_number, document_date, "
+        "source_file, entity_id) SELECT 'DOC2', 'h2', document_type, amount_excl_vat, "
+        "vat_amount, amount_incl_vat, supplier_or_customer, 'INV002', '2025-01-16', "
+        "'test2.pdf', entity_id FROM documents WHERE id = 'DOC1'"
+    )
+    conn.execute(
+        "INSERT INTO document_vat_lines "
+        "(document_id, vat_rate, base_amount, vat_amount, vat_grid_code) "
+        "VALUES ('DOC2', '0.21', '1000.00', '210.00', '83')"
+    )
+    conn.execute("UPDATE allocations SET allocated_amount = '-605.00' WHERE document_id = 'DOC1'")
+    conn.execute(
+        "INSERT INTO allocations (bank_transaction_id, document_id, allocated_amount, "
+        "journal_entry_id) SELECT bank_transaction_id, 'DOC2', allocated_amount, "
+        "journal_entry_id FROM allocations WHERE document_id = 'DOC1'"
+    )
+    set_company(conn, {"vat_regime": "exempt"}, username="agent", effective_from="2025-01-16")
+    asset_id = add_asset(
+        conn,
+        label="Furniture",
+        asset_account="240",
+        depreciation_account="6304",
+        accumulated_account="2490",
+        acquisition_date="2025-01-15",
+        acquisition_cost=Decimal("1210.00"),
+        useful_life_years=5,
+        bank_transaction_id=tx,
+    )
+    assert get_asset(conn, asset_id).recoverable_vat == Decimal("105.00")
+    with pytest.raises(ValidationError, match="recoverable_vat_override"):
+        update_asset(conn, asset_id, recoverable_vat_override=Decimal("210.00"))
+
+    # Even an earlier override must not make the register diverge from the books.
+    conn.execute(
+        "UPDATE fixed_assets SET recoverable_vat_override = '210.00' WHERE id = ?", (asset_id,)
+    )
+    assert get_asset(conn, asset_id).recoverable_vat == Decimal("105.00")
+    assert list_assets(conn)[0].recoverable_vat == Decimal("105.00")
+    tb = {r.account_code: r for r in trial_balance(conn, None, "2025-12-31")}
+    assert tb["240"].closing_debit == get_asset(conn, asset_id).net_acquisition_cost
+    update_asset(conn, asset_id, recoverable_vat_override=Decimal("50.00"))
+    assert get_asset(conn, asset_id).recoverable_vat == Decimal("50.00")
+
+
 def test_add_asset_rejects_net_cost_when_linked_to_booking(fa_vat_db):
     """Passing the ex-VAT (net) cost while linking the booking is a hard error.
 

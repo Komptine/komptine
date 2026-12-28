@@ -671,6 +671,16 @@ def _submission(tmp_path, year, period, period_type="quarter"):
     return path
 
 
+def test_exported_quarter_prevents_undated_disable_before_recording(books):
+    from komptine.vat_filing import disable_vat_filing, filing_mode
+
+    books.doc("sale_invoice", [("0.21", "1000.00", "210.00", "03")])
+    _export(books)
+    with pytest.raises(ValidationError, match="exported"):
+        disable_vat_filing(books.conn, basis="change of regime", username="tester")
+    assert filing_mode(books.conn).start == (2026, 3)
+
+
 def test_komptines_filing_ends_from_a_dated_quarter(books, tmp_path):
     """The mode ends from a dated quarter, even once komptine has filed a return."""
     from komptine.company import set_company

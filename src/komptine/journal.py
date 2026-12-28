@@ -19,7 +19,7 @@ from collections.abc import Collection
 from dataclasses import dataclass, replace
 from decimal import Decimal
 
-from komptine.db import Connection, OperationalError
+from komptine.db import Connection, OperationalError, Row
 from komptine.exceptions import (
     AccountInactiveError,
     AccountNotFoundError,
@@ -1351,18 +1351,24 @@ def vat_expansion_atoms(
     )
 
 
-def _vat_expansion_atoms(
+def _vat_expansion_rows(
     conn: Connection,
     from_date: str | None,
     to_date: str | None,
     exclude_ouv: bool,
     entry_ids: list[int] | None,
-) -> list[VatExpansionAtom]:
+    *,
+    vat_line_ids: list[int] | None = None,
+) -> list[Row]:
+    """Fetch the selected postings or the instalments of selected invoices."""
     base_where = "WHERE 1=1"
-    base_params = entry_ids or []
+    base_params = entry_ids or vat_line_ids or []
     if entry_ids is not None:
         marks = ",".join("?" * len(entry_ids))
         base_where += f" AND je.id IN ({marks})"
+    elif vat_line_ids is not None:
+        marks = ",".join("?" * len(vat_line_ids))
+        base_where += f" AND dvl.id IN ({marks})"
     if exclude_ouv:
         base_where += " AND je.journal_code != 'OUV'"
 
@@ -1423,20 +1429,15 @@ def _vat_expansion_atoms(
     direct_payroll, direct_payroll_params = _payroll_filter("d.document_date")
     implied_payroll, implied_payroll_params = _payroll_filter("je.entry_date")
 
-    # Proportion-aware: scales VAT by allocated_amount / amount_incl_vat
-    # for partial allocations (matching expand_entry_vat logic).
-    #
-    # The joins pair every expandable line with every allocated document, so a
-    # split entry would otherwise apply each document to each of its lines.
-    # split_entry_document_weights() carries the apportionment; a pair it does
-    # not mention (every entry with a single expandable line) weighs 1.
-    weights = _split_entry_document_weights(conn, entry_ids)
-    rows = conn.execute(
-        "SELECT line_id, entry_id, entry_date, recognition_date, document_id, dvl_id, "
-        "account_code, base_amount, vat_amount, vat_grid_code, is_debit, document_type, "
+    if vat_line_ids is not None:
+        # An implied payment borrows the document but does not settle it.
+        implied_clause += " AND 0"
+    return conn.execute(
+        "SELECT line_id, entry_id, entry_date, recognition_date, implied_entry, document_id, "
+        "dvl_id, account_code, base_amount, vat_amount, vat_grid_code, is_debit, document_type, "
         "account_type, allocated_amount, amount_incl_vat, vat_rate FROM ("
         "SELECT jel.id AS line_id, je.id AS entry_id, je.entry_date AS entry_date, "
-        "d.document_date AS recognition_date, "
+        "d.document_date AS recognition_date, NULL AS implied_entry, "
         "d.id AS document_id, dvl.id AS dvl_id, jel.account_code, dvl.base_amount, dvl.vat_amount, "
         "dvl.vat_grid_code, "
         "CASE WHEN jel.debit > '0' THEN 1 ELSE 0 END AS is_debit, "
@@ -1454,7 +1455,7 @@ def _vat_expansion_atoms(
         f"{direct_payroll}"
         "UNION ALL "
         "SELECT jel.id AS line_id, je.id AS entry_id, je.entry_date AS entry_date, "
-        "je.entry_date AS recognition_date, "
+        "je.entry_date AS recognition_date, je.id AS implied_entry, "
         "d.id AS document_id, dvl.id AS dvl_id, jel.account_code, dvl.base_amount, dvl.vat_amount, "
         "dvl.vat_grid_code, "
         "CASE WHEN jel.debit > '0' THEN 1 ELSE 0 END AS is_debit, "
@@ -1474,7 +1475,7 @@ def _vat_expansion_atoms(
         f"{implied_payroll}"
         "UNION ALL "
         "SELECT jel.id AS line_id, je.id AS entry_id, je.entry_date AS entry_date, "
-        "edl.vat_date AS recognition_date, "
+        "edl.vat_date AS recognition_date, NULL AS implied_entry, "
         "d.id AS document_id, dvl.id AS dvl_id, jel.account_code, dvl.base_amount, dvl.vat_amount, "
         "dvl.vat_grid_code, "
         "CASE WHEN jel.debit > '0' THEN 1 ELSE 0 END AS is_debit, "
@@ -1498,15 +1499,53 @@ def _vat_expansion_atoms(
         + base_params
         + edl_params,
     ).fetchall()
+
+
+def _vat_expansion_atoms(
+    conn: Connection,
+    from_date: str | None,
+    to_date: str | None,
+    exclude_ouv: bool,
+    entry_ids: list[int] | None,
+) -> list[VatExpansionAtom]:
+    rows = _vat_expansion_rows(conn, from_date, to_date, exclude_ouv, entry_ids)
     if not rows:
         return []
 
     policy = load_company_vat_policy(conn)
+    # Split entries apportion the document between their postings. The weights
+    # for sibling payments are needed even in a view of one instalment.
+    weights = _split_entry_document_weights(conn, entry_ids)
+    selected = set(entry_ids or [])
+    if selected and not policy.always_deductible:
+        lines = {
+            (row["dvl_id"], row["recognition_date"])
+            for row in rows
+            if row["implied_entry"] is None
+            and row["document_type"] in _PURCHASE_TYPES
+            and row["vat_grid_code"] in AUTOLIQUIDATION_GRIDS
+            and not policy.deductible_on(row["recognition_date"])
+        }
+        # Use the same cent allocation as a full report even when the caller
+        # requests a single entry or the invoice spans two rendering batches.
+        for line_ids in _batched(sorted({line_id for line_id, _ in lines}), _ID_BATCH // 3):
+            siblings = _vat_expansion_rows(
+                conn, from_date, to_date, exclude_ouv, None, vat_line_ids=line_ids
+            )
+            extra = [
+                r
+                for r in siblings
+                if r["entry_id"] not in selected and (r["dvl_id"], r["recognition_date"]) in lines
+            ]
+            for batch in _batched(sorted({r["entry_id"] for r in extra})):
+                weights.update(_split_entry_document_weights(conn, batch))
+            rows.extend(extra)
+
     vat_overrides = load_vat_deductibility_overrides(conn)
     atoms: list[VatExpansionAtom] = []
-    # Collect non-deductible reverse-charge slices per (document_id, dvl_id) so
-    # multiple instalments reconcile to the VAT return's rounded 21% total (no 1c drift).
-    rc_groups: dict[tuple[str, int], list[tuple[object, Decimal]]] = {}
+    # A VAT line's instalments share one rounding decision. Implied movements
+    # and links recognised on a different day have independent VAT amounts.
+    rc_groups: dict[tuple[int, str, int | None], list[tuple[Row, Decimal]]] = {}
     for row in rows:
         acct = row["account_code"]
         doc_abs = abs(Decimal(str(row["amount_incl_vat"])))
@@ -1524,9 +1563,8 @@ def _vat_expansion_atoms(
         # (art. 3:14 AR/CSA) and creates the matching 451 liability.
         if is_purchase and not company_deductible and row["vat_grid_code"] in AUTOLIQUIDATION_GRIDS:
             raw_base = Decimal(str(row["base_amount"])) * proportion * weight
-            rc_groups.setdefault((row["document_id"], int(row["dvl_id"])), []).append(
-                (row, raw_base)
-            )
+            key = (row["dvl_id"], row["recognition_date"], row["implied_entry"])
+            rc_groups.setdefault(key, []).append((row, raw_base))
             continue
 
         vat = (Decimal(str(row["vat_amount"])) * proportion * weight).quantize(Decimal("0.01"))
@@ -1557,6 +1595,8 @@ def _vat_expansion_atoms(
         )
 
     for items in rc_groups.values():
+        # The input order can differ between a full scan and a selected entry.
+        items.sort(key=lambda item: (item[0]["entry_id"], item[0]["line_id"]))
         cent = Decimal("0.01")
         total_base = sum((b.quantize(cent) for _r, b in items), _ZERO)
         target_vat = (total_base * Decimal("0.21")).quantize(cent)
@@ -1577,7 +1617,7 @@ def _vat_expansion_atoms(
             for idx in order[: abs(diff_cents)]:
                 rounded_vats[idx] += step
         for (row, _raw_base), rc_vat_due in zip(items, rounded_vats, strict=True):
-            if rc_vat_due == _ZERO:
+            if rc_vat_due == _ZERO or (selected and row["entry_id"] not in selected):
                 continue
             atoms.append(
                 VatExpansionAtom(

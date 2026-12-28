@@ -487,8 +487,8 @@ def disable_vat_filing(conn: Connection, *, basis: str, username: str) -> Filing
     """Stop komptine preparing the company's VAT returns; audited. Returns the mode it ended.
 
     For a mode under which nothing was recorded (a company that turns out to have no VAT
-    number, ``company.set_company``). Once komptine has recorded a filing or a
-    regularisation, those returns stay komptine's: refused, pointing to
+    number, ``company.set_company``). Once a quarter was exported, filed, regularised
+    or closed, those returns stay komptine's: refused, pointing to
     :func:`end_vat_filing` — and, once its end is recorded, nothing more to stop. Nothing
     to stop returns None. The caller commits.
     """
@@ -511,6 +511,21 @@ def disable_vat_filing(conn: Connection, *, basis: str, username: str) -> Filing
             " until the end of its filing is recorded — `komptine vat end-filing --from"
             " <year>-Q<n> --basis … --username …`, from the first quarter filed outside"
             f" {display_name()}"
+        )
+    handed_out = _last_quarter_handed_out(conn)
+    last = _previous_quarter(current.end) if current.end is not None else None
+    closed = _closed_year_among(conn, current.start, last)
+    if handed_out is not None or closed is not None:
+        if current.end is not None:
+            return None
+        reason = (
+            f"the return of {_quarter_label(handed_out)} was exported"
+            if handed_out is not None
+            else f"the year {closed} is closed"
+        )
+        raise ValidationError(
+            f"cannot remove VAT filing since {current.start_label}: {reason}. "
+            "Use `komptine vat end-filing` to preserve the earlier quarters."
         )
     conn.execute(
         "DELETE FROM company_info WHERE key IN ('vat_filing', 'vat_filing_start', 'vat_filing_end')"

@@ -100,7 +100,7 @@ Full field lists, writers and guards: [`design/schema.md`](design/schema.md).
 - **bnb_filing_data** — Manual/semi-auto BNB XBRL sections (`pnl_disclosure`, `13`/`14`, and `debt_maturity`, the **recorded** reassessment that gates the XBRL export — writer `bnb.save_debt_maturity`, **never raw SQL**; `no_deposit`, a partnership's recorded art. 3:9 CSA decision — writer `bnb.save_no_deposit`). Detail: `design/schema.md`, `design/bnb-xbrl.md`.
 - **fiche_beneficiaries** / **fiches_filing_data** — 281.50 beneficiary identity + per-year filing data.
 - **form_275f_beneficiaries** / **form_275f_data** — Tax-haven payment declaration scope + per-year filing data.
-- **company_info** — Per-company KV config (`bank_accounts`, `journal_source`, `intercompany_canonical`, `constitution_date`, …); the keys are listed in `design/schema.md`.
+- **company_info** — Per-company settings (`bank_accounts`, `journal_source`, `intercompany_canonical`, `constitution_date`, …) in `design/schema.md`. `company.set_company` records dated changes in `vat_deductibility_history`. The first close after an upgrade preserves inferred exemption dates.
 - **audit_log** — `username`, `action`, `entity_type`, `entity_id`, `changes` JSON.
 - **sessions** — Server-side login sessions, revocable (`revoked_at`, never deleted). See `design/auth-and-sessions.md`.
 - **login_links** — One-time login links (`komptine auth login-link`; `komptine serve` in local mode): token hash only, used once, revocable. See `design/auth-and-sessions.md`.

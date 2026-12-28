@@ -30,7 +30,7 @@ from datetime import date
 from pathlib import Path, PureWindowsPath
 
 from komptine.branding import display_name
-from komptine.company import VAT_REGIMES, legal_form_setting
+from komptine.company import FRANCHISE_VAT_REMINDER, VAT_REGIMES, legal_form_setting
 from komptine.db import shipped_path
 from komptine.exceptions import ValidationError
 
@@ -397,6 +397,8 @@ def vat_mode_text(result: SetupResult) -> str:
             f"VAT returns prepared by {display_name()} from {result.vat_filing_start} (quarterly)"
         )
     if result.vat_number is None:
+        if result.vat_regime == "franchise":
+            return f"{_REGIME_TEXT['franchise']}. {FRANCHISE_VAT_REMINDER}"
         if result.vat_regime == "exempt":
             return _REGIME_TEXT["exempt"].format(name=display_name())
         return "no VAT number: no VAT return"
@@ -539,7 +541,7 @@ def _apply_vat_mode(
                 " books",
                 username=username,
             )
-    elif mode is not None:
+    elif mode is not None and mode.end is None:
         why = "an accountant files them" if not vat_filing else f"the VAT regime is {regime}"
         disable_vat_filing(
             conn,
@@ -602,12 +604,9 @@ def create_workspace(
     vat, number = belgian_identity(vat_number, enterprise_number)
     if vat_regime is not None and vat_regime not in VAT_REGIMES:
         raise ValidationError(f"VAT regime {vat_regime!r}: one of {', '.join(VAT_REGIMES)}")
-    if vat is None and (
-        vat_start is not None or (vat_regime is not None and vat_regime != "exempt")
-    ):
+    if vat is None and (vat_start is not None or vat_regime not in (None, "exempt", "franchise")):
         raise ValidationError(
-            "--vat-regime (other than exempt) and --vat-start go with the company's VAT number"
-            " (--vat-number)"
+            "Periodic VAT regimes and --vat-start go with the company's VAT number (--vat-number)"
         )
     if vat is not None and vat_regime is None:
         raise ValidationError(

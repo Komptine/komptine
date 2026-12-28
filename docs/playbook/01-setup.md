@@ -41,9 +41,12 @@ uv run komptine setup <slug> --company-name "<Legal name> SRL" --vat-number BE01
   is what lets its year end without a deposit (step 07). Any form may be named (`SRL`, `NV`…).
 - `--vat-number` and/or `--enterprise-number` (a company that is not VAT-registered gives only the
   enterprise number). komptine checks the modulo-97 key and that both name the same company.
-- `--vat-regime` goes with the VAT number: how the company files its VAT today, as the intake
-  asked — `quarterly`, `monthly`, `mixed` (partly exempt, with a pro-rata deduction), `franchise`
-  (small business, no periodic return) or `exempt`.
+- Give `--vat-regime` with a VAT number. The periodic regimes are `quarterly`, `monthly`
+  and `mixed` (partly exempt, with a pro-rata deduction). A company with no periodic
+  return can start with its enterprise number and `--vat-regime exempt` or
+  `--vat-regime franchise`. For `franchise`, verify the required VAT identification and
+  record it with `company set --vat-number <number> --username agent`. Step 10 flags
+  the missing number until it is recorded. Neither regime starts quarterly filing.
 - komptine prepares the VAT returns of a `quarterly` filer only, from the current quarter on
   (step 10). `--vat-start 2026-Q3` sets the first quarter komptine prepares: the quarter after the
   last return filed outside komptine. When an accountant keeps filing the returns (intake), add

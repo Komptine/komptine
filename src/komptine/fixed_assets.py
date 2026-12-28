@@ -759,23 +759,13 @@ def _override_effective_dates(
     return out
 
 
-def _asset_override_deductible(
-    asset: FixedAsset, policy, doc_dates_by_tx: dict[int, list[str]]
-) -> bool:
-    """Whether an explicit recoverable_vat_override is deductible for ``asset``."""
-    dates = doc_dates_by_tx.get(asset.bank_transaction_id, []) if asset.bank_transaction_id else []
-    if dates:
-        return any(policy.deductible_on(d) for d in dates)
-    return policy.deductible_on(asset.acquisition_date)
-
-
 def _resolve_recoverable(
     asset: FixedAsset,
     vat_map: dict[int, Decimal],
     split_map: dict[int, dict[str, Decimal]],
     overrides: dict[str, Decimal],
     *,
-    override_deductible: bool = True,
+    eligibility: set[bool],
 ) -> Decimal:
     """Recoverable input VAT for one asset — an explicit override wins (when deductible).
 
@@ -785,8 +775,9 @@ def _resolve_recoverable(
     ``journal._vat_expansion_atoms`` even when acquisition/payment crosses a
     regime change).
     """
-    if asset.recoverable_vat_override is not None:
-        return asset.recoverable_vat_override if override_deductible else Decimal("0")
+    override = asset.recoverable_vat_override
+    if override is not None and len(eligibility) == 1:
+        return override if True in eligibility else Decimal("0")
     if not asset.bank_transaction_id:
         return Decimal("0")
 
@@ -809,7 +800,10 @@ def _resolve_recoverable(
             asset.bank_transaction_id,
         )
         raw = Decimal("0")
-    return _recoverable_after_cap(raw, asset.asset_account, overrides)
+    derived = _recoverable_after_cap(raw, asset.asset_account, overrides)
+    # One payment can settle invoices on both sides of a regime transition.
+    # Like the journal, cap its override at the deductible share on this account.
+    return min(override, derived) if override is not None else derived
 
 
 def _inject_recoverable_vat(
@@ -819,11 +813,6 @@ def _inject_recoverable_vat(
     """Batch-populate recoverable_vat on a list of assets (after the cap)."""
     from komptine.vat import load_company_vat_policy, load_vat_deductibility_overrides
 
-    bt_ids = [
-        a.bank_transaction_id
-        for a in assets
-        if a.bank_transaction_id and a.recoverable_vat_override is None
-    ]
     override_tx_ids = [
         a.bank_transaction_id
         for a in assets
@@ -831,9 +820,22 @@ def _inject_recoverable_vat(
     ]
     policy = load_company_vat_policy(conn)
     overrides = load_vat_deductibility_overrides(conn)
+    doc_dates = _override_effective_dates(conn, override_tx_ids)
+    eligibility = {
+        a.id: {
+            policy.deductible_on(day)
+            for day in doc_dates.get(a.bank_transaction_id, [a.acquisition_date])
+        }
+        for a in assets
+    }
+    bt_ids = [
+        a.bank_transaction_id
+        for a in assets
+        if a.bank_transaction_id
+        and (a.recoverable_vat_override is None or len(eligibility[a.id]) > 1)
+    ]
     vat_map = recoverable_vat_for_transactions(conn, bt_ids) if bt_ids else {}
     split_map = recoverable_vat_by_split_line(conn, bt_ids) if bt_ids else {}
-    doc_dates_by_tx = _override_effective_dates(conn, override_tx_ids) if override_tx_ids else {}
     return [
         replace(
             a,
@@ -842,7 +844,7 @@ def _inject_recoverable_vat(
                 vat_map,
                 split_map,
                 overrides,
-                override_deductible=_asset_override_deductible(a, policy, doc_dates_by_tx),
+                eligibility=eligibility[a.id],
             ),
         )
         for a in assets
@@ -1151,29 +1153,7 @@ def get_asset(conn: Connection, asset_id: int) -> FixedAsset | None:
         return None
     asset = _row_to_asset(row)
     if asset.bank_transaction_id or asset.recoverable_vat_override is not None:
-        from komptine.vat import load_company_vat_policy, load_vat_deductibility_overrides
-
-        policy = load_company_vat_policy(conn)
-        overrides = load_vat_deductibility_overrides(conn)
-        derive = asset.bank_transaction_id and asset.recoverable_vat_override is None
-        bt_ids = [asset.bank_transaction_id] if derive else []
-        vat_map = recoverable_vat_for_transactions(conn, bt_ids) if bt_ids else {}
-        split_map = recoverable_vat_by_split_line(conn, bt_ids) if bt_ids else {}
-        doc_dates_by_tx = (
-            _override_effective_dates(conn, [asset.bank_transaction_id])
-            if asset.bank_transaction_id and asset.recoverable_vat_override is not None
-            else {}
-        )
-        asset = replace(
-            asset,
-            recoverable_vat=_resolve_recoverable(
-                asset,
-                vat_map,
-                split_map,
-                overrides,
-                override_deductible=_asset_override_deductible(asset, policy, doc_dates_by_tx),
-            ),
-        )
+        return _inject_recoverable_vat(conn, [asset])[0]
     return asset
 
 
@@ -1297,33 +1277,43 @@ def write_asset_fields(conn: Connection, asset_id: int, fields: dict) -> None:
     if "deduction_category" in fields:
         _validate_deduction_category(fields["deduction_category"])
 
-    if fields.get("recoverable_vat_override") is not None:
-        override = Decimal(str(fields["recoverable_vat_override"]))
-        if override < Decimal("0") or override > asset.acquisition_cost:
+    override_fields = {
+        "recoverable_vat_override",
+        "acquisition_date",
+        "acquisition_cost",
+        "asset_account",
+        "bank_transaction_id",
+    }
+    proposed = fields.get("recoverable_vat_override", asset.recoverable_vat_override)
+    if proposed is not None and override_fields.intersection(fields):
+        override = Decimal(str(proposed))
+        cost = Decimal(str(fields.get("acquisition_cost", asset.acquisition_cost)))
+        if override < Decimal("0") or override > cost:
             raise ValidationError(
                 "recoverable_vat_override must be in [0, acquisition_cost]; "
-                f"got {override} for an asset costing {asset.acquisition_cost}"
+                f"got {override} for an asset costing {cost}"
             )
         if override > Decimal("0"):
-            from komptine.vat import load_company_vat_policy
-
-            policy = load_company_vat_policy(conn)
-            acq_date = fields.get("acquisition_date") or asset.acquisition_date
-            tx_id = fields.get("bank_transaction_id", asset.bank_transaction_id)
-            doc_dates = _override_effective_dates(conn, [tx_id]).get(tx_id, []) if tx_id else []
-            eff_deductible = (
-                any(policy.deductible_on(d) for d in doc_dates)
-                if doc_dates
-                else policy.deductible_on(acq_date)
+            candidate = replace(
+                asset,
+                recoverable_vat_override=override,
+                acquisition_date=fields.get("acquisition_date", asset.acquisition_date),
+                bank_transaction_id=fields.get("bank_transaction_id", asset.bank_transaction_id),
+                asset_account=fields.get("asset_account", asset.asset_account),
             )
-            if not eff_deductible:
-                eff_label = ", ".join(doc_dates) if doc_dates else acq_date
+            allowed = _inject_recoverable_vat(conn, [candidate])[0].recoverable_vat
+            if not allowed:
                 raise ValidationError(
-                    f"recoverable_vat_override cannot be positive ({override}) when the "
-                    f"company has 0% input VAT deductibility on {eff_label} "
-                    "(non-recoverable VAT belongs in the acquisition cost, art. 3:14 AR/CSA)"
+                    f"recoverable_vat_override cannot be positive ({override}) when no "
+                    "input VAT is deductible on the asset's acquisition or allocated documents"
                 )
-        fields = {**fields, "recoverable_vat_override": str(override)}
+            if allowed < override:
+                raise ValidationError(
+                    f"recoverable_vat_override {override} exceeds the deductible share "
+                    f"of the payment ({allowed}) across the VAT regime change"
+                )
+        if "recoverable_vat_override" in fields:
+            fields = {**fields, "recoverable_vat_override": str(override)}
 
     sets = ", ".join(f"{k} = ?" for k in fields)
     values = [str(v) if isinstance(v, Decimal) else v for v in fields.values()]

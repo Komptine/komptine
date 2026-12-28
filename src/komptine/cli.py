@@ -6264,7 +6264,7 @@ def company_set(
     **options: str | None,
 ) -> None:
     """Record company settings (validated and audited); only the options given change."""
-    from komptine.company import set_company
+    from komptine.company import FRANCHISE_VAT_REMINDER, load_company, set_company
     from komptine.exceptions import KomptineError
 
     changes: dict[str, str | None] = {
@@ -6288,9 +6288,12 @@ def company_set(
             changed = set_company(conn, changes, username=username)
         except KomptineError as exc:
             raise click.ClickException(str(exc)) from exc
+        company = load_company(conn)
         conn.commit()
     finally:
         conn.close()
+    if company["vat_regime"] == "franchise" and not company["vat_number"]:
+        click.echo(FRANCHISE_VAT_REMINDER, err=True)
     if not changed:
         click.echo("Nothing changed: the values were already recorded.")
     for key, (old, new) in changed.items():

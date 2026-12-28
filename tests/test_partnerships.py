@@ -595,11 +595,14 @@ def test_the_handover_is_due_again_once_the_company_becomes_a_partnership(srl):
     assert _steps(srl)["09"].status == "manual"
 
 
-def test_the_handover_of_a_company_that_deposits_keeps_its_mark(srl):
-    """What the handover covers grew: a mark made before, over books with no
-    partnership and no decision, still stands."""
+@pytest.mark.parametrize("registered", [True, False])
+def test_legacy_handover_of_a_company_that_deposits(srl, registered):
+    """With no partnership or deposit decision, an old mark still stands if VAT
+    eligibility is unchanged. An enterprise number alone now means gross costs."""
     from komptine.doctor import _COVERED_WHEN_PRESENT, _books_queries, _tax_input_queries
 
+    if registered:
+        set_company(srl, {"vat_number": f"BE{ENTERPRISE}"}, username="tester")
     _decide_the_tax(srl)
     _hand_over(srl)
     before = hashlib.sha256()
@@ -611,7 +614,18 @@ def test_the_handover_of_a_company_that_deposits_keeps_its_mark(srl):
             before.update(f"\x1d{table}".encode())
             for row in rows:
                 before.update(("\x1e" + "\x1f".join(row)).encode())
-    assert books_fingerprint(srl, 2025, "09") == before.hexdigest()
+    srl.execute(
+        "UPDATE playbook_steps SET books_fingerprint = ? WHERE year = 2025 AND step = '09'",
+        (before.hexdigest(),),
+    )
+    if registered:
+        assert books_fingerprint(srl, 2025, "09") == before.hexdigest()
+        assert _steps(srl)["09"].status == "done"
+    else:
+        assert books_fingerprint(srl, 2025, "09") != before.hexdigest()
+        assert _steps(srl)["09"].status == "manual"
+        _hand_over(srl)
+        assert _steps(srl)["09"].status == "done"
 
 
 # ---------------------------------------------------------------------------

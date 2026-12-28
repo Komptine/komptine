@@ -1456,11 +1456,13 @@ def _tax_advice(conn: Connection, year: int) -> list[Finding]:
 def _vat(conn: Connection, year: int, today: datetime.date) -> tuple[Step, list[tuple[int, int]]]:
     """The VAT step, and the quarters (year, quarter) whose return is due within two weeks or
     overdue."""
-    from komptine.company import load_company
+    from komptine.company import FRANCHISE_VAT_REMINDER, load_company
     from komptine.vat_filing import filing_mode, quarters_overview
 
     company = load_company(conn)
     regime = company["vat_regime"]
+    if regime == "franchise" and not company["vat_number"]:
+        return _step("10", [Finding("todo", FRANCHISE_VAT_REMINDER)]), []
     if regime in ("franchise", "exempt"):
         return (
             _step(

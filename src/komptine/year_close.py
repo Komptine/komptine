@@ -147,6 +147,7 @@ def close_year(
     Runs readiness checks first. Raises KomptineError if errors are found or if
     warnings are found and ``force_warnings`` is False.
     """
+    from komptine.company import preserve_legacy_vat_policy
     from komptine.reports import filed_balance_sheet, profit_and_loss, trial_balance
     from komptine.vat import compute_vat_return
 
@@ -192,6 +193,7 @@ def close_year(
 
     now = datetime.datetime.now(datetime.UTC).isoformat()
 
+    preserve_legacy_vat_policy(conn, username=closed_by or "year-close")
     conn.execute(
         "INSERT INTO year_snapshots "
         "(year, closed_at, closed_by, balance_sheet_json, pnl_json, "

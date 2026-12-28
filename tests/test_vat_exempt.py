@@ -244,8 +244,8 @@ def test_exempt_regime_allowed_without_vat_number_in_company_and_setup(db_conn, 
     assert vat_step.status == "not_applicable"
     assert any("exempt" in f.message for f in vat_step.findings)
 
-    # Non-exempt regimes still require a Belgian VAT number.
-    for regime in ("quarterly", "monthly", "mixed", "franchise"):
+    # Periodic regimes still require a Belgian VAT number.
+    for regime in ("quarterly", "monthly", "mixed"):
         with pytest.raises(ValidationError, match="goes with a VAT number"):
             set_company(db_conn, {"vat_regime": regime}, username="agent")
 
@@ -265,6 +265,27 @@ def test_exempt_regime_allowed_without_vat_number_in_company_and_setup(db_conn, 
     assert res.vat_regime == "exempt"
     assert res.vat_filing_start is None
     assert "exempt" in vat_mode_text(res)
+
+
+def test_franchise_before_vat_number_flags_missing_identification(db_conn):
+    with pytest.raises(ValidationError, match="enterprise number"):
+        set_company(db_conn, {"vat_regime": "franchise"}, username="agent")
+    set_company(db_conn, {"name": "Exemple SRL", "enterprise_number": ENTERPRISE}, username="agent")
+    set_company(db_conn, {"vat_regime": "franchise"}, username="agent")
+    set_company(db_conn, {"address_city": "Namur"}, username="agent")
+    assert load_company(db_conn)["vat_regime"] == "franchise"
+    assert load_company(db_conn)["vat_number"] is None
+    assert not company_input_vat_deductible(db_conn)
+
+    def vat_step():
+        report = diagnose(db_conn, year=2025, today=datetime.date(2025, 6, 1), linked_conn=None)
+        return next(s for s in report.steps if s.step == "10")
+
+    assert vat_step().status == "todo"
+    assert any("VAT identification number" in f.message for f in vat_step().findings)
+    set_company(db_conn, {"vat_number": f"BE{ENTERPRISE}"}, username="agent")
+    assert vat_step().status == "not_applicable"
+    assert not company_input_vat_deductible(db_conn)
 
 
 def test_removing_vat_number_preserves_exempt_regime(db_conn):
@@ -813,7 +834,10 @@ def _seed_one_purchase(conn, *, doc_id: str, bank_ref: str, doc_date: str, tx_da
     return tx_id
 
 
-def test_upgraded_database_with_bnb_filed_year_preserves_filed_vat_without_history(db_conn):
+@pytest.mark.parametrize("first_write", ["settings", "close"])
+def test_upgraded_database_with_bnb_filed_year_preserves_filed_vat_without_history(
+    db_conn, first_write
+):
     """Critical 1: upgrading an existing database whose company_info already had
     vat_regime='exempt' (with no vat_deductibility_history row) and an already-closed
     BNB-filed year must keep that filed year's €21 VAT unchanged (0 integrity diffs),
@@ -850,6 +874,32 @@ def test_upgraded_database_with_bnb_filed_year_preserves_filed_vat_without_histo
     tb_2025 = {r.account_code: r for r in trial_balance(db_conn, "2025-01-01", "2025-12-31")}
     assert tb_2025["6120"].period_debit == Decimal("121.00")
     assert tb_2025.get("411") is None or tb_2025["411"].period_debit == Decimal("0.00")
+
+    # Neither a routine edit nor closing the next year may move the upgrade boundary.
+    if first_write == "settings":
+        set_company(db_conn, {"address_city": "Bruxelles"}, username="agent")
+        db_conn.commit()
+        assert integrity_check(db_conn, 2024)["is_clean"]
+    close_year(db_conn, 2025, closed_by="agent")
+    mark_bnb_filed(db_conn, 2025, filed_by="agent")
+    assert compute_vat_return(db_conn, 2024, 2).grids["59"] == Decimal("21.00")
+    assert compute_vat_return(db_conn, 2025, 1).grids["59"] == Decimal("0.00")
+    assert integrity_check(db_conn, 2024)["is_clean"]
+    assert integrity_check(db_conn, 2025)["is_clean"]
+
+
+def test_first_close_after_upgrade_preserves_an_exempt_year_without_history(db_conn):
+    from komptine.year_close import close_year, integrity_check
+
+    _seed_one_purchase(
+        db_conn, doc_id="purchase", bank_ref="LEGACY", doc_date="2025-03-10", tx_date="2025-03-10"
+    )
+    db_conn.execute("INSERT INTO company_info (key, value) VALUES ('vat_regime', 'exempt')")
+    db_conn.commit()
+    assert compute_vat_return(db_conn, 2025, 1).grids["59"] == Decimal("0.00")
+    close_year(db_conn, 2025)
+    assert compute_vat_return(db_conn, 2025, 1).grids["59"] == Decimal("0.00")
+    assert integrity_check(db_conn, 2025)["is_clean"]
 
 
 def test_put_company_info_refuses_direct_overwrite_of_vat_deductibility_history(
@@ -1185,9 +1235,9 @@ def test_fixed_asset_crossing_regime_change_matches_books_and_register(db_conn):
     assert _check_fa_note_ties_to_balance_sheet(db_conn, year=2026).passed
 
 
-def test_reverse_charge_two_instalments_reconcile_rounding_to_vat_return(db_conn):
-    """Medium 6: a €100.06 reverse-charge purchase on an exempt company paid in two €50.03
-    instalments must book €21.01 total on 451 (not €21.02), matching the VAT return."""
+def _reverse_charge_payments(db_conn, dates, *, implied_after_first=False):
+    from komptine.implied_vat import set_implied_vat
+
     set_company(
         db_conn,
         {
@@ -1227,7 +1277,8 @@ def test_reverse_charge_two_instalments_reconcile_rounding_to_vat_return(db_conn
         "INSERT INTO document_vat_lines (document_id, vat_rate, base_amount, vat_amount, "
         "vat_grid_code) VALUES ('rc-inst', '0', '100.06', '0.00', '88')"
     )
-    for idx, day in enumerate(("2025-05-12", "2025-05-20"), start=1):
+    payments = []
+    for idx, day in enumerate(dates, start=1):
         db_conn.execute(
             "INSERT INTO bank_transactions (bank_account, currency, bank_ref, tx_date, "
             "booking_date, amount, counterparty_name, entity_id, account_code, import_batch) "
@@ -1235,11 +1286,15 @@ def test_reverse_charge_two_instalments_reconcile_rounding_to_vat_return(db_conn
             (IBAN, f"REF-RC-{idx}", day, day, sup_id),
         )
         tx_id = db_conn.execute("SELECT last_insert_rowid()").fetchone()[0]
-        db_conn.execute(
-            "INSERT INTO allocations (bank_transaction_id, document_id, allocated_amount) "
-            "VALUES (?, 'rc-inst', '50.03')",
-            (tx_id,),
-        )
+        if payments and implied_after_first:
+            set_implied_vat(db_conn, tx_id, payments[0])
+        else:
+            db_conn.execute(
+                "INSERT INTO allocations (bank_transaction_id, document_id, allocated_amount) "
+                "VALUES (?, 'rc-inst', '50.03')",
+                (tx_id,),
+            )
+        payments.append(tx_id)
         create_journal_entry(
             db_conn,
             day,
@@ -1253,10 +1308,37 @@ def test_reverse_charge_two_instalments_reconcile_rounding_to_vat_return(db_conn
         )
     db_conn.commit()
 
+
+@pytest.mark.parametrize("second_payment", ["2025-05-20", "2025-10-12"])
+def test_reverse_charge_two_instalments_reconcile_rounding_to_vat_return(db_conn, second_payment):
+    """Every view of two €50.03 instalments must book the same €21.01 on 451."""
+    from komptine.journal import expand_entries_vat, vat_expansion_atoms
+
+    _reverse_charge_payments(db_conn, ("2025-05-12", second_payment))
+    if second_payment >= "2025-10-01":
+        # Direct payments still follow the May invoice after the company changes regime.
+        set_company(
+            db_conn,
+            {"vat_number": "BE" + ENTERPRISE, "vat_regime": "quarterly"},
+            effective_from="2025-10-01",
+            username="agent",
+        )
     ret = compute_vat_return(db_conn, 2025, 2)
     assert ret.grids["88"] == Decimal("100.06")
     assert ret.grids["55"] == Decimal("21.01")
     assert ret.grids["71"] == Decimal("21.01")
+    assert compute_vat_return(db_conn, 2025, 4).grids["55"] == Decimal("0.00")
+
+    entries = [
+        get_journal_entry(db_conn, row[0])
+        for row in db_conn.execute("SELECT id FROM journal_entries ORDER BY id")
+    ]
+    assert [expand_entry_vat(db_conn, e) for e in entries] == expand_entries_vat(db_conn, entries)
+    atoms = vat_expansion_atoms(db_conn)
+    for entry in entries:
+        assert vat_expansion_atoms(db_conn, entry_id=entry.id) == [
+            a for a in atoms if a.entry_id == entry.id
+        ]
 
     tb = {r.account_code: r for r in trial_balance(db_conn, "2025-01-01", "2025-12-31")}
     assert tb["411"].period_credit == Decimal("21.01")
@@ -1266,3 +1348,27 @@ def test_reverse_charge_two_instalments_reconcile_rounding_to_vat_return(db_conn
     assert pnl_by_entity(db_conn, "2025-01-01", "2025-12-31").entity_expense == Decimal("121.07")
     bs = balance_sheet(db_conn, "2025-12-31")
     assert bs.total_assets == bs.total_liabilities_equity
+
+
+def test_reverse_charge_implied_payment_rounds_in_its_own_period(db_conn):
+    """An implied payment borrows the invoice details but has its own VAT date and policy."""
+    from komptine.journal import vat_expansion_atoms
+
+    _reverse_charge_payments(
+        db_conn, ("2025-05-12", "2025-07-12", "2025-10-12"), implied_after_first=True
+    )
+    set_company(
+        db_conn,
+        {"vat_number": "BE" + ENTERPRISE, "vat_regime": "quarterly"},
+        effective_from="2025-10-01",
+        username="agent",
+    )
+    atoms = vat_expansion_atoms(db_conn)
+    assert {a.recognition_date: a.deductible_vat for a in atoms} == {
+        "2025-05-10": Decimal("-10.51"),
+        "2025-07-12": Decimal("-10.51"),
+    }
+    for atom in atoms:
+        day = atom.recognition_date
+        assert vat_expansion_atoms(db_conn, day, day) == [atom]
+    assert compute_vat_return(db_conn, 2025, 4).grids["71"] == Decimal("0.00")

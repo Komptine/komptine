@@ -100,6 +100,10 @@ LEGAL_FORM_CHOICES = (
 #: (partly exempt, with a pro-rata deduction), the small-business ``franchise`` (no
 #: periodic return), or ``exempt``. komptine prepares quarterly returns only.
 VAT_REGIMES = ("quarterly", "monthly", "mixed", "franchise", "exempt")
+FRANCHISE_VAT_REMINDER = (
+    "The franchise regime requires a VAT identification number. "
+    "Verify it and record it with komptine company set --vat-number."
+)
 _EMAIL_RE = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
 _TAG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 #: Letters and digits: the payout import numbers its documents ``<prefix>-<charge>``
@@ -575,14 +579,8 @@ def _resolve_transition_anchor(
             ) from exc
 
     if before_deductible == after_deductible:
-        # Ensure a fresh non-deductible setup always records vat_deductibility_history so
-        # later closes/filings are never misread as pre-upgrade legacy deductible years.
-        if not after_deductible:
-            row = conn.execute(
-                "SELECT value FROM company_info WHERE key = 'vat_deductibility_history'"
-            ).fetchone()
-            if row is None:
-                return True, None
+        # A routine edit on upgraded books must not replace the historical
+        # treatment of closed years with the company's current eligibility.
         return False, None
 
     locked_through = _latest_locked_vat_date(conn)
@@ -662,6 +660,32 @@ def _update_vat_deductibility_history(
     return (old_raw, new_raw)
 
 
+def preserve_legacy_vat_policy(conn: Connection, *, username: str) -> None:
+    """Freeze the inferred policy before a new close can move the upgrade boundary.
+
+    The first close of an upgraded exempt company is the last moment we can
+    tell which years were already locked before the company-level rule existed.
+    Record that distinction in the same transaction as the snapshot.
+    """
+    from komptine.vat import load_company_vat_policy
+
+    if conn.execute(
+        "SELECT 1 FROM company_info WHERE key = 'vat_deductibility_history'"
+    ).fetchone():
+        return
+    policy = load_company_vat_policy(conn)
+    if policy.always_deductible:
+        return
+    _update_vat_deductibility_history(
+        conn,
+        before_policy=policy,
+        before_deductible=policy.periods[0][1],
+        after_deductible=False,
+        anchor=policy.periods[-1][0],
+        username=username,
+    )
+
+
 def set_company(
     conn: Connection,
     changes: dict[str, str | None],
@@ -680,13 +704,10 @@ def set_company(
     longer change (:func:`_check_identity_changes`); recording one that was empty
     stays possible.
 
-    ``vat_number`` may be None: the company has no VAT number. It is removed with any
-    VAT regime other than ``exempt`` (art. 44 CTVA exempt entities may hold an enterprise
-    number without a Belgian VAT number, art. 50 §1, 1° CTVA), and if komptine prepared
-    the company's VAT returns it stops (``vat_filing_start`` in the result; refused once a
-    return or a regularisation is recorded). Every other ``vat_regime``
-    (:data:`VAT_REGIMES`) goes with a VAT number; a regime other than quarterly stops
-    komptine's VAT returns the same way.
+    An exempt entity can have an enterprise number alone. A franchise business can
+    record its enterprise number first, with VAT identification still outstanding.
+    Explicitly removing a registered number clears a non-exempt regime unless the
+    caller supplies the regime again. Only quarterly filing can remain active.
 
     Every check runs before the first write, and nothing is committed here — the
     own entity and its VAT numbers included (audited too): the caller commits, so a
@@ -741,18 +762,18 @@ def set_company(
         key: (current[key], value) for key, value in cleaned.items() if current[key] != value
     }
     vat_after = cleaned["vat_number"] if "vat_number" in cleaned else current["vat_number"]
-    if (
-        cleaned.get("vat_regime") is not None
-        and cleaned["vat_regime"] != "exempt"
-        and vat_after is None
-    ):
-        raise ValidationError("the VAT regime goes with a VAT number: record the number first")
+    if vat_after is None and cleaned.get("vat_regime") not in (None, "exempt"):
+        if cleaned["vat_regime"] != "franchise":
+            raise ValidationError("the VAT regime goes with a VAT number: record the number first")
+        if not cleaned.get("enterprise_number", current["enterprise_number"]):
+            raise ValidationError("record the company's enterprise number or VAT number first")
     if (
         vat_after is None
+        and "vat_number" in changed
         and "vat_regime" not in cleaned
         and current["vat_regime"] not in (None, "exempt")
     ):
-        changed["vat_regime"] = (current["vat_regime"], None)  # no VAT number, no VAT regime
+        changed["vat_regime"] = (current["vat_regime"], None)
     _check_identity_changes(conn, current, changed)
 
     from komptine.vat import deductible_for_identity, load_company_vat_policy
@@ -807,19 +828,17 @@ def set_company(
 
         active_mode = filing_mode(conn)
         if active_mode is not None:
-            has_filing_records = (
-                conn.execute("SELECT 1 FROM vat_filings LIMIT 1").fetchone() is not None
-                or conn.execute("SELECT 1 FROM vat_exports LIMIT 1").fetchone() is not None
-            )
-            if has_filing_records and transition_anchor is not None:
-                ay = int(transition_anchor[:4])
-                aq = (int(transition_anchor[5:7]) - 1) // 3 + 1
-                end_label = f"{ay}-Q{aq}"
-                old_end = active_mode.end_label
-                end_vat_filing(conn, from_quarter=end_label, basis=stop_basis, username=who)
-                if old_end != end_label:
-                    ended_from_quarter = (old_end, end_label)
-            else:
+            # Unpaid invoices depend on the filing interval even before the first
+            # export. Keep the earlier quarters and never extend an existing end.
+            stop = None
+            if transition_anchor is not None:
+                stop = (int(transition_anchor[:4]), (int(transition_anchor[5:7]) - 1) // 3 + 1)
+            if stop is not None and stop > active_mode.start:
+                if active_mode.end is None or stop < active_mode.end:
+                    end_label = f"{stop[0]}-Q{stop[1]}"
+                    end_vat_filing(conn, from_quarter=end_label, basis=stop_basis, username=who)
+                    ended_from_quarter = (active_mode.end_label, end_label)
+            elif active_mode.end is None or stop is not None:
                 ended = disable_vat_filing(conn, basis=stop_basis, username=who)
     if new_vat is not None and holder is None:
         if own_id is None:

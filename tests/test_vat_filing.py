@@ -110,6 +110,62 @@ def books(db_conn):
     return b
 
 
+@pytest.mark.parametrize("closed, effective", [(False, "2026-01-01"), (True, None)])
+def test_exemption_keeps_prior_invoice_quarters_without_a_filing(db_conn, closed, effective):
+    from komptine.company import set_company
+    from komptine.year_close import close_year, integrity_check
+
+    b = Books(db_conn)
+    set_company(
+        db_conn,
+        {"name": "Exemple SRL", "vat_number": "BE0123456749", "vat_regime": "quarterly"},
+        username="tester",
+    )
+    enable_vat_filing(db_conn, start="2025-Q4", basis="test company", username="tester")
+    b.doc("purchase_invoice", [("0.21", "100", "21", "82")], entity=b.supplier, on="2025-11-21")
+    db_conn.commit()
+    if closed:
+        close_year(db_conn, 2025)
+
+    changed = set_company(
+        db_conn, {"vat_regime": "exempt"}, username="tester", effective_from=effective
+    )
+    # Deleting the start would switch the old quarter to payments and lose this unpaid bill.
+    assert compute_vat_return(db_conn, 2025, 4).grids["59"] == Decimal("21.00")
+    assert changed["vat_filing_end"] == (None, "2026-Q1")
+    assert filing_mode(db_conn).end == (2026, 1)
+    if closed:
+        assert integrity_check(db_conn, 2025)["is_clean"]
+
+
+def test_exemption_does_not_extend_an_earlier_filing_end(books):
+    from komptine.company import set_company
+    from komptine.vat_filing import end_vat_filing
+
+    set_company(
+        books.conn,
+        {"name": "Exemple SRL", "vat_number": "BE0123456749", "vat_regime": "quarterly"},
+        username="tester",
+    )
+    mode = end_vat_filing(
+        books.conn, from_quarter="2026-Q4", basis="accountant takes over", username="tester"
+    )
+    set_company(
+        books.conn, {"vat_regime": "exempt"}, username="tester", effective_from="2027-01-01"
+    )
+    assert filing_mode(books.conn) == mode
+
+
+def test_cannot_disable_invoice_mode_for_a_closed_unfiled_year(books):
+    from komptine.vat_filing import disable_vat_filing
+    from komptine.year_close import close_year
+
+    close_year(books.conn, 2026)
+    with pytest.raises(ValidationError, match="closed"):
+        disable_vat_filing(books.conn, basis="mistake", username="tester")
+    assert filing_mode(books.conn).start == Q3
+
+
 def grids(conn, year=2026, quarter=3) -> dict[str, str]:
     """The non-zero grids, as strings, for compact assertions."""
     result = prepare_return(conn, year, quarter)
