@@ -84,3 +84,56 @@ def test_reopening_legacy_year_uses_new_rules_even_after_refiling(db_conn):
     trial = {r.account_code: r for r in trial_balance(db_conn, "2026-01-01", "2026-12-31")}
     assert (trial["411"].period_debit, trial["411"].period_credit) == (21, 42)
     assert integrity_check(db_conn, 2026)["is_clean"]
+
+
+def test_prior_snapshot_keeps_exempt_reverse_charge_credit_positive(db_conn):
+    """A year closed before mixed-credit metadata keeps Cr 451 positive on RC."""
+    import json
+
+    from komptine.company import set_company
+
+    set_company(
+        db_conn,
+        {"vat_regime": "exempt", "vat_number": None, "enterprise_number": "0123.456.749"},
+        username="tester",
+    )
+    books = Books(db_conn)
+    doc = books.doc(
+        "purchase_invoice",
+        [("0.00", "100.00", "0.00", "88")],
+        entity=books.eu_supplier,
+    )
+    entry = create_journal_entry(
+        db_conn,
+        "2026-08-15",
+        "OD",
+        "EU SaaS",
+        [
+            JournalEntryLine("6130", Decimal("100.00"), Decimal("0")),
+            JournalEntryLine("550", Decimal("0"), Decimal("100.00")),
+        ],
+    )
+    db_conn.execute(
+        "INSERT INTO entry_document_links (entry_id, document_id, allocated_amount, vat_date)"
+        " VALUES (?, ?, '100.00', '2026-08-15')",
+        (entry, doc),
+    )
+    db_conn.commit()
+    close_year(db_conn, 2026, force_warnings=True)
+    row = db_conn.execute(
+        "SELECT id, metadata_json FROM year_snapshots WHERE year = 2026 AND superseded_at IS NULL"
+    ).fetchone()
+    meta = json.loads(row["metadata_json"] or "{}")
+    meta.pop("mixed_credit_notes", None)
+    db_conn.execute(
+        "UPDATE year_snapshots SET metadata_json = ? WHERE id = ?",
+        (json.dumps(meta), row["id"]),
+    )
+    db_conn.commit()
+
+    window = ("2026-01-01", "2026-12-31")
+    trial = {r.account_code: r for r in trial_balance(db_conn, *window)}
+    assert (trial["411"].period_debit, trial["411"].period_credit) == (0, Decimal("21.00"))
+    journal = expand_entry_vat(db_conn, get_journal_entry(db_conn, entry))
+    assert _amounts([r for r in journal.lines if r.account_code == "451"]) == (0, Decimal("21.00"))
+    assert integrity_check(db_conn, 2026)["is_clean"]

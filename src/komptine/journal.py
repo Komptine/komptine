@@ -1910,9 +1910,8 @@ def _vat_expansion_atoms(
         for (row, _raw_base), rc_vat_due in zip(items, rounded_vats, strict=True):
             if rc_vat_due == _ZERO or (selected and row["entry_id"] not in selected):
                 continue
-            legacy = row["recognition_date"][:4] in legacy_years
             debit = Decimal(row["debit"])
-            is_debit = row["debit"] > "0" if legacy else debit > _ZERO
+            is_debit = debit > _ZERO
             atoms.append(
                 VatExpansionAtom(
                     line_id=row["line_id"],
@@ -1927,7 +1926,6 @@ def _vat_expansion_atoms(
                     vat_rate="0.21",
                     vat_account=VAT_OUTPUT_ACCOUNT,
                     line_gross=debit if is_debit else Decimal(row["credit"]),
-                    legacy_credit=legacy,
                 )
             )
 
