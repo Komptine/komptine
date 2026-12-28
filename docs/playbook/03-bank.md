@@ -29,7 +29,7 @@ uv run compta <slug> import bank <file> --bank-account BE00000000000000 --format
 | AION / UniCredit CSV | `aion` | |
 | BNP Paribas Fortis CSV (FR/NL) | `bnp` | |
 | KBC CSV (French headers) | `kbc` | overlapping exports can duplicate rows — import non-overlapping periods |
-| Belfius PDF statements | `belfius` | each statement is checked: opening balance + movements = closing balance |
+| Belfius PDF statements (FR/NL) | `belfius` | Text PDFs in EUR. Check the movements against the opening and closing balances marked `SOLDE AU` or `SALDO OP`. |
 | Pleo CSV/XLSX | `pleo` | or `import pleo-pack` to attach the receipts at the same time |
 | IbanFirst CSV/XLSX | `ibanfirst` | |
 | Stripe payouts | `import stripe-payouts` | books gross sales, refunds and fees through a clearing account, the sales on the income account you name (`--income-account 700`, or the company's own 70x); first record the prefix of its documents' numbers once: `company set --ticket-document-prefix <prefix> --username agent`. An item whose label holds none of komptine's words for access, accommodation or a donation is taxed at 21 %: name the event's own items once with `company set --ticket-item-natures "<words>=access" --username agent` |
@@ -139,11 +139,12 @@ last year's, already in the opening entry, and an import cannot be undone.
 
 ## Checks
 
-- **Each statement foots:** opening balance + movements = closing balance (automatic for CODA, the
-  statement file and Belfius PDFs; for CSV exports compare with the balances the bank shows).
+- **Each statement foots.** The opening balance plus imported movements must equal the closing
+  balance. Komptine checks this for CODA and statement files. For Belfius PDFs and CSV exports,
+  compare the result with the balances the bank shows.
 - **The chain is continuous:** each statement starts where the previous one ended, and every month
   of the year is covered for every account. For CODA and statement files komptine checks it, across
-  imports too; for CSV exports, compare the balances the bank shows.
+  imports too. For Belfius PDFs and CSV exports, compare the balances the bank shows.
 - **Year-end:** the bank account's balance in komptine at 31 December
   (`uv run compta <slug> report ledger 550 --from <year>-01-01 --to <year>-12-31`) equals the
   bank's closing balance on that date.

@@ -608,22 +608,25 @@ def _parse_ibanfirst_row(
 _BELFIUS_TX_RE = re.compile(
     r"^\s*(\d{4})\s+(\d{2}-\d{2}-\d{4})\s+\(VAL\.\s*(\d{2}-\d{2}-\d{4})\)\s+([+-])\s*([\d.,]+)\s*$"
 )
-_BELFIUS_SOLDE_RE = re.compile(r"^SOLDE AU\b")
-_BELFIUS_STMT_DATE_RE = re.compile(r"DATE :\s*(\d{2})-(\d{2})-(\d{4})")
+_BELFIUS_BALANCE_RE = re.compile(r"^(?:SOLDE\s+AU|SALDO\s+OP)\b")
+_BELFIUS_STMT_DATE_RE = re.compile(r"\b(?:DATE|DATUM)\s*:\s*(\d{2})-(\d{2})-(\d{4})")
 # IBAN with digit-only groups (BE and most EU): avoids greedily swallowing a
 # trailing counterparty name written as 4-letter words after the number.
 _BELFIUS_IBAN_RE = re.compile(r"\b([A-Z]{2}\d{2}(?:\s?\d{4})+)\b")
 # Page furniture of the bank's own PDF: its name, address and its own account in the footer.
 _BELFIUS_NOISE_RE = re.compile(
     r"Belfius Ban|Place Charles|IBAN: BE23 0529|RPM Brux|Agent d'assur"
+    r"|^\s*(?:(?:Karel\s+)?Rogierplein|RPR Brussel|Verzekeringsagent)\b"
     r"|Belfius (?:Contact|Connect)|^[0-9a-f]{40}$|PAGE :|DATE :|/[A-Z]{3}/\d"
+    r"|^\s*(?:DATUM|PAGINA)\s*:|^\s*\d{2}-\d{2}-\d{4}\s+\d+\s*/\s*\d+\s*$"
     r"|BUSINESS PACK|COMMUNICATION PRODUIT|DECOMPTE GLOBAL|SOLDE/COMPART"
     r"|SOLDE INDICATIF|CONTRE-VALEUR|CE PRODUIT|PLUS D'INFOS|GARANTIE BANCAIRE"
     r"|ANNEXE AU MOUVEMENT|^\s*-+\s*BE|^\s*-+\s*$"
 )
 _BELFIUS_FEE_RE = re.compile(
     r"PARTICIPATION AUX FRAIS|CO[UÛ]T (?:GESTION|SERVICE)|FRAIS DE CONFECTION"
-    r"|FRAIS (?:DE|D')|ABONNEMENT|COTISATION",
+    r"|FRAIS (?:DE|D')|ABONNEMENT|COTISATION"
+    r"|\b(?:DEELNEMING\s+IN\s+DE\s+KOSTEN|AANMAAKKOSTEN)\b",
     re.IGNORECASE,
 )
 
@@ -649,8 +652,10 @@ def _extract_belfius_counterparty(desc: str, own_iban: str) -> tuple[str | None,
             iban = cand
             break
     name = None
-    # SEPA direct debit: "... POUR <creditor> (COMMUNICATION|REFERENCE) ..."
-    sepa = re.search(r"\bPOUR\s+(.+?)\s+(?:COMMUNICATION|REFERENCE)", desc, re.IGNORECASE)
+    # A direct debit names its creditor before the message or reference.
+    sepa = re.search(
+        r"\bPOUR\s+(.+?)\s+(?:COMMUNICATION|REFERENCE)\b", desc, re.IGNORECASE
+    ) or re.search(r"\bVOOR\s+(.+?)\s+(?:MEDEDELING|REFERTE)\b", desc, re.IGNORECASE)
     if sepa:
         name = " ".join(sepa.group(1).split())
     elif _BELFIUS_FEE_RE.search(desc):
@@ -663,14 +668,11 @@ def _parse_belfius_pdf(
 ) -> list[dict]:
     """Extract transactions from a Belfius PDF account statement.
 
-    Belfius offers no CSV/CODA export here — only PDF statements — but the PDFs
-    are text-based with a regular layout, so parsing is purely deterministic
-    (no OCR/LLM, hence no risk of a mis-read amount). Each statement runs from
-    an opening ``SOLDE AU`` to a closing ``SOLDE AU``; transaction lines in
-    between are ``NNNN  DD-MM-YYYY  (VAL. DD-MM-YYYY)  ±amount`` followed by
-    indented description lines. Correctness is self-checking: opening balance +
-    Σ(amounts) must equal the closing balance (the tests check it on statements written
-    for them).
+    French and Dutch text PDFs use the same transaction layout between the
+    opening and closing balances (``SOLDE AU`` or ``SALDO OP``). Each line starts
+    with ``NNNN  DD-MM-YYYY  (VAL. DD-MM-YYYY)  ±amount``. Its description
+    can continue on the next page. The balance lines delimit the movements.
+    The caller must check the amounts against the printed balances.
 
     ``bank_ref`` = ``BLF-<statement issue date>-<line sequence>``, unique per
     account (statement numbers alone repeat across years).
@@ -701,10 +703,10 @@ def _parse_belfius_text(
     stmt_date = f"{sd.group(3)}{sd.group(2)}{sd.group(1)}" if sd else fallback_stmt_date
 
     own = bank_account.replace(" ", "")
-    solde_idx = [i for i, ln in enumerate(lines) if _BELFIUS_SOLDE_RE.match(ln.strip())]
-    if len(solde_idx) < 2:
+    balances = [i for i, ln in enumerate(lines) if _BELFIUS_BALANCE_RE.match(ln.strip())]
+    if len(balances) < 2:
         return []
-    start, end = solde_idx[0], solde_idx[-1]
+    start, end = balances[0], balances[-1]
 
     rows: list[dict] = []
     i = start + 1
@@ -720,7 +722,7 @@ def _parse_belfius_text(
         j = i + 1
         while j < end:
             nxt = lines[j]
-            if _BELFIUS_TX_RE.match(nxt) or _BELFIUS_SOLDE_RE.match(nxt.strip()):
+            if _BELFIUS_TX_RE.match(nxt) or _BELFIUS_BALANCE_RE.match(nxt.strip()):
                 break
             stripped = nxt.strip()
             if stripped and not _BELFIUS_NOISE_RE.search(nxt):
@@ -1373,8 +1375,6 @@ def _parse_all_rows(
             except Exception as exc:
                 raise ValidationError(f"Parse error on line {line_no} (ibanfirst): {exc}") from exc
     elif fmt == "belfius":
-        # Belfius "CSV" is actually a PDF account statement (no CSV/CODA export
-        # available); the parser reads it directly via pypdf.
         parsed.extend(_parse_belfius_pdf(csv_path, bank_account, import_batch, currency))
     elif fmt in STATEMENT_FORMATS:
         # CODA (every Belgian bank) or komptine's statement file (any bank's PDF, read into

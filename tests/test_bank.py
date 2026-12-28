@@ -140,6 +140,7 @@ _TEST_BANK_ACCOUNTS = [
     (BNP_IBAN_2, "550"),
     (AION_IBAN, "550"),
     (KBC_IBAN, "550"),
+    (BELFIUS_IBAN, "550"),
 ]
 
 
@@ -1624,7 +1625,7 @@ def test_ibanfirst_bic_never_mistaken_for_iban():
 
 
 # ---------------------------------------------------------------------------
-# Belfius PDF-statement parser (tested via the text-extraction core)
+# Belfius PDF statements
 # ---------------------------------------------------------------------------
 
 from komptine.bank import _parse_belfius_text  # noqa: E402
@@ -1717,6 +1718,72 @@ def test_belfius_bank_ref_unique_and_dated():
 def test_belfius_rejects_non_eur():
     with pytest.raises(ValidationError, match="EUR-only"):
         _parse_belfius_text(_BELFIUS_SAMPLE, BELFIUS_IBAN, "batch", "USD")
+
+
+_BELFIUS_NL = f"""\
+                      DATUM : 23-02-2026     PAGINA : 1/2
+SALDO OP   03-02-2026                     EUR                +1.000,00
+0001 05-02-2026 (VAL. 04-02-2026)                            -    2,42
+  AANMAAKKOSTEN CODA/XML REPORTING - ZIE BIJLAGE
+0002 06-02-2026 (VAL. 06-02-2026)                            +  121,00
+  STORTING VAN {_spaced(fake_iban(14))} ALPHA NV
+0003 09-02-2026 (VAL. 09-02-2026)                            -    6,00
+  DEELNEMING IN DE KOSTEN VAN UW REKENING
+0004 12-02-2026 (VAL. 12-02-2026)                            -   12,00
+  EUROPESE DOMICILIERING VOOR BETA
+Belfius Bank NV
+Karel Rogierplein
+RPR Brussel
+Verzekeringsagent
+\f
+                          23-02-2026         2/2
+-----------------  {_spaced(BELFIUS_IBAN)}  BIC: GKCCBEBB  ------------------
+  NV MEDEDELING : ABONNEMENT
+SALDO OP   23-02-2026 20:53               EUR                +1.100,58
+"""
+
+
+def test_belfius_dutch_statement_movements_and_references():
+    rows = _parse_belfius_text(_BELFIUS_NL, BELFIUS_IBAN, "batch", "EUR")
+    assert [row["bank_ref"] for row in rows] == [f"BLF-20260223-{seq:04d}" for seq in range(1, 5)]
+    assert rows[0]["tx_date"] == "2026-02-05"
+    assert rows[0]["booking_date"] == "2026-02-04"
+    assert [row["amount"] for row in rows] == ["-2.42", "121.00", "-6.00", "-12.00"]
+    assert Decimal("1000.00") + sum(Decimal(row["amount"]) for row in rows) == Decimal("1100.58")
+    assert rows[0]["counterparty_name"] == rows[2]["counterparty_name"] == "Belfius"
+    assert rows[0]["free_comm"] == "AANMAAKKOSTEN CODA/XML REPORTING - ZIE BIJLAGE"
+    assert rows[1]["counterparty_account"] == fake_iban(14)
+
+
+@pytest.mark.parametrize("label", ["MEDEDELING", "REFERTE"])
+def test_belfius_dutch_direct_debit_across_a_page_break(label):
+    text = _BELFIUS_NL.replace("MEDEDELING", label)
+    rows = _parse_belfius_text(text, BELFIUS_IBAN, "batch", "EUR")
+    assert len(rows) == 4
+    assert rows[-1]["free_comm"] == f"EUROPESE DOMICILIERING VOOR BETA NV {label} : ABONNEMENT"
+    assert rows[-1]["counterparty_name"] == "BETA NV"
+
+
+def test_belfius_dutch_pdf_import_is_idempotent(db_conn, tmp_path):
+    from reportlab.pdfgen.canvas import Canvas
+
+    path = tmp_path / "statement.pdf"
+    pdf = Canvas(str(path))
+    for page in _BELFIUS_NL.split("\f"):
+        pdf.setFont("Courier", 9)
+        for i, line in enumerate(page.splitlines()):
+            pdf.drawString(25, 790 - 12 * i, line)
+        pdf.showPage()
+    pdf.save()
+
+    first = import_bank_csv(db_conn, path, BELFIUS_IBAN, fmt="belfius")
+    assert (first.inserted, first.skipped) == (4, 0)
+    repeat = import_bank_csv(db_conn, path, BELFIUS_IBAN, fmt="belfius")
+    assert (repeat.inserted, repeat.skipped) == (0, 4)
+    rows = list_bank_transactions(db_conn, bank_account=BELFIUS_IBAN)
+    assert sum(row.amount for row in rows) == Decimal("100.58")
+    debit = next(row for row in rows if row.bank_ref == "BLF-20260223-0004")
+    assert debit.counterparty_name == "BETA NV"
 
 
 _BELFIUS_ATTACHMENT_SAMPLE = f"""\

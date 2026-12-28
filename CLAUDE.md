@@ -168,7 +168,7 @@ Long form — the rules, guards and lessons inside each — in [`design/modules.
 | `docparse.py` | Claude API integration for PDF/image parsing, with exact VAT-rate validation (`PARSE_MODEL`, `validate_parsed`) |
 | `ingest.py` | `komptine doc ingest`: a folder into komptine — plan, store once by MD5, merge named scan parts, read with the API within `--max-usd`; `komptine doc record`: the agent's own reading, checked like `POST /documents` |
 | `ai_review.py` | AI random review of document↔entry bookings (Sanity tab); never mutates the ledger |
-| `bank.py` | Bank import (aion/bnp/kbc CSV; pleo + ibanfirst CSV **and** XLSX; belfius PDF; CODA and the statement file via `statements.py`), transaction CRUD |
+| `bank.py` | Bank import (aion/bnp/kbc CSV, pleo + ibanfirst CSV **and** XLSX, Belfius PDF in French or Dutch, CODA and the statement file via `statements.py`), transaction CRUD |
 | `statements.py` | CODA (Febelfin v2, every Belgian bank) and komptine's statement file (JSON the agent writes from any bank's PDF). Nothing imports unless every statement foots and chains, within the file and with the statements held (`bank_statements`) |
 | `ubl.py` | Deterministic UBL e-invoice parser + batch importer (**LLM-free**). Uses document-level VAT subtotals once, including e-FFF. Handles purchases (the Belgian reverse charge on grid 87), credit notes, the company's own sales by tax category. ⛔ A line whose tax category names no single grid (a sale's, a reverse-charged purchase's) goes to the review list, never guessed |
 | `accountant_journal.py` | Deterministic, LLM-free parser for an accountant's purchase-journal PDFs. Writes `accountant_journal_bookings` **and nothing else** |

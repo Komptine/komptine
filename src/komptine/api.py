@@ -1883,14 +1883,13 @@ def create_app() -> FastAPI:
                             "bank_ref is a content hash + occurrence index."
                         ),
                         "belfius": (
-                            "Belfius PDF account statement (Belfius offers no "
-                            "CSV/CODA export here). The file is a text-based PDF, "
-                            "parsed deterministically: each statement runs from an "
-                            "opening 'SOLDE AU' to a closing 'SOLDE AU', with lines "
+                            "Belfius text PDF in French or Dutch, EUR only. "
+                            "Between the opening and closing balances ('SOLDE AU' "
+                            "or 'SALDO OP'), the importer reads movements of the form "
                             "'NNNN DD-MM-YYYY (VAL. DD-MM-YYYY) ±amount' plus "
-                            "indented description lines. EUR only. bank_ref = "
-                            "BLF-<statement date>-<line sequence>. Correctness is "
-                            "self-checking (opening + sum == closing)."
+                            "description lines. bank_ref = BLF-<statement date>-<line sequence>. "
+                            "Check that the opening balance plus the imported movements "
+                            "equals the closing balance. Use CODA when available."
                         ),
                         "coda": (
                             "CODA, the Febelfin coded statement (version 2) every "
