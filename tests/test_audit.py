@@ -2418,6 +2418,22 @@ def test_vat_cap_35pct_rate_reported(clean_db):
     assert "prefix 6140" in check.details
 
 
+def test_vat_cap_decision_must_cover_the_activity(clean_db):
+    from komptine.accounts import set_vat_deductibility
+
+    _book_expense(clean_db, "613190", "Services", entry_date="2025-03-01")
+    for since, covered in [("2025-04-01", False), ("2025-03-01", True)]:
+        set_vat_deductibility(
+            clean_db,
+            "613190",
+            Decimal("0"),
+            effective_from=since,
+            basis="Confirm cap",
+            username="agent",
+        )
+        assert _get_vat_cap_check(run_audit(clean_db, year=2025)).passed is covered
+
+
 def test_vat_cap_override_row_clears_warning(clean_db):
     """An explicit account_vat_deductibility row silences the warning."""
     _book_expense(clean_db, "613190", "Honoraires")

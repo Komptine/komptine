@@ -8,6 +8,7 @@ import getpass
 import json
 import logging
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -583,11 +584,29 @@ def compute_vat_accrual_comparison(conn: Connection) -> VatBasisComparison:
 
     policy = load_company_vat_policy(conn)
     overrides = load_vat_deductibility_overrides(conn)
-    rates = {} if policy.never_deductible else document_deductibility_rates(conn, overrides)
-    mixed_credit_rates, mixed_charge_rates = (
-        ({}, {})
+    # A payment may fall on the other side of a rate change from its invoice.
+    # Share the allocation work between the two bases, then price each separately.
+    from komptine.journal import expansion_document_shares
+
+    shares = (
+        {}
         if policy.never_deductible
-        else _mixed_credit_deductibility_rates(conn, rows, "je_id", overrides)
+        else expansion_document_shares(conn, _capped_entry_ids(conn, overrides))
+    )
+    credit_shares, charge_shares = (
+        ({}, {}) if policy.never_deductible else _mixed_credit_shares(conn, rows, "je_id")
+    )
+    cash_dates = {(r["je_id"], r["document_id"]): r["entry_date"] for r in rows}
+    accrual_dates = {
+        (r["je_id"], r["document_id"]): r["document_date"] or r["entry_date"] for r in rows
+    }
+    cash_rates, cash_credits, cash_charges = (
+        _weighted_vat_rates(parts, overrides, cash_dates)
+        for parts in (shares, credit_shares, charge_shares)
+    )
+    accrual_rates, accrual_credits, accrual_charges = (
+        _weighted_vat_rates(parts, overrides, accrual_dates)
+        for parts in (shares, credit_shares, charge_shares)
     )
     legacy = vat_line_rules_legacy_years(conn)
     legacy_credit = _legacy_credit_years(conn)
@@ -629,22 +648,22 @@ def compute_vat_accrual_comparison(conn: Connection) -> VatBasisComparison:
             cash_by_q[cash_q],
             [row],
             conn,
-            rates,
+            cash_rates,
             new_rules=int(cash_q[:4]) not in legacy,
             company_deductible=policy.deductible_on(row["entry_date"]),
-            mixed_credit_rates=None if int(cash_q[:4]) in legacy_credit else mixed_credit_rates,
-            mixed_charge_rates=None if int(cash_q[:4]) in legacy_credit else mixed_charge_rates,
+            mixed_credit_rates=None if int(cash_q[:4]) in legacy_credit else cash_credits,
+            mixed_charge_rates=None if int(cash_q[:4]) in legacy_credit else cash_charges,
         )
         cash_rc[cash_q] = (cash_rc[cash_q][0] + rc55, cash_rc[cash_q][1] + rc56)
         rc55, rc56 = _accumulate_vat_grids(
             accrual_by_q[accrual_q],
             [row],
             conn,
-            rates,
+            accrual_rates,
             new_rules=int(accrual_q[:4]) not in legacy,
             company_deductible=policy.deductible_on(doc_date or row["entry_date"]),
-            mixed_credit_rates=None if int(accrual_q[:4]) in legacy_credit else mixed_credit_rates,
-            mixed_charge_rates=None if int(accrual_q[:4]) in legacy_credit else mixed_charge_rates,
+            mixed_credit_rates=None if int(accrual_q[:4]) in legacy_credit else accrual_credits,
+            mixed_charge_rates=None if int(accrual_q[:4]) in legacy_credit else accrual_charges,
         )
         accrual_rc[accrual_q] = (accrual_rc[accrual_q][0] + rc55, accrual_rc[accrual_q][1] + rc56)
 
@@ -920,7 +939,41 @@ DNA_INCOME_DEDUCTIBILITY: dict[str, Decimal] = {
 }
 
 
-def _capped_entry_ids(conn: Connection, overrides: dict[str, Decimal] | None) -> list[int]:
+@dataclass(frozen=True)
+class _VatRateSchedule:
+    """Newest decisions first. An undated legacy override predates all of them."""
+
+    baseline: Decimal | None
+    changes: tuple[tuple[str, Decimal], ...]
+
+
+VatOverrides = Mapping[str, Decimal | _VatRateSchedule]
+
+
+def has_dated_vat_decision(account_code: str, overrides: VatOverrides, on_date: str | None) -> bool:
+    """Whether an explicit dated decision covers this purchase."""
+    schedule = overrides.get(account_code)
+    return (
+        isinstance(schedule, _VatRateSchedule)
+        and on_date is not None
+        and schedule.changes[-1][0] <= on_date
+    )
+
+
+def vat_override_on(
+    account_code: str, overrides: VatOverrides | None, on_date: str | None
+) -> Decimal | None:
+    """The decision covering this date, including an explicit zero, if any."""
+    value = overrides.get(account_code) if overrides else None
+    if isinstance(value, _VatRateSchedule):
+        for start, rate in value.changes:
+            if on_date and start <= on_date:
+                return rate
+        return value.baseline
+    return value
+
+
+def _capped_entry_ids(conn: Connection, overrides: VatOverrides | None) -> list[int]:
     """Entries with at least one counterpart line on a VAT-capped account.
 
     Every other entry deducts in full, so resolving its shares would only
@@ -935,9 +988,13 @@ def _capped_entry_ids(conn: Connection, overrides: dict[str, Decimal] | None) ->
     """
     from komptine.journal import expandable_line_entry_ids
 
-    prefixes = sorted(DNA_VAT_DEDUCTIBILITY) + sorted(overrides or {})
+    prefixes = sorted(DNA_VAT_DEDUCTIBILITY)
     clause = " OR ".join(["account_code LIKE ?"] * len(prefixes))
-    return expandable_line_entry_ids(conn, clause, [f"{p}%" for p in prefixes])
+    params = [f"{p}%" for p in prefixes]
+    if overrides:
+        clause += " OR account_code IN (SELECT value FROM json_each(?))"
+        params.append(json.dumps(sorted(overrides)))
+    return expandable_line_entry_ids(conn, clause, params)
 
 
 def _legacy_credit_years(conn: Connection, cache: dict | None = None) -> frozenset[int]:
@@ -951,13 +1008,54 @@ def _legacy_credit_years(conn: Connection, cache: dict | None = None) -> frozens
     return cache["legacy_credit_years"]
 
 
+def _weighted_vat_rates(
+    shares: dict[tuple[int, str], tuple[tuple[Decimal, str], ...]],
+    overrides: VatOverrides | None,
+    dates: dict[tuple[int, str], str],
+) -> dict[tuple[int, str], Decimal]:
+    """Resolve each share at the date this document contributes VAT to this entry."""
+    rates = {}
+    for key, parts in shares.items():
+        if key not in dates:
+            continue
+        total_share = sum((share for share, _ in parts), Decimal("0"))
+        if total_share > 0:
+            rates[key] = (
+                sum(
+                    (
+                        share * resolve_vat_deductibility(account, overrides, on_date=dates[key])
+                        for share, account in parts
+                    ),
+                    Decimal("0"),
+                )
+                / total_share
+            )
+    return rates
+
+
+def _mixed_credit_shares(conn: Connection, rows: list, je_col: str):
+    from komptine.journal import expansion_mixed_credit_shares
+
+    credit_rows = [
+        r
+        for r in rows
+        if r["document_type"] in ("credit_note_purchase_reversal", "credit_note_sale_reversal")
+    ]
+    if not credit_rows:
+        return {}, {}
+    credit, charge, _ = expansion_mixed_credit_shares(
+        conn, {r[je_col] for r in credit_rows}, {r["document_id"] for r in credit_rows}
+    )
+    return credit, charge
+
+
 def _mixed_credit_deductibility_rates(
     conn: Connection,
     rows: list,
     je_col: str,
-    overrides: dict[str, Decimal] | None = None,
+    overrides: VatOverrides | None = None,
     *,
-    year: int | None = None,
+    year: int,
     _cache: dict | None = None,
 ) -> tuple[dict[tuple[int, str], Decimal], dict[tuple[int, str], Decimal]]:
     """Per-side deductibility rates for mixed credit notes on gross split entries.
@@ -966,43 +1064,20 @@ def _mixed_credit_deductibility_rates(
     :func:`compute_vat_accrual_comparison` so the return grids and their drill-down
     detail agree to the cent.
     """
-    credit_rows = [
-        r
-        for r in rows
-        if r["document_type"] in ("credit_note_purchase_reversal", "credit_note_sale_reversal")
-    ]
-    if not credit_rows or (year is not None and year in _legacy_credit_years(conn, _cache)):
+    if year in _legacy_credit_years(conn, _cache):
         return {}, {}
-    from komptine.journal import expansion_mixed_credit_shares
-
-    c_shares, ch_shares, _ = expansion_mixed_credit_shares(
-        conn,
-        {r[je_col] for r in credit_rows},
-        {r["document_id"] for r in credit_rows},
+    c_shares, ch_shares = _mixed_credit_shares(conn, rows, je_col)
+    if not c_shares and not ch_shares:
+        return {}, {}
+    dates = {(r[je_col], r["document_id"]): r["recognition_date"] for r in rows}
+    return _weighted_vat_rates(c_shares, overrides, dates), _weighted_vat_rates(
+        ch_shares, overrides, dates
     )
-
-    def _weighted(
-        share_map: dict[tuple[int, str], tuple[tuple[Decimal, str], ...]],
-    ) -> dict[tuple[int, str], Decimal]:
-        out: dict[tuple[int, str], Decimal] = {}
-        for k, parts in share_map.items():
-            total_share = sum((s for s, _a in parts), Decimal("0"))
-            if total_share > 0:
-                out[k] = (
-                    sum(
-                        (s * resolve_vat_deductibility(a, overrides) for s, a in parts),
-                        Decimal("0"),
-                    )
-                    / total_share
-                )
-        return out
-
-    return _weighted(c_shares), _weighted(ch_shares)
 
 
 def document_deductibility_rates(
     conn: Connection,
-    overrides: dict[str, Decimal] | None = None,
+    overrides: VatOverrides | None = None,
     *,
     _cache: dict | None = None,
 ) -> dict[tuple[int, str], Decimal]:
@@ -1028,26 +1103,20 @@ def document_deductibility_rates(
     Only capped entries are resolved, so the map is ledger-wide and small; every
     pair it omits is fully deductible, which is what callers default to. Pass
     ``_cache`` (a plain dict) to reuse it across a run of periods — the map does
-    not depend on the period.
+    not depend on the period. Each pair carries its own recognition date.
     """
     if _cache is not None and "vat_deductibility_rates" in _cache:
         return _cache["vat_deductibility_rates"]
 
     from komptine.journal import expansion_document_shares
 
-    shares = expansion_document_shares(conn, _capped_entry_ids(conn, overrides))
-    rates: dict[tuple[int, str], Decimal] = {}
-    for key, parts in shares.items():
-        total_share = sum((share for share, _account in parts), Decimal("0"))
-        if total_share <= 0:
-            continue
-        rates[key] = (
-            sum(
-                (share * resolve_vat_deductibility(account, overrides) for share, account in parts),
-                Decimal("0"),
-            )
-            / total_share
-        )
+    if overrides is None:
+        overrides = load_vat_deductibility_overrides(conn)
+    recognition_dates: dict[tuple[int, str], str] = {}
+    shares = expansion_document_shares(
+        conn, _capped_entry_ids(conn, overrides), recognition_dates=recognition_dates
+    )
+    rates = _weighted_vat_rates(shares, overrides, recognition_dates)
     if _cache is not None:
         _cache["vat_deductibility_rates"] = rates
     return rates
@@ -1192,8 +1261,9 @@ def company_input_vat_deductible(conn: Connection, *, on_date: str | None = None
 
 def resolve_vat_deductibility(
     account_code: str | None,
-    overrides: dict[str, Decimal] | None = None,
+    overrides: VatOverrides | None = None,
     *,
+    on_date: str | None = None,
     company_deductible: bool = True,
 ) -> Decimal:
     """VAT deductibility rate for a full account code — the single resolver.
@@ -1206,10 +1276,10 @@ def resolve_vat_deductibility(
        right to deduct input VAT on any account, art. 45 §1 CTVA & art. 3:14
        AR/CSA).
     1. ``None`` account → 1.0 (fully deductible; no restriction).
-    2. An explicit per-account ``overrides[account_code]`` WINS over the prefix
-       cap — this is how a service account (e.g. a six-digit fees account under 6131)
-       reclaims its Belgian input VAT even though its 4-char prefix (6131 events) is capped
-       at 0%. Overrides come from the ``account_vat_deductibility`` table.
+    2. Use the latest decision for this exact account effective on the VAT
+       recognition date. Before the first decision (or without a date) only
+       the legacy undated override applies. A mixed-use service can therefore
+       deduct a fraction even without a prefix cap (art. 45 §1 CTVA).
     3. Otherwise the greedy ``DNA_VAT_DEDUCTIBILITY`` prefix match (first
        startswith wins), used to scale the recoverable input VAT on capped
        accounts (e.g. a car on 241) by the rate the VAT return actually deducts.
@@ -1222,35 +1292,53 @@ def resolve_vat_deductibility(
         return Decimal("0")
     if account_code is None:
         return Decimal("1")
-    if overrides and account_code in overrides:
-        return overrides[account_code]
+    decision = vat_override_on(account_code, overrides, on_date)
+    if decision is not None:
+        return decision
     for prefix, rate in DNA_VAT_DEDUCTIBILITY.items():
         if account_code.startswith(prefix):
             return rate
     return Decimal("1")
 
 
-def load_vat_deductibility_overrides(conn: Connection) -> dict[str, Decimal]:
-    """Load per-account VAT-deductibility overrides from the DB.
-
-    Returns ``{account_code: rate}``. Empty when no overrides are configured (or
-    when the table is absent — some hand-built test schemas omit it), in which
-    case ``resolve_vat_deductibility`` falls back to pure prefix matching, i.e.
-    the byte-identical no-override behaviour. Mirrors ``_payroll_entity_id``.
-    """
+def load_vat_deductibility_overrides(conn: Connection) -> VatOverrides:
+    """Load the whole history once, including codes with only dated decisions."""
+    # One round trip even for a whole ledger. A NULL date denotes the old,
+    # timeless decision. Keep its scalar shape for accounts without a schedule.
+    legacy = "SELECT account_code, rate, NULL AS effective_from FROM account_vat_deductibility"
     try:
-        rows = conn.execute("SELECT account_code, rate FROM account_vat_deductibility").fetchall()
-    except OperationalError:
-        return {}
-    return {row["account_code"]: Decimal(str(row["rate"])) for row in rows}
+        rows = conn.execute(
+            legacy + " UNION ALL SELECT account_code, rate, effective_from "
+            "FROM account_vat_deductibility_periods "
+            "ORDER BY account_code, effective_from DESC"
+        ).fetchall()
+    except OperationalError as exc:
+        # Older databases and hand-built schemas may lack one or both tables.
+        if "no such table" not in str(exc).lower():
+            raise
+        try:
+            rows = conn.execute(legacy).fetchall()
+        except OperationalError as missing:
+            if "no such table" not in str(missing).lower():
+                raise
+            return {}
+    baseline: dict[str, Decimal] = {}
+    changes: dict[str, list[tuple[str, Decimal]]] = {}
+    for row in rows:
+        code = row["account_code"]
+        rate = Decimal(str(row["rate"]))
+        if row["effective_from"] is None:
+            baseline[code] = rate
+        else:
+            changes.setdefault(code, []).append((row["effective_from"], rate))
+    overrides: dict[str, Decimal | _VatRateSchedule] = dict(baseline)
+    for code, history in changes.items():
+        overrides[code] = _VatRateSchedule(baseline.get(code), tuple(history))
+    return overrides
 
 
 def is_vat_capped(account_code: str) -> bool:
-    """True iff a ``DNA_VAT_DEDUCTIBILITY`` prefix caps this full account code.
-
-    An override only makes sense on a capped account (it adjusts the prefix
-    cap). The CLI guards `set-vat-deductibility` with this.
-    """
+    """Whether a default prefix cap applies before any account decision."""
     return any(account_code.startswith(prefix) for prefix in DNA_VAT_DEDUCTIBILITY)
 
 
@@ -2537,6 +2625,8 @@ class TimebarDocument:
     allocated: bool  # linked to a bank tx (allocations) or an entry (entry_document_links)
 
     deducted_vat: Decimal | None = None
+    # For dated purchase decisions, the 411 amounts left to write off by nature.
+    deductible_by_account: tuple[tuple[str, Decimal], ...] = ()
 
     @property
     def actionable(self) -> bool:
@@ -2920,6 +3010,67 @@ def vat_timebar_states(conn: Connection, *, today=None) -> TimebarReport:
     return TimebarReport(documents=documents, coverage=coverage)
 
 
+def _dated_input_vat(conn: Connection, document_ids: list[str]) -> dict[str, dict[str, Decimal]]:
+    """Actual 411 amounts for documents covered by a dated account decision.
+
+    Only the document's own bank and OD links can establish a claim. A recurring
+    payment borrowing its VAT cannot increase that document's write-off. A zero
+    decision leaves an empty result for the document because it has no 411 atom.
+    """
+    from komptine.journal import (
+        _ID_BATCH,
+        _batched,
+        _vat_expansion_atoms,
+        expandable_line_entry_ids,
+        expansion_document_shares,
+    )
+
+    if not document_ids:
+        return {}
+    overrides = load_vat_deductibility_overrides(conn)
+    dated = [code for code, rate in overrides.items() if isinstance(rate, _VatRateSchedule)]
+    if not dated:
+        return {}
+    pairs = {
+        (r["entry_id"], r["document_id"])
+        for r in conn.execute(
+            "WITH docs AS (SELECT value AS id FROM json_each(?)) "
+            "SELECT je.id AS entry_id, a.document_id FROM allocations a "
+            "JOIN journal_entries je ON je.bank_transaction_id = a.bank_transaction_id "
+            "JOIN docs ON docs.id = a.document_id "
+            "UNION ALL SELECT edl.entry_id, edl.document_id FROM entry_document_links edl "
+            "JOIN docs ON docs.id = edl.document_id",
+            (json.dumps(document_ids),),
+        )
+    }
+    candidates = expandable_line_entry_ids(
+        conn, "account_code IN (SELECT value FROM json_each(?))", [json.dumps(dated)]
+    )
+    dates: dict[tuple[int, str], str] = {}
+    shares = expansion_document_shares(
+        conn, set(candidates) & {entry for entry, _ in pairs}, recognition_dates=dates
+    )
+    amounts: dict[str, dict[str, Decimal]] = {
+        key[1]: {}
+        for key, parts in shares.items()
+        if key in pairs and any(has_dated_vat_decision(a, overrides, dates[key]) for _, a in parts)
+    }
+    # Include every instalment of each affected document. Reuse the journal's
+    # rounding, split weights and asset overrides instead of scaling the gross VAT.
+    entries = sorted({entry for entry, doc in pairs if doc in amounts})
+    for batch in _batched(entries, _ID_BATCH // 3):
+        for atom in _vat_expansion_atoms(conn, None, None, True, batch):
+            if atom.vat_account != VAT_WRITE_OFF_RECEIVABLE_ACCOUNT:
+                continue
+            by_account = amounts.get(atom.document_id)
+            if by_account is None or (atom.entry_id, atom.document_id) not in pairs:
+                continue
+            debit, credit = atom.vat_columns
+            account = atom.account_code
+            by_account[account] = by_account.get(account, Decimal("0")) + debit - credit
+    return amounts
+
+
 def _timebar_documents(conn, today, quarters, parents=None):
     from komptine.journal import _payroll_entity_id
 
@@ -2954,11 +3105,17 @@ def _timebar_documents(conn, today, quarters, parents=None):
     ).fetchall()
     rows, canonical_of = _canonical_copies(conn, rows, parents)
     facts = _deduction_facts(conn, canonical_of, scoped=parents is not None)
+    dated_vat = _dated_input_vat(conn, [r["id"] for r in rows if r["allocated"]])
 
     policy = load_company_vat_policy(conn)
     documents: list[TimebarDocument] = []
     for r in rows:
         vat = Decimal(str(r["vat"])).quantize(Decimal("0.01"))
+        by_account = dated_vat.get(r["id"])
+        if by_account is not None:
+            vat = sum(by_account.values(), Decimal("0"))
+            if not vat:
+                continue
         year = None
         date_text = (r["document_date"] or "")[:10]
         # Purchases from periods with 0% input-VAT deductibility (exempt, franchise
@@ -3023,6 +3180,7 @@ def _timebar_documents(conn, today, quarters, parents=None):
                 own_period=own_period,
                 own_period_filed=own_period_filed,
                 allocated=bool(r["allocated"]),
+                deductible_by_account=tuple((by_account or {}).items()),
             )
         )
 
@@ -3539,7 +3697,11 @@ def lost_vat_breakdown(conn: Connection, *, today=None) -> dict[int, LostVatPool
         doc_year = d.chargeability_year
         if doc_year not in vehicle_cache:
             vehicle_cache[doc_year] = vehicle_income_deductibility_overrides(conn, doc_year)
-        by_acct = acct_weight.get(d.document_id, {})
+        by_acct = (
+            {acct: abs(amount) for acct, amount in d.deductible_by_account if amount}
+            if d.deductible_by_account
+            else acct_weight.get(d.document_id, {})
+        )
         total_w = sum(by_acct.values(), Decimal("0"))
         override = rate_overrides.get(d.document_id)
         if override is not None:
@@ -3706,7 +3868,7 @@ def document_deduction_details(conn: Connection, document_ids: list[str], *, tod
         ]
         write_offs[canonical[item["document_id"]]] = (row["entry_id"], accounts)
     for doc_id in document_ids:
-        if doc_id in canonical and doc_id not in sales:
+        if canonical.get(doc_id) in by_id and doc_id not in sales:
             doc = by_id[canonical[doc_id]]
             result[doc_id] = {
                 "doc": doc,

@@ -934,7 +934,12 @@ def _bookings(
                 if not _states_the_purchase(account):
                     continue
                 part = share * weight
-                rate = resolve_vat_deductibility(account, overrides, company_deductible=deductible)
+                rate = resolve_vat_deductibility(
+                    account,
+                    overrides,
+                    company_deductible=deductible,
+                    on_date=r["document_date"],
+                )
                 weights.setdefault(r["document_id"], []).append((part, rate))
                 per_doc = accounts.setdefault(r["document_id"], {})
                 per_doc[account] = per_doc.get(account, _ZERO) + part
@@ -981,6 +986,7 @@ def _rule_booking(
         account,
         load_vat_deductibility_overrides(conn),
         company_deductible=company_input_vat_deductible(conn, on_date=on_date),
+        on_date=on_date,
     )
     return _Booking(rate=rate, account=account)
 

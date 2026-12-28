@@ -976,17 +976,25 @@ CREATE INDEX IF NOT EXISTS idx_ai_check_results_run
 CREATE INDEX IF NOT EXISTS idx_ai_check_runs_year
     ON ai_document_check_runs(year, created_at);
 
--- Per-account VAT-deductibility override. A row sets an explicit rate for a
--- FULL account code that WINS over the flat DNA_VAT_DEDUCTIBILITY prefix cap
--- (see resolve_vat_deductibility in vat.py). Used where an account's nature
--- differs from its prefix's: a fees account a chart hangs under 6131 (réception,
--- capped at 0%) takes the deductibility of its own nature. With zero rows the
--- resolver is byte-identical to the pure prefix behaviour.
+-- Legacy, undated input VAT override for a full account code. Kept for historical
+-- calculations. New decisions go to account_vat_deductibility_periods.
 CREATE TABLE IF NOT EXISTS account_vat_deductibility (
     account_code TEXT PRIMARY KEY,
     rate TEXT NOT NULL,
     note TEXT,
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Dated input VAT decisions for a full purchase account. The legacy override
+-- is the baseline before the first decision. Writer: accounts.set_vat_deductibility.
+CREATE TABLE IF NOT EXISTS account_vat_deductibility_periods (
+    account_code TEXT NOT NULL REFERENCES accounts(code),
+    effective_from TEXT NOT NULL,
+    rate TEXT NOT NULL,
+    basis TEXT NOT NULL,
+    username TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (account_code, effective_from)
 );
 
 -- Per-account INCOME-deductibility override — the art. 49/53 CIR92 sibling of

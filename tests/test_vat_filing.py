@@ -13,7 +13,7 @@ from decimal import Decimal
 import pytest
 from click.testing import CliRunner
 
-from komptine.accounts import add_account
+from komptine.accounts import add_account, set_vat_deductibility
 from komptine.cli import main
 from komptine.documents import validate_vat_lines
 from komptine.entities import create_entity, ensure_own_entity
@@ -220,6 +220,34 @@ def test_domestic_purchases_by_nature_with_non_deductible_vat(books):
     # Restaurant (6130): its VAT is not deductible, so 82 carries it (n° 161).
     books.doc("purchase_invoice", [("0.12", "100.00", "12.00", "82")], entity=books.restaurant)
     assert grids(books.conn) == {"82": "312.00", "59": "42.00", "72": "42.00"}
+
+
+@pytest.mark.parametrize("paid", [False, True], ids=["counterparty-rule", "booking"])
+def test_mixed_use_deduction_follows_each_invoice_date(books, paid):
+    entity = books.unknown if paid else books.supplier
+    lines = [("0.21", "100.00", "21.00", "82")]
+    before = books.doc("purchase_invoice", lines, entity=entity, on="2026-07-31")
+    after = books.doc("purchase_invoice", lines, entity=entity, on="2026-08-01")
+    if paid:
+        # Both settled after the change. The earlier invoice keeps its full deduction.
+        _paid(books.conn, 1, "2026-08-10", "6100", "121.00", before)
+        _paid(books.conn, 2, "2026-08-11", "6100", "121.00", after)
+    set_vat_deductibility(
+        books.conn,
+        "6100",
+        Decimal("0.50"),
+        effective_from="2026-08-01",
+        basis="Half business use from August",
+        username="tester",
+    )
+
+    assert grids(books.conn) == {"82": "210.50", "59": "31.50", "72": "31.50"}
+    for grid, expected in (
+        ("59", {before: Decimal("21.00"), after: Decimal("10.50")}),
+        ("82", {before: Decimal("100.00"), after: Decimal("110.50")}),
+    ):
+        items = vat_grid_detail(books.conn, *Q3, grid)
+        assert {item.document_id: item.grid_contribution for item in items} == expected
 
 
 def test_reverse_charge_purchase_is_also_declared_by_nature(books):

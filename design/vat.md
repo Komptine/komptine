@@ -382,13 +382,45 @@ deliberate later act rather than a silent omission from the register.
 
 **Decision:** `DNA_VAT_DEDUCTIBILITY` caps the car accounts at 35%: **241** (matériel roulant — the capitalised vehicle), **6140** (carburant), **6141** (entretien véhicules), **6149** (autres frais de véhicules). 6134 (frais de déplacement / third-party transport) stays fully deductible. The non-deductible 65%:
 - on **running costs** (class 6) stays in the expense — VAT expansion only moves the deductible slice to 411;
-- on the **purchase** (class 2, account 241) is **capitalised into the asset**. `recoverable_vat_for_transactions` traces the full invoice VAT; `_recoverable_after_cap()` (in `fixed_assets.py`) then scales it by `resolve_vat_deductibility(asset_account)` before it is injected, so `net_acquisition_cost = acquisition_cost − recoverable_vat` rises by the non-deductible VAT and depreciation rises with it.
+- on the **purchase** (class 2, account 241) is **capitalised into the asset**. `recoverable_vat_for_transactions` traces the full invoice VAT; `_recoverable_after_cap()` (in `fixed_assets.py`) then scales it by `resolve_vat_deductibility(asset_account, overrides, on_date=day)` before it is injected, so `net_acquisition_cost = acquisition_cost − recoverable_vat` rises by the non-deductible VAT and depreciation rises with it.
 
-**Why both sides:** the VAT return scales the period's deductible input VAT via the same deductibility rate the asset capitalisation applies, or the asset cost and the return diverge. `resolve_vat_deductibility(account_code, overrides)` (in `vat.py`) is the single shared resolver used by both — and by every P&L/DNA path (`compute_vat_return`, `_accumulate_vat_grids`, `vat_grid_detail`, `expand_entry_vat`, `vat_expansion_adjustments`, `pnl_by_entity`, `dna_report`).
+**Why both sides:** the VAT return scales the period's deductible input VAT via the same deductibility rate the asset capitalisation applies, or the asset cost and the return diverge. `resolve_vat_deductibility(account_code, overrides, on_date=day)` (in `vat.py`) is the single shared resolver used by both — and by every P&L/DNA path (`compute_vat_return`, `_accumulate_vat_grids`, `vat_grid_detail`, `expand_entry_vat`, `vat_expansion_adjustments`, `pnl_by_entity`, `dna_report`).
 
-**Per-account override.** The `DNA_VAT_DEDUCTIBILITY` prefix cap is *greedy*: a 4-char cap like `6131` (réception, 0%) also takes any longer code a chart opens underneath it, whatever its nature, and would silently strand its Belgian input VAT. The `account_vat_deductibility` table lets a company set an explicit rate for a **full** account code that **wins** over the prefix cap. `resolve_vat_deductibility` checks the override map first, then falls back to the greedy prefix match, then 1.0 — so with **zero override rows it is byte-identical to the pure prefix behaviour**. Managed via `komptine accounts set-vat-deductibility <code> <rate>` (guarded: the code must be capped by some prefix — an override only adjusts a cap) and `komptine accounts list-vat-deductibility`.
+**Dated decisions for a purchase account**
 
-**Prefix-inheritance detector (audit).** The override table only helps if someone remembers to look — a sub-account inheriting a cap strands a year's input VAT until someone catches it by hand. The audit check **"VAT cap inherited without confirmation"** (`_check_vat_cap_inheritance` in `audit.py`, warning, annual) closes that gap: it flags every account that (a) has journal activity in the audited year, (b) startswith-matches a `DNA_VAT_DEDUCTIBILITY` prefix while being *longer* than it (a sub-account inheriting the cap, not the capped account itself), and (c) has no `account_vat_deductibility` row. Deliberately noisy: it warns once per active capped sub-account until the company either confirms the cap (rate 0/0.35), grants full deduction (1.0), or rebooks — silent inheritance becomes an explicit, auditable decision.
+An account can contain mixed-use purchases even when its prefix has no default cap.
+Record the documented deductible fraction for the exact account and the first day
+to which it applies. For example, on an ordinary €100 subscription with €21 VAT,
+a documented 50% share gives €10.50 on 411 and €110.50 of expense. The fraction
+must be established separately for the purchase under art. 45 §1 CTVA
+([C-405/19, paragraphs 4–5](https://eur-lex.europa.eu/legal-content/EN/TXT/?uri=CELEX:62019CJ0405)).
+A different use on the same day needs a separate account. Income tax rules are unchanged.
+
+`accounts.set_vat_deductibility` records the rate, basis and user in
+`account_vat_deductibility_periods` and the audit log together. A correction at the
+same date replaces that decision only. The next decision still starts on its original
+date. Closed years, BNB and BizTax filings, recorded returns and filed submissions
+(including dated nil returns) protect all days through the latest locked period.
+Use `accounts list-vat-deductibility` to see the schedule and any legacy decision.
+The [booking playbook](../docs/playbook/05-match-and-book.md#mixed-use-purchases)
+gives the command.
+
+The company's own eligibility takes precedence. For eligible periods, the resolver
+uses the latest decision in force on the VAT recognition date, then the legacy
+`account_vat_deductibility` row, then the prefix cap, then full deductibility.
+A payment can settle several invoices with different rates. Apply the rate on
+each invoice's date to its share, including on split entries and credit notes.
+Implied VAT follows the receiving entry and a journal link follows its VAT date.
+The invoice-based return uses the invoice date even before payment. The cash
+comparison uses the payment date. The asset register keeps each date until it
+has grouped the payment's VAT by rate, retaining the original rounding when
+the rate is constant. The DNA report displays the rate at the end of its window.
+
+A dated decision on a reverse charge leaves the tax due unchanged. Its unrecovered
+part increases the expense and the net VAT liability. For a booked purchase covered
+by a dated decision, the unclaimed VAT report and any subsequent write-off use
+only the recoverable amount on 411. A future decision cannot confirm an earlier
+inherited prefix cap in the annual audit.
 
 **Worked example (a car at €48,400 incl. 21% VAT, depreciated over 5 years):** full VAT €8,400 → recoverable €2,940 (35%); capitalised cost €45,460 (not €40,000); annual depreciation €9,092 (not €8,000).
 

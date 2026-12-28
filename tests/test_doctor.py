@@ -586,6 +586,11 @@ def test_a_mark_covers_the_years_tax_data(books):
         )
 
     other_years = [
+        lambda: sql(
+            "INSERT INTO account_vat_deductibility_periods "
+            "(account_code, effective_from, rate, basis, username) "
+            "VALUES ('6100', '2026-01-01', '0.5', 'usage', 'agent')"
+        ),
         lambda: save_sme_rate(conn, 2026, applies=True, basis="the 2026 decision"),
         lambda: add_vehicle(
             conn, description="Utilitaire", fuel_type="electric", acquisition_date="2026-02-01"
@@ -608,6 +613,11 @@ def test_a_mark_covers_the_years_tax_data(books):
     ]
     the_year = [
         lambda: save_sme_rate(conn, 2025, applies=True, basis="remuneration test met"),
+        lambda: sql(
+            "INSERT INTO account_vat_deductibility_periods "
+            "(account_code, effective_from, rate, basis, username) "
+            "VALUES ('6100', '2025-01-01', '0.6', 'usage', 'agent')"
+        ),
         lambda: sql(
             "INSERT INTO account_vat_deductibility (account_code, rate) VALUES ('6100', '0.5')"
         ),

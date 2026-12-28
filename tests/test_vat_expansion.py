@@ -858,6 +858,96 @@ class TestVatExpansionAudit:
 # ---------------------------------------------------------------------------
 
 
+def _record_rate(conn, code, since, rate):
+    from komptine.accounts import set_vat_deductibility
+
+    set_vat_deductibility(
+        conn, code, D(rate), effective_from=since, basis="Documented business use", username="agent"
+    )
+
+
+def test_dated_mixed_use_matches_ledger_detail_and_return(vat_db):
+    from komptine.vat import document_deductibility_rates
+
+    add_account(vat_db, "612900", "Services", "expense")
+    _, early = _book_purchase(
+        vat_db, "before", "2025-03-31", D(100), D(21), target_acct="612900", pay_date="2025-04-04"
+    )
+    _, mixed = _book_purchase(vat_db, "mixed", "2025-04-01", D(100), D(21), target_acct="612900")
+    _book_purchase(vat_db, "later", "2025-07-01", D(100), D(21), target_acct="612900")
+    _record_rate(vat_db, "612900", "2025-04-01", "0.5")
+    _record_rate(vat_db, "612900", "2025-07-01", "0.25")
+
+    cache = {}
+    assert [compute_vat_return(vat_db, 2025, q, _cache=cache).grids["59"] for q in (2, 1, 3)] == [
+        D("10.50"),
+        D(21),
+        D("5.25"),
+    ]
+    assert [item.grid_contribution for item in vat_grid_detail(vat_db, 2025, 2, "59")] == [
+        D("10.50")
+    ]
+    rates = document_deductibility_rates(vat_db)
+    assert rates[early, "before"] == D(1)
+    assert rates[mixed, "mixed"] == D("0.5")
+    entry = expand_entry_vat(vat_db, get_journal_entry(vat_db, mixed))
+    debits = {line.account_code: line.debit for line in entry.lines if line.debit}
+    assert debits == {"612900": D("110.50"), "411": D("10.50")}
+    assert vat_expansion_adjustments(vat_db)[1] == D("36.75")
+    comparison = compute_vat_accrual_comparison(vat_db)
+    assert comparison.accrual_total == D("-36.75")
+    assert comparison.cash_total == D("-26.25")
+
+
+def test_future_confirmation_cannot_hide_a_late_paid_invoice(vat_db):
+    from komptine.audit import _check_vat_cap_inheritance
+
+    add_account(vat_db, "613190", "Services", "expense")
+    _book_purchase(
+        vat_db, "before", "2025-03-31", D(100), D(21), target_acct="613190", pay_date="2025-04-04"
+    )
+    _record_rate(vat_db, "613190", "2025-04-01", "0.5")
+    assert not _check_vat_cap_inheritance(vat_db, year=2025).passed
+    _record_rate(vat_db, "613190", "2025-03-31", "0")
+    assert _check_vat_cap_inheritance(vat_db, year=2025).passed
+
+
+def test_mixed_use_does_not_change_income_tax_deductibility(vat_db):
+    from komptine.reports import dna_report
+
+    _book_purchase(vat_db, "invoice", "2025-04-02", D("100"), D("21"))
+    _record_rate(vat_db, "6110", "2025-04-01", "0.5")
+    report = dna_report(vat_db, 2025, include_tax_provision=False)
+    row = next(r for r in report.rows if r.account_code == "6110")
+    assert row.vat_deductibility_pct == D("0.5")
+    assert row.expense_amount == row.deductible_amount == D("110.50")
+    assert row.income_deductibility_pct == D("1")
+
+
+def test_dated_mixed_use_reverse_charge_keeps_the_unrecovered_tax_in_cost(vat_db):
+    _, entry_id = _book_purchase(
+        vat_db, "service", "2025-04-02", D("100"), D("0"), vat_rate="0", grid_code="88"
+    )
+    _record_rate(vat_db, "6110", "2025-04-01", "0.5")
+    grids = compute_vat_return(vat_db, 2025, 2).grids
+    assert (grids["55"], grids["59"], grids["71"]) == (D(21), D("10.50"), D("10.50"))
+    entry = expand_entry_vat(vat_db, get_journal_entry(vat_db, entry_id))
+    amounts = {line.account_code: line.debit - line.credit for line in entry.lines}
+    assert amounts == {"6110": D("110.50"), "451": D("-10.50"), "550": D("-100")}
+    assert vat_expansion_adjustments(vat_db)[2] == D("10.50")
+
+
+def test_dated_mixed_use_scales_only_its_share_of_a_split(vat_db):
+    _record_rate(vat_db, "6110", "2025-01-01", "0.50")
+    _book_split_purchase(
+        vat_db,
+        [("mixed", D("100"), D("21")), ("other", D("200"), D("42"))],
+        [("6110", D("121")), ("6120", D("242"))],
+    )
+    assert compute_vat_return(vat_db, 2025, 2).grids["59"] == D("52.50")
+    assert vat_expansion_adjustments(vat_db)[1] == D("52.50")
+
+
 class TestDnaVatNonDeductible:
     """DNA accounts (6130-6133, 6135) should not have VAT expanded into 411."""
 

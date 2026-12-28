@@ -1089,6 +1089,7 @@ _API_SUPERUSER_ROUTES = frozenset(
         "PUT /company-info/{key}",
         "POST /accounts",
         "POST /accounts/seed",
+        "PUT /accounts/{code}/vat-deductibility",
         "PUT /documents/{doc_id}/vat-lines",
         "DELETE /documents/{doc_id}/file",
         "PATCH /files/{file_id}",

@@ -8,6 +8,7 @@ from tempfile import NamedTemporaryFile
 
 import pytest
 
+from komptine import accounts
 from komptine.accounts import add_account
 from komptine.exceptions import KomptineError, ValidationError
 from komptine.fixed_assets import (
@@ -1078,11 +1079,8 @@ def test_net_acquisition_cost_property(fa_vat_db):
     assert asset.net_acquisition_cost == Decimal("1000.00")
 
 
-def test_asset_override_cannot_recover_the_exempt_share_of_a_mixed_payment(fa_vat_db):
-    """One payment settles half of each of two invoices across a regime change."""
-    from komptine.company import set_company
-
-    conn, tx = fa_vat_db
+def _allocate_across_two_dates(conn):
+    """One payment settles half of each of two invoices a day apart."""
     conn.execute(
         "INSERT INTO documents (id, composite_hash, document_type, amount_excl_vat, "
         "vat_amount, amount_incl_vat, supplier_or_customer, document_number, document_date, "
@@ -1101,6 +1099,36 @@ def test_asset_override_cannot_recover_the_exempt_share_of_a_mixed_payment(fa_va
         "journal_entry_id) SELECT bank_transaction_id, 'DOC2', allocated_amount, "
         "journal_entry_id FROM allocations WHERE document_id = 'DOC1'"
     )
+    conn.commit()
+
+
+def test_asset_vat_uses_each_invoice_date_for_a_mixed_use_rate(fa_vat_db):
+    conn, tx = fa_vat_db
+    _allocate_across_two_dates(conn)
+    asset_id = _vat_asset(conn, tx)
+    accounts.set_vat_deductibility(
+        conn,
+        "240",
+        Decimal("0.5"),
+        effective_from="2025-01-16",
+        basis="Half business use",
+        username="agent",
+    )
+    # Each invoice contributes 105.00 in VAT. Only the second is half deductible.
+    asset = get_asset(conn, asset_id)
+    assert asset.recoverable_vat == Decimal("157.50")
+    assert asset.net_acquisition_cost == Decimal("1052.50")
+    assert list_assets(conn)[0].recoverable_vat == asset.recoverable_vat
+    update_asset(conn, asset_id, recoverable_vat_override=Decimal("100.00"))
+    assert get_asset(conn, asset_id).recoverable_vat == Decimal("100.00")
+
+
+def test_asset_override_cannot_recover_the_exempt_share_of_a_mixed_payment(fa_vat_db):
+    """One payment settles half of each of two invoices across a regime change."""
+    from komptine.company import set_company
+
+    conn, tx = fa_vat_db
+    _allocate_across_two_dates(conn)
     set_company(conn, {"vat_regime": "exempt"}, username="agent", effective_from="2025-01-16")
     asset_id = add_asset(
         conn,
@@ -1536,6 +1564,41 @@ def test_split_capitalisation_agrees_with_the_audit_band(fa_vat_db):
     # 210.00 on the unsplit payment + half of the split invoice's 2,100.00.
     assert netted == Decimal("1260.00")
     assert band["240"] == netted
+
+
+def test_split_asset_vat_depends_on_the_invoice_date_and_asset_share(fa_vat_db):
+    conn, _ = fa_vat_db
+    tx = _book_partial_capitalisation(conn)
+    accounts.set_vat_deductibility(
+        conn,
+        "240",
+        Decimal("0.5"),
+        effective_from="2025-04-01",
+        basis="Half business use",
+        username="agent",
+    )
+    accounts.set_vat_deductibility(
+        conn,
+        "240",
+        Decimal("1"),
+        effective_from="2025-04-02",
+        basis="Wholly business use",
+        username="agent",
+    )
+    asset_id = add_asset(
+        conn,
+        label="Capitalised half",
+        asset_account="240",
+        depreciation_account="6304",
+        accumulated_account="2490",
+        acquisition_date="2025-04-02",
+        acquisition_cost=Decimal("6050.00"),
+        useful_life_years=5,
+        bank_transaction_id=tx,
+    )
+    # Half of the invoice's VAT belongs to this account and half of that is deductible.
+    assert get_asset(conn, asset_id).recoverable_vat == Decimal("525.00")
+    assert list_assets(conn)[0].net_acquisition_cost == Decimal("5525.00")
 
 
 def test_split_booking_without_the_asset_account_nets_nothing(fa_vat_db, caplog):

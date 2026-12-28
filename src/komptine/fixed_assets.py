@@ -31,10 +31,14 @@ from dataclasses import dataclass, replace
 from datetime import date as _date
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from komptine.db import Connection, OperationalError, Row, sql_money_sum
 from komptine.exceptions import KomptineError, ValidationError
 from komptine.i18n import M_
+
+if TYPE_CHECKING:
+    from komptine.vat import VatOverrides
 
 logger = logging.getLogger("komptine.fixed_assets")
 
@@ -528,8 +532,8 @@ def _row_to_asset(row: Row) -> FixedAsset:
 def _allocated_document_vat(
     conn: Connection,
     bank_transaction_ids: Collection[int],
-) -> list[tuple[int, str, Decimal]]:
-    """``(bank tx id, document id, recoverable VAT)`` for each allocated VAT line.
+) -> list[tuple[int, str, str, Decimal]]:
+    """``(bank tx id, document id, recognition date, VAT)`` for each allocated VAT line.
 
     The VAT is scaled to the allocated share of the document. Only Belgian-rate
     VAT with a valid (non-NULL, non-TAX/OTHER/WRITEOFF) grid code, a non-zero
@@ -610,7 +614,7 @@ def _allocated_document_vat(
                         }
                     )
 
-    lines: list[tuple[int, str, Decimal]] = []
+    lines: list[tuple[int, str, str, Decimal]] = []
     for r in rows:
         if not policy.deductible_on(r["recognition_date"]):
             continue
@@ -622,7 +626,9 @@ def _allocated_document_vat(
         alloc_abs = abs(Decimal(str(r["allocated_amount"])))
         proportion = alloc_abs / doc_abs if doc_abs else Decimal("1")
         scaled_vat = (vat_amt * proportion).quantize(Decimal("0.01"))
-        lines.append((r["bank_transaction_id"], r["document_id"], scaled_vat))
+        lines.append(
+            (r["bank_transaction_id"], r["document_id"], r["recognition_date"], scaled_vat)
+        )
     return lines
 
 
@@ -637,7 +643,7 @@ def recoverable_vat_for_transactions(
     grid codes and non-zero vat_amount is considered recoverable.
     """
     result: dict[int, Decimal] = {}
-    for bt_id, _doc_id, vat in _allocated_document_vat(conn, bank_transaction_ids):
+    for bt_id, _doc_id, _day, vat in _allocated_document_vat(conn, bank_transaction_ids):
         result[bt_id] = result.get(bt_id, Decimal("0")) + vat
     return result
 
@@ -662,6 +668,20 @@ def recoverable_vat_by_split_line(
     full scan (seconds on a real ledger) and a register load needs the split of
     its own bookings only.
     """
+    split = _split_vat_by_date(conn, bank_transaction_ids)
+    return {
+        tx: {code: sum(days.values(), Decimal("0")) for code, days in accounts.items()}
+        for tx, accounts in split.items()
+    }
+
+
+_VatByDate = dict[str, Decimal]
+
+
+def _split_vat_by_date(
+    conn: Connection, bank_transaction_ids: Collection[int]
+) -> dict[int, dict[str, _VatByDate]]:
+    """Keep the recognition date of each document's share until the account rate is known."""
     from komptine.journal import expansion_document_shares
 
     if not bank_transaction_ids:
@@ -690,52 +710,47 @@ def recoverable_vat_by_split_line(
         return {}
 
     split_txs = {entry_of[eid] for eid in split_entries}
-    vat_by_pair: dict[tuple[int, str], Decimal] = {}
-    for bt_id, doc_id, vat in _allocated_document_vat(conn, split_txs):
-        vat_by_pair[(bt_id, doc_id)] = vat_by_pair.get((bt_id, doc_id), Decimal("0")) + vat
+    vat_by_pair: dict[tuple[int, str], _VatByDate] = {}
+    for bt_id, doc_id, day, vat in _allocated_document_vat(conn, split_txs):
+        days = vat_by_pair.setdefault((bt_id, doc_id), {})
+        days[day] = days.get(day, Decimal("0")) + vat
 
     shares = expansion_document_shares(conn, split_entries)
-    out: dict[int, dict[str, Decimal]] = {eid: {} for eid in split_txs}
+    out: dict[int, dict[str, _VatByDate]] = {eid: {} for eid in split_txs}
     for (entry_id, doc_id), parts in shares.items():
         bt_id = entry_of.get(entry_id)
         if bt_id is None:
             continue
         by_account = out.setdefault(bt_id, {})
-        vat = vat_by_pair.get((bt_id, doc_id))
         for share, account_code in parts:
-            by_account.setdefault(account_code, Decimal("0"))
-            if vat is not None:
-                by_account[account_code] += (vat * share).quantize(Decimal("0.01"))
+            days = by_account.setdefault(account_code, {})
+            for day, vat in vat_by_pair.get((bt_id, doc_id), {}).items():
+                part = (vat * share).quantize(Decimal("0.01"))
+                days[day] = days.get(day, Decimal("0")) + part
     return out
 
 
 def _recoverable_after_cap(
-    raw_vat: Decimal,
+    vat_by_date: _VatByDate,
     asset_account: str,
-    overrides: dict[str, Decimal],
-    *,
-    company_deductible: bool = True,
+    overrides: VatOverrides,
 ) -> Decimal:
-    """Recoverable input VAT after the account's VAT-deductibility cap.
+    """Apply the asset account's rate on each deductible recognition date.
 
-    A passenger car (account 241) recovers only the 35% lump-sum forfait; the
-    non-deductible 65% is capitalised into the asset (higher net cost → higher
-    depreciation), consistent with what the VAT return actually deducts.  Other
-    assets are uncapped (factor 1.0). A per-account override (from
-    ``account_vat_deductibility``) wins over the prefix cap. When the company
-    cannot deduct input VAT (exempt/franchise/no VAT registration), returns 0
-    so 100% of VAT is capitalised per art. 3:14 AR/CSA.
-
-    Pure: ``overrides`` and ``company_deductible`` are loaded once by the caller
-    and threaded in — no per-call query, so a whole register can be enriched with
-    a single round trip.
+    A payment may settle invoices on either side of a rate change. Group by
+    rate before rounding so an unchanged rate keeps the historical rounding
+    on the whole payment. The non-deductible part stays in the acquisition cost.
     """
     from komptine.vat import resolve_vat_deductibility
 
-    return (
-        raw_vat
-        * resolve_vat_deductibility(asset_account, overrides, company_deductible=company_deductible)
-    ).quantize(Decimal("0.01"))
+    totals: dict[Decimal, Decimal] = {}
+    for day, vat in vat_by_date.items():
+        rate = resolve_vat_deductibility(asset_account, overrides, on_date=day)
+        totals[rate] = totals.get(rate, Decimal("0")) + vat
+    return sum(
+        ((vat * rate).quantize(Decimal("0.01")) for rate, vat in totals.items()),
+        Decimal("0.00"),
+    )
 
 
 def _override_effective_dates(
@@ -761,9 +776,9 @@ def _override_effective_dates(
 
 def _resolve_recoverable(
     asset: FixedAsset,
-    vat_map: dict[int, Decimal],
-    split_map: dict[int, dict[str, Decimal]],
-    overrides: dict[str, Decimal],
+    vat_map: dict[int, _VatByDate],
+    split_map: dict[int, dict[str, _VatByDate]],
+    overrides: VatOverrides,
     *,
     eligibility: set[bool],
 ) -> Decimal:
@@ -783,7 +798,7 @@ def _resolve_recoverable(
 
     by_account = split_map.get(asset.bank_transaction_id)
     if by_account is None:
-        raw = vat_map.get(asset.bank_transaction_id, Decimal("0"))
+        raw = vat_map.get(asset.bank_transaction_id, {})
     elif asset.asset_account in by_account:
         raw = by_account[asset.asset_account]
     else:
@@ -799,7 +814,7 @@ def _resolve_recoverable(
             asset.asset_account,
             asset.bank_transaction_id,
         )
-        raw = Decimal("0")
+        raw = {}
     derived = _recoverable_after_cap(raw, asset.asset_account, overrides)
     # One payment can settle invoices on both sides of a regime transition.
     # Like the journal, cap its override at the deductible share on this account.
@@ -834,8 +849,12 @@ def _inject_recoverable_vat(
         if a.bank_transaction_id
         and (a.recoverable_vat_override is None or len(eligibility[a.id]) > 1)
     ]
-    vat_map = recoverable_vat_for_transactions(conn, bt_ids) if bt_ids else {}
-    split_map = recoverable_vat_by_split_line(conn, bt_ids) if bt_ids else {}
+    split_map = _split_vat_by_date(conn, bt_ids)
+    vat_map: dict[int, _VatByDate] = {}
+    unsplit = [tx for tx in bt_ids if tx not in split_map]
+    for tx, _doc, day, vat in _allocated_document_vat(conn, unsplit):
+        days = vat_map.setdefault(tx, {})
+        days[day] = days.get(day, Decimal("0")) + vat
     return [
         replace(
             a,

@@ -389,6 +389,13 @@ def _tax_input_queries(start: str, end: str) -> tuple[tuple[str, str, tuple], ..
             (),
         ),
         (
+            "account_vat_deductibility_periods",
+            f"SELECT {q('account_code', 'effective_from', 'rate')}"
+            " FROM account_vat_deductibility_periods"
+            " WHERE effective_from <= ? ORDER BY account_code, effective_from",
+            (end,),
+        ),
+        (
             "account_income_deductibility",
             f"SELECT {q('account_code', 'rate')} FROM account_income_deductibility"
             " ORDER BY account_code",
@@ -502,7 +509,13 @@ _COVERS = {
 #: holds a row, so a mark made over books without any (a company that deposits, books
 #: that never recorded a year-end answer) stands.
 _COVERED_WHEN_PRESENT = frozenset(
-    {"partnership", "no_deposit", "year_end_answers", "receivable_write_downs"}
+    {
+        "partnership",
+        "no_deposit",
+        "year_end_answers",
+        "receivable_write_downs",
+        "account_vat_deductibility_periods",
+    }
 )
 
 

@@ -1133,6 +1133,7 @@ def _recoverable_vat_on_asset_debits(
         deductibility = resolve_vat_deductibility(
             r["account_code"],
             overrides,
+            on_date=r["document_date"],
             company_deductible=policy.deductible_on(r["document_date"]),
         )
         out[r["account_code"]] += (vat * proportion * weight * deductibility).quantize(
@@ -1887,23 +1888,22 @@ def _check_vat_cap_inheritance(conn: Connection, year: int | None = None) -> Aud
 
     ``DNA_VAT_DEDUCTIBILITY`` (vat.py) caps input-VAT deductibility by greedy
     prefix match, so any longer sub-account inherits its prefix's cap unless an
-    explicit ``account_vat_deductibility`` row confirms or overrides it. Silent
+    explicit decision covers the relevant dates. Silent
     inheritance strands reclaimable input VAT (e.g. a six-digit fees account under
     6131 inheriting the 6131 events 0% cap), so every inherited cap on an
     account with journal activity in the year must be an explicit, auditable
     decision — nobody should have to remember to check.
     """
+    command = (
+        "komptine accounts set-vat-deductibility <code> <rate> "
+        "--effective-from YYYY-MM-DD --basis <basis> --username <user>"
+    )
     desc = M_(
-        "DNA_VAT_DEDUCTIBILITY caps input-VAT deductibility by greedy prefix match "
-        "(e.g. {account} events → 0%), so a longer sub-account (e.g. a six-digit fees "
-        "account under {account}) silently inherits the cap unless account_vat_deductibility "
-        "carries an explicit row for it. Flags every account with journal activity in the "
-        "year that inherits a cap from a shorter prefix without such a row. Make "
-        "the decision explicit with '{command}' (rate 0/0.35 to confirm the cap, 1.0 for "
-        "full deduction) or "
-        "rebook the activity to the correct account.",
+        "A sub-account inherits the input VAT cap of its prefix (e.g. {account} events, 0%). "
+        "This check flags activity without a decision covering its VAT date. "
+        "Record the documented rate with '{command}' or rebook on the correct account.",
         account="6131",
-        command="komptine accounts set-vat-deductibility <code> <rate>",
+        command=command,
     )
     check = functools.partial(
         AuditCheck,
@@ -1915,6 +1915,7 @@ def _check_vat_cap_inheritance(conn: Connection, year: int | None = None) -> Aud
         DNA_VAT_DEDUCTIBILITY,
         load_company_vat_policy,
         load_vat_deductibility_overrides,
+        vat_override_on,
     )
 
     policy = load_company_vat_policy(conn)
@@ -1934,10 +1935,14 @@ def _check_vat_cap_inheritance(conn: Connection, year: int | None = None) -> Aud
 
     yc, yp = _year_clause("je", "entry_date", year)
     rows = conn.execute(
-        "SELECT jel.account_code, COUNT(*) AS n_lines, MAX(acc.label) AS label "
+        "SELECT jel.account_code, COUNT(DISTINCT jel.id) AS n_lines, MAX(acc.label) AS label, "
+        "MIN(COALESCE(d.document_date, edl.vat_date, je.entry_date)) AS first_activity "
         "FROM journal_entry_lines jel "
         "JOIN journal_entries je ON je.id = jel.entry_id "
         "LEFT JOIN accounts acc ON acc.code = jel.account_code "
+        "LEFT JOIN allocations a ON a.bank_transaction_id = je.bank_transaction_id "
+        "LEFT JOIN documents d ON d.id = a.document_id AND d.is_void = 0 "
+        "LEFT JOIN entry_document_links edl ON edl.entry_id = je.id "
         f"WHERE 1=1{yc} "
         "GROUP BY jel.account_code "
         "ORDER BY jel.account_code",
@@ -1951,7 +1956,7 @@ def _check_vat_cap_inheritance(conn: Connection, year: int | None = None) -> Aud
     flagged: list[str] = []
     for r in rows:
         code = r["account_code"]
-        if code in overrides:
+        if vat_override_on(code, overrides, r["first_activity"]) is not None:
             continue
         for prefix, rate in DNA_VAT_DEDUCTIBILITY.items():
             if code.startswith(prefix):
@@ -1988,7 +1993,7 @@ def _check_vat_cap_inheritance(conn: Connection, year: int | None = None) -> Aud
                 count=len(flagged),
                 preview=preview,
                 suffix=suffix,
-                command="komptine accounts set-vat-deductibility <code> <rate>",
+                command=command,
             ),
         )
     return check(

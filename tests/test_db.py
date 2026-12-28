@@ -1438,6 +1438,15 @@ def test_a_database_of_an_older_history_gets_the_columns_later_migrations_add():
     assert "order_date" in {row["name"] for row in conn.execute("PRAGMA table_info(vehicles)")}
 
 
+def test_older_history_can_install_the_dated_vat_table():
+    conn = get_memory_connection()
+    init_db(conn)
+    conn.execute("INSERT INTO _migrations (name) VALUES ('100_other.sql')")
+    conn.execute("DROP TABLE account_vat_deductibility_periods")
+    assert "504_account_vat_deductibility.sql" in migrate(conn, shipped_path("migrations"))
+    assert conn.execute("SELECT COUNT(*) FROM account_vat_deductibility_periods").fetchone()[0] == 0
+
+
 def test_the_first_migration_is_the_first_file():
     files = sorted(path.name for path in shipped_path("migrations").glob("*.sql"))
     assert files[0] == FIRST_MIGRATION

@@ -418,6 +418,18 @@ class TestAccounts:
         resp = client.get("/accounts/999")
         assert resp.status_code == 404
 
+    def test_account_vat_deduction_is_dated_and_audited(self, client):
+        url = "/accounts/6122/vat-deductibility"
+        data = {"rate": "0.5", "effective_from": "2025-04-01", "basis": "Half business use"}
+        assert client.put(url, json={**data, "basis": " "}).status_code == 400
+        assert client.put(url, json={**data, "username": "other"}).status_code == 422
+        response = client.put(url, json=data)
+        assert response.status_code == 200
+        assert response.json()["changed"] is True
+        assert client.put(url, json=data).json()["changed"] is False
+        assert client.put(url, json={**data, "rate": "1.1"}).status_code in (400, 422)
+        assert client.put(url, json={"rate": "0.5"}).status_code == 422
+
     def test_seed_accounts(self, client):
         resp = client.post("/accounts/seed")
         assert resp.status_code == 200

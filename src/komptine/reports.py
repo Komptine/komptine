@@ -3348,6 +3348,7 @@ def dna_report(
         DNA_INCOME_DEDUCTIBILITY,
         DNA_VAT_DEDUCTIBILITY,
         company_input_vat_deductible,
+        has_dated_vat_decision,
         load_income_deductibility_overrides,
         load_vat_deductibility_overrides,
         resolve_income_deductibility,
@@ -3377,9 +3378,16 @@ def dna_report(
     # mapping, or an income override below 1 (the fines a book kept on 663 under the
     # earlier chart, migration 501).
     capped_by_override = [code for code, rate in income_overrides.items() if rate < 1]
+    mixed_use = [
+        code
+        for code in vat_overrides
+        if code.startswith("6")
+        and has_dated_vat_decision(code, vat_overrides, to_date)
+        and resolve_vat_deductibility(code, vat_overrides, on_date=to_date) < 1
+    ]
     extra_accts = sorted(
         a
-        for a in {*vehicle_overrides, *capped_by_override}
+        for a in {*vehicle_overrides, *capped_by_override, *mixed_use}
         if not any(a.startswith(p) for p in all_prefixes)
     )
     if extra_accts:
@@ -3472,7 +3480,7 @@ def dna_report(
         else:
             income_pct = resolve_income_deductibility(acct, income_overrides)
         vat_pct = resolve_vat_deductibility(
-            acct, vat_overrides, company_deductible=company_deductible
+            acct, vat_overrides, on_date=to_date, company_deductible=company_deductible
         )
         deductible = (expense * income_pct).quantize(Decimal("0.01"))
         non_deductible = expense - deductible

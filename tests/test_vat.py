@@ -1652,16 +1652,31 @@ def test_vat_expansion_adjustments_service_override(db_conn):
     assert adj["613190"][0] == Decimal("210.00")
 
 
-def test_cli_set_vat_deductibility_rejects_uncapped(monkeypatch):
-    """The CLI guard rejects an uncapped account code."""
+def test_cli_set_vat_deductibility_rejects_sales(monkeypatch, db_conn):
+    """A sales account cannot take an input VAT decision."""
     from click.testing import CliRunner
 
     from komptine.cli import main
 
-    # 700000 (sales) is uncapped → not a valid override target.
-    result = CliRunner().invoke(main, ["accounts", "set-vat-deductibility", "700000", "1.0"])
+    add_account(db_conn, "700000", "Sales", "income")
+    monkeypatch.setattr("komptine.cli._get_conn", lambda ctx: db_conn)
+    result = CliRunner().invoke(
+        main,
+        [
+            "accounts",
+            "set-vat-deductibility",
+            "700000",
+            "1.0",
+            "--effective-from",
+            "2026-01-01",
+            "--basis",
+            "Business use",
+            "--username",
+            "agent",
+        ],
+    )
     assert result.exit_code != 0
-    assert "not capped" in result.output
+    assert "purchase" in result.output
 
 
 # --- Reverse-charge box mapping ---

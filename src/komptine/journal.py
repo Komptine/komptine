@@ -30,6 +30,7 @@ from komptine.exceptions import (
 from komptine.vat import (
     AUTOLIQUIDATION_GRIDS,
     document_is_vat_neutral,
+    has_dated_vat_decision,
     load_company_vat_policy,
     load_vat_deductibility_overrides,
     resolve_vat_deductibility,
@@ -886,7 +887,10 @@ def expandable_line_entry_ids(conn: Connection, where: str, params: list) -> lis
 
 
 def _entry_documents_by_source(
-    conn: Connection, entry_ids: list[int]
+    conn: Connection,
+    entry_ids: list[int],
+    *,
+    recognition_dates: dict[tuple[int, str], str] | None = None,
 ) -> tuple[dict[int, dict[str, Decimal]], dict[int, dict[str, Decimal]]]:
     """``(direct, implied)`` documents per entry, each ``{document id: amount}``.
 
@@ -901,15 +905,15 @@ def _entry_documents_by_source(
     for batch in _batched(sorted(set(entry_ids)), _ID_BATCH // 3):
         placeholders = ",".join("?" * len(batch))
         rows = conn.execute(
-            "SELECT entry_id, doc_id, amount, source FROM ("
+            "SELECT entry_id, doc_id, amount, source, recognition_date FROM ("
             "  SELECT je.id AS entry_id, d.id AS doc_id, a.allocated_amount AS amount, "
-            "         'direct' AS source "
+            "         'direct' AS source, d.document_date AS recognition_date "
             "  FROM journal_entries je "
             "  JOIN allocations a ON a.bank_transaction_id = je.bank_transaction_id "
             "  JOIN documents d ON d.id = a.document_id AND d.is_void = 0 "
             f"  WHERE je.id IN ({placeholders}) "
             "  UNION ALL "
-            "  SELECT je.id, d.id, a.allocated_amount, 'implied' "
+            "  SELECT je.id, d.id, a.allocated_amount, 'implied', je.entry_date "
             "  FROM journal_entries je "
             "  JOIN bank_transaction_implied_vat iv "
             "    ON iv.bank_transaction_id = je.bank_transaction_id "
@@ -917,7 +921,7 @@ def _entry_documents_by_source(
             "  JOIN documents d ON d.id = a.document_id AND d.is_void = 0 "
             f"  WHERE je.id IN ({placeholders}) "
             "  UNION ALL "
-            "  SELECT je.id, d.id, edl.allocated_amount, 'direct' "
+            "  SELECT je.id, d.id, edl.allocated_amount, 'direct', edl.vat_date "
             "  FROM journal_entries je "
             "  JOIN entry_document_links edl ON edl.entry_id = je.id "
             "  JOIN documents d ON d.id = edl.document_id AND d.is_void = 0 "
@@ -928,6 +932,10 @@ def _entry_documents_by_source(
 
         for row in rows:
             target = direct if row["source"] == "direct" else implied
+            if recognition_dates is not None:
+                pair = row["entry_id"], row["doc_id"]
+                if target is direct or pair not in recognition_dates:
+                    recognition_dates[pair] = row["recognition_date"]
             target.setdefault(row["entry_id"], {})[row["doc_id"]] = abs(Decimal(str(row["amount"])))
     return direct, implied
 
@@ -1220,7 +1228,10 @@ def expansion_mixed_credit_shares(
 
 
 def expansion_document_shares(
-    conn: Connection, entry_ids: Collection[int]
+    conn: Connection,
+    entry_ids: Collection[int],
+    *,
+    recognition_dates: dict[tuple[int, str], str] | None = None,
 ) -> dict[tuple[int, str], tuple[tuple[Decimal, str], ...]]:
     """``(entry id, document id)`` → the ``(share, account code)`` its lines carry.
 
@@ -1254,7 +1265,9 @@ def expansion_document_shares(
         lines.update(_read_expandable_lines(conn, f"entry_id IN ({placeholders})", batch))
     if not lines:
         return {}
-    direct, implied = _entry_documents_by_source(conn, sorted(lines))
+    direct, implied = _entry_documents_by_source(
+        conn, sorted(lines), recognition_dates=recognition_dates
+    )
 
     shares: dict[tuple[int, str], tuple[tuple[Decimal, str], ...]] = {}
     for entry_id, entry_lines in lines.items():
@@ -1745,18 +1758,24 @@ def _vat_expansion_atoms(
         return []
 
     policy = load_company_vat_policy(conn)
+    vat_overrides = load_vat_deductibility_overrides(conn)
     # Split entries apportion the document between their postings. The weights
     # for sibling payments are needed even in a view of one instalment.
     weights = _split_entry_document_weights(conn, entry_ids)
     selected = set(entry_ids or [])
-    if selected and not policy.always_deductible:
+    if selected and (not policy.always_deductible or vat_overrides):
         lines = {
             (row["dvl_id"], row["recognition_date"])
             for row in rows
             if row["implied_entry"] is None
             and row["document_type"] in _PURCHASE_TYPES
             and row["vat_grid_code"] in AUTOLIQUIDATION_GRIDS
-            and not policy.deductible_on(row["recognition_date"])
+            and (
+                not policy.deductible_on(row["recognition_date"])
+                or has_dated_vat_decision(
+                    row["account_code"], vat_overrides, row["recognition_date"]
+                )
+            )
         }
         # Use the same cent allocation as a full report even when the caller
         # requests a single entry or the invoice spans two rendering batches.
@@ -1807,11 +1826,10 @@ def _vat_expansion_atoms(
                     signed_lines.get(row["entry_id"], []), doc_id, mixed_credits[doc_id]
                 )
 
-    vat_overrides = load_vat_deductibility_overrides(conn)
     atoms: list[VatExpansionAtom] = []
     # A VAT line's instalments share one rounding decision. Implied movements
     # and links recognised on a different day have independent VAT amounts.
-    rc_groups: dict[tuple[int, str, int | None], list[tuple[Row, Decimal]]] = {}
+    rc_groups: dict[tuple[int, str, int | None, Decimal], list[tuple[Row, Decimal]]] = {}
     for row in rows:
         acct = row["account_code"]
         doc_abs = abs(Decimal(str(row["amount_incl_vat"])))
@@ -1842,22 +1860,34 @@ def _vat_expansion_atoms(
         is_purchase = row["document_type"] in _PURCHASE_TYPES
         company_deductible = policy.deductible_on(row["recognition_date"])
 
-        # Reverse-charge purchases (grids 86/87/88) during a non-deductible period:
-        # self-assessed 21% Belgian VAT is owed on 451 (art. 51 §2 CTVA) with 0%
-        # input deduction, so the non-deductible VAT increases the cost/asset
-        # (art. 3:14 AR/CSA) and creates the matching 451 liability.
-        if is_purchase and not company_deductible and row["vat_grid_code"] in AUTOLIQUIDATION_GRIDS:
+        deductibility = (
+            resolve_vat_deductibility(
+                acct,
+                vat_overrides,
+                on_date=row["recognition_date"],
+                company_deductible=company_deductible,
+            )
+            if is_purchase
+            else Decimal("1")
+        )
+        # A reverse charge carries no supplier VAT. The unrecovered part of the
+        # self-assessment increases cost and the net 451 liability (art. 51 §2
+        # CTVA, art. 3:14 AR/CSA). Preserve pre-decision periods as booked.
+        if (
+            is_purchase
+            and row["vat_grid_code"] in AUTOLIQUIDATION_GRIDS
+            and deductibility < _ONE
+            and (
+                not company_deductible
+                or has_dated_vat_decision(acct, vat_overrides, row["recognition_date"])
+            )
+        ):
             raw_base = signed_base * proportion * weight
-            key = (row["dvl_id"], row["recognition_date"], row["implied_entry"])
+            key = (row["dvl_id"], row["recognition_date"], row["implied_entry"], deductibility)
             rc_groups.setdefault(key, []).append((row, raw_base))
             continue
 
         vat = (signed_vat * proportion * weight).quantize(Decimal("0.01"))
-        deductibility = (
-            resolve_vat_deductibility(acct, vat_overrides, company_deductible=company_deductible)
-            if is_purchase
-            else Decimal("1")
-        )
         deductible_vat = (vat * deductibility).quantize(Decimal("0.01"))
 
         if deductible_vat == Decimal("0"):
@@ -1885,13 +1915,14 @@ def _vat_expansion_atoms(
             )
         )
 
-    for items in rc_groups.values():
+    for (_line, _day, _implied, rate), items in rc_groups.items():
         # The input order can differ between a full scan and a selected entry.
         items.sort(key=lambda item: (item[0]["entry_id"], item[0]["line_id"]))
         cent = Decimal("0.01")
         total_base = sum((b.quantize(cent) for _r, b in items), _ZERO)
-        target_vat = (total_base * Decimal("0.21")).quantize(cent)
-        exact_vats = [b * Decimal("0.21") for _r, b in items]
+        due = (total_base * Decimal("0.21")).quantize(cent)
+        target_vat = due - (due * rate).quantize(cent)
+        exact_vats = [b * Decimal("0.21") * (_ONE - rate) for _r, b in items]
         rounded_vats = [v.quantize(cent) for v in exact_vats]
         diff_cents = int((target_vat - sum(rounded_vats, _ZERO)) * 100)
         if diff_cents != 0:

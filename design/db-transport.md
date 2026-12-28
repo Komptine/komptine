@@ -407,8 +407,10 @@ a file keeps its name once a database has run it.
 `schema.sql` cannot change a table a database already holds, and no file adds a column
 of the first schema. So before it changes anything, `migrate` refuses a database that
 holds recorded migrations, but not the first file, and lacks a column `schema.sql` has;
-it names the missing columns. A folder of migrations that does not exist raises: an install without it would
-otherwise report a database up to date.
+it names the missing columns. The check allows columns added by migrations and absent
+tables that a pending migration creates. If a table exists with missing columns,
+`CREATE TABLE IF NOT EXISTS` cannot repair it, so the column check still applies.
+A missing migrations folder raises an error to prevent a false report that the database is up to date.
 
 ## A database behind the code
 

@@ -317,6 +317,14 @@ class AccountIn(BaseModel):
     parent_code: str | None = None
 
 
+class AccountVatDeductibilityIn(BaseModel, extra="forbid"):
+    """The authenticated user supplies the basis for this dated decision."""
+
+    rate: Decimal
+    effective_from: str
+    basis: str
+
+
 class CloseYearIn(BaseModel):
     """Request body for closing a fiscal year."""
 
@@ -3919,7 +3927,11 @@ def create_app() -> FastAPI:
                     "income|expense), parent_code?} — add one (400 when the code exists). "
                     "POST /accounts/seed — add the bundled PCMN chart's missing accounts, "
                     "never changing one (stale_labels lists the accounts that keep a label "
-                    "their code had before it changed meaning). Both writes superuser only "
+                    "their code had before it changed meaning). "
+                    "PUT /accounts/{code}/vat-deductibility {rate, effective_from, basis} "
+                    "records a purchase account's input VAT fraction (0 to 1) from YYYY-MM-DD "
+                    "and audits the authenticated user. Filed or closed periods are protected. "
+                    "All account writes require a superuser "
                     "(403 for any other role)."
                 ),
                 "fx_rates": (
@@ -4188,6 +4200,26 @@ def create_app() -> FastAPI:
         try:
             account = add_account(conn, body.code, body.label, body.account_type, body.parent_code)
             return _dataclass_to_dict(account)
+        finally:
+            conn.close()
+
+    @app.put("/accounts/{code}/vat-deductibility", tags=["accounts"], include_in_schema=False)
+    def api_set_vat_deductibility(code: str, body: AccountVatDeductibilityIn, request: Request):
+        """Record a dated input VAT decision for one purchase account."""
+        from komptine.accounts import set_vat_deductibility
+
+        username = _require_vat_superuser(request)
+        conn = _conn()
+        try:
+            changed = set_vat_deductibility(
+                conn,
+                code,
+                body.rate,
+                effective_from=body.effective_from,
+                basis=body.basis,
+                username=username,
+            )
+            return {"changed": changed}
         finally:
             conn.close()
 

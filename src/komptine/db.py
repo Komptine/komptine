@@ -1339,8 +1339,17 @@ def _columns_added(migration_files: list[Path]) -> set[str]:
     }
 
 
-def _missing_columns(conn) -> list[str]:
-    """The ``table.column`` of ``schema.sql`` that the database does not have."""
+def _missing_columns(conn, pending: list[Path]) -> list[str]:
+    """Missing schema columns, excluding whole tables a pending migration creates."""
+    created = {
+        table
+        for path in pending
+        for table in re.findall(
+            r"^\s*CREATE TABLE IF NOT EXISTS (\w+)\s*\(",
+            path.read_text(encoding="utf-8"),
+            re.IGNORECASE | re.MULTILINE,
+        )
+    }
     reference = sqlite3.connect(":memory:")
     try:
         reference.executescript(_read_schema_sql())
@@ -1349,6 +1358,9 @@ def _missing_columns(conn) -> list[str]:
             "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"
         ).fetchall():
             held = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            # CREATE IF NOT EXISTS cannot repair a partially present table.
+            if not held and table in created:
+                continue
             wanted = [row[1] for row in reference.execute(f"PRAGMA table_info({table})")]
             missing += [f"{table}.{column}" for column in wanted if column not in held]
         return missing
@@ -1390,7 +1402,12 @@ def migrate(conn, migrations_dir: Path) -> list[str]:
         first
         and applied
         and FIRST_MIGRATION not in applied
-        and (missing := sorted(set(_missing_columns(conn)) - _columns_added(migration_files)))
+        and (
+            missing := sorted(
+                set(_missing_columns(conn, [f for f in migration_files if f.name not in applied]))
+                - _columns_added(migration_files)
+            )
+        )
     ):
         raise RuntimeError(
             "the database is older than the first schema of this version and cannot be brought"

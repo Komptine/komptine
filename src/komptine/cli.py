@@ -382,38 +382,42 @@ def accounts_add(
 
 @accounts.command("set-vat-deductibility")
 @click.argument("code")
-@click.argument("rate", type=Decimal)
-@click.option("--note", default=None, help="Optional reason for the override.")
+@click.argument("rate")
+@click.option("--effective-from", required=True, metavar="YYYY-MM-DD", help="First day covered.")
+@click.option("--username", required=True, help="Who decided (audited).")
+@click.option(
+    "--basis", "--note", "--reason", required=True, help="Why this rate applies (audited)."
+)
 @click.pass_context
 def accounts_set_vat_deductibility(
-    ctx: click.Context, code: str, rate: Decimal, note: str | None
+    ctx: click.Context, code: str, rate: str, effective_from: str, username: str, basis: str
 ) -> None:
-    """Set a per-account VAT-deductibility override (wins over the prefix cap).
+    """Set the deductible share of input VAT for a purchase account.
 
-    Only meaningful on an account whose 4-char prefix is capped by
-    DNA_VAT_DEDUCTIBILITY — an override just adjusts that cap. RATE is 0..1.
+    RATE runs from 0 to 1. For example, 0.50 records half business use.
+    The decision applies to the full account code until the next decision.
     """
-    from komptine.vat import is_vat_capped
+    from decimal import InvalidOperation
 
-    if not (Decimal("0") <= rate <= Decimal("1")):
-        raise click.ClickException(f"rate must be between 0 and 1, got {rate}")
-    if not is_vat_capped(code):
-        raise click.ClickException(
-            f"account {code} is not capped by any DNA prefix; overrides only adjust the prefix cap"
-        )
+    from komptine.accounts import set_vat_deductibility
+    from komptine.exceptions import ValidationError
+
+    try:
+        fraction = Decimal(rate)
+    except InvalidOperation as exc:
+        raise click.BadParameter("expected a number between 0 and 1", param_hint="RATE") from exc
 
     conn = _get_conn(ctx)
     try:
-        conn.execute(
-            "INSERT INTO account_vat_deductibility (account_code, rate, note) "
-            "VALUES (?, ?, ?) "
-            "ON CONFLICT(account_code) DO UPDATE SET "
-            "rate = excluded.rate, note = excluded.note, "
-            "updated_at = datetime('now')",
-            (code, str(rate), note),
+        changed = set_vat_deductibility(
+            conn, code, fraction, effective_from=effective_from, username=username, basis=basis
         )
-        conn.commit()
-        click.echo(f"Set VAT deductibility for {code} = {rate}")
+        if changed:
+            click.echo(f"Set VAT deductibility for {code} to {fraction} from {effective_from}")
+        else:
+            click.echo(f"VAT deductibility for {code} unchanged from {effective_from}")
+    except ValidationError as exc:
+        raise click.ClickException(str(exc)) from exc
     finally:
         conn.close()
 
@@ -466,19 +470,26 @@ def accounts_set_doc_required(
 @accounts.command("list-vat-deductibility")
 @click.pass_context
 def accounts_list_vat_deductibility(ctx: click.Context) -> None:
-    """List per-account VAT-deductibility overrides."""
+    """List dated input VAT decisions and any earlier undated overrides."""
     conn = _get_conn(ctx)
     try:
         rows = conn.execute(
-            "SELECT account_code, rate, note, updated_at "
-            "FROM account_vat_deductibility ORDER BY account_code"
+            "SELECT account_code, effective_from, rate, basis, username, updated_at "
+            "FROM account_vat_deductibility_periods "
+            "UNION ALL SELECT account_code, NULL, rate, note, NULL, updated_at "
+            "FROM account_vat_deductibility ORDER BY account_code, effective_from"
         ).fetchall()
         if not rows:
             click.echo("No VAT-deductibility overrides configured.")
             return
         for r in rows:
-            note = f"  — {r['note']}" if r["note"] else ""
-            click.echo(f"{r['account_code']}  {r['rate']}{note}  (updated {r['updated_at']})")
+            since = f"from {r['effective_from']}" if r["effective_from"] else "legacy baseline"
+            who = f"  by {r['username']}" if r["username"] else ""
+            basis = f"  — {r['basis']}" if r["basis"] else ""
+            click.echo(
+                f"{r['account_code']}  {r['rate']}  {since}{who}{basis}"
+                f"  (updated {r['updated_at']})"
+            )
     finally:
         conn.close()
 

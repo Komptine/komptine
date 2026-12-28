@@ -70,6 +70,29 @@ document and never will is marked with a written reason:
 `uv run compta <slug> bank set-doc-not-required <tx_id> --reason "…" --username agent` (`--clear`
 withdraws the mark).
 
+## Mixed-use purchases
+
+Use the company's documented share of use for taxable transactions (art. 45 §1 CTVA).
+If the share or its start date is unclear, record the question in `decisions.md` for the
+human to confirm. Never guess a percentage. A decision covers the **whole account**.
+Use separate purchase accounts when two purchases have different deductible shares.
+
+For example, suppose a subscription on account `612900` has 50% documented taxable use
+from 1 April 2026. A €121.00 invoice (€100.00 plus €21.00 VAT) then gives €10.50
+deductible VAT and €110.50 expense for a company entitled to deduct.
+
+```bash
+uv run compta <slug> accounts list-vat-deductibility
+uv run compta <slug> accounts set-vat-deductibility 612900 0.50 --effective-from 2026-04-01 \
+  --basis "Usage log shows 50% taxable use, art. 45 §1 CTVA" --username agent
+```
+
+For each purchase, komptine uses the latest decision in force on its VAT recognition
+date (normally the invoice date). A March invoice paid in April keeps its March rate.
+The writer refuses dates in or before a closed or filed period. The company’s VAT
+eligibility still governs whether it may deduct anything. Income tax deductibility
+is separate.
+
 ## Known limits
 
 - komptine counts an invoice once it is linked to a booked payment or a journal entry. Invoices

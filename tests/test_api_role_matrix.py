@@ -479,6 +479,25 @@ def test_user_keeps_the_writes_of_its_domains(client, fake):
     assert row["notes"] == "checked"
 
 
+def test_vat_deduction_records_the_authenticated_superuser(client, fake):
+    from komptine.audit import get_audit_log
+
+    account = {"code": "612900", "label": "Services", "account_type": "expense"}
+    assert client.post("/accounts", json=account, auth=("boss", "pw")).status_code == 201
+    response = client.put(
+        "/accounts/612900/vat-deductibility",
+        json={"rate": "0.50", "basis": "Usage log", "effective_from": "2026-04-01"},
+        auth=("boss", "pw"),
+    )
+    assert response.status_code == 200, response.text
+    conn = fake()
+    try:
+        (event,) = get_audit_log(conn, "account_vat_deductibility", "612900")
+        assert event["username"] == "boss"
+    finally:
+        conn.close()
+
+
 def test_superuser_keeps_its_writes(client, fake):
     response = client.put("/company-info/name", json={"value": "Renamed SA"}, auth=("boss", "pw"))
     assert response.status_code == 200
@@ -1350,6 +1369,7 @@ REVIEWED_SUPERUSER_ROUTES = frozenset(
         "POST /vat/regularisations",
         "POST /vat/submission",
         "POST /vat/submissions/import-csv",
+        "PUT /accounts/{code}/vat-deductibility",
         "POST /vehicles",
         "POST /vehicles/{vehicle_id}/assets",
         "POST /vehicles/{vehicle_id}/expense-accounts",

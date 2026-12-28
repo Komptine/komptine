@@ -5,6 +5,8 @@ from __future__ import annotations
 import csv
 import logging
 from dataclasses import dataclass
+from datetime import date
+from decimal import Decimal
 from pathlib import Path
 
 from komptine.db import Connection, IntegrityError, Row, shipped_path
@@ -392,6 +394,178 @@ def list_accounts(
             "SELECT code, label, account_type, parent_code, is_active FROM accounts ORDER BY code"
         ).fetchall()
     return [_row_to_account(r) for r in rows]
+
+
+def _check_vat_decision_dependencies(
+    conn: Connection, code: str, start: str, rate: Decimal
+) -> None:
+    """A later invoice can feed a locked acquisition, posting or booked VAT loss."""
+    from komptine.exceptions import ValidationError
+    from komptine.fixed_assets import _allocated_document_vat
+    from komptine.journal import expansion_document_shares
+    from komptine.vat import (
+        DEDUCTION_WINDOW_YEARS,
+        has_dated_vat_decision,
+        load_company_vat_policy,
+        load_vat_deductibility_overrides,
+        resolve_vat_deductibility,
+    )
+
+    # A decision ends the day before the next one on this account. Only annual
+    # locks freeze postings and depreciation. A filed VAT quarter alone does not.
+    year, end, written_off = conn.execute(
+        "SELECT (SELECT MAX(year) FROM ("
+        " SELECT year FROM year_snapshots WHERE superseded_at IS NULL UNION ALL"
+        " SELECT year FROM annual_filings WHERE bnb_filed_at IS NOT NULL"
+        " OR biztax_filed_at IS NOT NULL)),"
+        " COALESCE(date(MIN(effective_from), '-1 day'), '9999-12-31'),"
+        " EXISTS(SELECT 1 FROM vat_write_offs)"
+        " FROM account_vat_deductibility_periods WHERE account_code=? AND effective_from>?",
+        (code, start),
+    ).fetchone()
+    if not year and not written_off:
+        return
+    overrides = load_vat_deductibility_overrides(conn)
+    # The first dated decision on a capped account also changes how much
+    # of an expired claim is left to write off, even at the same percentage.
+    if resolve_vat_deductibility(code, overrides, on_date=start) == rate and (
+        rate == 1 or has_dated_vat_decision(code, overrides, start)
+    ):
+        return
+    cutoff = f"{year}-12-31" if year else ""
+    if year and code.startswith("2"):
+        ids = [
+            row[0]
+            for row in conn.execute(
+                "SELECT bank_transaction_id FROM fixed_assets WHERE asset_account=?"
+                " AND is_void=0 AND acquisition_date<=? AND bank_transaction_id IS NOT NULL"
+                " AND recoverable_vat_override IS NULL",
+                (code, cutoff),
+            ).fetchall()
+        ]
+        if any(start <= day <= end for _, _, day, _ in _allocated_document_vat(conn, ids)):
+            raise ValidationError(f"Account {code} affects a fixed asset locked through {year}")
+
+    # The implied branch uses the payment date, already covered by the cutoff.
+    # Follow the two other paths at their own recognition dates. A split payment
+    # holds only the accounts to which this invoice actually contributes.
+    rows = conn.execute(
+        "WITH entries AS (SELECT j.id, j.entry_date, j.bank_transaction_id"
+        " FROM journal_entries j JOIN journal_entry_lines l ON l.entry_id=j.id"
+        " WHERE l.account_code=? AND j.journal_code<>'OUV'),"
+        " links(entry_id, posted, doc, day) AS ("
+        " SELECT j.id,j.entry_date,a.document_id,d.document_date FROM entries j"
+        " JOIN allocations a ON a.bank_transaction_id=j.bank_transaction_id"
+        " JOIN documents d ON d.id=a.document_id UNION ALL"
+        " SELECT j.id,j.entry_date,e.document_id,e.vat_date FROM entries j"
+        " JOIN entry_document_links e ON e.entry_id=j.id)"
+        " SELECT DISTINCT l.entry_id,l.doc,l.day,w.expiry_year FROM links l"
+        " JOIN documents d ON d.id=l.doc AND d.is_void=0"
+        " LEFT JOIN vat_write_offs w ON w.expiry_year=CAST(substr(d.document_date,1,4) AS INT)+?"
+        " AND (json_array_length(w.breakdown_json)=0 OR EXISTS"
+        " (SELECT 1 FROM json_each(w.breakdown_json) i"
+        " WHERE json_extract(i.value,'$.document_id')=l.doc))"
+        " WHERE l.day BETWEEN ? AND ? AND (l.posted<=? OR w.id IS NOT NULL)"
+        " AND d.document_type IN ('purchase_invoice','credit_note_purchase_reversal')"
+        " AND EXISTS (SELECT 1 FROM document_vat_lines v WHERE v.document_id=l.doc"
+        " AND (CAST(v.vat_amount AS NUMERIC)<>0 OR v.vat_grid_code IN ('86','87','88')))",
+        (code, DEDUCTION_WINDOW_YEARS, start, end, cutoff),
+    ).fetchall()
+    if not rows:
+        return
+    shares = expansion_document_shares(conn, {r["entry_id"] for r in rows})
+    policy = load_company_vat_policy(conn)
+    for row in rows:
+        parts = shares.get((row["entry_id"], row["doc"]), ())
+        if not policy.deductible_on(row["day"]) or (parts and not any(a == code for _, a in parts)):
+            continue
+        # Older bookings may have no expandable bank leg. The write-off still
+        # rests on the expense line linked to the document in that case.
+        if row["expiry_year"]:
+            raise ValidationError(
+                f"Account {code} affects the VAT write-off for {row['expiry_year']}. "
+                "Delete the write-off first or choose a later date."
+            )
+        if parts:
+            raise ValidationError(f"Account {code} affects a journal entry locked through {year}")
+
+
+def set_vat_deductibility(
+    conn: Connection,
+    account_code: str,
+    rate: Decimal,
+    *,
+    effective_from: str,
+    basis: str,
+    username: str,
+) -> bool:
+    """Record the deductible share of a purchase account's input VAT from a date.
+
+    An earlier undated decision remains the baseline. A correction at the same
+    date replaces just that decision, with both versions in the audit trail.
+    Return False if the recorded rate and basis already match.
+    """
+    from komptine.audit import log_audit, require_audit_identity
+    from komptine.company import _latest_locked_vat_date
+    from komptine.exceptions import ValidationError
+    from komptine.vat import is_vat_capped
+
+    username, basis = require_audit_identity(
+        "set_vat_deductibility", username=username, reason=basis
+    )
+    if not isinstance(rate, Decimal) or not rate.is_finite() or not 0 <= rate <= 1:
+        raise ValidationError("VAT deduction rate must be a finite number between 0 and 1")
+    try:
+        if date.fromisoformat(effective_from).isoformat() != effective_from:
+            raise ValueError
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("effective_from must be a calendar date in YYYY-MM-DD") from exc
+
+    # Check locks and write the decision and audit entry in one transaction,
+    # preserving any work the caller already has in progress.
+    conn.execute("SAVEPOINT account_vat_decision")
+    try:
+        if get_account(conn, account_code) is None:
+            raise ValidationError(f"Unknown account {account_code}")
+        if not account_code.startswith(("2", "6")) and not is_vat_capped(account_code):
+            raise ValidationError(f"Account {account_code} is not a purchase account")
+        locked_through = _latest_locked_vat_date(conn)
+        if locked_through and effective_from <= locked_through:
+            raise ValidationError(f"VAT is locked through {locked_through}. Choose a later date.")
+        previous = conn.execute(
+            "SELECT rate, basis FROM account_vat_deductibility_periods "
+            "WHERE account_code = ? AND effective_from = ?",
+            (account_code, effective_from),
+        ).fetchone()
+        if previous and Decimal(previous["rate"]) == rate and previous["basis"] == basis:
+            return False
+        _check_vat_decision_dependencies(conn, account_code, effective_from, rate)
+        conn.execute(
+            "INSERT INTO account_vat_deductibility_periods "
+            "(account_code, effective_from, rate, basis, username) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(account_code, effective_from) DO UPDATE SET "
+            "rate = excluded.rate, basis = excluded.basis, username = excluded.username, "
+            "updated_at = datetime('now')",
+            (account_code, effective_from, str(rate), basis, username),
+        )
+        log_audit(
+            conn,
+            username,
+            "update" if previous else "create",
+            "account_vat_deductibility",
+            account_code,
+            {
+                "effective_from": effective_from,
+                "rate": {"old": previous["rate"] if previous else None, "new": str(rate)},
+                "basis": {"old": previous["basis"] if previous else None, "new": basis},
+            },
+        )
+    except BaseException:
+        conn.execute("ROLLBACK TO account_vat_decision")
+        raise
+    finally:
+        conn.execute("RELEASE account_vat_decision")
+    return True
 
 
 def set_doc_required(
