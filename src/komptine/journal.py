@@ -29,6 +29,7 @@ from komptine.exceptions import (
     UnbalancedEntryError,
     ValidationError,
 )
+from komptine.exercise import exercise_of, load_closing
 from komptine.locked_years import hold, holds, years_read_through
 from komptine.vat import (
     AUTOLIQUIDATION_GRIDS,
@@ -169,19 +170,20 @@ def payment_document_hold(
     """
     from komptine.year_close import year_lock
 
+    closing = load_closing(conn)
     rows = conn.execute(
         "SELECT d.id, d.document_date FROM allocations a "
         "JOIN documents d ON d.id = a.document_id AND d.is_void = 0 "
-        "WHERE a.bank_transaction_id = ? AND substr(d.document_date, 1, 4) != ? "
+        f"WHERE a.bank_transaction_id = ? AND {closing.sql_year('d.document_date')} != ? "
         "ORDER BY d.document_date, d.id",
-        (bank_tx_id, entry_date[:4]),
+        (bank_tx_id, closing.year_of(entry_date)),
     ).fetchall()
     locks: dict[int, str | None] = {}
     for row in rows:
         day = row["document_date"]
         if not day[:4].isdigit():
             continue
-        year = int(day[:4])
+        year = closing.year_of(day)
         if year not in locks:
             locks[year] = year_lock(conn, year)
         if not locks[year] or (locks[year] == "BNB-filed" and not filed):
@@ -364,7 +366,7 @@ def _years_a_new_entry_reaches(
     conn: Connection, date: str, bank_transaction_id: int | None
 ) -> frozenset[int]:
     """The years that will read an entry: its own, and those of its payment's documents."""
-    years = frozenset({int(date[:4])})
+    years = frozenset({exercise_of(conn, date)})
     if bank_transaction_id is None:
         return years
     return years | years_read_through(conn, bank_tx_ids=[bank_transaction_id])
@@ -384,15 +386,20 @@ def _filed_years_its_documents_answer_for(
         return frozenset()
     from komptine.year_close import bnb_filed_calendar_years
 
+    closing = load_closing(conn)
     rows = conn.execute(
-        "SELECT DISTINCT substr(d.document_date, 1, 4) AS year FROM allocations a "
+        "SELECT DISTINCT d.document_date FROM allocations a "
         "JOIN documents d ON d.id = a.document_id AND d.is_void = 0 "
         "WHERE a.bank_transaction_id = ?",
         (bank_transaction_id,),
     ).fetchall()
     filed = bnb_filed_calendar_years(conn)
-    entry_year = int(date[:4])
-    years = {int(r["year"]) for r in rows if r["year"] and r["year"].isdigit()}
+    entry_year = closing.year_of(date)
+    years = {
+        closing.year_of(r["document_date"])
+        for r in rows
+        if r["document_date"] and r["document_date"][:4].isdigit()
+    }
     return frozenset(year for year in years if year < entry_year and year in filed)
 
 
@@ -2007,7 +2014,8 @@ def _vat_expansion_atoms(
 
     from komptine.year_close import legacy_credit_note_years
 
-    legacy_years = {str(year) for year in legacy_credit_note_years(conn)}
+    legacy_years = legacy_credit_note_years(conn)
+    closing = load_closing(conn) if legacy_years else None
     # Mixed credit notes (positive credited subtotals + negative charged subtotals)
     # on a gross split entry (lines on both sides, e.g. Dr 600 121.00 for goods and
     # Cr 416 150.00 for a returned deposit) attribute each subtotal strictly to the
@@ -2052,7 +2060,7 @@ def _vat_expansion_atoms(
         proportion = alloc_abs / doc_abs if doc_abs else Decimal("1")
         raw_vat = Decimal(str(row["vat_amount"]))
         raw_base_val = Decimal(str(row["base_amount"]))
-        legacy = row["recognition_date"][:4] in legacy_years
+        legacy = closing is not None and closing.year_of(row["recognition_date"]) in legacy_years
         mixed_split = mixed_split_cache.get((row["entry_id"], row["document_id"]))
         if not legacy and mixed_split is not None and mixed_split[0] == "gross_split":
             _, pos_w, neg_w = mixed_split

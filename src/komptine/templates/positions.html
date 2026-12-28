@@ -105,7 +105,7 @@
   {# -- Per-account EUR carrying (sole source of non-EUR B/S value) -- #}
   {% if carrying_by_account %}
   <div class="report-section-title" style="margin-top:24px; margin-bottom:4px">
-    <span>{{ _("Balance-sheet carrying by account ({date})", date=year ~ "-12-31") }}</span>
+    <span>{{ _("Balance-sheet carrying by account ({date})", date=last_day(year)) }}</span>
   </div>
   <div style="font-size:12px; color:var(--ink-4); margin-bottom:8px">{{ _("EUR carrying value per non-EUR account, sourced solely from the position register (cost / LCM / mark-to-market).") }}</div>
   <table class="table" style="font-size:13px; max-width:500px">
@@ -126,7 +126,7 @@
   {# -- Coverage check -- #}
   {% if coverage_mismatches %}
   <div class="report-section-title" style="margin-top:24px; margin-bottom:4px">
-    <span style="color:var(--bad)">{{ _("Coverage gaps ({date})", date=year ~ "-12-31") }}</span>
+    <span style="color:var(--bad)">{{ _("Coverage gaps ({date})", date=last_day(year)) }}</span>
   </div>
   <div style="font-size:12px; color:var(--ink-4); margin-bottom:8px">{{ _("Non-EUR B/S accounts where position quantities don't match journal balances.") }}</div>
   <table class="table" style="font-size:13px; max-width:700px">
@@ -199,7 +199,7 @@
 {% if currency_balances %}
 <div style="padding: 20px 32px 0">
   <div class="report-section-title" style="margin-bottom:8px">
-    <span>{{ _("Balance by currency ({date})", date=year ~ "-12-31") }}</span>
+    <span>{{ _("Balance by currency ({date})", date=last_day(year)) }}</span>
   </div>
   <table class="ledger-table">
     <thead>

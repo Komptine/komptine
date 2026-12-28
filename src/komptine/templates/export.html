@@ -29,15 +29,15 @@
   </div>
 
   <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 32px">
-    <a href="/export/balance-sheet.xlsx?date={{ year }}-12-31" class="export-card" download>
+    <a href="/export/balance-sheet.xlsx?date={{ last_day(year) }}" class="export-card" download>
       <div class="export-card-title">{{ _("Balance sheet") }}</div>
-      <div class="export-card-desc">{{ _("Assets, liabilities &amp; equity at {date}", date=year ~ "-12-31") }}</div>
+      <div class="export-card-desc">{{ _("Assets, liabilities &amp; equity at {date}", date=last_day(year)) }}</div>
     </a>
-    <a href="/export/pnl.xlsx?from={{ year }}-01-01&to={{ year }}-12-31" class="export-card" download>
+    <a href="/export/pnl.xlsx?from={{ first_day(year) }}&to={{ last_day(year) }}" class="export-card" download>
       <div class="export-card-title">{{ _("P&amp;L") }}</div>
       <div class="export-card-desc">{{ _("Income statement for FY {year}", year=year) }}</div>
     </a>
-    <a href="/export/trial-balance.xlsx?from_date={{ year }}-01-01&to_date={{ year }}-12-31" class="export-card" download>
+    <a href="/export/trial-balance.xlsx?from_date={{ first_day(year) }}&to_date={{ last_day(year) }}" class="export-card" download>
       <div class="export-card-title">{{ _("Trial balance") }}</div>
       <div class="export-card-desc">{{ _("All accounts with period movements") }}</div>
     </a>
@@ -80,6 +80,9 @@
 
   {% if not sole_proprietor %}
   <div data-tab-panel="bnb" class="hidden">
+  {% if other_closing %}
+  <p>{{ _("The company closes its financial year on {date} (month-day). The annual accounts for the NBB are only available for a year closing on 31 December.", date=other_closing) }}</p>
+  {% else %}
   {# ── XBRL — BNB Annual Accounts ────────────────────────── #}
   {% set fy_start = request.query_params.get("fy_start", "") %}
   {% set fy_sfx = "&fy_start=" ~ fy_start if fy_start else "" %}
@@ -1345,6 +1348,7 @@
 
   {% endif %}
   </div>{# /xbrl-section #}
+  {% endif %}{# other_closing #}
 
   </div>{# /bnb #}
   {% endif %}

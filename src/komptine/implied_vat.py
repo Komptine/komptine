@@ -60,11 +60,13 @@ _READERS = (
 
 def _first_held(conn: Connection, readers) -> HeldSource | None:
     """The first of ``readers`` (rows of :data:`_READERS`) in a closed or BNB-filed year."""
+    from komptine.exercise import load_closing
     from komptine.year_close import year_lock
 
+    closing = load_closing(conn)
     locks: dict[int, str | None] = {}
     for reader in readers:
-        year = int(reader["day"][:4])
+        year = closing.year_of(reader["day"])
         if year not in locks:
             locks[year] = year_lock(conn, year)
         if locks[year]:

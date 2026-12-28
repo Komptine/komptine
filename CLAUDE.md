@@ -201,8 +201,8 @@ Long form — the rules, guards and lessons inside each — in [`design/modules.
 | `i18n.py` | The dashboard's languages: English in the templates and `dashboard.py`, one `locales/<code>.json` per other language (FR, NL), the top-right switch's cookie; an engine's message a page shows is `M_(…)`, printed unchanged by the CLI/API; `tests/test_i18n.py` keeps every catalogue complete (`design/i18n.md`) |
 | `workspace.py` | Local mode: `komptine setup <slug>` creates `~/komptine/<slug>/` (SQLite DB, documents folder, users, logs, `.env`) and bootstraps the company; refuses a cloud-synced folder, a network share and a git checkout |
 | `demo.py` | `komptine demo`: an invented company with one year of books, kept by running the playbook's own commands on statements and e-invoices it writes; its test is the playbook's end-to-end run. ⛔ Identifiers are computed at run time, never written out |
-| `fiches.py` | 281.50 fee-fiches / 325.50 relevé (Belcotax) generator. Beneficiary identity: superuser and user only |
-| `form275f.py` | Form 275F (tax-haven payments, due once their **total** reaches €100k) computation + official PDF. Superuser+user only |
+| `fiches.py` | 281.50 fee-fiches / 325.50 relevé (Belcotax) generator |
+| `form275f.py` | Form 275F (tax-haven payments, due once their **total** reaches €100k) computation + official PDF |
 | `form275u.py` | Relevé 275 U (déduction pour investissement) on the official codes 8310→8370 + per-asset annex. Refuses to **emit** over an undecided art. 75 verdict, an unrecorded `small_company` or an acquisition with no recorded category. Such acquisitions compute at the ordinary rate. Superuser+user only |
 | `vehicles.py` | Vehicle register + art. 66 deductibility (fuel vs other costs, car depreciation via the asset link); API/dashboard writes commit with their audit row |
 | `biztax.py` | ISoc/VenB computation (no XBRL export); `compute_fiscal_tax` is the engine behind the synthetic 670/450 |
@@ -212,11 +212,12 @@ Long form — the rules, guards and lessons inside each — in [`design/modules.
 | `biztax_fillsheet.py` | The return on the **official** 275.1.A / 275U codes, amounts as `1234,56`, to TYPE into BizTax. ⛔ komptine's Cadre line numbers (1301, 1701, 1801…) are NOT official codes. Reports what it cannot map (`blockers`), never guesses |
 | `doctor.py` | `komptine doctor` / `GET /doctor` (`komptine-doctor/1`): each playbook step's status from komptine's own checks and the step to work on now; read-only, no rule of its own. See `design/doctor.md` |
 | `tax_advice.py` | `tax_facts`: the figures behind the tax advice, from the return and the accounts — no tax rule of its own; `publish_advice` / `render_advice` for the « Conseil fiscal » page (Markdown, HTML inside it shown as text) |
-| `biztax_pdf.py` | The ISoc computation's PDF for the administration: the return's figures only |
+| `biztax_pdf.py` | The ISoc computation's PDF for the administration |
 | `bnb.py` | BNB XBRL/iXBRL export: PCMN→rubric aggregation, reclassifications, identification guard, annex text |
-| `bnb_import.py` | Import of a filed CBSO XBRL by **inverting `bnb`'s emission tables** (never a second mapping): comparatives + identity (`import_prior_xbrl`, audited) and the opening draft (`opening_draft`). Unread facts are listed, never dropped |
+| `bnb_import.py` | Import of a filed CBSO XBRL by **inverting `bnb`'s emission tables** (never a second mapping): comparatives + identity (`import_prior_xbrl`, audited) and the opening draft (`opening_draft`) |
+| `exercise.py` | The closing date (`financial_year_end`): exercise ↔ dates. ⛔ Never `date.year` or `f"{year}-12-31"` for an exercise (`design/financial-year.md`) |
 | `company.py` | Settings in `company_info`. `is_sole_proprietor` selects books only (`pp`, owner equity 109). One validated, audited writer `set_company` (`komptine company set/show`), never raw SQL. The deposit's only source of name and numbers; numbers and model refused once anything is filed. `is_partnership`: an SNC/VOF or SComm/CommV, from the form's name (`legal_form_code`) |
-| `bnb_identity.py` | The yearly BNB identity from the CLI: identification, directors, annex texts — audited writers that start from the inherited copy (`komptine bnb identity`, `komptine bnb directors`, `komptine bnb set-text`); never a write a BNB-filed year inherits |
+| `bnb_identity.py` | The yearly BNB identity from the CLI: identification, directors, annex texts — audited writers that start from the inherited copy (`komptine bnb identity` / `directors` / `set-text`); never a write a BNB-filed year inherits |
 | `intercompany.py` | Cross-company reconciliation; config single-sourced in the canonical company's DB (`company_info.intercompany_canonical`) |
 
 ## API Surface

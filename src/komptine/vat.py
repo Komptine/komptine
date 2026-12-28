@@ -1208,7 +1208,7 @@ def load_company_vat_policy(conn: Connection) -> VatDeductibilityPolicy:
     year under an exempt/franchise/non-VAT-registered identity, those pre-upgrade
     closed/filed years keep their historical ``deductible=True`` treatment so upgrading
     komptine never retroactively invalidates filed accounts, while open years from the
-    next January 1 onward use the current identity's ``deductible=False``.
+    next exercise onward use the current identity's ``deductible=False``.
     """
     try:
         rows = conn.execute(
@@ -1249,7 +1249,9 @@ def load_company_vat_policy(conn: Connection) -> VatDeductibilityPolicy:
             except OperationalError:
                 pass
         if legacy_years:
-            cutoff = f"{max(legacy_years) + 1}-01-01"
+            from komptine.exercise import exercise_start
+
+            cutoff = exercise_start(conn, max(legacy_years) + 1)
             return VatDeductibilityPolicy(((None, True), (cutoff, False)), owner_account)
     return VatDeductibilityPolicy(((None, current),), owner_account)
 
@@ -1988,10 +1990,11 @@ def import_submission(
             raise ValidationError(msg)
 
     from komptine.vat_filing import refuse_submission_write
-    from komptine.year_close import check_year_closed
+    from komptine.year_close import check_year_closed_for_date
 
     if not (data["submission_date"] or "").strip() and not data["grids"]:
-        check_year_closed(conn, data["year"])
+        month = int(data["period"]) * (3 if data["period_type"] == "quarter" else 1)
+        check_year_closed_for_date(conn, f"{data['year']}-{month:02d}-28")
     refuse_submission_write(conn, data["year"], data["period"], data["period_type"])
 
     period_label = f"{data['year']}-{data['period_type'][0].upper()}{data['period']}"
@@ -2203,7 +2206,7 @@ def update_submission(
     late return recorded without its date would read as deducted in time.
     """
     from komptine.vat_filing import refuse_submission_write
-    from komptine.year_close import check_year_closed
+    from komptine.year_close import check_year_closed_for_date
 
     refuse_submission_write(conn, year, period, period_type)
 
@@ -2227,7 +2230,8 @@ def update_submission(
     new_date = submission_date if submission_date is not None else row["submission_date"]
 
     if not (new_date or "").strip():
-        check_year_closed(conn, year)
+        month = period * (3 if period_type == "quarter" else 1)
+        check_year_closed_for_date(conn, f"{year}-{month:02d}-28")
         if new_grids:
             raise ValidationError(
                 f"{label}: give its submission_date with the filed return's grids"

@@ -12,6 +12,7 @@ from openpyxl.utils import get_column_letter
 
 from komptine.branding import display_name
 from komptine.db import Connection, sql_money_sum
+from komptine.exercise import exercise_end, exercise_start
 from komptine.vat import _normalize_grid_keys, parse_submission_grids, submission_is_filed
 
 
@@ -253,8 +254,8 @@ def write_workbook_xlsx(
     )
     from komptine.vat import reconciliation_summary
 
-    from_date = f"{year}-01-01"
-    to_date = f"{year}-12-31"
+    from_date = exercise_start(conn, year)
+    to_date = exercise_end(conn, year)
     as_of = to_date
 
     wb = Workbook()

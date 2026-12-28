@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 from komptine.branding import display_name
 from komptine.company import require_corporate
 from komptine.db import Connection, OperationalError, sql_money_sum
+from komptine.exercise import Closing, exercise_of, load_closing
 from komptine.i18n import M_
 from komptine.locked_years import FILED_PROVISION_WAY_OUT, holds
 
@@ -614,8 +615,8 @@ def _ouv_balance(conn: Connection, prefix: str) -> Decimal:
 
 def _first_fiscal_year(conn: Connection) -> int | None:
     """Earliest year with any journal entry (the OUV year), or None if empty."""
-    row = conn.execute("SELECT MIN(substr(entry_date, 1, 4)) AS y FROM journal_entries").fetchone()
-    return int(row["y"]) if row["y"] is not None else None
+    row = conn.execute("SELECT MIN(entry_date) AS d FROM journal_entries").fetchone()
+    return exercise_of(conn, row["d"]) if row["d"] is not None else None
 
 
 def _results_equity_flow(pnl) -> Decimal:
@@ -660,13 +661,12 @@ def _accumulated_pnl(
     if first_year is None:
         return ZERO
     total = ZERO
+    closing = load_closing(conn)
     for y in range(first_year, through_year + 1):
         # Quantize each year's result (the books are kept to the cent), so the
         # year-over-year increment equals ``result_of_period`` exactly and the
         # Cadre I lines reconcile to the penny.
-        total += _results_equity_flow(
-            profit_and_loss(conn, f"{y}-01-01", f"{y}-12-31", _cache=_cache)
-        )
+        total += _results_equity_flow(profit_and_loss(conn, *closing.bounds(y), _cache=_cache))
     return total
 
 
@@ -729,8 +729,9 @@ def compute_cadre_i(conn: Connection, year: int, *, _cache: dict | None = None) 
     exercise = exercise_for_year(conn, year)
     exercise_start, exercise_end = exercise[0], exercise[-1]
 
-    to_date = f"{exercise_end}-12-31"
-    prior_end = f"{exercise_start - 1}-12-31"
+    closing = load_closing(conn)
+    to_date = closing.end(exercise_end)
+    prior_end = closing.end(exercise_start - 1)
 
     # OUV-only opening of the results-equity accounts.
     ouv_results = (_ouv_balance(conn, "13") + _ouv_balance(conn, "14")).quantize(_Q)
@@ -749,7 +750,7 @@ def compute_cadre_i(conn: Connection, year: int, *, _cache: dict | None = None) 
     result_of_period = ZERO
     period_flow = ZERO  # the result, with what its appropriation moved out of 13/14
     for y in exercise:
-        pnl_y = profit_and_loss(conn, f"{y}-01-01", f"{y}-12-31", _cache=_cache)
+        pnl_y = profit_and_loss(conn, *closing.bounds(y), _cache=_cache)
         result_of_period += pnl_y.net_result.quantize(_Q)
         period_flow += _results_equity_flow(pnl_y)
     result_of_period = result_of_period.quantize(_Q)
@@ -842,7 +843,7 @@ def compute_cadre_iii(conn: Connection, year: int, *, _cache: dict | None = None
 
     # The art. 198 §1 9° car-benefit share (1206) is a return-level DNA, not
     # an account: it joins the add-back total and gets a row of its own.
-    car_benefit_dna = exercise_car_benefit_dna(conn, exercise, f"{year}-12-31")
+    car_benefit_dna = exercise_car_benefit_dna(conn, exercise, load_closing(conn).end(year))
     if car_benefit_dna != ZERO:
         atn = sum(
             (rec.atn_amount for y in exercise if (rec := load_car_benefit(conn, y)) is not None),
@@ -1009,6 +1010,20 @@ def _enhanced_rate(year: int, category: str, small_company: bool | None = None) 
     if small_company is False and year in ENHANCED_DEDUCTION_RATES_NOT_SMALL:
         year_rates = ENHANCED_DEDUCTION_RATES_NOT_SMALL[year]
     return year_rates.get(category)
+
+
+def deduction_rate_year(closing: Closing, year: int, acquisition_date: str) -> int:
+    """The income year whose rates an asset of the exercise closing in ``year`` takes.
+
+    The tables are keyed by the income year of a calendar exercise, one before its
+    assessment year. An exercise closing on another date reads the row of ITS assessment
+    year; the regime of 01.01.2025 goes by acquisition date (:func:`acquired_under_reform`),
+    so in the exercise straddling that day the later acquisitions take the 2025 row.
+    """
+    income_year = closing.assessment_year(year) - 1
+    if acquired_under_reform(acquisition_date):
+        return max(income_year, int(DPI_REFORM_FROM[:4]))
+    return income_year
 
 
 def resolve_deduction_rate(
@@ -1237,7 +1252,8 @@ def cadre_vi_budget(
 
     exercises = _exercises_ending(conn, year)
     exercise_years = exercises[-1]
-    end_date = f"{year}-12-31"
+    closing = load_closing(conn)
+    end_date = closing.end(year)
 
     # Art. 206/3 §1: on a sterilised portion NO deduction of
     # art. 199 to 206 may be operated — the investment deduction included.
@@ -1251,10 +1267,10 @@ def cadre_vi_budget(
     pretax = ZERO
     non_tax_dna = ZERO
     for y in exercise_years:
-        y_start = f"{y}-01-01"
+        y_start = closing.start(y)
         if y_start > end_date:
             continue
-        y_end = min(f"{y}-12-31", end_date)
+        y_end = min(closing.end(y), end_date)
         pretax += _pretax_pnl(conn, y_start, y_end, _cache=_cache).result_before_tax
         non_tax_dna += dna_report(
             conn, y, to_date=y_end, include_tax_provision=False, _cache=_cache
@@ -1473,8 +1489,9 @@ def _cadre_vi_assets(
     """
     from komptine.fixed_assets import list_assets, load_deduction_verdicts
 
-    from_date = from_date or f"{year}-01-01"
-    to_date = to_date or f"{year}-12-31"
+    closing = load_closing(conn)
+    from_date = from_date or closing.start(year)
+    to_date = to_date or closing.end(year)
     assets = list_assets(conn)
     # Art. 75, 3° verdicts. An empty map means every asset retains in full.
     verdicts = load_deduction_verdicts(conn)
@@ -1513,7 +1530,7 @@ def _cadre_vi_assets(
             )
             continue
         rate, column = resolve_deduction_rate(
-            year,
+            deduction_rate_year(closing, year, asset.acquisition_date),
             category or "standard",
             acquisition_date=asset.acquisition_date,
             attestation=asset.deduction_attestation,
@@ -1883,7 +1900,7 @@ def save_constitution_date(conn: Connection, date: str, *, basis: str, username:
         str(asset.id)
         for asset in list_assets(conn)
         if asset.full_first_year
-        and starting_year_limits_first_annuity(date, asset.acquisition_date)
+        and starting_year_limits_first_annuity(date, asset.acquisition_date, asset.closing)
     ]
     if whole:
         raise ValueError(
@@ -1935,7 +1952,7 @@ def art218_exemption_window(conn: Connection, year: int) -> Art218Window:
     constituted = load_constitution_date(conn)
     if constituted is None:
         bound = load_constituted_before(conn)
-        if bound is not None and bound <= f"{exercises[0][0]}-01-01":
+        if bound is not None and bound <= load_closing(conn).start(exercises[0][0]):
             return Art218Window(
                 False,
                 None,
@@ -1952,7 +1969,7 @@ def art218_exemption_window(conn: Connection, year: int) -> Art218Window:
             None,
             M_("company_info.constitution_date is not set — art. 218 §2 cannot be assessed"),
         )
-    constitution_year = int(constituted[:4])
+    constitution_year = exercise_of(conn, constituted)
     if constitution_year < exercises[0][0]:
         return Art218Window(
             False,
@@ -2214,7 +2231,8 @@ def compute_fiscal_tax(
     """
     if _cache is None:
         _cache = {}
-    end_date = f"{year}-12-31"
+    closing = load_closing(conn)
+    end_date = closing.end(year)
     if through_date is not None and through_date < end_date:
         end_date = through_date
     cache_key = ("fiscal", year, end_date)
@@ -2257,10 +2275,10 @@ def compute_fiscal_tax(
     pretax = ZERO
     non_tax_dna = ZERO
     for y in exercise_years:
-        y_start = f"{y}-01-01"
+        y_start = closing.start(y)
         if y_start > end_date:
             continue
-        y_end = min(f"{y}-12-31", end_date)
+        y_end = min(closing.end(y), end_date)
         pretax += _pretax_pnl(conn, y_start, y_end, _cache=_cache).result_before_tax
         dna = dna_report(conn, y, to_date=y_end, include_tax_provision=False, _cache=_cache)
         non_tax_dna += dna.total_non_deductible
@@ -2315,7 +2333,7 @@ def compute_fiscal_tax(
         conn,
         year,
         base_after_liberalites,
-        from_date=f"{exercise_years[0]}-01-01",
+        from_date=closing.start(exercise_years[0]),
         to_date=end_date,
     )
     investment_deduction = cadre_vi.deduction_used
@@ -2328,7 +2346,8 @@ def compute_fiscal_tax(
     # Art. 207 al. 5-6: the period's share of the profit above EUR 1,000,000, and the
     # small company's first four periods, read only when the limit would bite.
     rules = fiscal_rules_apply(conn, year)
-    limit_rate = loss_limit_rate(exercise_years[0]) if rules else _BASKET_RATE_ABOVE
+    start_year = int(closing.start(exercise_years[0])[:4])
+    limit_rate = loss_limit_rate(start_year) if rules else _BASKET_RATE_ABOVE
     limit_lifted = (
         rules
         and not blocked
@@ -2404,7 +2423,7 @@ def fiscal_details_for_range(
     an exercise's tax lands on its END year, so a stub year inside a long
     first exercise shows no tax and a range covering the whole exercise shows
     it exactly once.  An exercise qualifies only when the range covers its
-    final year from January 1st — a mid-year slice (e.g. a Jul–Dec P&L)
+    final year from its first day — a mid-year slice (e.g. a Jul–Dec P&L of a calendar year)
     cannot meaningfully carry a slice of an annual tax and gets no 670 row.
     A ``to_date`` before the final year-end truncates that exercise's own
     window, the open-year running estimate (prior exercises always replay in
@@ -2415,15 +2434,16 @@ def fiscal_details_for_range(
     first = _first_fiscal_year(conn)
     if first is None:
         return ()
-    y_to = int(to_date[:4])
+    closing = load_closing(conn)
+    y_to = closing.year_of(to_date)
     if y_to < first:
         return ()
     details: list[FiscalTax] = []
     for exercise in fiscal_exercises_through(conn, y_to):
         end = exercise[-1]
-        if end > y_to or from_date > f"{end}-01-01":
+        if end > y_to or from_date > closing.start(end):
             continue
-        through = to_date if end == y_to and to_date < f"{end}-12-31" else None
+        through = to_date if end == y_to and to_date < closing.end(end) else None
         details.append(compute_fiscal_tax(conn, end, through_date=through, _cache=_cache))
     return tuple(details)
 
@@ -2494,8 +2514,9 @@ def check_sme_remuneration(
     6185 remuneration is summed over it. Defaults to ``year``'s
     calendar window, byte-identical to the single-year behaviour.
     """
-    from_date = from_date or f"{year}-01-01"
-    to_date = to_date or f"{year}-12-31"
+    closing = load_closing(conn)
+    from_date = from_date or closing.start(year)
+    to_date = to_date or closing.end(year)
 
     # 6185 only — exclude 6180-6184 honoraires (see _DIRECTOR_REMUNERATION_ACCOUNT).
     row = conn.execute(
@@ -2509,8 +2530,7 @@ def check_sme_remuneration(
     ).fetchone()
     director_remuneration = Decimal(str(row["total"])).quantize(_Q)
 
-    # The exercise ending in ``year`` is assessed the year after (calendar exercises).
-    minimum, minimum_confirmed = sme_remuneration_minimum(year + 1)
+    minimum, minimum_confirmed = sme_remuneration_minimum(closing.assessment_year(year))
     threshold = min(minimum, taxable_base)
     if threshold < ZERO:
         threshold = ZERO
@@ -2586,7 +2606,9 @@ def compute_tax_return(conn: Connection, year: int) -> TaxReturn:
     # the exercise-range ``profit_and_loss`` injects the 670 provision exactly
     # once (it lands on the end year). For a normal year this is the single
     # calendar year — byte-identical to before.
-    pnl = profit_and_loss(conn, f"{exercise[0]}-01-01", f"{year}-12-31", _cache=pnl_cache)
+    closing = load_closing(conn)
+    exercise_start, exercise_end = closing.start(exercise[0]), closing.end(year)
+    pnl = profit_and_loss(conn, exercise_start, exercise_end, _cache=pnl_cache)
     warnings: list[str] = []
 
     # The fiscal core — the same computation whose total the P&L injects as
@@ -2632,8 +2654,8 @@ def compute_tax_return(conn: Connection, year: int) -> TaxReturn:
         conn,
         year,
         profit_plus_dna,
-        from_date=f"{fiscal.exercise_years[0]}-01-01",
-        to_date=f"{year}-12-31",
+        from_date=exercise_start,
+        to_date=exercise_end,
     )
     if cadre_vi.deduction_used != fiscal.investment_deduction:
         warnings.append(
@@ -2666,9 +2688,7 @@ def compute_tax_return(conn: Connection, year: int) -> TaxReturn:
     # deduction is silently unclaimed — surface it, never derive it (the
     # attest is what makes the amount deductible, not the booking).
     if fiscal.liberalites_amount == ZERO:
-        gifts_6491 = _account_activity(
-            conn, "6491", f"{fiscal.exercise_years[0]}-01-01", f"{year}-12-31"
-        )
+        gifts_6491 = _account_activity(conn, "6491", exercise_start, exercise_end)
         if gifts_6491 > ZERO:
             warnings.append(
                 M_(
@@ -2723,8 +2743,8 @@ def compute_tax_return(conn: Connection, year: int) -> TaxReturn:
             conn,
             year,
             cadre_viii.taxable_base,
-            from_date=f"{exercise[0]}-01-01",
-            to_date=f"{year}-12-31",
+            from_date=exercise_start,
+            to_date=exercise_end,
         )
         if sme_check.applies and not sme_check.condition_met:
             warnings.append(
@@ -2762,7 +2782,7 @@ def compute_tax_return(conn: Connection, year: int) -> TaxReturn:
 
     return TaxReturn(
         year=year,
-        assessment_year=year + 1,
+        assessment_year=closing.assessment_year(year),
         cadre_i=cadre_i,
         cadre_iii=cadre_iii,
         cadre_vi=cadre_vi,
@@ -3588,9 +3608,13 @@ def post_tax_write_off(
         )
 
     deadline = reclamation_deadline(aer.dispatch_date)
+    closing = load_closing(conn)
+    deadline_exercise = closing.year_of(deadline.isoformat())
     if booked_year is None:
-        booked_year = deadline.year
-    entry_date = deadline.isoformat() if booked_year == deadline.year else f"{booked_year}-12-31"
+        booked_year = deadline_exercise
+    entry_date = (
+        deadline.isoformat() if booked_year == deadline_exercise else closing.end(booked_year)
+    )
 
     description = (
         f"Write-off excédent {aer.reference} — forclos {deadline.isoformat()} (art. 371 CIR92)"
@@ -3944,13 +3968,14 @@ def exercise_car_benefit_dna(
 ) -> Decimal:
     """The 1206 share of an exercise: Σ of its member years' car-benefit records.
 
-    A record is annual, so only a member year the window covers to its 31
-    December counts — an open-year running estimate truncated mid-year takes
+    A record is annual, so only a member year the window covers to its closing
+    date counts — an open-year running estimate truncated mid-year takes
     no share of a figure it cannot prorate.
     """
     total = ZERO
+    closing = load_closing(conn)
     for y in exercise_years:
-        if f"{y}-12-31" > end_date:
+        if closing.end(y) > end_date:
             continue
         rec = load_car_benefit(conn, y)
         if rec is not None:

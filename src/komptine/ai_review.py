@@ -27,6 +27,7 @@ import random
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from komptine.branding import display_name
+from komptine.exercise import exercise_end, exercise_start
 
 logger = logging.getLogger("komptine.ai_review")
 
@@ -154,7 +155,7 @@ def _get_client():
 # --------------------------------------------------------------------------- #
 def count_documented_pairs(conn, year: int) -> int:
     """Number of non-void document<->entry links whose entry falls in ``year``."""
-    lo, hi = f"{year}-01-01", f"{year}-12-31"
+    lo, hi = exercise_start(conn, year), exercise_end(conn, year)
     row = conn.execute(
         "SELECT "
         "(SELECT COUNT(*) FROM allocations a "
@@ -173,7 +174,7 @@ def count_documented_pairs(conn, year: int) -> int:
 
 def count_entries(conn, year: int) -> int:
     """Total posted (non-opening) journal entries in ``year`` — shown as FYI."""
-    lo, hi = f"{year}-01-01", f"{year}-12-31"
+    lo, hi = exercise_start(conn, year), exercise_end(conn, year)
     row = conn.execute(
         "SELECT COUNT(*) AS n FROM journal_entries "
         "WHERE journal_code != 'OUV' AND entry_date >= ? AND entry_date <= ?",
@@ -183,7 +184,7 @@ def count_entries(conn, year: int) -> int:
 
 
 def _universe(conn, year: int) -> list[dict]:
-    lo, hi = f"{year}-01-01", f"{year}-12-31"
+    lo, hi = exercise_start(conn, year), exercise_end(conn, year)
     rows = conn.execute(
         "SELECT 'alloc' AS link_type, a.id AS link_id, a.document_id AS document_id, "
         "  a.bank_transaction_id AS bank_transaction_id, a.allocated_amount AS allocated_amount, "

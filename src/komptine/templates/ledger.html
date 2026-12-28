@@ -12,7 +12,7 @@
   <div>
     <div class="eyebrow">{{ _("Close", ctx="closing") }} · {{ _("Ledger") }} · {{ _("Account detail") }}</div>
     <h1>{{ account_code }}</h1>
-    <div class="subtitle">{{ account_label }}{% if native %} · {{ account_currency }}{% endif %} · {% if from_date is defined and from_date != year|string ~ '-01-01' %}{{ _("{start} to {end}", start=from_date, end=year ~ '-12-31') }}{% else %}{{ _("FY {year}", year=year) }}{% endif %}</div>
+    <div class="subtitle">{{ account_label }}{% if native %} · {{ account_currency }}{% endif %} · {% if from_date is defined and from_date != first_day(year) %}{{ _("{start} to {end}", start=from_date, end=last_day(year)) }}{% else %}{{ _("FY {year}", year=year) }}{% endif %}</div>
     {% if has_fx and fx_rates is defined %}
     <div class="subtitle" style="margin-top:4px;font-size:12px;color:var(--ink-3)">
       {{ _("FX conversion at {date}:", date=fx_rate_date) }}
@@ -22,7 +22,7 @@
   </div>
   <div class="page-actions">
     <a href="/dashboard/ledger?year={{ year }}" class="btn-ghost">&larr; {{ _("Back to ledger") }}</a>
-    <a href="/export/ledger/{{ account_code }}.xlsx?from_date={{ from_date if from_date is defined else year ~ '-01-01' }}&to_date={{ year }}-12-31" class="btn-ghost" download>{{ _("Export Excel") }}</a>
+    <a href="/export/ledger/{{ account_code }}.xlsx?from_date={{ from_date if from_date is defined else first_day(year) }}&to_date={{ last_day(year) }}" class="btn-ghost" download>{{ _("Export Excel") }}</a>
   </div>
 </div>
 
@@ -80,7 +80,7 @@
       </tr>
       {% endfor %}
       {% if not rows and (opening_balance is not defined or opening_balance == zero) %}
-      <tr><td colspan="{% if has_fx %}9{% else %}8{% endif %}" style="text-align:center;color:var(--ink-3);padding:2rem">{% if from_date is defined and from_date != year|string ~ '-01-01' %}{{ _("No entries for this account from {start} to {end}.", start=from_date, end=year ~ '-12-31') }}{% else %}{{ _("No entries for this account in {year}.", year=year) }}{% endif %}</td></tr>
+      <tr><td colspan="{% if has_fx %}9{% else %}8{% endif %}" style="text-align:center;color:var(--ink-3);padding:2rem">{% if from_date is defined and from_date != first_day(year) %}{{ _("No entries for this account from {start} to {end}.", start=from_date, end=last_day(year)) }}{% else %}{{ _("No entries for this account in {year}.", year=year) }}{% endif %}</td></tr>
       {% endif %}
     </tbody>
   </table>

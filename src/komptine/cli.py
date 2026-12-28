@@ -23,6 +23,7 @@ from komptine.db import (
     pending_migrations,
     shipped_path,
 )
+from komptine.exercise import closing_label, exercise_end
 from komptine.utils import utf8_output
 
 
@@ -6219,6 +6220,17 @@ def company_show(ctx: click.Context) -> None:
     "--no-card-payment-ibans", is_flag=True, help="Remove the recorded card-payment IBANs."
 )
 @click.option(
+    "--year-end",
+    "financial_year_end",
+    default=None,
+    metavar="MM-DD",
+    help="The day the financial year closes, as the statutes set it: the last day of a month "
+    "(06-30). Without it, 12-31. Needs --basis; refused once a year is closed or filed.",
+)
+@click.option(
+    "--basis", default=None, help="What sets the closing date: the article of the statutes."
+)
+@click.option(
     "--journal-source",
     "journal_source",
     default=None,
@@ -6285,6 +6297,7 @@ def company_show(ctx: click.Context) -> None:
 def company_set(
     ctx: click.Context,
     username: str,
+    basis: str | None,
     no_vat_number: bool,
     no_card_payment_ibans: bool,
     no_ticket_item_natures: bool,
@@ -6315,7 +6328,7 @@ def company_set(
     conn = _get_conn(ctx)
     try:
         try:
-            changed = set_company(conn, changes, username=username)
+            changed = set_company(conn, changes, username=username, basis=basis)
         except KomptineError as exc:
             raise click.ClickException(str(exc)) from exc
         company = load_company(conn)
@@ -7240,8 +7253,8 @@ def year_end_unpaid(ctx: click.Context, year: int) -> None:
             _echo_unpaid(doc)
         blocked = sum(1 for doc in unpaid if doc.blocker)
         click.echo(
-            f"{len(unpaid)} invoice(s) unpaid on 31 December {year} and not booked in the year"
-            f" ({blocked} to book by hand or to give an account)."
+            f"{len(unpaid)} invoice(s) unpaid on {closing_label(conn, year)} and not booked"
+            f" in the year ({blocked} to book by hand or to give an account)."
         )
     finally:
         conn.close()
@@ -7489,7 +7502,7 @@ def year_end_set_stock(
     basis: str,
     username: str,
 ) -> None:
-    """Record the stock on 31 December YEAR and book it.
+    """Record the stock on the closing date of YEAR and book it.
 
     Give the inventory value of each kind the company holds (a kind already in the
     books needs its value, 0 included), or --none. One entry on the closing date
@@ -7517,7 +7530,7 @@ def year_end_set_stock(
             raise click.ClickException(str(exc)) from exc
         what = "no stock" if answer.none else ", ".join(f"{k} {v}" for k, v in counts.items())
         entry = f"entry #{answer.entry_id}" if answer.entry_id else "no entry needed"
-        click.echo(f"Stock on 31 December {year}: {what} ({entry}).")
+        click.echo(f"Stock on {closing_label(conn, year)}: {what} ({entry}).")
     finally:
         conn.close()
 
@@ -7556,7 +7569,7 @@ def year_end_set_provisions(
     basis: str,
     username: str,
 ) -> None:
-    """Record the provisions standing on 31 December YEAR and book them.
+    """Record the provisions standing on the closing date of YEAR and book them.
 
     In PP books give only kind, label and amount. Omit tax, tax_basis,
     --opening-taxed and --opening-basis. The tax rules below are for companies.
@@ -7616,7 +7629,7 @@ def year_end_set_provisions(
             )
         entry = f"entry #{answer.entry_id}" if answer.entry_id else "no entry needed"
         count = "none" if answer.none else str(len(provisions_of(answer)))
-        click.echo(f"Provisions on 31 December {year}: {count} ({entry}).")
+        click.echo(f"Provisions on {closing_label(conn, year)}: {count} ({entry}).")
     finally:
         conn.close()
 
@@ -7625,7 +7638,7 @@ def year_end_set_provisions(
 @click.option("--year", required=True, type=int, help="The year the exercise closes in.")
 @click.pass_context
 def year_end_doubtful(ctx: click.Context, year: int) -> None:
-    """List the customer invoices to look at on 31 December YEAR, and those decided.
+    """List the customer invoices to look at on the closing date of YEAR, and those decided.
 
     To look at: still open on that date more than 90 days after they fell due, or
     carrying a write-down from an earlier year. `year-end write-down` records the
@@ -7646,13 +7659,13 @@ def year_end_doubtful(ctx: click.Context, year: int) -> None:
                 f"{item.document_number}  {item.counterparty}  open {item.open}  "
                 f"[{item.document_id}]"
             )
-        for row in write_downs_standing(conn, f"{year}-12-31"):
+        for row in write_downs_standing(conn, exercise_end(conn, year)):
             if row.year == year or row.amount:
                 click.echo(
                     f"DECIDED {row.year}  written down {row.amount}  {row.tax_treatment}  "
                     f"{row.reason}  [{row.document_id}]"
                 )
-        click.echo(f"{len(due)} customer invoice(s) to decide for 31 December {year}.")
+        click.echo(f"{len(due)} customer invoice(s) to decide for {closing_label(conn, year)}.")
     finally:
         conn.close()
 
@@ -7682,7 +7695,7 @@ def year_end_write_down(
     tax_basis: str | None,
     username: str,
 ) -> None:
-    """Record what is judged lost on one customer invoice on 31 December YEAR.
+    """Record what is judged lost on one customer invoice on the closing date of YEAR.
 
     In PP books omit --tax and --tax-basis. The tax rules below are for companies.
 
@@ -7712,7 +7725,7 @@ def year_end_write_down(
         entry = f"entry #{done.entry_id}" if done.entry_id else "no entry needed"
         treatment = f"{done.tax_treatment}, " if done.tax_treatment != "none" else ""
         click.echo(
-            f"{document_id}: write-down of {done.amount} on 31 December {year}"
+            f"{document_id}: write-down of {done.amount} on {closing_label(conn, year)}"
             f" ({treatment}{entry})."
         )
     finally:

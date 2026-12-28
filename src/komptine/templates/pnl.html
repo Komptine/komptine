@@ -9,10 +9,10 @@
   <div>
     <div class="eyebrow">{{ _("Close", ctx="closing") }} · {{ _("Financial statements") if sole_proprietor else _("Annual accounts") }}</div>
     <h1>{{ _("Income statement") }}</h1>
-    <div class="subtitle">{{ company }} · {% if fy_start %}{{ _("{start} to {end}", start=fy_start, end=year ~ '-12-31') }}{% else %}{{ year }}-12-31{% endif %}</div>
+    <div class="subtitle">{{ company }} · {% if fy_start %}{{ _("{start} to {end}", start=fy_start, end=last_day(year)) }}{% else %}{{ last_day(year) }}{% endif %}</div>
   </div>
   <div class="page-actions">
-    <a href="/export/pnl.xlsx?from={% if fy_start %}{{ fy_start }}{% else %}{{ year }}-01-01{% endif %}&to={{ year }}-12-31" class="btn-ghost" download>{{ _("Export Excel") }}</a>
+    <a href="/export/pnl.xlsx?from={% if fy_start %}{{ fy_start }}{% else %}{{ first_day(year) }}{% endif %}&to={{ last_day(year) }}" class="btn-ghost" download>{{ _("Export Excel") }}</a>
   </div>
 </div>
 {{ annual_accounts_tabs(year, 'pnl', is_fiscaliste, fy_start_year) }}

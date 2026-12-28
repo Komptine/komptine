@@ -11,6 +11,7 @@ from decimal import Decimal
 from komptine.company import require_corporate
 from komptine.db import Connection, sql_money_sum
 from komptine.exceptions import KomptineError, ValidationError, YearClosedError
+from komptine.exercise import exercise_of, load_closing
 from komptine.i18n import M_, Message
 
 logger = logging.getLogger("komptine.year_close")
@@ -208,16 +209,19 @@ def close_year(
 
     # Compute reports. The balance sheet is frozen AS FILED (non-compensation):
     # a snapshot is the record of the accounts, and komptine shows no other.
-    bs = filed_balance_sheet(conn, f"{year}-12-31")
-    pnl = profit_and_loss(conn, f"{year}-01-01", f"{year}-12-31")
-    tb = trial_balance(conn, from_date=f"{year}-01-01", to_date=f"{year}-12-31")
+    closing = load_closing(conn)
+    start, end = closing.bounds(year)
+    bs = filed_balance_sheet(conn, end)
+    pnl = profit_and_loss(conn, start, end)
+    tb = trial_balance(conn, from_date=start, to_date=end)
 
-    # Compute VAT for each quarter (one shared deductibility map for all four)
+    # VAT follows the calendar: the quarters closing inside the exercise (one shared
+    # deductibility map for all four)
     vat_snapshots = []
     vat_cache: dict = {}
-    for quarter in range(1, 5):
+    for vat_year, quarter in closing.quarters_ending_in(year):
         vat = compute_vat_return(
-            conn, year, quarter, "quarter", _cache=vat_cache, _for_year_close=True
+            conn, vat_year, quarter, "quarter", _cache=vat_cache, _for_year_close=True
         )
         vat_snapshots.append(_serialize_dataclass(vat))
 
@@ -317,23 +321,21 @@ def integrity_check(conn: Connection, year: int, snapshot_id: int | None = None)
     # frozen with the raw balance_sheet() hold a wrong-side balance netted
     # inside its side; the others hold the filed one. Diffing
     # across the two would report every wrong-side row as a change.
-    closing = f"{year}-12-31"
+    closing = load_closing(conn)
+    start, end = closing.bounds(year)
     if snapshot_bs_presentation(row) == BS_PRESENTATION_FILED:
-        bs = _serialize_dataclass(filed_balance_sheet(conn, closing))
+        bs = _serialize_dataclass(filed_balance_sheet(conn, end))
     else:
-        bs = _serialize_dataclass(balance_sheet(conn, closing))
-    pnl = _serialize_dataclass(profit_and_loss(conn, f"{year}-01-01", f"{year}-12-31"))
-    tb = [
-        _serialize_dataclass(r)
-        for r in trial_balance(conn, from_date=f"{year}-01-01", to_date=f"{year}-12-31")
-    ]
+        bs = _serialize_dataclass(balance_sheet(conn, end))
+    pnl = _serialize_dataclass(profit_and_loss(conn, start, end))
+    tb = [_serialize_dataclass(r) for r in trial_balance(conn, from_date=start, to_date=end)]
 
     vat_now = []
     vat_cache: dict = {}
-    for quarter in range(1, 5):
+    for vat_year, quarter in closing.quarters_ending_in(year):
         vat_now.append(
             _serialize_dataclass(
-                compute_vat_return(conn, year, quarter, "quarter", _cache=vat_cache)
+                compute_vat_return(conn, vat_year, quarter, "quarter", _cache=vat_cache)
             )
         )
 
@@ -398,7 +400,7 @@ def integrity_check(conn: Connection, year: int, snapshot_id: int | None = None)
     # section above.
     from komptine.positions import position_pnl_breakdown
 
-    non_eur_accounts |= set(position_pnl_breakdown(conn, f"{year}-01-01", f"{year}-12-31"))
+    non_eur_accounts |= set(position_pnl_breakdown(conn, start, end))
     _diff_tb(diffs, snap_tb, tb, tolerance, non_eur_accounts)
 
     # --- VAT diffs ---
@@ -991,7 +993,19 @@ def check_year_closed(conn: Connection, year: int) -> None:
 
 def check_year_closed_for_date(conn: Connection, date: str) -> None:
     """Raise YearClosedError if the year of the given date is closed."""
-    check_year_closed(conn, int(date[:4]))
+    check_year_closed(conn, exercise_of(conn, date))
+
+
+def date_lock(conn: Connection, date: str | None) -> tuple[int, str] | None:
+    """``(year, lock)`` when the exercise ``date`` falls in is locked (:func:`year_lock`).
+
+    None for an unlocked exercise, and for a missing or malformed date.
+    """
+    if not date or not date[:4].isdigit():
+        return None
+    year = exercise_of(conn, date)
+    lock = year_lock(conn, year)
+    return None if lock is None else (year, lock)
 
 
 def year_lock(conn: Connection, year: int) -> str | None:
@@ -1214,7 +1228,8 @@ def preview_accrual(
         )
 
     tx_amount = Decimal(tx["amount"])
-    tx_year = int(tx["tx_date"][:4])
+    closing = load_closing(conn)
+    tx_year = closing.year_of(tx["tx_date"])
     is_expense = tx_amount < 0
 
     if pnl_account is None:
@@ -1226,11 +1241,11 @@ def preview_accrual(
     target_year = tx_year + 1 if direction == "forward" else tx_year - 1
 
     if direction == "forward":
-        source_date = f"{tx_year}-12-31"
-        target_date = f"{target_year}-01-01"
+        source_date = closing.end(tx_year)
+        target_date = closing.start(target_year)
     else:
-        source_date = f"{tx_year}-01-01"
-        target_date = f"{target_year}-12-31"
+        source_date = closing.start(tx_year)
+        target_date = closing.end(target_year)
 
     entity_label = tx["entity_name"] or tx["counterparty_name"] or f"TX #{bank_transaction_id}"
 
@@ -1294,7 +1309,8 @@ def create_accrual(
     if tx is None:
         raise KomptineError(f"Bank transaction {bank_transaction_id} not found")
 
-    tx_year = int(tx["tx_date"][:4])
+    closing = load_closing(conn)
+    tx_year = closing.year_of(tx["tx_date"])
     target_year = tx_year + 1 if direction == "forward" else tx_year - 1
     check_year_closed(conn, tx_year)
     check_year_closed(conn, target_year)
@@ -1335,11 +1351,11 @@ def create_accrual(
     deferred_amount = (net_base * percentage / Decimal("100")).quantize(Decimal("0.01"))
 
     if direction == "forward":
-        source_date = f"{tx_year}-12-31"
-        target_date = f"{target_year}-01-01"
+        source_date = closing.end(tx_year)
+        target_date = closing.start(target_year)
     else:
-        source_date = f"{tx_year}-01-01"
-        target_date = f"{target_year}-12-31"
+        source_date = closing.start(tx_year)
+        target_date = closing.end(target_year)
 
     kind = "Deferral" if direction == "forward" else "Accrual"
     entity_label = tx["entity_name"] or tx["counterparty_name"] or f"TX #{bank_transaction_id}"
@@ -1451,6 +1467,7 @@ def create_accrual(
 
 def list_accruals(conn: Connection, year: int) -> list[dict]:
     """List accruals whose source or target year matches the given year."""
+    closing = load_closing(conn)
     rows = conn.execute(
         "SELECT a.*, "
         "  bt.tx_date, bt.amount AS tx_amount, bt.counterparty_name, "
@@ -1459,8 +1476,8 @@ def list_accruals(conn: Connection, year: int) -> list[dict]:
         "JOIN bank_transactions bt ON bt.id = a.bank_transaction_id "
         "JOIN journal_entries je_s ON je_s.id = a.entry_id_source "
         "JOIN journal_entries je_t ON je_t.id = a.entry_id_target "
-        "WHERE CAST(SUBSTR(je_s.entry_date, 1, 4) AS INTEGER) = ? "
-        "   OR CAST(SUBSTR(je_t.entry_date, 1, 4) AS INTEGER) = ? "
+        f"WHERE {closing.sql_year('je_s.entry_date')} = ? "
+        f"   OR {closing.sql_year('je_t.entry_date')} = ? "
         "ORDER BY a.created_at DESC",
         (year, year),
     ).fetchall()
@@ -1703,8 +1720,9 @@ def create_wage_redistribution(
             )
         total_vat += vat
 
-    start = from_date or f"{year}-01-01"
-    end = f"{year}-12-31"
+    closing = load_closing(conn)
+    start = from_date or closing.start(year)
+    end = closing.end(year)
 
     if total_vat > zero:
         from komptine.vat import load_company_vat_policy
@@ -1997,8 +2015,9 @@ def wage_reconciliation(conn: Connection, year: int, from_date: str | None = Non
 
     exercise = exercise_for_year(conn, year)
     waiver_year = exercise[-1]
-    start = from_date or f"{exercise[0]}-01-01"
-    end = f"{exercise[-1]}-12-31"
+    closing = load_closing(conn)
+    start = from_date or closing.start(exercise[0])
+    end = closing.end(exercise[-1])
     zero = Decimal("0")
     tol = Decimal("0.01")
 
@@ -2376,7 +2395,7 @@ def _delete_wage_waiver(conn: Connection, waiver_id: int) -> None:
 
 
 def class62_activity(conn: Connection, year: int | None = None) -> dict[int, Decimal]:
-    """Gross movement booked on the lump-sum account **62**, per calendar year.
+    """Gross movement booked on the lump-sum account **62**, per financial year.
 
     The canonical definition of "payroll cash transited through 62 in year Y",
     shared by the audit check and the no-payroll declaration so the two can
@@ -2386,10 +2405,11 @@ def class62_activity(conn: Connection, year: int | None = None) -> dict[int, Dec
     through it.  Opening entries are excluded — an OUV balance is carried in,
     not paid out.
     """
-    clause = "" if year is None else " AND SUBSTR(je.entry_date, 1, 4) = ?"
-    params: tuple = () if year is None else (str(year),)
+    year_sql = load_closing(conn).sql_year("je.entry_date")
+    clause = "" if year is None else f" AND {year_sql} = ?"
+    params: tuple = () if year is None else (year,)
     rows = conn.execute(
-        "SELECT SUBSTR(je.entry_date, 1, 4) AS y, jel.debit AS deb, jel.credit AS cred "
+        f"SELECT {year_sql} AS y, jel.debit AS deb, jel.credit AS cred "
         "FROM journal_entry_lines jel "
         "JOIN journal_entries je ON jel.entry_id = je.id "
         "WHERE je.journal_code != 'OUV' AND jel.account_code = '62'" + clause,
@@ -2720,7 +2740,7 @@ def post_closed_year_correction(
         prepared.append((date, journal_code, description, je_lines))
 
     affected_years = sorted(
-        {int(p[0][:4]) for p in prepared if is_year_closed(conn, int(p[0][:4]))}
+        y for y in {exercise_of(conn, p[0]) for p in prepared} if is_year_closed(conn, y)
     )
     before: dict[int, set] = {}
     if auto_waive:

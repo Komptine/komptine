@@ -446,7 +446,10 @@ def compute_275f(
     otherwise every one is *below_threshold*. See the module docstring for the
     legal basis and the annual-list caveat.
     """
+    from komptine.exercise import require_calendar_year
+
     require_corporate(conn)
+    require_calendar_year(conn, "the 275F form")
     result = Form275FResult(year=year, threshold=DEFAULT_THRESHOLD)
     result.jurisdictions = [
         JurisdictionBasis(code=code, description=desc)

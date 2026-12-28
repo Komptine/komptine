@@ -299,7 +299,7 @@ def test_depreciation_for_period_full_year(fa_db):
 
 def test_depreciation_for_period_rejects_partial(fa_db):
     _add_sample_building(fa_db, year="2020")
-    with pytest.raises(ValidationError, match="single full calendar year"):
+    with pytest.raises(ValidationError, match="single full financial year"):
         depreciation_for_period(fa_db, "2021-06-01", "2021-12-31")
 
 

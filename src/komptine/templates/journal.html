@@ -165,7 +165,7 @@
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:16px">
         <div>
           <label style="font-size:12px;color:var(--ink-3);display:block;margin-bottom:4px">{{ _("Date") }}</label>
-          <input type="date" id="ae-date" value="{{ year }}-01-01" required
+          <input type="date" id="ae-date" value="{{ first_day(year) }}" required
                  style="width:100%;padding:6px 8px;border:1px solid var(--rule);border-radius:var(--radius);font-size:13px;background:var(--bg);color:var(--ink)">
         </div>
         <div>

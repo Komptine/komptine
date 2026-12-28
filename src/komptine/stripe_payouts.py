@@ -710,7 +710,7 @@ def _preflight(
     change, and a payout imported a second time would book its sales twice.
     """
     from komptine.vat import check_grid_document_type_compatibility
-    from komptine.year_close import year_lock
+    from komptine.year_close import date_lock
 
     for plan in plans:
         dated = [(plan.payout_date, f"Payout {plan.payout_id}")]
@@ -721,10 +721,10 @@ def _preflight(
                 (plan.fee_date or plan.payout_date, f"The fees of payout {plan.payout_id}")
             )
         for day, what in dated:
-            lock = year_lock(conn, int(day[:4]))
-            if lock is not None:
+            locked = date_lock(conn, day)
+            if locked is not None:
                 raise ValidationError(
-                    f"{what} is dated {day}, in a year that is {lock}: importing it would "
+                    f"{what} is dated {day}, in a year that is {locked[1]}: importing it would "
                     "change that year's figures. Reopen the year first, or leave this "
                     "payout out of the import."
                 )

@@ -30,6 +30,7 @@ from contextlib import contextmanager
 from komptine.branding import display_name
 from komptine.db import Connection
 from komptine.exceptions import KomptineError, ValidationError
+from komptine.exercise import load_closing
 
 logger = logging.getLogger("komptine.locked_years")
 
@@ -76,7 +77,7 @@ class _Held:
         return self._every or (years is not None and years <= self._years)
 
 
-_YEARS_READ_SQL = """
+_DATES_READ_SQL = """
 WITH tx(id) AS (
     SELECT value FROM json_each(?)
     UNION SELECT bank_transaction_id FROM journal_entries
@@ -89,15 +90,15 @@ WITH tx(id) AS (
         WHERE document_id IN (SELECT value FROM json_each(?))
     UNION SELECT id FROM journal_entries WHERE bank_transaction_id IN (SELECT id FROM tx)
 )
-SELECT substr(document_date, 1, 4) AS year FROM documents
+SELECT document_date AS day FROM documents
     WHERE id IN (SELECT value FROM json_each(?))
-UNION SELECT substr(entry_date, 1, 4) FROM journal_entries WHERE id IN (SELECT id FROM entry)
-UNION SELECT substr(vat_date, 1, 4) FROM entry_document_links
+UNION SELECT entry_date FROM journal_entries WHERE id IN (SELECT id FROM entry)
+UNION SELECT vat_date FROM entry_document_links
     WHERE entry_id IN (SELECT id FROM entry)
-UNION SELECT substr(d.document_date, 1, 4) FROM allocations a
+UNION SELECT d.document_date FROM allocations a
     JOIN documents d ON d.id = a.document_id AND d.is_void = 0
     WHERE a.bank_transaction_id IN (SELECT id FROM tx)
-UNION SELECT substr(je.entry_date, 1, 4) FROM bank_transaction_implied_vat iv
+UNION SELECT je.entry_date FROM bank_transaction_implied_vat iv
     JOIN journal_entries je ON je.bank_transaction_id = iv.bank_transaction_id
     WHERE iv.source_bank_transaction_id IN (SELECT id FROM tx)
 """
@@ -123,9 +124,10 @@ def years_read_through(
     entries = json.dumps(sorted(set(entry_ids)))
     documents = json.dumps(sorted(set(document_ids)))
     rows = conn.execute(
-        _YEARS_READ_SQL, (transactions, entries, documents, entries, documents, documents)
+        _DATES_READ_SQL, (transactions, entries, documents, entries, documents, documents)
     ).fetchall()
-    return frozenset(int(r[0]) for r in rows if r[0] and str(r[0]).isdigit())
+    closing = load_closing(conn)
+    return frozenset(closing.year_of(r[0]) for r in rows if r[0] and str(r[0])[:4].isdigit())
 
 
 def _differences(conn: Connection, year: int) -> dict:

@@ -8,7 +8,7 @@
   <div>
     <div class="eyebrow">{{ _("Close", ctx="closing") }} · {{ _("Financial statements") if sole_proprietor else _("Annual accounts") }}</div>
     <h1>{{ _("Income statement by entity") }}</h1>
-    <div class="subtitle">{{ company }} · {% if fy_start %}{{ _("{start} to {end}", start=fy_start, end=year ~ '-12-31') }}{% else %}{{ year }}-12-31{% endif %} · {{ _("net of VAT, sorted by impact") }}</div>
+    <div class="subtitle">{{ company }} · {% if fy_start %}{{ _("{start} to {end}", start=fy_start, end=last_day(year)) }}{% else %}{{ last_day(year) }}{% endif %} · {{ _("net of VAT, sorted by impact") }}</div>
   </div>
   <div class="page-actions">
     <a href="/dashboard/pnl-by-entity?year=all" class="btn-ghost">{{ _("All years") }}</a>

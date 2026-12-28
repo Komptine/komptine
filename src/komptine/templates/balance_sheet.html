@@ -9,10 +9,10 @@
   <div>
     <div class="eyebrow">{{ _("Close", ctx="closing") }} · {{ _("Financial statements") if sole_proprietor else _("Annual accounts") }}</div>
     <h1>{{ _("Balance sheet") }}</h1>
-    <div class="subtitle">{{ company }} · {{ _("as of {date}", date=year ~ '-12-31') }}</div>
+    <div class="subtitle">{{ company }} · {{ _("as of {date}", date=last_day(year)) }}</div>
   </div>
   <div class="page-actions">
-    <a href="/export/balance-sheet.xlsx?date={{ year }}-12-31" class="btn-ghost" download>{{ _("Export Excel") }}</a>
+    <a href="/export/balance-sheet.xlsx?date={{ last_day(year) }}" class="btn-ghost" download>{{ _("Export Excel") }}</a>
   </div>
 </div>
 {{ annual_accounts_tabs(year, 'balance-sheet', is_fiscaliste) }}
