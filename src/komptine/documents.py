@@ -471,6 +471,35 @@ def _enforce_autoliquidation_rates(
     return result
 
 
+_SALE_DOCUMENT_TYPES = ("sale_invoice", "credit_note_sale_reversal")
+_SALE_TYPES_SQL = "('sale_invoice', 'credit_note_sale_reversal')"
+
+
+def _unknown_number_sql(alias: str) -> str:
+    """SQL predicate: ``alias`` has no real document number (blank or file-hash placeholder).
+
+    Placeholder detection compares ``document_number`` to ``id`` case-sensitively
+    because ``create_document_from_parsed`` and ``POST /documents`` store ``doc_id``
+    verbatim when no number is given, whereas a short test or synthetic id whose
+    uppercase form is an invoice number (e.g. ``id='s1'``, ``document_number='S1'``)
+    is a real number.
+    """
+    return (
+        f"(TRIM(COALESCE({alias}.document_number, '')) = '' "
+        f"OR TRIM({alias}.document_number) = TRIM({alias}.id))"
+    )
+
+
+def _known_number(document_number: str | None, doc_id: str | None = None) -> str:
+    """Normalized document number, or ``''`` when missing or equal to the file-hash placeholder."""
+    raw = (document_number or "").strip()
+    if not raw:
+        return ""
+    if doc_id and raw == doc_id.strip():
+        return ""
+    return raw.lower()
+
+
 def _find_duplicate_original(
     conn: Connection,
     supplier: str,
@@ -480,17 +509,31 @@ def _find_duplicate_original(
     entity_id: int | None = None,
     *,
     document_type: str,
+    document_number: str | None = None,
     exclude_id: str | None = None,
 ) -> str | None:
     """Find an existing non-void document that is a duplicate.
 
     Matches on entity+date+amount (preferred), supplier+date+amount (fallback),
     or structured_comm + date + amount (if non-null), always with the same
-    **polarity**: a credit note is never a duplicate of the invoice it reverses
-    (see :func:`detect_duplicates`). It is the one duplicate predicate of every
-    creation path: the CSV import, ``create_document_from_parsed`` (every reading
-    path) and ``POST /documents``. ``exclude_id`` leaves out the
-    document being created, when a row with its id may already exist.
+    **polarity** and **side** (sale vs purchase): a credit note is never a
+    duplicate of the invoice it reverses, and a sale is never a duplicate of a
+    purchase (see :func:`detect_duplicates`).
+
+    For the company's own sales (``sale_invoice`` and
+    ``credit_note_sale_reversal``), Belgian VAT law (art. 5 §1, 2° and art. 12
+    of Royal Decree n° 1 of 29 December 1992) requires every issued invoice or
+    credit note to carry a unique sequential number: a numbered own sale matches
+    only another numbered own sale carrying the same number (never an unnumbered
+    row or a differently-numbered invoice). A missing number (blank, or the
+    file-hash placeholder stored when no number was extracted) is treated as
+    unknown: an unnumbered sale matches any live original of the same customer,
+    date, amount, side and polarity.
+
+    It is the one duplicate predicate of every creation path: the CSV import,
+    ``create_document_from_parsed`` (every reading path) and
+    ``POST /documents``. ``exclude_id`` leaves out the document being created,
+    when a row with its id may already exist.
 
     The structured comm is deliberately NOT an identity key on its own: on a
     tax, syndic, telecom or insurance document it is a *permanent payer
@@ -502,16 +545,22 @@ def _find_duplicate_original(
     Returns the original document ID if a match is found, None otherwise.
     Only matches against documents that are not themselves duplicates.
     """
-    # Live originals of the same polarity, other than the document being created.
+    is_sale = document_type in _SALE_DOCUMENT_TYPES
+    norm_number = _known_number(document_number, exclude_id)
+    # Live originals of the same polarity and side, other than the document being created.
     same = (
         "AND is_void = 0 AND duplicate_of IS NULL "
         "AND (document_type LIKE 'credit_note%') = ? "
-        + ("AND id != ? " if exclude_id is not None else "")
-        + "ORDER BY created_at LIMIT 1"
+        f"AND (document_type IN {_SALE_TYPES_SQL}) = ? "
     )
-    tail = [int(document_type.startswith("credit_note"))]
+    tail: list[object] = [int(document_type.startswith("credit_note")), int(is_sale)]
+    if is_sale and norm_number:
+        same += f"AND NOT {_unknown_number_sql('documents')} AND LOWER(TRIM(document_number)) = ? "
+        tail.append(norm_number)
     if exclude_id is not None:
+        same += "AND id != ? "
         tail.append(exclude_id)
+    same += "ORDER BY created_at LIMIT 1"
 
     keys: list[tuple[str, object]] = []
     if entity_id is not None:
@@ -720,6 +769,7 @@ def import_documents_csv(
                 structured_comm,
                 entity_id=resolved_entity_id,
                 document_type=document_type,
+                document_number=doc_number,
             )
 
             # Insert document with file_key linking to uploaded file.
@@ -1289,18 +1339,56 @@ def detect_duplicates(conn: Connection) -> DuplicateDetectionResult:
     t_start = _time.monotonic()
 
     def _same_polarity(other: str) -> str:
-        """SQL: *other* and the updated row are both reversals, or neither is."""
+        """SQL: *other* is a valid duplicate original for ``documents``.
+
+        Own sales (``sale_invoice`` / ``credit_note_sale_reversal``) carry unique
+        sequential numbers (art. 5 §1, 2° and art. 12 AR n° 1 CTVA):
+        - a numbered own sale matches only another numbered own sale with the
+          exact same number (never an unnumbered row or another number);
+        - an unnumbered own sale (blank or file-hash placeholder) matches any
+          live own sale of the same polarity (numbered or unnumbered).
+        """
+        doc_unknown = _unknown_number_sql("documents")
+        other_unknown = _unknown_number_sql(other)
         return (
             f"({other}.document_type LIKE 'credit_note%') "
             "= (documents.document_type LIKE 'credit_note%') "
+            f"AND ({other}.document_type IN {_SALE_TYPES_SQL}) "
+            f"= (documents.document_type IN {_SALE_TYPES_SQL}) "
+            f"AND (documents.document_type NOT IN {_SALE_TYPES_SQL} "
+            f"OR {doc_unknown} "
+            f"OR (NOT {other_unknown} "
+            f"AND LOWER(TRIM(documents.document_number)) = LOWER(TRIM({other}.document_number)))) "
         )
 
-    # Clear flags whose named original is void or is no longer a duplicate
-    # partner of this document.  An audited manual mark (:func:`mark_duplicate`
-    # — the escape hatch for the same pièce scanned twice with dates a day
-    # apart, which by construction matches none of the three strategies) is a
-    # curation decision with a stated reason, so a re-scan must not silently
-    # undo it, exactly as a deliberate void survives a re-import.
+    def _precedes(other: str) -> str:
+        """SQL: *other* ranks ahead of ``documents`` as canonical original.
+
+        Normally by insertion order (``other.rowid < documents.rowid``), plus a
+        numbered own sale always outranks an unnumbered copy so an earlier blank
+        scan never swallows numbered invoices.
+        """
+        doc_unknown = _unknown_number_sql("documents")
+        other_unknown = _unknown_number_sql(other)
+        return (
+            f"({other}.rowid < documents.rowid "
+            f"OR (documents.document_type IN {_SALE_TYPES_SQL} "
+            f"AND {doc_unknown} AND NOT {other_unknown})) "
+        )
+
+    def _original_order(other: str) -> str:
+        """SQL ORDER BY choosing the canonical original (numbered own sale first, then rowid)."""
+        return (
+            f"ORDER BY (CASE WHEN {other}.document_type IN {_SALE_TYPES_SQL} "
+            f"AND {_unknown_number_sql(other)} THEN 1 ELSE 0 END), {other}.rowid LIMIT 1"
+        )
+
+    # Clear flags whose named original is void, is itself a duplicate, or is no
+    # longer a duplicate partner of this document.  An audited manual mark
+    # (:func:`mark_duplicate` — the escape hatch for the same pièce scanned twice
+    # with dates a day apart, which by construction matches none of the three
+    # strategies) is a curation decision with a stated reason, so a re-scan must
+    # not silently undo it, exactly as a deliberate void survives a re-import.
     cleared = conn.execute(
         "UPDATE documents SET duplicate_of = NULL "
         "WHERE duplicate_of IS NOT NULL "
@@ -1314,6 +1402,7 @@ def detect_duplicates(conn: Connection) -> DuplicateDetectionResult:
         "  SELECT 1 FROM documents o"
         "  WHERE o.id = documents.duplicate_of"
         "  AND o.is_void = 0"
+        "  AND o.duplicate_of IS NULL"
         "  AND " + _same_polarity("o") + "AND ("
         "    (o.entity_id = documents.entity_id AND documents.entity_id IS NOT NULL"
         "     AND o.document_date = documents.document_date"
@@ -1350,8 +1439,9 @@ def detect_duplicates(conn: Connection) -> DuplicateDetectionResult:
         "  AND d2.document_date = documents.document_date"
         "  AND d2.amount_incl_vat = documents.amount_incl_vat"
         "  AND d2.is_void = 0"
-        "  AND " + _same_polarity("d2") + "  ORDER BY d2.rowid LIMIT 1"
-        ") "
+        "  AND d2.duplicate_of IS NULL"
+        "  AND d2.id != documents.id"
+        "  AND " + _same_polarity("d2") + "  " + _original_order("d2") + ") "
         "WHERE is_void = 0 "
         "AND duplicate_of IS NULL " + not_linked + "AND entity_id IS NOT NULL "
         "AND EXISTS ("
@@ -1360,8 +1450,9 @@ def detect_duplicates(conn: Connection) -> DuplicateDetectionResult:
         "  AND d3.document_date = documents.document_date"
         "  AND d3.amount_incl_vat = documents.amount_incl_vat"
         "  AND d3.is_void = 0"
-        "  AND " + _same_polarity("d3") + "  AND d3.rowid < documents.rowid"
-        ")"
+        "  AND d3.duplicate_of IS NULL"
+        "  AND d3.id != documents.id"
+        "  AND " + _same_polarity("d3") + "  AND " + _precedes("d3") + ")"
     ).rowcount
 
     # Strategy 2: same supplier + date + amount (fallback for unmapped entities)
@@ -1372,8 +1463,9 @@ def detect_duplicates(conn: Connection) -> DuplicateDetectionResult:
         "  AND d2.document_date = documents.document_date"
         "  AND d2.amount_incl_vat = documents.amount_incl_vat"
         "  AND d2.is_void = 0"
-        "  AND " + _same_polarity("d2") + "  ORDER BY d2.rowid LIMIT 1"
-        ") "
+        "  AND d2.duplicate_of IS NULL"
+        "  AND d2.id != documents.id"
+        "  AND " + _same_polarity("d2") + "  " + _original_order("d2") + ") "
         "WHERE is_void = 0 "
         "AND duplicate_of IS NULL " + not_linked + "AND EXISTS ("
         "  SELECT 1 FROM documents d3"
@@ -1381,8 +1473,9 @@ def detect_duplicates(conn: Connection) -> DuplicateDetectionResult:
         "  AND d3.document_date = documents.document_date"
         "  AND d3.amount_incl_vat = documents.amount_incl_vat"
         "  AND d3.is_void = 0"
-        "  AND " + _same_polarity("d3") + "  AND d3.rowid < documents.rowid"
-        ")"
+        "  AND d3.duplicate_of IS NULL"
+        "  AND d3.id != documents.id"
+        "  AND " + _same_polarity("d3") + "  AND " + _precedes("d3") + ")"
     ).rowcount
 
     # Strategy 3: same structured_comm + date + amount — only set if not already
@@ -1395,8 +1488,9 @@ def detect_duplicates(conn: Connection) -> DuplicateDetectionResult:
         "  AND d2.document_date = documents.document_date"
         "  AND d2.amount_incl_vat = documents.amount_incl_vat"
         "  AND d2.is_void = 0"
-        "  AND " + _same_polarity("d2") + "  ORDER BY d2.rowid LIMIT 1"
-        ") "
+        "  AND d2.duplicate_of IS NULL"
+        "  AND d2.id != documents.id"
+        "  AND " + _same_polarity("d2") + "  " + _original_order("d2") + ") "
         "WHERE is_void = 0 "
         "AND duplicate_of IS NULL "
         + not_linked
@@ -1407,8 +1501,9 @@ def detect_duplicates(conn: Connection) -> DuplicateDetectionResult:
         "  AND d3.document_date = documents.document_date"
         "  AND d3.amount_incl_vat = documents.amount_incl_vat"
         "  AND d3.is_void = 0"
-        "  AND " + _same_polarity("d3") + "  AND d3.rowid < documents.rowid"
-        ")"
+        "  AND d3.duplicate_of IS NULL"
+        "  AND d3.id != documents.id"
+        "  AND " + _same_polarity("d3") + "  AND " + _precedes("d3") + ")"
     ).rowcount
 
     conn.commit()
@@ -2162,10 +2257,23 @@ def dedup_void(conn: Connection, *, dry_run: bool = False, username: str) -> Ded
         raise ValidationError("dedup_void requires a username for the audit trail")
 
     reversal = "(document_type LIKE 'credit_note%')"
+    is_sale = f"(document_type IN {_SALE_TYPES_SQL})"
+    # Own sales carry sequential numbers (art. 5 §1, 2° & art. 12 AR n° 1 CTVA):
+    # distinct numbers on own sales are separate documents, never voided together.
+    # Missing numbers (blank or file-hash placeholder) normalize to '' so two
+    # unnumbered scans of the same sale still group together.
+    sale_number = (
+        f"(CASE WHEN document_type IN {_SALE_TYPES_SQL} THEN "
+        f"CASE WHEN {_unknown_number_sql('documents')} THEN '' "
+        "ELSE LOWER(TRIM(document_number)) END "
+        "ELSE '' END)"
+    )
     groups = conn.execute(
-        f"SELECT supplier_or_customer, document_date, amount_incl_vat, {reversal} AS reversal "
+        f"SELECT supplier_or_customer, document_date, amount_incl_vat, "
+        f"{reversal} AS reversal, {is_sale} AS is_sale, {sale_number} AS sale_number "
         "FROM documents WHERE is_void = 0 "
-        "GROUP BY supplier_or_customer, document_date, amount_incl_vat, reversal "
+        "GROUP BY supplier_or_customer, document_date, amount_incl_vat, "
+        "reversal, is_sale, sale_number "
         "HAVING COUNT(*) > 1"
     ).fetchall()
 
@@ -2176,13 +2284,16 @@ def dedup_void(conn: Connection, *, dry_run: bool = False, username: str) -> Ded
         docs = conn.execute(
             "SELECT id, document_date FROM documents "
             "WHERE supplier_or_customer = ? AND document_date = ? "
-            f"AND amount_incl_vat = ? AND is_void = 0 AND {reversal} = ? "
+            f"AND amount_incl_vat = ? AND is_void = 0 "
+            f"AND {reversal} = ? AND {is_sale} = ? AND {sale_number} = ? "
             "ORDER BY rowid",
             (
                 g["supplier_or_customer"],
                 g["document_date"],
                 g["amount_incl_vat"],
                 g["reversal"],
+                g["is_sale"],
+                g["sale_number"],
             ),
         ).fetchall()
         for doc in docs[1:]:
@@ -2799,13 +2910,11 @@ def create_document_from_parsed(
     # Validate parsed fields
     doc_type = parsed.get("document_type", "purchase_invoice")
     supplier = parsed.get("supplier_or_customer")
-    doc_number = parsed.get("document_number")
+    raw_doc_number = parsed.get("document_number")
+    doc_number = raw_doc_number or doc_id
     doc_date = parsed.get("document_date")
     amount_incl = parsed.get("amount_incl_vat")
     vat_lines_raw = parsed.get("vat_lines", [])
-
-    if not doc_number:
-        doc_number = doc_id
 
     if not supplier or not doc_date or not amount_incl:
         missing = [
@@ -2886,6 +2995,7 @@ def create_document_from_parsed(
             norm_structured_comm,
             entity_id=resolved_entity_id,
             document_type=doc_type,
+            document_number=raw_doc_number,
             exclude_id=doc_id,
         )
 

@@ -2926,6 +2926,7 @@
     "document ID": "stuk-ID",
     "document with no booked nature, added back as DNA in full out of prudence": "stuk zonder geboekte aard, uit voorzichtigheid volledig als VU opgenomen",
     "due if the total of payments to listed jurisdictions reaches {amount} €": "verschuldigd als het totaal van de betalingen naar opgelijste staten {amount} € bereikt",
+    "duplicate of {original} ({number} vs {original_number}): not counted": "dubbel van {original} ({number} vs {original_number}): niet meegeteld",
     "duplicate of {original}: not counted": "dubbel van {original}: niet meegeteld",
     "e.g. BE0123.456.789": "bv. BE0123.456.789",
     "e.g. Entry correction": "bv. Correctie boeking",

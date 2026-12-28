@@ -2040,10 +2040,11 @@ def create_app() -> FastAPI:
                                 "fold the foreign VAT into the base amount and submit "
                                 "a 0% line instead (foreign VAT is not recoverable). "
                                 "The sum of all lines (base + vat) must equal amount_incl_vat. "
-                                "A second document with the same date, amount and polarity "
+                                "A second document with the same date, amount, side and polarity "
                                 "as a live one (same entity, supplier or structured "
-                                "communication) is created but marked: duplicate_of in the "
-                                "response names the original. "
+                                "communication; own sales also require the same document number "
+                                "when both are numbered) is created but marked: duplicate_of in "
+                                "the response names the original. "
                                 "Optional: document_type (purchase_invoice|sale_invoice|"
                                 "credit_note_purchase_reversal|credit_note_sale_reversal|"
                                 "tax_govt, default purchase_invoice), "
@@ -5377,6 +5378,7 @@ def create_app() -> FastAPI:
         else:
             raise HTTPException(400, "Provide either a file upload or file_id")
 
+        raw_document_number = document_number
         if not document_number:
             document_number = doc_id
 
@@ -5498,6 +5500,7 @@ def create_app() -> FastAPI:
                 norm_structured_comm,
                 entity_id=entity.id,
                 document_type=document_type,
+                document_number=raw_document_number,
                 exclude_id=doc_id,
             )
             conn.execute(

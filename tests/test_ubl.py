@@ -1187,3 +1187,57 @@ def test_the_vat_return_declares_the_vat_due_on_a_reverse_charged_purchase(batch
         "59": "105.00",
     }
     assert [w.code for w in result.warnings] == ["reverse_charge_rate"]
+
+
+def test_corrected_sale_invoice_same_day_as_credit_note_is_counted_in_vat_return(batch_env):
+    """Issue #28: invoice 2026-001, credit note CN-2026-001 and corrected invoice 2026-002
+    issued on the same day for the same customer and amount must all count in the VAT return."""
+    from komptine.vat_filing import enable_vat_filing, prepare_return
+
+    factory, store = batch_env
+    _the_company(factory, vat=f"BE{OWN_KBO}")
+    c = factory()
+    c.execute("INSERT OR REPLACE INTO company_info (key, value) VALUES ('vat_regime', 'quarterly')")
+    enable_vat_filing(c, start="2026-Q3", basis="test company", username="tester")
+    c.commit()
+    c.close()
+
+    subtotals = (("1000.00", "210.00", "21", "S"),)
+    files = (
+        (
+            "a" * 32,
+            "2026-001.xml",
+            _sale(doc_id="2026-001", payable="1210.00", subtotals=subtotals),
+        ),
+        (
+            "b" * 32,
+            "CN-2026-001.xml",
+            _sale(root="CreditNote", doc_id="CN-2026-001", payable="1210.00", subtotals=subtotals),
+        ),
+        (
+            "c" * 32,
+            "2026-002.xml",
+            _sale(doc_id="2026-002", payable="1210.00", subtotals=subtotals),
+        ),
+    )
+    for file_id, filename, payload in files:
+        _register(factory, store, file_id, payload, filename)
+
+    done = import_ubl_batch(factory, dry_run=False)
+    assert (done.created, done.duplicates, done.sales, done.credit_notes) == (3, 0, 3, 1)
+    assert [row[5] for row in _documents(factory)] == [None, None, None]
+
+    c = factory()
+    try:
+        result = prepare_return(c, 2026, 3)
+    finally:
+        c.close()
+    assert not result.blockers, result.blockers
+    assert not any(w.code == "duplicate" for w in result.warnings)
+    assert {grid: str(value) for grid, value in result.grids.items() if value} == {
+        "03": "2000.00",
+        "54": "420.00",
+        "49": "1000.00",
+        "64": "210.00",
+        "71": "210.00",
+    }

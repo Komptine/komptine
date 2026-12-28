@@ -2697,6 +2697,7 @@
     "document": "pièce",
     "document ID": "ID de la pièce",
     "due if the total of payments to listed jurisdictions reaches {amount} €": "dû si le total des paiements vers des juridictions listées atteint {amount} €",
+    "duplicate of {original} ({number} vs {original_number}): not counted": "doublon de {original} ({number} vs {original_number})\u00a0: non compté",
     "duplicate of {original}: not counted": "doublon de {original} : non compté",
     "e.g. BE0123.456.789": "p. ex. BE0123.456.789",
     "e.g. Entry correction": "p. ex. Correction écriture",

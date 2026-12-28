@@ -262,6 +262,24 @@ def test_what_is_not_counted(books):
     assert any(w.code == "duplicate" for w in result.warnings)
 
 
+def test_duplicate_warning_names_differing_document_numbers(books):
+    first = books.doc(
+        "purchase_invoice", [("0.21", "100.00", "21.00", "82")], entity=books.supplier
+    )
+    second = books.doc(
+        "purchase_invoice",
+        [("0.21", "100.00", "21.00", "82")],
+        entity=books.supplier,
+        duplicate_of=first,
+    )
+    books.conn.execute("UPDATE documents SET document_number = 'INV-100' WHERE id = ?", (first,))
+    books.conn.execute("UPDATE documents SET document_number = 'INV-101' WHERE id = ?", (second,))
+    result = prepare_return(books.conn, *Q3)
+    dup_warnings = [w for w in result.warnings if w.code == "duplicate"]
+    assert len(dup_warnings) == 1
+    assert "INV-101" in dup_warnings[0].message and "INV-100" in dup_warnings[0].message
+
+
 def test_a_zero_rate_sale_without_its_grid_blocks(books):
     doc = books.doc("sale_invoice", [("0", "100.00", "0", "03")])
     assert ("zero_rate_sale_grid", doc) in {

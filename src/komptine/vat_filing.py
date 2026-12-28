@@ -1026,8 +1026,10 @@ def _documents(conn: Connection, start: str, end: str) -> _Documents:
 
     docs = conn.execute(
         "SELECT d.id, d.document_type, d.document_date, d.currency, d.entity_id,"
-        " d.addressee_entity_id, d.duplicate_of"
+        " d.addressee_entity_id, d.duplicate_of, d.document_number,"
+        " orig.document_number AS duplicate_original_number"
         " FROM documents d"
+        " LEFT JOIN documents orig ON orig.id = d.duplicate_of"
         " WHERE d.document_date >= ? AND d.document_date <= ?"
         " AND d.is_void = 0 AND d.not_invoice_or_assimilated = 0"
         " AND d.document_type IN (?, ?, ?, ?) ORDER BY d.document_date, d.id",
@@ -1051,13 +1053,22 @@ def _documents(conn: Connection, start: str, end: str) -> _Documents:
         if payroll_id is not None and (d["entity_id"] == payroll_id or d["id"] in payroll_docs):
             continue  # payroll VAT comes from the wage redistribution records
         if d["duplicate_of"]:
-            warnings.append(
-                Issue(
-                    "duplicate",
-                    M_("duplicate of {original}: not counted", original=d["duplicate_of"]),
-                    d["id"],
+            doc_num = (d["document_number"] or "").strip()
+            orig_num = (d["duplicate_original_number"] or "").strip()
+            if doc_num == d["id"].strip():
+                doc_num = ""
+            if orig_num == d["duplicate_of"].strip():
+                orig_num = ""
+            if doc_num and orig_num and doc_num.lower() != orig_num.lower():
+                msg = M_(
+                    "duplicate of {original} ({number} vs {original_number}): not counted",
+                    original=d["duplicate_of"],
+                    number=doc_num,
+                    original_number=orig_num,
                 )
-            )
+            else:
+                msg = M_("duplicate of {original}: not counted", original=d["duplicate_of"])
+            warnings.append(Issue("duplicate", msg, d["id"]))
             continue
         if d["addressee_entity_id"] is None:
             blockers.append(
