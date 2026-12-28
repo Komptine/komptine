@@ -2772,17 +2772,17 @@ def ledger_index_accounts(conn: Connection, year: int | str) -> list[dict]:
     by_line: dict[tuple[int, str, bool, Decimal, bool], Decimal] = {}
     for atom in atoms:
         in_window = ys <= atom.entry_date <= ye
-        line_key = (atom.line_id, atom.account_code, atom.is_debit, atom.line_gross, in_window)
+        line_key = (
+            atom.line_id,
+            atom.account_code,
+            atom.is_debit,
+            atom.line_gross,
+            in_window and not atom.legacy_credit,
+        )
         by_line[line_key] = by_line.get(line_key, zero) + atom.deductible_vat
-        # Same sign normalization as _vat_account_ledger and vat_expansion_adjustments:
-        # a negative deductible_vat flips onto the opposite side of 411 so the overview
-        # never shows a negative debit or credit column.
-        vat_on_debit = atom.is_debit if atom.deductible_vat > zero else not atom.is_debit
-        abs_vat = abs(atom.deductible_vat)
-        if vat_on_debit:
-            vat_411_debit += abs_vat
-        else:
-            vat_411_credit += abs_vat
+        debit, credit = atom.vat_columns
+        vat_411_debit += debit
+        vat_411_credit += credit
         if not in_window:
             by_code[atom.account_code]["n_lines"] += 1  # rendered as a standalone TVA row
         touched.add(atom.account_code)
@@ -2934,9 +2934,10 @@ def account_ledger(
     # LINE, not by entry: an entry may post to this account twice.  An atom
     # recognised in the window while its gross line is posted outside it
     # (accrual skew) becomes a standalone adjustment row below.
-    from komptine.journal import line_documents
+    from komptine.journal import line_documents, vat_line_delta
 
     vat_by_line: dict[int, Decimal] = {}
+    legacy_lines: set[int] = set()
     vat_skew: list = []
     for a in _vat_atoms_cached(conn, from_date, to_date, _cache):
         if a.account_code != account_code:
@@ -2946,6 +2947,8 @@ def account_ledger(
         )
         if in_window:
             vat_by_line[a.line_id] = vat_by_line.get(a.line_id, Decimal("0")) + a.deductible_vat
+            if a.legacy_credit:
+                legacy_lines.add(a.line_id)
         else:
             vat_skew.append(a)
 
@@ -2976,12 +2979,15 @@ def account_ledger(
             source = "position_anchor"
         line_adj = vat_by_line.get(row["line_id"], Decimal("0"))
         if line_adj:
-            if debit > Decimal("0"):
-                net = debit - line_adj
-                debit, credit = (net, Decimal("0")) if net >= Decimal("0") else (Decimal("0"), -net)
-            elif credit > Decimal("0"):
-                net = credit - line_adj
-                debit, credit = (Decimal("0"), net) if net >= Decimal("0") else (-net, Decimal("0"))
+            is_debit = debit > Decimal("0")
+            debit_adj, credit_adj = vat_line_delta(
+                debit if is_debit else credit,
+                is_debit,
+                line_adj,
+                in_window=row["line_id"] not in legacy_lines,
+            )
+            debit -= debit_adj
+            credit -= credit_adj
         orig_ccy = row["original_currency"]
         orig_amt = (
             Decimal(str(row["original_amount"])) if row["original_amount"] is not None else None
@@ -3149,8 +3155,7 @@ def _vat_account_ledger(
     merged: list[dict] = []
     for a in atoms:
         journal_code, description = headers[a.entry_id]
-        vat_on_debit = a.is_debit if a.deductible_vat > Decimal("0") else not a.is_debit
-        abs_vat = abs(a.deductible_vat)
+        debit, credit = a.vat_columns
         merged.append(
             {
                 "entry_date": a.recognition_date,
@@ -3158,8 +3163,8 @@ def _vat_account_ledger(
                 "entry_id": a.entry_id,
                 "description": description,
                 "document_id": a.document_id,
-                "debit": abs_vat if vat_on_debit else Decimal("0"),
-                "credit": Decimal("0") if vat_on_debit else abs_vat,
+                "debit": debit,
+                "credit": credit,
                 "source": "vat_expansion",
             }
         )

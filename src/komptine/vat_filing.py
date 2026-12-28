@@ -856,7 +856,7 @@ def _states_the_purchase(account: str) -> bool:
 
 
 def _bookings(
-    conn: Connection, document_ids: list[str]
+    conn: Connection, document_ids: list[str], *, legacy_credit_notes: bool = False
 ) -> tuple[dict[str, _Booking], dict[str, _Booking], set[str]]:
     """Deduction rate and main account of each purchase whose booking says what was bought.
 
@@ -907,9 +907,12 @@ def _bookings(
     overrides = load_vat_deductibility_overrides(conn)
     entry_ids = {r["je_id"] for r in links}
     shares = expansion_document_shares(conn, entry_ids)
-    credit_shares, charge_shares, ambiguous_pairs = expansion_mixed_credit_shares(
-        conn, entry_ids, document_ids
-    )
+    if legacy_credit_notes:
+        credit_shares, charge_shares, ambiguous_pairs = {}, {}, set()
+    else:
+        credit_shares, charge_shares, ambiguous_pairs = expansion_mixed_credit_shares(
+            conn, entry_ids, document_ids
+        )
     ambiguous_docs = {doc_id for _je_id, doc_id in ambiguous_pairs}
 
     def _accumulate(
@@ -1126,7 +1129,9 @@ def _sale_duplicate_issues(counted: list) -> list[Issue]:
     return list(issues.values())
 
 
-def _documents(conn: Connection, start: str, end: str) -> _Documents:
+def _documents(
+    conn: Connection, start: str, end: str, *, legacy_credit_notes: bool = False
+) -> _Documents:
     """Every countable document dated from ``start`` to ``end``, placed in its own right."""
     from komptine.journal import _payroll_entity_id
     from komptine.vat import NON_VAT_GRIDS
@@ -1213,7 +1218,9 @@ def _documents(conn: Connection, start: str, end: str) -> _Documents:
         for d in counted
         if d["document_type"] in PURCHASE_TYPES or d["document_type"] in CREDIT_NOTE_TYPES
     ]
-    booked, charge_booked, ambiguous_splits = _bookings(conn, booking_doc_ids)
+    booked, charge_booked, ambiguous_splits = _bookings(
+        conn, booking_doc_ids, legacy_credit_notes=legacy_credit_notes
+    )
     switched_on = _switched_on_at(conn)
     lines_by_doc: dict[str, list] = {}
     if counted:
@@ -1248,9 +1255,12 @@ def _documents(conn: Connection, start: str, end: str) -> _Documents:
         booking = None
         charge_booking = None
         if doc_type in PURCHASE_TYPES:
-            rule_bk = _rule_booking(conn, d["entity_id"], on_date=d["document_date"])
-            booking = booked.get(doc_id) or rule_bk
-            charge_booking = charge_booked.get(doc_id) or rule_bk
+            booking = booked.get(doc_id)
+            charge_booking = charge_booked.get(doc_id)
+            if booking is None or charge_booking is None:
+                rule_bk = _rule_booking(conn, d["entity_id"], on_date=d["document_date"])
+                booking = booking or rule_bk
+                charge_booking = charge_booking or rule_bk
         has_positive_line = any(
             Decimal(str(ln["base_amount"])) > _ZERO or Decimal(str(ln["vat_amount"])) > _ZERO
             for ln in lines
@@ -1259,7 +1269,9 @@ def _documents(conn: Connection, start: str, end: str) -> _Documents:
             (Decimal(str(ln["base_amount"])) + Decimal(str(ln["vat_amount"])) for ln in lines),
             _ZERO,
         )
-        mixed_positive_credit = is_credit and has_positive_line and net_total > _ZERO
+        mixed_positive_credit = (
+            is_credit and has_positive_line and net_total > _ZERO and not legacy_credit_notes
+        )
         blocked = False
         reverse_charged = False
         if mixed_positive_credit and doc_id in ambiguous_splits:
@@ -1699,7 +1711,9 @@ def _strip_lapsed_purchase_contributions(
     return kept, dropped
 
 
-def prepare_return(conn: Connection, year: int, quarter: int) -> PreparedReturn:
+def prepare_return(
+    conn: Connection, year: int, quarter: int, *, _legacy_credit_notes: bool = False
+) -> PreparedReturn:
     """The return to file for ``year``-Q``quarter`` — or, once filed, the filed one.
 
     On top of the quarter's own documents it declares what the filings before it left
@@ -1757,7 +1771,7 @@ def prepare_return(conn: Connection, year: int, quarter: int) -> PreparedReturn:
 
     first_start = _quarter_dates(*mode.start)[0]
     start, end = _quarter_dates(year, quarter)
-    docs = _documents(conn, first_start, end)
+    docs = _documents(conn, first_start, end, legacy_credit_notes=_legacy_credit_notes)
     declared, first_declared = _declared(conn, (year, quarter))
 
     def relevant(day: str) -> bool:
@@ -2157,10 +2171,17 @@ def _deduction_lapsed(document_date: str, period_end: str) -> bool:
 
 
 def prepared_grids(
-    conn: Connection, year: int, quarter: int, *, for_year_close: bool = False
+    conn: Connection,
+    year: int,
+    quarter: int,
+    *,
+    for_year_close: bool = False,
+    legacy_credit_notes: bool = False,
 ) -> dict[str, Decimal]:
     """The grids of a covered quarter: the filed ones, else the return to file."""
-    prepared = prepare_return(conn, year, quarter)
+    # Older snapshots excluded credit notes blocked by a negative VAT subtotal.
+    # Filing a return today still uses the current rules and the original lines.
+    prepared = prepare_return(conn, year, quarter, _legacy_credit_notes=legacy_credit_notes)
     if for_year_close:
         # A preview can keep both live amounts for review and historical comparison.
         # A new snapshot cannot settle which of the sales belongs in the books.

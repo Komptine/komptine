@@ -136,6 +136,33 @@ def snapshot_bs_presentation(row) -> str:
     return meta.get("bs_presentation", "raw")
 
 
+def legacy_credit_note_years(conn: Connection) -> frozenset[int]:
+    """Calendar years closed before credit and charge legs were reported separately.
+
+    The snapshot records the rules used to compute it. A later BNB filing
+    cannot change those rules. Reopening supersedes the snapshot, so the next
+    close uses the new calculation. An older long exercise also protects its
+    member years if they have no snapshot of their own.
+    """
+    rows = conn.execute(
+        "SELECT year, metadata_json FROM year_snapshots WHERE superseded_at IS NULL"
+    ).fetchall()
+    if not rows:
+        return frozenset()
+    closed = {
+        int(row["year"]): json.loads(row["metadata_json"] or "{}").get("mixed_credit_notes")
+        for row in rows
+    }
+    legacy = {year for year, current in closed.items() if not current}
+    if legacy:
+        from komptine.biztax import _pnl_year_group_map
+
+        groups = _pnl_year_group_map(conn)
+        for year in tuple(legacy):
+            legacy.update(y for y in groups.get(year, ()) if y < year and y not in closed)
+    return frozenset(legacy)
+
+
 def close_year(
     conn: Connection,
     year: int,
@@ -209,7 +236,13 @@ def close_year(
             json.dumps(_serialize_dataclass(pnl), default=_decimal_default),
             json.dumps([_serialize_dataclass(r) for r in tb], default=_decimal_default),
             json.dumps(vat_snapshots, default=_decimal_default),
-            json.dumps({"closed_at_utc": now, "bs_presentation": BS_PRESENTATION_FILED}),
+            json.dumps(
+                {
+                    "closed_at_utc": now,
+                    "bs_presentation": BS_PRESENTATION_FILED,
+                    "mixed_credit_notes": True,
+                }
+            ),
         ),
     )
 

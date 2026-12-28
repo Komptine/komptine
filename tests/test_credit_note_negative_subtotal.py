@@ -40,6 +40,7 @@ from komptine.reports import (
 from komptine.vat import compute_vat_return, vat_grid_detail
 from komptine.vat_filing import enable_vat_filing, prepare_return
 from tests.dbtemplate import apply_schema
+from tests.test_implied_vat_closed_year import _close
 
 ENTERPRISE = "0123456749"
 IBAN = "BE68539007547034"
@@ -585,6 +586,12 @@ def test_gross_split_booking_attributes_vat_exclusively_to_goods_line(tmp_path):
     assert compute_vat_return(conn, 2026, 2).grids["59"] == Decimal("7.35")
     detail_59 = vat_grid_detail(conn, 2026, 2, "59")
     assert sum((item.grid_contribution for item in detail_59), Decimal("0")) == Decimal("7.35")
+
+    # A legacy close used the blended rate (121 × 35% + 150) / 271.
+    _close(conn, 2026)
+    assert compute_vat_return(conn, 2026, 2).grids["59"] == Decimal("14.91")
+    detail_59 = vat_grid_detail(conn, 2026, 2, "59")
+    assert sum((item.grid_contribution for item in detail_59), Decimal("0")) == Decimal("14.91")
     conn.close()
 
 

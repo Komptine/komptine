@@ -938,7 +938,7 @@ def intra_listing(conn: Connection, year: int, quarter: int) -> IntraListing:
     # re-dated into this quarter after another return declared it is not listed again.
     homes = _intra_homes(conn)
     if filed is None:
-        earlier = _declared(conn, (year, quarter))
+        earlier, _ = _declared(conn, (year, quarter))
         again = [d for d in in_quarter if d in earlier]
         for doc_id in again:
             if _intra_grids(docs.contributions[doc_id]):

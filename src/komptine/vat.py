@@ -183,7 +183,13 @@ def compute_vat_return(
             year=year,
             period=period,
             period_type=period_type,
-            grids=prepared_grids(conn, year, period, for_year_close=_for_year_close),
+            grids=prepared_grids(
+                conn,
+                year,
+                period,
+                for_year_close=_for_year_close,
+                legacy_credit_notes=year in _legacy_credit_years(conn, _cache),
+            ),
         )
     start_date, end_date = _get_period_dates(year, period, period_type)
 
@@ -282,7 +288,9 @@ def compute_vat_return(
     mixed_credit_rates, mixed_charge_rates = (
         ({}, {})
         if policy.never_deductible
-        else _mixed_credit_deductibility_rates(conn, rows, "je_id", overrides)
+        else _mixed_credit_deductibility_rates(
+            conn, rows, "je_id", overrides, year=year, _cache=_cache
+        )
     )
     # A year deposited before the line rules took effect keeps the earlier ones.
     new_rules = year not in vat_line_rules_legacy_years(conn, _cache=_cache)
@@ -582,6 +590,7 @@ def compute_vat_accrual_comparison(conn: Connection) -> VatBasisComparison:
         else _mixed_credit_deductibility_rates(conn, rows, "je_id", overrides)
     )
     legacy = vat_line_rules_legacy_years(conn)
+    legacy_credit = _legacy_credit_years(conn)
 
     # Dedup (same key as compute_vat_return), by the rules of the document's year
     seen: set[tuple] = set()
@@ -623,8 +632,8 @@ def compute_vat_accrual_comparison(conn: Connection) -> VatBasisComparison:
             rates,
             new_rules=int(cash_q[:4]) not in legacy,
             company_deductible=policy.deductible_on(row["entry_date"]),
-            mixed_credit_rates=mixed_credit_rates,
-            mixed_charge_rates=mixed_charge_rates,
+            mixed_credit_rates=None if int(cash_q[:4]) in legacy_credit else mixed_credit_rates,
+            mixed_charge_rates=None if int(cash_q[:4]) in legacy_credit else mixed_charge_rates,
         )
         cash_rc[cash_q] = (cash_rc[cash_q][0] + rc55, cash_rc[cash_q][1] + rc56)
         rc55, rc56 = _accumulate_vat_grids(
@@ -634,8 +643,8 @@ def compute_vat_accrual_comparison(conn: Connection) -> VatBasisComparison:
             rates,
             new_rules=int(accrual_q[:4]) not in legacy,
             company_deductible=policy.deductible_on(doc_date or row["entry_date"]),
-            mixed_credit_rates=mixed_credit_rates,
-            mixed_charge_rates=mixed_charge_rates,
+            mixed_credit_rates=None if int(accrual_q[:4]) in legacy_credit else mixed_credit_rates,
+            mixed_charge_rates=None if int(accrual_q[:4]) in legacy_credit else mixed_charge_rates,
         )
         accrual_rc[accrual_q] = (accrual_rc[accrual_q][0] + rc55, accrual_rc[accrual_q][1] + rc56)
 
@@ -931,11 +940,25 @@ def _capped_entry_ids(conn: Connection, overrides: dict[str, Decimal] | None) ->
     return expandable_line_entry_ids(conn, clause, [f"{p}%" for p in prefixes])
 
 
+def _legacy_credit_years(conn: Connection, cache: dict | None = None) -> frozenset[int]:
+    """Resolve the snapshot rules once for all four quarters."""
+    from komptine.year_close import legacy_credit_note_years
+
+    if cache is None:
+        return legacy_credit_note_years(conn)
+    if "legacy_credit_years" not in cache:
+        cache["legacy_credit_years"] = legacy_credit_note_years(conn)
+    return cache["legacy_credit_years"]
+
+
 def _mixed_credit_deductibility_rates(
     conn: Connection,
     rows: list,
     je_col: str,
     overrides: dict[str, Decimal] | None = None,
+    *,
+    year: int | None = None,
+    _cache: dict | None = None,
 ) -> tuple[dict[tuple[int, str], Decimal], dict[tuple[int, str], Decimal]]:
     """Per-side deductibility rates for mixed credit notes on gross split entries.
 
@@ -948,7 +971,7 @@ def _mixed_credit_deductibility_rates(
         for r in rows
         if r["document_type"] in ("credit_note_purchase_reversal", "credit_note_sale_reversal")
     ]
-    if not credit_rows:
+    if not credit_rows or (year is not None and year in _legacy_credit_years(conn, _cache)):
         return {}, {}
     from komptine.journal import expansion_mixed_credit_shares
 
@@ -1472,7 +1495,7 @@ def vat_grid_detail(
     mixed_credit_rates, mixed_charge_rates = (
         ({}, {})
         if policy.never_deductible
-        else _mixed_credit_deductibility_rates(conn, rows, "journal_entry_id", overrides)
+        else _mixed_credit_deductibility_rates(conn, rows, "journal_entry_id", overrides, year=year)
     )
 
     new_rules = year not in vat_line_rules_legacy_years(conn)

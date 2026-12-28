@@ -177,6 +177,22 @@ def grids(conn, year=2026, quarter=3) -> dict[str, str]:
 # ---------------------------------------------------------------------------
 
 
+def test_mixed_credit_keeps_the_legacy_snapshot_without_losing_the_current_return(books):
+    from tests.test_implied_vat_closed_year import _close
+
+    books.doc("purchase_invoice", [("0.21", "200", "42", "81")], entity=books.supplier)
+    books.doc(
+        "credit_note_purchase_reversal",
+        [("0", "150", "0", "OTHER"), ("0.21", "-100", "-21", "81")],
+        entity=books.supplier,
+    )
+    assert compute_vat_return(books.conn, *Q3).grids["59"] == Decimal("63.00")
+    _close(books.conn, 2026)
+    # Before mixed notes were supported the snapshot included only the regular purchase.
+    assert compute_vat_return(books.conn, *Q3).grids["59"] == Decimal("42.00")
+    assert prepare_return(books.conn, *Q3).grids["59"] == Decimal("63.00")
+
+
 def test_sale_invoice_and_credit_note(books):
     books.doc("sale_invoice", [("0.21", "1000.00", "210.00", "03")], entity=books.customer)
     books.doc("credit_note_sale_reversal", [("0.21", "100.00", "21.00", "03")])

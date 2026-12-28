@@ -1361,7 +1361,7 @@ def _payroll_entity_id(conn: Connection) -> int | None:
 def expand_entry_vat(conn: Connection, entry: JournalEntry) -> JournalEntry:
     """Render a stored gross entry using the shared deductible-VAT atoms.
 
-    Group the already resolved atoms by posting, VAT account and rate. Each
+    Group the resolved atoms by posting, VAT account, rate and direction. Each
     posting keeps its undocumented remainder and non-deductible VAT in its cost;
     no apportionment, deductibility or register-override rule is repeated here.
     """
@@ -1371,10 +1371,16 @@ def expand_entry_vat(conn: Connection, entry: JournalEntry) -> JournalEntry:
 def _render_entry_vat(
     entry: JournalEntry, atoms: list[VatExpansionAtom], line_ids: list[int]
 ) -> JournalEntry:
-    vat_by_line: dict[int, dict[tuple[str, str], Decimal]] = {}
+    vat_by_line: dict[int, dict[tuple[str, str, bool], Decimal]] = {}
+    legacy_lines = {atom.line_id for atom in atoms if atom.legacy_credit}
     for atom in atoms:
         amounts = vat_by_line.setdefault(atom.line_id, {})
-        key = (atom.vat_account, atom.vat_rate)
+        # A reversal and a charge at the same rate are separate VAT movements.
+        key = (
+            atom.vat_account,
+            atom.vat_rate,
+            atom.deductible_vat < _ZERO and not atom.legacy_credit,
+        )
         amounts[key] = amounts.get(key, _ZERO) + atom.deductible_vat
 
     new_lines: list[JournalEntryLine] = []
@@ -1382,22 +1388,19 @@ def _render_entry_vat(
         amounts = vat_by_line.get(line_id, {})
         total_vat = sum(amounts.values(), _ZERO)
         is_debit = line.debit > _ZERO
-        if is_debit:
-            net = line.debit - total_vat
-            new_debit, new_credit = (net, _ZERO) if net >= _ZERO else (_ZERO, -net)
-        else:
-            net = line.credit - total_vat
-            new_debit, new_credit = (_ZERO, net) if net >= _ZERO else (-net, _ZERO)
-        new_lines.append(replace(line, debit=new_debit, credit=new_credit))
-        for (vat_account, _rate), vat in amounts.items():
+        legacy = line_id in legacy_lines
+        debit, credit = vat_line_delta(
+            line.debit if is_debit else line.credit, is_debit, total_vat, in_window=not legacy
+        )
+        new_lines.append(replace(line, debit=line.debit - debit, credit=line.credit - credit))
+        for (vat_account, _rate, _negative), vat in amounts.items():
             if vat != _ZERO:
-                vat_on_debit = is_debit if vat > _ZERO else not is_debit
-                abs_vat = abs(vat)
+                vat_debit, vat_credit = _vat_columns(vat, is_debit, legacy)
                 new_lines.append(
                     JournalEntryLine(
                         account_code=vat_account,
-                        debit=abs_vat if vat_on_debit else _ZERO,
-                        credit=_ZERO if vat_on_debit else abs_vat,
+                        debit=vat_debit,
+                        credit=vat_credit,
                         description=line.description,
                     )
                 )
@@ -1473,6 +1476,19 @@ class VatExpansionAtom:
     vat_rate: str
     vat_account: str
     line_gross: Decimal = Decimal("0")
+    legacy_credit: bool = False
+
+    @property
+    def vat_columns(self) -> tuple[Decimal, Decimal]:
+        """VAT debit and credit, preserving the movements of older snapshots."""
+        return _vat_columns(self.deductible_vat, self.is_debit, self.legacy_credit)
+
+
+def _vat_columns(vat: Decimal, is_debit: bool, legacy: bool) -> tuple[Decimal, Decimal]:
+    if vat < _ZERO and not legacy:
+        is_debit = not is_debit
+        vat = -vat
+    return (vat, _ZERO) if is_debit else (_ZERO, vat)
 
 
 def vat_line_delta(
@@ -1488,7 +1504,8 @@ def vat_line_delta(
     when an in-window line's VAT reduction exceeds its raw ``line_gross`` (for instance
     on a mixed-rate credit note whose net credit is smaller than the reversed VAT), the
     excess flips onto the opposite debit/credit column rather than leaving a negative
-    debit or credit figure in aggregate reports.
+    debit or credit figure in aggregate reports. Pass ``in_window=False`` for
+    standalone adjustments and legacy snapshots that retain signed amounts.
     """
     if in_window:
         net = line_gross - total_vat
@@ -1651,15 +1668,13 @@ def _vat_expansion_rows(
         implied_clause += " AND 0"
     return conn.execute(
         "SELECT line_id, entry_id, entry_date, recognition_date, implied_entry, document_id, "
-        "dvl_id, account_code, base_amount, vat_amount, vat_grid_code, is_debit, line_gross, "
+        "dvl_id, account_code, base_amount, vat_amount, vat_grid_code, debit, credit, "
         "document_type, "
         "account_type, allocated_amount, amount_incl_vat, vat_rate FROM ("
         "SELECT jel.id AS line_id, je.id AS entry_id, je.entry_date AS entry_date, "
         "d.document_date AS recognition_date, NULL AS implied_entry, "
         "d.id AS document_id, dvl.id AS dvl_id, jel.account_code, dvl.base_amount, dvl.vat_amount, "
-        "dvl.vat_grid_code, "
-        "CASE WHEN jel.debit > '0' THEN 1 ELSE 0 END AS is_debit, "
-        "CASE WHEN jel.debit > '0' THEN jel.debit ELSE jel.credit END AS line_gross, "
+        "dvl.vat_grid_code, jel.debit, jel.credit, "
         "d.document_type, acc.account_type, "
         "a.allocated_amount, d.amount_incl_vat, dvl.vat_rate "
         "FROM journal_entry_lines jel "
@@ -1676,9 +1691,7 @@ def _vat_expansion_rows(
         "SELECT jel.id AS line_id, je.id AS entry_id, je.entry_date AS entry_date, "
         "je.entry_date AS recognition_date, je.id AS implied_entry, "
         "d.id AS document_id, dvl.id AS dvl_id, jel.account_code, dvl.base_amount, dvl.vat_amount, "
-        "dvl.vat_grid_code, "
-        "CASE WHEN jel.debit > '0' THEN 1 ELSE 0 END AS is_debit, "
-        "CASE WHEN jel.debit > '0' THEN jel.debit ELSE jel.credit END AS line_gross, "
+        "dvl.vat_grid_code, jel.debit, jel.credit, "
         "d.document_type, acc.account_type, "
         "a.allocated_amount, d.amount_incl_vat, dvl.vat_rate "
         "FROM journal_entry_lines jel "
@@ -1697,9 +1710,7 @@ def _vat_expansion_rows(
         "SELECT jel.id AS line_id, je.id AS entry_id, je.entry_date AS entry_date, "
         "edl.vat_date AS recognition_date, NULL AS implied_entry, "
         "d.id AS document_id, dvl.id AS dvl_id, jel.account_code, dvl.base_amount, dvl.vat_amount, "
-        "dvl.vat_grid_code, "
-        "CASE WHEN jel.debit > '0' THEN 1 ELSE 0 END AS is_debit, "
-        "CASE WHEN jel.debit > '0' THEN jel.debit ELSE jel.credit END AS line_gross, "
+        "dvl.vat_grid_code, jel.debit, jel.credit, "
         "d.document_type, acc.account_type, "
         "edl.allocated_amount, d.amount_incl_vat, dvl.vat_rate "
         "FROM journal_entry_lines jel "
@@ -1762,6 +1773,9 @@ def _vat_expansion_atoms(
                 weights.update(_split_entry_document_weights(conn, batch))
             rows.extend(extra)
 
+    from komptine.year_close import legacy_credit_note_years
+
+    legacy_years = {str(year) for year in legacy_credit_note_years(conn)}
     # Mixed credit notes (positive credited subtotals + negative charged subtotals)
     # on a gross split entry (lines on both sides, e.g. Dr 600 121.00 for goods and
     # Cr 416 150.00 for a returned deposit) attribute each subtotal strictly to the
@@ -1805,8 +1819,9 @@ def _vat_expansion_atoms(
         proportion = alloc_abs / doc_abs if doc_abs else Decimal("1")
         raw_vat = Decimal(str(row["vat_amount"]))
         raw_base_val = Decimal(str(row["base_amount"]))
+        legacy = row["recognition_date"][:4] in legacy_years
         mixed_split = mixed_split_cache.get((row["entry_id"], row["document_id"]))
-        if mixed_split is not None and mixed_split[0] == "gross_split":
+        if not legacy and mixed_split is not None and mixed_split[0] == "gross_split":
             _, pos_w, neg_w = mixed_split
             if raw_vat < _ZERO or raw_base_val < _ZERO:
                 weight = neg_w.get(row["line_id"], _ZERO)
@@ -1848,6 +1863,10 @@ def _vat_expansion_atoms(
         if deductible_vat == Decimal("0"):
             continue
 
+        # Money is TEXT on disk. A debit stored as "0.00" compares greater
+        # than "0" as text. Only old snapshots retain that historical test.
+        debit = Decimal(row["debit"])
+        is_debit = row["debit"] > "0" if legacy else debit > _ZERO
         atoms.append(
             VatExpansionAtom(
                 line_id=row["line_id"],
@@ -1856,12 +1875,13 @@ def _vat_expansion_atoms(
                 account_code=acct,
                 document_id=row["document_id"],
                 deductible_vat=deductible_vat,
-                is_debit=bool(row["is_debit"]),
+                is_debit=is_debit,
                 is_pnl=row["account_type"] in ("expense", "income"),
                 recognition_date=row["recognition_date"],
                 vat_rate=str(row["vat_rate"]),
                 vat_account=VAT_INPUT_ACCOUNT if is_purchase else VAT_OUTPUT_ACCOUNT,
-                line_gross=Decimal(str(row["line_gross"])),
+                line_gross=debit if is_debit else Decimal(row["credit"]),
+                legacy_credit=legacy,
             )
         )
 
@@ -1890,6 +1910,9 @@ def _vat_expansion_atoms(
         for (row, _raw_base), rc_vat_due in zip(items, rounded_vats, strict=True):
             if rc_vat_due == _ZERO or (selected and row["entry_id"] not in selected):
                 continue
+            legacy = row["recognition_date"][:4] in legacy_years
+            debit = Decimal(row["debit"])
+            is_debit = row["debit"] > "0" if legacy else debit > _ZERO
             atoms.append(
                 VatExpansionAtom(
                     line_id=row["line_id"],
@@ -1898,12 +1921,13 @@ def _vat_expansion_atoms(
                     account_code=row["account_code"],
                     document_id=row["document_id"],
                     deductible_vat=-rc_vat_due,
-                    is_debit=bool(row["is_debit"]),
+                    is_debit=is_debit,
                     is_pnl=row["account_type"] in ("expense", "income"),
                     recognition_date=row["recognition_date"],
                     vat_rate="0.21",
                     vat_account=VAT_OUTPUT_ACCOUNT,
-                    line_gross=Decimal(str(row["line_gross"])),
+                    line_gross=debit if is_debit else Decimal(row["credit"]),
+                    legacy_credit=legacy,
                 )
             )
 
@@ -1979,18 +2003,20 @@ def vat_expansion_adjustments(
         in_window = (from_date is None or atom.entry_date >= from_date) and (
             to_date is None or atom.entry_date <= to_date
         )
-        line_key = (atom.line_id, atom.account_code, atom.is_debit, atom.line_gross, in_window)
+        line_key = (
+            atom.line_id,
+            atom.account_code,
+            atom.is_debit,
+            atom.line_gross,
+            in_window and not atom.legacy_credit,
+        )
         by_line[line_key] = by_line.get(line_key, _ZERO) + atom.deductible_vat
-        vat_on_debit = atom.is_debit if atom.deductible_vat > _ZERO else not atom.is_debit
-        abs_vat = abs(atom.deductible_vat)
-        if vat_on_debit:
-            d411 += abs_vat
-            if atom.is_pnl:
-                pnl_d411 += abs_vat
-        else:
-            c411 += abs_vat
-            if atom.is_pnl:
-                pnl_c411 += abs_vat
+        debit, credit = atom.vat_columns
+        d411 += debit
+        c411 += credit
+        if atom.is_pnl:
+            pnl_d411 += debit
+            pnl_c411 += credit
 
     for (_line_id, acct, is_debit, line_gross, in_window), total_vat in by_line.items():
         if acct not in adjustments:

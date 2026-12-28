@@ -97,6 +97,9 @@ once. That avoids the payment-linked engine's de-duplication key, which has no l
   (`deduction_lapsed`), while credit-side lines (`85`/`63`) remain declarable; on a gross
   split booking (charged leg on the opposite side from the credited leg), VAT expansion and
   deductibility attribute the charge VAT exclusively to the charge-side line(s).
+  When reproducing a year closed before this treatment was introduced, the invoice
+  calculation still excludes a blocked mixed credit note and the payment calculation
+  retains the original blended deduction. New returns use the split treatment.
 - For sales of the same kind to the same customer on the same day for the same
   amount and currency, two live copies with the same normalized number or a missing number block export.
   Correct the number and run `komptine doc detect-dupes` or mark the verified copy.
