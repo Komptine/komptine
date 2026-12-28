@@ -232,3 +232,201 @@ def test_pp_write_down_needs_no_tax_decision_but_cannot_become_a_corporate_one(d
         year_end.set_write_down(
             db_conn, doc, 2025, amount=Decimal("70"), reason="Overdue", username="tester"
         )
+
+
+@pytest.mark.parametrize("owner_first", [False, True])
+def test_book_unpaid_preserves_private_share_of_a_split_later_payment(db_conn, owner_first):
+    from komptine.accounts import BUNDLED_PCMN_CSV, seed_accounts
+    from komptine.journal import update_journal_entry
+    from komptine.reports import balance_sheet, profit_and_loss
+    from komptine.vat import compute_vat_return
+    from komptine.vat_filing import enable_vat_filing, prepare_return
+    from tests.test_vat_filing import _paid
+
+    books = Books(db_conn)
+    set_company(
+        db_conn,
+        {
+            "name": "Jean Exemple",
+            "legal_form": "PP",
+            "vat_number": valid_vat(32),
+            "vat_regime": "quarterly",
+        },
+        username="tester",
+    )
+    seed_accounts(db_conn, BUNDLED_PCMN_CSV)
+    doc = books.doc(
+        "purchase_invoice",
+        [("0.21", "100", "21", "82")],
+        entity=books.supplier,
+        on="2025-12-15",
+    )
+    _paid(db_conn, 1, "2026-01-12", "6100", "121", doc)
+    je_id = db_conn.execute(
+        "SELECT journal_entry_id FROM allocations WHERE document_id = ?", (doc,)
+    ).fetchone()["journal_entry_id"]
+    split = [
+        JournalEntryLine("109", Decimal("60.50"), Decimal("0")),
+        JournalEntryLine("6100", Decimal("60.50"), Decimal("0")),
+    ]
+    if not owner_first:
+        split.reverse()
+    update_journal_entry(
+        db_conn,
+        je_id,
+        "2026-01-12",
+        "FIN",
+        "January mixed payment",
+        [*split, JournalEntryLine("550", Decimal("0"), Decimal("121.00"))],
+    )
+    result = open_items.book_unpaid(db_conn, 2025, username="tester")
+    assert len(result.booked) == 1 and not result.left
+    assert len(result.settled) == 1
+    assert open_items.inconsistencies(db_conn) == []
+    assert profit_and_loss(db_conn, "2025-01-01", "2025-12-31").total_expenses == Decimal("50.00")
+    bs = balance_sheet(db_conn, "2025-12-31")
+    balances = {r.account_code: r.balance for r in bs.assets + bs.liabilities_equity}
+    assert balances["411"] == Decimal("10.50")
+    assert balances["109"] == Decimal("-60.50")
+    assert balances["440"] == Decimal("121.00")
+    assert compute_vat_return(db_conn, 2025, 4).grids["59"] == Decimal("10.50")
+    enable_vat_filing(db_conn, start="2025-Q4", basis="Test", username="tester")
+    assert prepare_return(db_conn, 2025, 4).grids["59"] == Decimal("10.50")
+
+
+def test_book_unpaid_refuses_to_unlink_an_unpreservable_split_payment(db_conn):
+    from komptine.accounts import BUNDLED_PCMN_CSV, seed_accounts
+    from komptine.journal import update_journal_entry
+    from komptine.vat import compute_vat_return
+    from tests.test_vat_filing import _paid
+
+    books = Books(db_conn)
+    set_company(
+        db_conn,
+        {
+            "name": "Jean Exemple",
+            "legal_form": "PP",
+            "vat_number": valid_vat(32),
+            "vat_regime": "quarterly",
+        },
+        username="tester",
+    )
+    seed_accounts(db_conn, BUNDLED_PCMN_CSV)
+    doc = books.doc(
+        "purchase_invoice",
+        [("0.21", "100", "21", "82")],
+        entity=books.supplier,
+        on="2025-12-15",
+    )
+    _paid(db_conn, 1, "2026-01-12", "6100", "121", doc)
+    je_id = db_conn.execute(
+        "SELECT journal_entry_id FROM allocations WHERE document_id = ?", (doc,)
+    ).fetchone()["journal_entry_id"]
+    update_journal_entry(
+        db_conn,
+        je_id,
+        "2026-01-12",
+        "FIN",
+        "Split across asset and 109",
+        [
+            JournalEntryLine("2400", Decimal("60.50"), Decimal("0")),
+            JournalEntryLine("109", Decimal("60.50"), Decimal("0")),
+            JournalEntryLine("550", Decimal("0"), Decimal("121.00")),
+        ],
+    )
+    result = open_items.book_unpaid(db_conn, 2025, username="tester")
+    assert not result.booked and len(result.left) == 1
+    assert "is split across" in result.left[0].blocker
+    assert (
+        db_conn.execute(
+            "SELECT COUNT(*) AS n FROM allocations WHERE document_id = ?", (doc,)
+        ).fetchone()["n"]
+        == 1
+    )
+    assert compute_vat_return(db_conn, 2025, 4).grids["59"] == Decimal("10.50")
+
+
+def test_changing_form_invalidates_step_06_when_owner_vat_changes_figures(db_conn):
+    from komptine.accounts import BUNDLED_PCMN_CSV, seed_accounts
+    from komptine.journal import update_journal_entry
+    from komptine.vat import compute_vat_return
+    from tests.test_vat_filing import _paid
+
+    books = Books(db_conn)
+    set_company(
+        db_conn,
+        {
+            "name": "Exemple",
+            "legal_form": "SRL",
+            "vat_number": valid_vat(32),
+            "vat_regime": "quarterly",
+        },
+        username="tester",
+    )
+    seed_accounts(db_conn, BUNDLED_PCMN_CSV)
+    add_account(db_conn, "109", "Owner equity", "equity")
+    db_conn.execute(
+        "INSERT INTO bank_accounts (iban, label, account_code, currency)"
+        " VALUES ('BE00', 'Main', '550', 'EUR')"
+    )
+    create_journal_entry(
+        db_conn,
+        "2024-06-01",
+        "OD",
+        "Prior-year sale",
+        [
+            JournalEntryLine("550", Decimal("200"), Decimal("0")),
+            JournalEntryLine("700", Decimal("0"), Decimal("200")),
+        ],
+    )
+    doc = books.doc(
+        "purchase_invoice",
+        [("0.21", "100", "21", "82")],
+        entity=books.supplier,
+        on="2025-08-15",
+    )
+    _paid(db_conn, 1, "2025-08-15", "6100", "121", doc)
+    je_id = db_conn.execute(
+        "SELECT journal_entry_id FROM allocations WHERE document_id = ?", (doc,)
+    ).fetchone()["journal_entry_id"]
+    update_journal_entry(
+        db_conn,
+        je_id,
+        "2025-08-15",
+        "FIN",
+        "Mixed purchase",
+        [
+            JournalEntryLine("6100", Decimal("60.50"), Decimal("0")),
+            JournalEntryLine("109", Decimal("60.50"), Decimal("0")),
+            JournalEntryLine("550", Decimal("0"), Decimal("121.00")),
+        ],
+    )
+    assert compute_vat_return(db_conn, 2025, 3).grids["59"] == Decimal("21.00")
+    for yr in (2024, 2025):
+        mark_done(
+            db_conn,
+            yr,
+            "06",
+            note="Reviewed",
+            username="tester",
+            today=datetime.date(2026, 3, 1),
+        )
+    assert _steps(db_conn, 2024)["06"].status == "done"
+    assert _steps(db_conn, 2025)["06"].status == "done"
+
+    set_company(db_conn, {"legal_form": "PP"}, username="tester")
+    assert compute_vat_return(db_conn, 2025, 3).grids["59"] == Decimal("10.50")
+    assert _steps(db_conn, 2024)["06"].status == "done"
+    assert _steps(db_conn, 2025)["06"].status == "manual"
+
+    mark_done(
+        db_conn,
+        2025,
+        "06",
+        note="Re-reviewed as PP",
+        username="tester",
+        today=datetime.date(2026, 3, 1),
+    )
+    assert _steps(db_conn, 2025)["06"].status == "done"
+    set_company(db_conn, {"legal_form": "SRL"}, username="tester")
+    assert _steps(db_conn, 2025)["06"].status == "manual"

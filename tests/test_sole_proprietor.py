@@ -229,6 +229,96 @@ def test_form_correction_cannot_change_private_vat_on_a_filed_return(
     assert company.is_sole_proprietor(db_conn) == (start_form == "PP")
 
 
+def test_form_correction_protects_invoice_dated_in_filed_quarter_with_later_link_vat_date(
+    db_conn, monkeypatch
+):
+    """An August purchase linked with an October vat_date was already declared in Q3 on
+    invoice-basis VAT filing: switching SRL -> PP must be refused so Q4 does not pick up
+    a grid 61 clawback."""
+    import datetime
+    import importlib.util
+
+    if importlib.util.find_spec("xmlschema") is None:
+        monkeypatch.setattr("komptine.intervat.validate", lambda _xml, _schema: None)
+
+    from komptine.vat_filing import (
+        enable_vat_filing,
+        export_return,
+        prepare_return,
+        record_filing,
+    )
+    from tests.test_vat_filing import Books
+
+    books = Books(db_conn)
+    company.set_company(
+        db_conn,
+        {
+            "name": "Exemple SRL",
+            "legal_form": "SRL",
+            "vat_number": valid_vat(7),
+            "vat_regime": "quarterly",
+            "address_street": "Rue Exemple 1",
+            "address_postal": "1000",
+            "address_city": "Bruxelles",
+            "address_country": "BE",
+            "contact_email": "something@someserver.com",
+            "contact_phone": "020000000",
+        },
+        username="setup",
+    )
+    accounts.seed_accounts(db_conn, accounts.BUNDLED_PCMN_CSV)
+    accounts.add_account(db_conn, "109", "Owner equity", "equity")
+    accounts.add_account(db_conn, "4400", "Suppliers", "liability")
+    enable_vat_filing(db_conn, start="2026-Q3", basis="Test", username="tester")
+    doc = books.doc(
+        "purchase_invoice",
+        [("0.21", "100", "21", "82")],
+        entity=books.supplier,
+        on="2026-08-15",
+    )
+    entry_id = journal.create_journal_entry(
+        db_conn,
+        "2026-10-05",
+        "OD",
+        "August invoice linked in October",
+        [
+            journal.JournalEntryLine("6100", Decimal("60.50"), Decimal("0")),
+            journal.JournalEntryLine("109", Decimal("60.50"), Decimal("0")),
+            journal.JournalEntryLine("4400", Decimal("0"), Decimal("121.00")),
+        ],
+    )
+    db_conn.execute(
+        "INSERT INTO entry_document_links (entry_id, document_id, allocated_amount, vat_date)"
+        " VALUES (?, ?, '121.00', '2026-10-05')",
+        (entry_id, doc),
+    )
+    assert prepare_return(db_conn, 2026, 3).grids["59"] == Decimal("21.00")
+    now = datetime.date.today()
+    _xml, exported = export_return(
+        db_conn,
+        2026,
+        3,
+        refund=False,
+        client_listing_nihil=None,
+        today=now,
+        username="tester",
+    )
+    record_filing(
+        db_conn,
+        2026,
+        3,
+        xml_sha256=exported.xml_sha256,
+        filed_on=now.isoformat(),
+        reference=None,
+        username="tester",
+        today=now,
+    )
+    with pytest.raises(ValidationError, match="VAT returns filed"):
+        company.set_company(db_conn, {"legal_form": "PP"}, username="setup")
+    assert not company.is_sole_proprietor(db_conn)
+    assert prepare_return(db_conn, 2026, 4).grids["61"] == Decimal("0")
+
+
 def test_books_only_api(tmp_path, monkeypatch):
     from komptine.api import create_app
     from komptine.vehicles import add_vehicle

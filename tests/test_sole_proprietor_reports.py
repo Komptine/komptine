@@ -329,3 +329,102 @@ def test_private_rule_is_specific_to_the_sole_proprietors_account(db_conn, form,
     overrides = load_vat_deductibility_overrides(conn)
     assert resolve_vat_deductibility("109", overrides) == Decimal(rate)
     assert resolve_vat_deductibility("1090", overrides) == Decimal("1")
+
+
+@pytest.mark.parametrize(("purchase_account", "grid"), [("612900", "82"), ("2400", "83")])
+def test_business_purchase_paid_personally_via_109_recovers_full_vat(
+    registered, purchase_account, grid
+):
+    """A credit to 109 funds a business purchase; it is not private consumption."""
+    conn = registered.conn
+    invoice = registered.doc(
+        "purchase_invoice", [("0.21", "100", "21", grid)], entity=registered.supplier
+    )
+    entry_id = create_journal_entry(
+        conn,
+        "2026-08-15",
+        "OD",
+        "Paid personally by proprietor",
+        [
+            JournalEntryLine(purchase_account, Decimal("121.00"), Decimal("0")),
+            JournalEntryLine("109", Decimal("0"), Decimal("121.00")),
+        ],
+    )
+    conn.execute(
+        "INSERT INTO entry_document_links (entry_id, document_id, allocated_amount, vat_date)"
+        " VALUES (?, ?, '121.00', '2026-08-15')",
+        (entry_id, invoice),
+    )
+    prepared = _assert_both_vat_modes(conn, Decimal("21.00"))
+    assert prepared.grids[grid] == Decimal("100.00")
+    bs = balance_sheet(conn, "2026-12-31")
+    assert bs.total_assets == bs.total_liabilities_equity
+    balances = {r.account_code: r.balance for r in bs.assets + bs.liabilities_equity}
+    assert balances["411"] == Decimal("21.00")
+    assert balances["109"] == Decimal("121.00")
+    if purchase_account == "2400":
+        assert balances["2400"] == Decimal("100.00")
+    else:
+        assert profit_and_loss(conn, "2026-01-01", "2026-12-31").total_expenses == Decimal("100.00")
+
+
+def test_equipment_purchase_split_between_class_2_and_private_109(registered):
+    """A mixed equipment OD booking (Dr 2400 + Dr 109 / Cr 4400) recovers half the VAT."""
+    conn = registered.conn
+    add_account(conn, "4400", "Suppliers", "liability")
+    invoice = registered.doc(
+        "purchase_invoice", [("0.21", "100", "21", "83")], entity=registered.supplier
+    )
+    entry_id = create_journal_entry(
+        conn,
+        "2026-08-15",
+        "OD",
+        "Mixed-use equipment",
+        [
+            JournalEntryLine("2400", Decimal("60.50"), Decimal("0")),
+            JournalEntryLine("109", Decimal("60.50"), Decimal("0")),
+            JournalEntryLine("4400", Decimal("0"), Decimal("121.00")),
+        ],
+    )
+    conn.execute(
+        "INSERT INTO entry_document_links (entry_id, document_id, allocated_amount, vat_date)"
+        " VALUES (?, ?, '121.00', '2026-08-15')",
+        (entry_id, invoice),
+    )
+    prepared = _assert_both_vat_modes(conn, Decimal("10.50"))
+    assert prepared.grids["83"] == Decimal("110.50")
+    bs = balance_sheet(conn, "2026-12-31")
+    assert bs.total_assets == bs.total_liabilities_equity
+    balances = {r.account_code: r.balance for r in bs.assets + bs.liabilities_equity}
+    assert balances["2400"] == Decimal("50.00")
+    assert balances["411"] == Decimal("10.50")
+    assert balances["109"] == Decimal("-60.50")
+
+
+def test_sale_collected_personally_on_109_declares_full_output_vat(registered):
+    """A debit to 109 collecting a business sale never absorbs output VAT."""
+    conn = registered.conn
+    sale = registered.doc("sale_invoice", [("0.21", "100", "21", "03")])
+    entry_id = create_journal_entry(
+        conn,
+        "2026-08-15",
+        "OD",
+        "Cash sale kept by proprietor",
+        [
+            JournalEntryLine("109", Decimal("121.00"), Decimal("0")),
+            JournalEntryLine("700", Decimal("0"), Decimal("121.00")),
+        ],
+    )
+    conn.execute(
+        "INSERT INTO entry_document_links (entry_id, document_id, allocated_amount, vat_date)"
+        " VALUES (?, ?, '121.00', '2026-08-15')",
+        (entry_id, sale),
+    )
+    assert compute_vat_return(conn, 2026, 3).grids["54"] == Decimal("21.00")
+    enable_vat_filing(conn, start="2026-Q3", basis="Example", username="tester")
+    assert prepare_return(conn, 2026, 3).grids["54"] == Decimal("21.00")
+    assert profit_and_loss(conn, "2026-01-01", "2026-12-31").total_income == Decimal("100.00")
+    bs = balance_sheet(conn, "2026-12-31")
+    balances = {r.account_code: r.balance for r in bs.assets + bs.liabilities_equity}
+    assert balances["451"] == Decimal("21.00")
+    assert balances["109"] == Decimal("-121.00")

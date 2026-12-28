@@ -489,7 +489,13 @@ def _check_vat_decision_dependencies(
     ).fetchall()
     if not rows:
         return
-    shares = expansion_document_shares(conn, {r["entry_id"] for r in rows})
+    shares = (
+        expansion_document_shares(
+            conn, {r["entry_id"] for r in rows}, owner_account=SOLE_PROPRIETOR_ACCOUNT
+        )
+        if code == SOLE_PROPRIETOR_ACCOUNT
+        else expansion_document_shares(conn, {r["entry_id"] for r in rows})
+    )
     policy = load_company_vat_policy(conn)
     for row in rows:
         parts = shares.get((row["entry_id"], row["doc"]), ())

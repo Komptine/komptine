@@ -309,6 +309,9 @@ class UnpaidDocument:
     #: and the closing date and matched to no document: the invoice may be paid. It
     #: is booked as unpaid only when the caller names it.
     possible_payment: int | None = None
+    #: Preserved counterpart lines ``(account_code, amount)`` when a single later
+    #: payment splits the invoice across multiple result / PP owner-drawing lines.
+    split_lines: tuple[tuple[str, Decimal], ...] = ()
 
 
 def closing_span(conn: Connection, year: int) -> tuple[str, str]:
@@ -324,19 +327,38 @@ def closing_span(conn: Connection, year: int) -> tuple[str, str]:
     return f"{exercise[0]}-01-01", f"{year}-12-31"
 
 
+def _booked_lines(conn: Connection, bank_tx_id: int) -> list[tuple[str, Decimal, Decimal]]:
+    """Counterpart lines ``(account_code, debit, credit)`` of a bank movement's entry."""
+    rows = conn.execute(
+        "SELECT jel.account_code, jel.debit, jel.credit "
+        "FROM journal_entries je "
+        "JOIN journal_entry_lines jel ON jel.entry_id = je.id "
+        "JOIN bank_transactions bt ON bt.id = je.bank_transaction_id "
+        "WHERE je.bank_transaction_id = ? "
+        "  AND (bt.account_code IS NULL AND jel.account_code NOT LIKE '55%' "
+        "       OR bt.account_code IS NOT NULL AND jel.account_code != bt.account_code) "
+        "ORDER BY jel.id",
+        (bank_tx_id,),
+    ).fetchall()
+    return [(r["account_code"], _money(r["debit"]), _money(r["credit"])) for r in rows]
+
+
 def _booked_account(conn: Connection, bank_tx_id: int) -> str | None:
     """The account a bank movement is booked on (its entry's line off the bank), if booked."""
-    row = conn.execute(
-        "SELECT jel.account_code FROM journal_entries je "
-        "JOIN journal_entry_lines jel ON jel.entry_id = je.id "
-        "WHERE je.bank_transaction_id = ? AND jel.account_code NOT LIKE '55%' "
-        "ORDER BY jel.id LIMIT 1",
-        (bank_tx_id,),
-    ).fetchone()
-    return row["account_code"] if row else None
+    lines = _booked_lines(conn, bank_tx_id)
+    if not lines:
+        return None
+    codes = list(dict.fromkeys(code for code, _dr, _cr in lines))
+    return codes[0] if len(codes) == 1 else ", ".join(codes)
 
 
-def _payment_blocker(conn: Connection, bank_tx_id: int, convertible: set[str]) -> str | None:
+def _payment_blocker(
+    conn: Connection,
+    bank_tx_id: int,
+    convertible: set[str],
+    *,
+    allow_split: bool = False,
+) -> str | None:
     """Why the later payment ``bank_tx_id`` cannot be turned into a settlement."""
     from komptine.matching import _entry_protected_reason
     from komptine.year_close import year_lock
@@ -360,6 +382,14 @@ def _payment_blocker(conn: Connection, bank_tx_id: int, convertible: set[str]) -
             f"its payment (movement {bank_tx_id}) carries a fixed asset of the register:"
             " book the invoice by hand"
         )
+    if not allow_split:
+        b_lines = _booked_lines(conn, bank_tx_id)
+        if len(b_lines) > 1:
+            codes = ", ".join(dict.fromkeys(code for code, _dr, _cr in b_lines))
+            return (
+                f"its payment (movement {bank_tx_id}) is split across {codes}:"
+                " book the invoice by hand"
+            )
     lends = [
         str(r["bank_transaction_id"])
         for r in conn.execute(
@@ -418,10 +448,12 @@ def unpaid_at_closing(
     ``accounts`` maps a document id to the account its closing entry takes, where
     komptine finds none itself or the caller knows better.
     """
-    from komptine.accounts import is_appropriation_account
+    from komptine.accounts import SOLE_PROPRIETOR_ACCOUNT, is_appropriation_account
+    from komptine.company import is_sole_proprietor
     from komptine.matching import _sign_compatible, get_rule_for_entity
 
     accounts = accounts or {}
+    sole_prop = is_sole_proprietor(conn)
     start, closing = closing_span(conn, year)
     marks = ",".join("?" * len(DOCUMENT_TYPES))
     docs = conn.execute(
@@ -478,14 +510,56 @@ def unpaid_at_closing(
     found = []
     for d in pending:
         gross = abs(_money(d["amount_incl_vat"]))
-        trade = _SIDES[d["document_type"]][0]
+        unpaid_amt = (gross - paid[d["id"]]).quantize(_CENT)
+        trade, trade_side = _SIDES[d["document_type"]]
         payments = tuple(later[d["id"]])
         account, source, blocker = accounts.get(d["id"]), "given", None
-        if account is None:
+        split_lines: tuple[tuple[str, Decimal], ...] = ()
+        if account is None and len(payments) == 1 and unpaid_amt == gross:
+            b_lines = _booked_lines(conn, payments[0].bank_transaction_id)
+            if len(b_lines) > 1:
+                parts: list[tuple[str, Decimal]] = []
+                valid_split = True
+                for code, dr, cr in b_lines:
+                    amt = (
+                        dr
+                        if trade_side == "credit" and cr == _ZERO
+                        else (cr if trade_side == "debit" and dr == _ZERO else _ZERO)
+                    )
+                    allowed_owner = (
+                        sole_prop
+                        and code == SOLE_PROPRIETOR_ACCOUNT
+                        and (
+                            (d["document_type"] == "purchase_invoice" and trade_side == "credit")
+                            or (
+                                d["document_type"] == "credit_note_purchase_reversal"
+                                and trade_side == "debit"
+                            )
+                        )
+                    )
+                    if (
+                        amt <= _ZERO
+                        or code not in known
+                        or code.startswith(("40", "44"))
+                        or is_appropriation_account(code)
+                        or not (code[0] in "67" or allowed_owner)
+                    ):
+                        valid_split = False
+                        break
+                    parts.append((code, amt))
+                if (
+                    valid_split
+                    and sum((amt for _c, amt in parts), _ZERO).quantize(_CENT) == unpaid_amt
+                    and any(code[0] in "67" for code, _amt in parts)
+                ):
+                    split_lines = tuple(parts)
+                    account = next(code for code, _amt in parts if code[0] in "67")
+                    source = "payment"
+        if account is None and not split_lines:
             for payment in payments:
-                booked = _booked_account(conn, payment.bank_transaction_id)
-                if booked and not booked.startswith(("40", "44")):
-                    account, source = booked, "payment"
+                b_lines = _booked_lines(conn, payment.bank_transaction_id)
+                if len(b_lines) == 1 and not b_lines[0][0].startswith(("40", "44")):
+                    account, source = b_lines[0][0], "payment"
                     break
         if account is None and d["entity_id"] is not None:
             rule = get_rule_for_entity(conn, d["entity_id"])
@@ -493,11 +567,24 @@ def unpaid_at_closing(
                 # The sign of the payment the document calls for: money in for a sale.
                 incoming = d["document_type"] in _INCOMING_TYPES
                 account, source = rule.resolve(Decimal("1" if incoming else "-1")), "rule"
+        unpreserved_split_blocker = None
+        if not split_lines:
+            for payment in payments:
+                b_lines = _booked_lines(conn, payment.bank_transaction_id)
+                if len(b_lines) > 1:
+                    codes = ", ".join(dict.fromkeys(code for code, _dr, _cr in b_lines))
+                    unpreserved_split_blocker = (
+                        f"its payment (movement {payment.bank_transaction_id}) is split across"
+                        f" {codes}: book the invoice by hand"
+                    )
+                    break
         if d["currency"] != "EUR":
             blocker = (
                 f"in {d['currency']}: a non-EUR amount is valued from the position register,"
                 " book it by hand"
             )
+        elif unpreserved_split_blocker is not None:
+            blocker = unpreserved_split_blocker
         elif account is None:
             blocker = "no account: its counterparty has no rule, give one (--account)"
         elif account not in known:
@@ -515,7 +602,12 @@ def unpaid_at_closing(
             )
         else:
             for payment in payments:
-                blocker = _payment_blocker(conn, payment.bank_transaction_id, convertible)
+                blocker = _payment_blocker(
+                    conn,
+                    payment.bank_transaction_id,
+                    convertible,
+                    allow_split=bool(split_lines),
+                )
                 if blocker:
                     break
         found.append(
@@ -526,7 +618,7 @@ def unpaid_at_closing(
                 document_date=d["document_date"],
                 counterparty=d["entity_name"] or d["supplier_or_customer"],
                 gross=gross,
-                unpaid=(gross - paid[d["id"]]).quantize(_CENT),
+                unpaid=unpaid_amt,
                 trade_account=trade,
                 account_code=account,
                 account_source=source if account else "",
@@ -537,11 +629,12 @@ def unpaid_at_closing(
                         tx["id"]
                         for tx in loose.get(d["entity_id"], ())
                         if tx["tx_date"] >= d["document_date"]
-                        and abs(_money(tx["amount"])) == (gross - paid[d["id"]]).quantize(_CENT)
+                        and abs(_money(tx["amount"])) == unpaid_amt
                         and _sign_compatible(_money(tx["amount"]), d["document_type"])
                     ),
                     None,
                 ),
+                split_lines=split_lines,
             )
         )
     return found
@@ -611,17 +704,24 @@ def _with_their_payments_whole(
         ready = [doc for doc in ready if doc.document_id not in stuck]
 
 
-def _closing_lines(document_type: str, account: str, amount: Decimal, name: str):
+def _closing_lines(
+    document_type: str,
+    account: str,
+    amount: Decimal,
+    name: str,
+    split_lines: tuple[tuple[str, Decimal], ...] = (),
+):
     from komptine.journal import JournalEntryLine
 
     trade, side = _SIDES[document_type]
+    parts = split_lines or ((account, amount),)
     if side == "debit":
         return [
             JournalEntryLine(trade, amount, _ZERO, name),
-            JournalEntryLine(account, _ZERO, amount, name),
+            *(JournalEntryLine(code, _ZERO, part, name) for code, part in parts),
         ]
     return [
-        JournalEntryLine(account, amount, _ZERO, name),
+        *(JournalEntryLine(code, part, _ZERO, name) for code, part in parts),
         JournalEntryLine(trade, _ZERO, amount, name),
     ]
 
@@ -682,7 +782,11 @@ def book_unpaid(
                 )
         for doc in ready:
             lines = _closing_lines(
-                doc.document_type, doc.account_code, doc.unpaid, doc.counterparty
+                doc.document_type,
+                doc.account_code,
+                doc.unpaid,
+                doc.counterparty,
+                doc.split_lines,
             )
             entry_id = create_journal_entry(
                 conn,

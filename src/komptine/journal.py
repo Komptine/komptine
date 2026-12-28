@@ -19,7 +19,7 @@ from collections.abc import Collection
 from dataclasses import dataclass, replace
 from decimal import Decimal
 
-from komptine.accounts import SOLE_PROPRIETOR_ACCOUNT
+from komptine.accounts import SOLE_PROPRIETOR_ACCOUNT, depreciable_asset_sql
 from komptine.company import is_sole_proprietor
 from komptine.db import Connection, OperationalError, Row
 from komptine.exceptions import (
@@ -832,13 +832,15 @@ def _exact_amount_subset(
     return None
 
 
+_OD_RESULT_SQL = "substr(jel.account_code, 1, 1) IN ('6', '7')"
+_OD_PP_RESULT_OR_ASSET_SQL = f"({_OD_RESULT_SQL} OR ({depreciable_asset_sql('jel.account_code')}))"
+
 # The lines VAT expansion may rewrite: a bank entry's counterpart lines (all but
 # the bank leg) and, for an OD entry carrying entry_document_links, its class 6/7
-# lines (plus the sole proprietor's owner account 109 on PP books, so an unpaid or
-# manual OD purchase split between a professional expense and 109 — or booked
-# wholly to 109 — keeps the private share at 0% VAT deduction just like a bank
-# split).  Shared by the ledger-wide split detection and the entry-scoped share
-# lookup below so the two can never disagree about what an expandable line is.
+# lines (plus, on PP books, depreciable class 20–27 lines and private-use lines on
+# 109 — distinguishing private consumption from an owner-funding credit leg).
+# Shared by the ledger-wide split detection and the entry-scoped share lookup
+# below so the two can never disagree about what an expandable line is.
 _EXPANDABLE_LINES_SQL = (
     "SELECT je.id AS entry_id, jel.id AS line_id, jel.account_code, "
     "       jel.debit, jel.credit "
@@ -851,7 +853,7 @@ _EXPANDABLE_LINES_SQL = (
     "FROM journal_entries je "
     "JOIN journal_entry_lines jel ON jel.entry_id = je.id "
     "WHERE je.bank_transaction_id IS NULL "
-    "  AND substr(jel.account_code, 1, 1) IN ('6', '7') "
+    f"  AND {_OD_RESULT_SQL} "
     "  AND EXISTS ("
     "    SELECT 1 FROM entry_document_links edl WHERE edl.entry_id = je.id"
     "  )"
@@ -861,30 +863,97 @@ _EXPANDABLE_LINES_SQL = (
 _UNSET = object()
 
 
-def _od_expandable_account_sql(
-    conn: Connection, owner_account: str | None | object = _UNSET
-) -> str:
-    owner = (
-        (SOLE_PROPRIETOR_ACCOUNT if is_sole_proprietor(conn) else None)
-        if owner_account is _UNSET
-        else owner_account
+def _owner_private_doc_sql(doc_alias: str = "d") -> str:
+    """SQL predicate distinguishing private use on 109 from an owner-funding leg.
+
+    Private consumption of a purchase is a debit to 109 (whereas a credit to 109
+    funds a business purchase out of personal funds).  On a purchase credit note,
+    reversing private consumption is a credit to 109 (whereas a debit to 109 on an
+    ordinary credit note is the owner receiving the refund personally), except for
+    the negative-subtotal charged-goods leg of a mixed credit note.  Sales never
+    carry private input-VAT shares on 109.
+    """
+    return (
+        f"(({doc_alias}.document_type IN ('purchase_invoice', 'tax_govt') "
+        "AND CAST(jel.debit AS NUMERIC) > 0) "
+        f"OR ({doc_alias}.document_type = 'credit_note_purchase_reversal' "
+        "AND (CAST(jel.credit AS NUMERIC) > 0 "
+        "OR (CAST(jel.debit AS NUMERIC) > 0 AND EXISTS ("
+        "SELECT 1 FROM document_vat_lines dvl_neg "
+        f"WHERE dvl_neg.document_id = {doc_alias}.id "
+        "AND (CAST(dvl_neg.base_amount AS NUMERIC) < 0 "
+        "OR CAST(dvl_neg.vat_amount AS NUMERIC) < 0))))))"
     )
-    if owner is not None:
-        return f"(substr(jel.account_code, 1, 1) IN ('6', '7') OR jel.account_code = '{owner}')"
-    return "substr(jel.account_code, 1, 1) IN ('6', '7')"
+
+
+def _resolve_owner_account(
+    conn: Connection, owner_account: str | None | object = _UNSET
+) -> str | None:
+    if owner_account is _UNSET:
+        return SOLE_PROPRIETOR_ACCOUNT if is_sole_proprietor(conn) else None
+    return owner_account  # type: ignore[return-value]
+
+
+def _od_expandable_account_sql(
+    conn: Connection,
+    owner_account: str | None | object = _UNSET,
+    *,
+    doc_alias: str | None = None,
+) -> str:
+    owner = _resolve_owner_account(conn, owner_account)
+    if owner is None:
+        return _OD_RESULT_SQL
+    if doc_alias is not None:
+        return (
+            f"({_OD_PP_RESULT_OR_ASSET_SQL} "
+            f"OR (jel.account_code = '{owner}' AND {_owner_private_doc_sql(doc_alias)}))"
+        )
+    return (
+        f"(({_OD_PP_RESULT_OR_ASSET_SQL} AND EXISTS ("
+        "SELECT 1 FROM entry_document_links edl WHERE edl.entry_id = je.id)) "
+        f"OR (jel.account_code = '{owner}' AND EXISTS ("
+        "SELECT 1 FROM entry_document_links edl "
+        "JOIN documents d ON d.id = edl.document_id AND d.is_void = 0 "
+        f"WHERE edl.entry_id = je.id AND {_owner_private_doc_sql('d')})))"
+    )
+
+
+def _bank_owner_filter_sql(owner: str | None, *, doc_alias: str | None = None) -> str:
+    if owner is None:
+        return ""
+    if doc_alias is not None:
+        return f"AND (jel.account_code != '{owner}' OR {_owner_private_doc_sql(doc_alias)}) "
+    priv = _owner_private_doc_sql("d")
+    return (
+        f"AND (jel.account_code != '{owner}' "
+        "OR EXISTS (SELECT 1 FROM allocations a "
+        "JOIN documents d ON d.id = a.document_id AND d.is_void = 0 "
+        f"WHERE a.bank_transaction_id = je.bank_transaction_id AND {priv}) "
+        "OR EXISTS (SELECT 1 FROM bank_transaction_implied_vat iv "
+        "JOIN allocations a ON a.bank_transaction_id = iv.source_bank_transaction_id "
+        "JOIN documents d ON d.id = a.document_id AND d.is_void = 0 "
+        f"WHERE iv.bank_transaction_id = je.bank_transaction_id AND {priv})) "
+    )
 
 
 def _expandable_lines_sql(conn: Connection, owner_account: str | None | object = _UNSET) -> str:
-    owner = (
-        (SOLE_PROPRIETOR_ACCOUNT if is_sole_proprietor(conn) else None)
-        if owner_account is _UNSET
-        else owner_account
-    )
+    owner = _resolve_owner_account(conn, owner_account)
     if owner is None:
         return _EXPANDABLE_LINES_SQL
-    return _EXPANDABLE_LINES_SQL.replace(
-        "substr(jel.account_code, 1, 1) IN ('6', '7')",
-        _od_expandable_account_sql(conn, owner),
+    return (
+        "SELECT je.id AS entry_id, jel.id AS line_id, jel.account_code, "
+        "       jel.debit, jel.credit "
+        "FROM journal_entries je "
+        "JOIN bank_transactions bt ON bt.id = je.bank_transaction_id "
+        "JOIN journal_entry_lines jel ON jel.entry_id = je.id "
+        "WHERE jel.account_code != bt.account_code "
+        f"  {_bank_owner_filter_sql(owner)}"
+        "UNION ALL "
+        "SELECT je.id, jel.id, jel.account_code, jel.debit, jel.credit "
+        "FROM journal_entries je "
+        "JOIN journal_entry_lines jel ON jel.entry_id = je.id "
+        "WHERE je.bank_transaction_id IS NULL "
+        f"  AND {_od_expandable_account_sql(conn, owner)}"
     )
 
 
@@ -910,7 +979,13 @@ def _read_expandable_lines(
     return lines
 
 
-def expandable_line_entry_ids(conn: Connection, where: str, params: list) -> list[int]:
+def expandable_line_entry_ids(
+    conn: Connection,
+    where: str,
+    params: list,
+    *,
+    owner_account: str | None | object = _UNSET,
+) -> list[int]:
     """Entries having an expandable line that matches *where* (on ``account_code``).
 
     Lets a caller narrow a ledger-wide lookup to the entries a rule can actually
@@ -918,7 +993,7 @@ def expandable_line_entry_ids(conn: Connection, where: str, params: list) -> lis
     capped account — without duplicating the definition of an expandable line.
     """
     rows = conn.execute(
-        f"WITH expandable AS ({_expandable_lines_sql(conn)}) "
+        f"WITH expandable AS ({_expandable_lines_sql(conn, owner_account)}) "
         f"SELECT DISTINCT entry_id FROM expandable WHERE {where} ORDER BY entry_id",
         params,
     ).fetchall()
@@ -1281,6 +1356,7 @@ def expansion_document_shares(
     entry_ids: Collection[int],
     *,
     recognition_dates: dict[tuple[int, str], str] | None = None,
+    owner_account: str | None | object = _UNSET,
 ) -> dict[tuple[int, str], tuple[tuple[Decimal, str], ...]]:
     """``(entry id, document id)`` → the ``(share, account code)`` its lines carry.
 
@@ -1311,7 +1387,14 @@ def expansion_document_shares(
     lines: dict[int, list[tuple[int, str, Decimal]]] = {}
     for batch in _batched(sorted(set(entry_ids))):
         placeholders = ",".join("?" * len(batch))
-        lines.update(_read_expandable_lines(conn, f"entry_id IN ({placeholders})", batch))
+        lines.update(
+            _read_expandable_lines(
+                conn,
+                f"entry_id IN ({placeholders})",
+                batch,
+                owner_account=owner_account,
+            )
+        )
     if not lines:
         return {}
     direct, implied = _entry_documents_by_source(
@@ -1732,6 +1815,9 @@ def _vat_expansion_rows(
     if vat_line_ids is not None:
         # An implied payment borrows the document but does not settle it.
         implied_clause += " AND 0"
+    owner = _resolve_owner_account(conn, owner_account)
+    bank_owner_clause = _bank_owner_filter_sql(owner, doc_alias="d")
+    od_account_clause = _od_expandable_account_sql(conn, owner, doc_alias="d")
     return conn.execute(
         "SELECT line_id, entry_id, entry_date, recognition_date, implied_entry, document_id, "
         "dvl_id, account_code, base_amount, vat_amount, vat_grid_code, debit, credit, "
@@ -1752,7 +1838,7 @@ def _vat_expansion_rows(
         "JOIN document_vat_lines dvl ON dvl.document_id = d.id "
         f"{base_where}{direct_clause} "
         "AND jel.account_code != bt.account_code "
-        f"{direct_payroll}"
+        f"{bank_owner_clause}{direct_payroll}"
         "UNION ALL "
         "SELECT jel.id AS line_id, je.id AS entry_id, je.entry_date AS entry_date, "
         "je.entry_date AS recognition_date, je.id AS implied_entry, "
@@ -1771,7 +1857,7 @@ def _vat_expansion_rows(
         "JOIN document_vat_lines dvl ON dvl.document_id = d.id "
         f"{base_where}{implied_clause} "
         "AND jel.account_code != bt.account_code "
-        f"{implied_payroll}"
+        f"{bank_owner_clause}{implied_payroll}"
         "UNION ALL "
         "SELECT jel.id AS line_id, je.id AS entry_id, je.entry_date AS entry_date, "
         "edl.vat_date AS recognition_date, NULL AS implied_entry, "
@@ -1786,7 +1872,7 @@ def _vat_expansion_rows(
         "JOIN documents d ON d.id = edl.document_id AND d.is_void = 0 "
         "JOIN document_vat_lines dvl ON dvl.document_id = d.id "
         f"{base_where}{edl_clause} "
-        f"AND {_od_expandable_account_sql(conn, owner_account)}"
+        f"AND {od_account_clause}"
         ")",
         base_params
         + direct_params

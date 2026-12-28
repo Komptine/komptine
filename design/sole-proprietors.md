@@ -27,11 +27,14 @@ implied by a zero corporate tax amount.
 
 Changing the form across this boundary can change past results. The identity
 writer protects active snapshots, annual filings, imported comparatives, 275F
-filings, booked VAT write-offs and VAT returns affected by linked owner movements. Withdraw a mistaken
-partnership decision first. Before returning to a corporate form, clear PP
-provisions and outstanding write-down decisions that lack a corporate tax
-treatment. A tax decision cannot be inferred from its absence. Incorporation
-starts a new workspace.
+filings, booked VAT write-offs and VAT returns affected by linked owner
+movements (checking both the ledger recognition date and the invoice date /
+recorded invoice-basis filing). Doctor step `06` invalidates for exercises
+whose VAT is affected by the owner-account rule, alongside step `09` handover.
+Withdraw a mistaken partnership decision first. Before returning to a corporate
+form, clear PP provisions and outstanding write-down decisions that lack a
+corporate tax treatment. A tax decision cannot be inferred from its absence.
+Incorporation starts a new workspace.
 
 ## Owner movements
 
@@ -41,9 +44,14 @@ does not convert an existing current account or create a synthetic expense.
 
 For PP only, the VAT policy supplies a permanent zero deduction for exactly
 `109`. Private use is outside the taxable use that gives a right to deduct
-(art. 45 §1 CTVA). In a bank or document-linked OD split, the private gross
-share stays in the denominator of the invoice's weighted rate. Only a business
-purchase account can decide the purchase grid. A fully private payment or OD
-booking cannot inherit a supplier's normal deduction. An unlinked adjustment
-has no invoice share and therefore does not change VAT. See
+(art. 45 §1 CTVA). In a bank or document-linked OD split (including class 20–27
+equipment alongside `109`), a private-use share on `109` stays in the
+denominator of the invoice's weighted rate, whereas an owner-funding credit on
+`109` (`Dr expense/asset / Cr 109` for a purchase paid personally) is treated
+as the settlement leg and leaves business VAT deductible in full. Year-end
+`book_unpaid` preserves mixed result/`109` payment splits on the closing entry
+(and refuses unpreservable splits before unlinking the payment). Only a
+business purchase account can decide the purchase grid. A fully private payment
+or OD booking cannot inherit a supplier's normal deduction. An unlinked
+adjustment has no invoice share and therefore does not change VAT. See
 [step 05](../docs/playbook/05-match-and-book.md#owner-movements) for examples.

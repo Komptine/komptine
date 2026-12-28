@@ -472,54 +472,60 @@ def _check_sole_proprietor_change(
         _check_vat_decision_dependencies(
             conn, owner.code, date.min.isoformat(), Decimal(0 if entering else 1)
         )
-    if entering and owner:
-        from komptine.vat import DEDUCTION_WINDOW_YEARS, load_company_vat_policy
-
-        policy = load_company_vat_policy(conn)
-        locked = _latest_locked_vat_date(conn) if filed["VAT returns filed"] else None
-        od_rows = conn.execute(
-            "SELECT e.vat_date AS day, w.expiry_year "
-            "FROM journal_entries j "
-            "JOIN journal_entry_lines l ON l.entry_id = j.id "
-            "JOIN entry_document_links e ON e.entry_id = j.id "
-            "JOIN documents d ON d.id = e.document_id AND d.is_void = 0 "
-            "LEFT JOIN vat_write_offs w "
-            "  ON w.expiry_year = CAST(substr(d.document_date, 1, 4) AS INT) + ? "
-            " AND (json_array_length(w.breakdown_json) = 0 OR EXISTS ("
-            "   SELECT 1 FROM json_each(w.breakdown_json) i "
-            "   WHERE json_extract(i.value, '$.document_id') = e.document_id)) "
-            "WHERE j.bank_transaction_id IS NULL AND j.journal_code <> 'OUV' "
-            "  AND l.account_code = ? "
-            "  AND (CAST(l.debit AS NUMERIC) <> 0 OR CAST(l.credit AS NUMERIC) <> 0) "
-            "  AND d.document_type IN ('purchase_invoice', 'credit_note_purchase_reversal') "
-            "  AND EXISTS ("
-            "    SELECT 1 FROM document_vat_lines v WHERE v.document_id = d.id "
-            "    AND (CAST(v.vat_amount AS NUMERIC) <> 0 "
-            "         OR v.vat_grid_code IN ('86', '87', '88')))",
-            (DEDUCTION_WINDOW_YEARS, owner.code),
-        ).fetchall()
-        for row in od_rows:
-            if row["expiry_year"] and policy.deductible_on(row["day"]):
-                raise ValidationError(
-                    f"Account {owner.code} affects the VAT write-off for {row['expiry_year']}. "
-                    "Delete the write-off first or choose a later date."
+    if owner and filed["VAT returns filed"]:
+        # Only PP assigns a private-use rule to 109. Do not reprice a linked
+        # purchase on a filed return — whether recognised by its ledger VAT date,
+        # dated inside a locked VAT period, or already declared in an invoice-basis
+        # VAT filing (which would otherwise emit a grid 61/62 correction next quarter).
+        # Plain contributions, drawings and owner-funding legs have no purchase share.
+        entries = expandable_line_entry_ids(
+            conn, "account_code = ?", [owner.code], owner_account=owner.code
+        )
+        dates: dict[tuple[int, str], str] = {}
+        shares = expansion_document_shares(
+            conn, entries, recognition_dates=dates, owner_account=owner.code
+        )
+        affected_docs = sorted(
+            {
+                doc_id
+                for (_entry_id, doc_id), parts in shares.items()
+                if any(code == owner.code for _, code in parts)
+            }
+        )
+        if affected_docs:
+            locked = _latest_locked_vat_date(conn)
+            marks = ",".join("?" * len(affected_docs))
+            doc_dates = {
+                r["id"]: r["document_date"]
+                for r in conn.execute(
+                    f"SELECT id, document_date FROM documents WHERE id IN ({marks})",
+                    affected_docs,
+                ).fetchall()
+            }
+            declared_docs = {
+                r["source_id"]
+                for r in conn.execute(
+                    "SELECT DISTINCT source_id FROM vat_filing_lines "
+                    f"WHERE source = 'document' AND source_id IN ({marks})",
+                    affected_docs,
+                ).fetchall()
+            }
+            if any(
+                doc_id in declared_docs
+                or (
+                    locked is not None
+                    and (
+                        dates[key] <= locked
+                        or (doc_dates.get(doc_id) is not None and doc_dates[doc_id] <= locked)
+                    )
                 )
-            if locked and row["day"] <= locked:
+                for key, parts in shares.items()
+                for doc_id in (key[1],)
+                if any(code == owner.code for _, code in parts)
+            ):
                 _refuse_if_filed(
                     f"the VAT treatment of {owner.code}", filed, ("VAT returns filed",)
                 )
-    if owner and filed["VAT returns filed"]:
-        # Only PP assigns a private-use rule to 109. Do not reprice a linked
-        # purchase on a filed return. Plain contributions and drawings have no invoice.
-        entries = expandable_line_entry_ids(conn, "account_code = ?", [owner.code])
-        dates = {}
-        shares = expansion_document_shares(conn, entries, recognition_dates=dates)
-        locked = _latest_locked_vat_date(conn)
-        if locked and any(
-            dates[key] <= locked and any(code == owner.code for _, code in parts)
-            for key, parts in shares.items()
-        ):
-            _refuse_if_filed(f"the VAT treatment of {owner.code}", filed, ("VAT returns filed",))
     if not entering:
         from komptine.year_end import require_corporate_answers
 

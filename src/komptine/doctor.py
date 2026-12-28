@@ -520,6 +520,53 @@ _COVERED_WHEN_PRESENT = frozenset(
 )
 
 
+def _owner_vat_affects_span(conn: Connection, policy, start: str, end: str) -> bool:
+    """Whether the sole proprietor's 0% VAT rule on ``policy.owner_account`` touches
+    any deductible purchase recognised or dated inside ``[start, end]``."""
+    from komptine.journal import expandable_line_entry_ids, expansion_document_shares
+
+    owner = policy.owner_account
+    if owner is None:
+        return False
+    entries = expandable_line_entry_ids(conn, "account_code = ?", [owner], owner_account=owner)
+    if not entries:
+        return False
+    dates: dict[tuple[int, str], str] = {}
+    shares = expansion_document_shares(conn, entries, recognition_dates=dates, owner_account=owner)
+    matched = [
+        (key, dates[key])
+        for key, parts in shares.items()
+        if any(code == owner for _, code in parts)
+    ]
+    if not matched:
+        return False
+    doc_ids = sorted({doc_id for (_entry_id, doc_id), _day in matched})
+    marks = ",".join("?" * len(doc_ids))
+    doc_dates = {
+        r["id"]: r["document_date"]
+        for r in conn.execute(
+            f"SELECT d.id, d.document_date FROM documents d WHERE d.id IN ({marks}) "
+            "AND d.document_type IN ("
+            "  'purchase_invoice', 'credit_note_purchase_reversal', 'tax_govt') "
+            "AND EXISTS (SELECT 1 FROM document_vat_lines v WHERE v.document_id = d.id "
+            "  AND (CAST(v.vat_amount AS NUMERIC) <> 0 "
+            "       OR v.vat_grid_code IN ('86', '87', '88')))",
+            doc_ids,
+        ).fetchall()
+    }
+    for (_entry_id, doc_id), rec_date in matched:
+        if doc_id not in doc_dates:
+            continue
+        doc_date = doc_dates[doc_id]
+        in_span = (start <= rec_date <= end) or (doc_date is not None and start <= doc_date <= end)
+        if in_span and (
+            policy.deductible_on(rec_date)
+            or (doc_date is not None and policy.deductible_on(doc_date))
+        ):
+            return True
+    return False
+
+
 def books_fingerprint(conn: Connection, year: int, step: str) -> str:
     """A digest of what the judgment step ``step`` covers in ``year``'s fiscal exercise
     (:data:`_COVERS`).
@@ -545,7 +592,8 @@ def books_fingerprint(conn: Connection, year: int, step: str) -> str:
                 digest.update(("\x1e" + "\x1f".join(row)).encode())
     from komptine.vat import load_company_vat_policy
 
-    span_policy = load_company_vat_policy(conn).for_span(start, end)
+    policy = load_company_vat_policy(conn)
+    span_policy = policy.for_span(start, end)
     # Normal uniformly-deductible exercises emit nothing so existing marks stand;
     # any non-deductible period or mid-exercise transition enters the digest so
     # changing VAT eligibility invalidates steps 06 and 09 for affected years only.
@@ -553,6 +601,8 @@ def books_fingerprint(conn: Connection, year: int, step: str) -> str:
         digest.update(b"\x1dvat_eligibility")
         for day, flag in span_policy:
             digest.update(f"\x1e{day or ''}\x1f{int(flag)}".encode())
+    if policy.owner_account is not None and _owner_vat_affects_span(conn, policy, start, end):
+        digest.update(f"\x1downer_vat_rule\x1e{policy.owner_account}\x1f0".encode())
     return digest.hexdigest()
 
 
