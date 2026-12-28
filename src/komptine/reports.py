@@ -1544,8 +1544,9 @@ def pnl_by_entity(
             income_by_entity[eid] = income_by_entity.get(eid, Decimal("0")) + credit - debit
 
     # 2. VAT to net out per entry — consumes the shared vat_expansion_atoms so
-    #    effective-dated deductibility, reverse-charge rounding, overrides and
-    #    payroll exclusions stay identical to profit_and_loss, trial_balance and ledgers.
+    #    effective-dated deductibility, mixed credit notes (including gross
+    #    split bookings), reverse-charge rounding, overrides and payroll
+    #    exclusions stay identical to profit_and_loss, trial_balance and ledgers.
     from komptine.journal import vat_expansion_atoms
 
     atoms = [
@@ -2761,25 +2762,35 @@ def ledger_index_accounts(conn: Connection, year: int | str) -> list[dict]:
             touched.add(atom.account_code)
 
     # --- VAT netting + the unified 411 row ---
+    from komptine.journal import vat_line_delta
+
     atoms = vat_expansion_atoms(conn, ys, ye)
     if atoms:
         _materialise([a.account_code for a in atoms])
     vat_411_debit = zero
     vat_411_credit = zero
+    by_line: dict[tuple[int, str, bool, Decimal, bool], Decimal] = {}
     for atom in atoms:
-        a = by_code[atom.account_code]
-        # Same arithmetic as the drill-down: an in-window atom nets into its
-        # gross line; a skew atom shows as a negative row on the same side —
-        # either way the side's sum drops by the deductible VAT.
-        if atom.is_debit:
-            a["debit"] -= atom.deductible_vat
-            vat_411_debit += atom.deductible_vat
+        in_window = ys <= atom.entry_date <= ye
+        line_key = (atom.line_id, atom.account_code, atom.is_debit, atom.line_gross, in_window)
+        by_line[line_key] = by_line.get(line_key, zero) + atom.deductible_vat
+        # Same sign normalization as _vat_account_ledger and vat_expansion_adjustments:
+        # a negative deductible_vat flips onto the opposite side of 411 so the overview
+        # never shows a negative debit or credit column.
+        vat_on_debit = atom.is_debit if atom.deductible_vat > zero else not atom.is_debit
+        abs_vat = abs(atom.deductible_vat)
+        if vat_on_debit:
+            vat_411_debit += abs_vat
         else:
-            a["credit"] -= atom.deductible_vat
-            vat_411_credit += atom.deductible_vat
-        if not (ys <= atom.entry_date <= ye):
-            a["n_lines"] += 1  # rendered as a standalone TVA row
+            vat_411_credit += abs_vat
+        if not in_window:
+            by_code[atom.account_code]["n_lines"] += 1  # rendered as a standalone TVA row
         touched.add(atom.account_code)
+    for (_line_id, acct, is_debit, line_gross, in_window), total_vat in by_line.items():
+        a = by_code[acct]
+        d_red, c_red = vat_line_delta(line_gross, is_debit, total_vat, in_window=in_window)
+        a["debit"] -= d_red
+        a["credit"] -= c_red
 
     real_vat_rows = [
         by_code.pop(c) for c in (VAT_INPUT_ACCOUNT, VAT_OUTPUT_ACCOUNT) if c in by_code
@@ -2966,9 +2977,11 @@ def account_ledger(
         line_adj = vat_by_line.get(row["line_id"], Decimal("0"))
         if line_adj:
             if debit > Decimal("0"):
-                debit -= line_adj
+                net = debit - line_adj
+                debit, credit = (net, Decimal("0")) if net >= Decimal("0") else (Decimal("0"), -net)
             elif credit > Decimal("0"):
-                credit -= line_adj
+                net = credit - line_adj
+                debit, credit = (Decimal("0"), net) if net >= Decimal("0") else (-net, Decimal("0"))
         orig_ccy = row["original_currency"]
         orig_amt = (
             Decimal(str(row["original_amount"])) if row["original_amount"] is not None else None

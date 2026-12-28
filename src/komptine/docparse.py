@@ -283,8 +283,10 @@ other exempt supply (e.g. a consulting service invoiced to a UK or US company); 
 fiscal charges (e.g. corporate tax, property tax, municipal taxes, road tax, \
 avertissement-extrait de rôle, précompte immobilier, taxe de circulation): \
 use vat_grid_code "TAX". These have vat_rate "0.00" and vat_amount "0.00". \
-For other non-VAT charges that are neither taxes nor standard purchases \
-(e.g. court fees, fines, penalties): use vat_grid_code "OTHER".
+For other non-VAT items that are neither taxes nor standard purchases \
+(e.g. court fees, fines, penalties, or qualifying refundable packaging deposits / \
+vidanges / consignes / statiegeld excluded from the VAT base under art. 28, 4° CTVA): \
+use vat_grid_code "OTHER" with vat_rate "0.00" and vat_amount "0.00".
 - Document types: "purchase_invoice" (incoming invoice from supplier), \
 "credit_note_purchase_reversal" (credit note from supplier reducing amount owed), \
 "sale_invoice" (outgoing invoice where {company_name} is the seller), \
@@ -297,7 +299,11 @@ Extract the date from the document content itself (invoice date, factuurdatum, \
 date de facture). Only as a last resort, if no date is visible anywhere in the \
 document, you may infer it from the filename (which will be provided).
 - Amounts: use period as decimal separator, 2 decimal places. \
-Amounts should be positive even for credit notes.
+Amounts should be positive even for credit notes — EXCEPT on a mixed credit note \
+that nets a charge against what it credits (e.g. returned refundable packaging \
+deposits credited against goods still charged on the same credit note), where the \
+credited subtotals stay positive, the charged subtotal carries negative base_amount \
+and vat_amount, and the lines sum to the positive net credit amount_incl_vat.
 - Non-VAT taxes and levies (recupel, bebat, Auvibel, eco-contribution, \
 insurance taxes/premiums, parafiscal charges, etc.) are NOT VAT. \
 They must NEVER appear in vat_amount fields (neither top-level nor in vat_lines). \

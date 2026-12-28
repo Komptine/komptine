@@ -1026,6 +1026,199 @@ def attachment_moves_shares(
     return any(after[pair] != share for pair, share in before.items())
 
 
+_CREDIT_NOTE_TYPES = ("credit_note_purchase_reversal", "credit_note_sale_reversal")
+
+
+@dataclass(frozen=True)
+class _MixedCreditInfo:
+    """Sign breakdown of a credit note mixing positive credits with negative charges."""
+
+    normal_is_debit: bool  # False for purchase CN (Cr), True for sale CN (Dr)
+    pos_gross: Decimal  # sum(base + vat) of positive lines (> 0)
+    neg_gross: Decimal  # abs(sum(base + vat)) of negative lines (> 0)
+
+
+def _mixed_credit_info(
+    conn: Connection, document_ids: Collection[str]
+) -> dict[str, _MixedCreditInfo]:
+    """Return :class:`_MixedCreditInfo` for credit notes that carry both positive and
+    negative VAT subtotals and a strictly positive net credit total.
+
+    Returns ``{}`` on databases without such documents (zero extra work on ordinary
+    entries).
+    """
+    ids = sorted(set(document_ids))
+    if not ids:
+        return {}
+    by_doc: dict[str, tuple[str, list[tuple[Decimal, Decimal]]]] = {}
+    for start in range(0, len(ids), _ID_BATCH):
+        batch = ids[start : start + _ID_BATCH]
+        marks = ",".join("?" * len(batch))
+        for r in conn.execute(
+            "SELECT d.id, d.document_type, dvl.base_amount, dvl.vat_amount "
+            "FROM documents d "
+            "JOIN document_vat_lines dvl ON dvl.document_id = d.id "
+            f"WHERE d.id IN ({marks}) "
+            "AND d.document_type IN ('credit_note_purchase_reversal', 'credit_note_sale_reversal')",
+            batch,
+        ).fetchall():
+            entry = by_doc.setdefault(r["id"], (r["document_type"], []))
+            entry[1].append((Decimal(str(r["base_amount"])), Decimal(str(r["vat_amount"]))))
+
+    result: dict[str, _MixedCreditInfo] = {}
+    for doc_id, (doc_type, lines) in by_doc.items():
+        pos_gross = _ZERO
+        neg_gross = _ZERO
+        has_pos = False
+        has_neg = False
+        for base, vat in lines:
+            gross = base + vat
+            if base > _ZERO or vat > _ZERO:
+                has_pos = True
+                pos_gross += gross
+            elif base < _ZERO or vat < _ZERO:
+                has_neg = True
+                neg_gross += -gross
+        if has_pos and has_neg and (pos_gross - neg_gross) > _ZERO:
+            result[doc_id] = _MixedCreditInfo(
+                normal_is_debit=(doc_type == "credit_note_sale_reversal"),
+                pos_gross=pos_gross,
+                neg_gross=neg_gross,
+            )
+    return result
+
+
+def _read_signed_expandable_lines(
+    conn: Connection, where: str, params: list
+) -> dict[int, list[tuple[int, str, bool, Decimal]]]:
+    """Expandable lines matching *where*, as ``(line id, account, is_debit, |amount|)``."""
+    rows = conn.execute(
+        f"WITH expandable AS ({_EXPANDABLE_LINES_SQL}) "
+        "SELECT entry_id, line_id, account_code, debit, credit FROM expandable "
+        f"WHERE {where} ORDER BY entry_id, line_id",
+        params,
+    ).fetchall()
+
+    lines: dict[int, list[tuple[int, str, bool, Decimal]]] = {}
+    for row in rows:
+        debit = Decimal(str(row["debit"]))
+        credit = Decimal(str(row["credit"]))
+        is_debit = debit > _ZERO
+        amount = debit if is_debit else credit
+        lines.setdefault(row["entry_id"], []).append(
+            (row["line_id"], row["account_code"], is_debit, amount)
+        )
+    return lines
+
+
+def _apportion_side_lines(
+    side_lines: list[tuple[int, str, Decimal]], doc_id: str, target: Decimal
+) -> dict[int, Decimal]:
+    """Apportion a document component across one side's expandable lines."""
+    if not side_lines:
+        return {}
+    if len(side_lines) == 1:
+        return {side_lines[0][0]: _ONE}
+    weights = apportion_document_weights(
+        [(lid, amt) for lid, _acct, amt in side_lines], [(doc_id, target)]
+    )
+    return {lid: weights.get((lid, doc_id), _ZERO) for lid, _acct, _amt in side_lines}
+
+
+def _classify_mixed_credit_entry(
+    entry_lines: list[tuple[int, str, bool, Decimal]],
+    doc_id: str,
+    info: _MixedCreditInfo,
+) -> tuple[str, dict[int, Decimal], dict[int, Decimal]]:
+    """Classify how an entry books a mixed credit note.
+
+    Returns ``(mode, pos_weights, neg_weights)`` where ``mode`` is:
+
+    - ``"single"``: one expandable line (net booking); sign of each VAT line is preserved.
+    - ``"gross_split"``: lines on both sides (credited leg on ``normal_is_debit`` and
+      charged leg on ``not normal_is_debit``); positive VAT lines map exclusively to the
+      credit-side lines, negative VAT lines map exclusively to the charge-side lines.
+    - ``"ambiguous"``: multiple expandable lines all on the same side (cannot tell which
+      line carries the charged goods vs the credited deposit/goods).
+    """
+    if len(entry_lines) <= 1:
+        only = {entry_lines[0][0]: _ONE} if entry_lines else {}
+        return "single", only, only
+    normal_lines = [
+        (lid, acct, amt) for lid, acct, is_d, amt in entry_lines if is_d == info.normal_is_debit
+    ]
+    charge_lines = [
+        (lid, acct, amt) for lid, acct, is_d, amt in entry_lines if is_d != info.normal_is_debit
+    ]
+    if normal_lines and charge_lines:
+        return (
+            "gross_split",
+            _apportion_side_lines(normal_lines, doc_id, info.pos_gross),
+            _apportion_side_lines(charge_lines, doc_id, info.neg_gross),
+        )
+    return "ambiguous", {}, {}
+
+
+def expansion_mixed_credit_shares(
+    conn: Connection,
+    entry_ids: Collection[int],
+    document_ids: Collection[str],
+) -> tuple[
+    dict[tuple[int, str], tuple[tuple[Decimal, str], ...]],
+    dict[tuple[int, str], tuple[tuple[Decimal, str], ...]],
+    set[tuple[int, str]],
+]:
+    """Per-direction account shares for mixed credit notes booked on *entry_ids*.
+
+    Returns ``(credit_shares, charge_shares, ambiguous)`` keyed by ``(entry_id, doc_id)``:
+
+    - For a **gross split** entry (lines on both sides, e.g. ``Dr 600 121.00`` for goods
+      and ``Cr 416 150.00`` for a returned deposit), ``credit_shares`` carries only the
+      credit-side lines and ``charge_shares`` carries only the charge-side lines.
+    - For an **ambiguous** same-side split (2+ expandable lines all on the same side),
+      the ``(entry_id, doc_id)`` pair is placed in ``ambiguous`` so callers can block it.
+    - Non-mixed documents and single-line net bookings are absent (callers fall back to
+      :func:`expansion_document_shares`).
+    """
+    mixed = _mixed_credit_info(conn, document_ids)
+    if not mixed or not entry_ids:
+        return {}, {}, set()
+
+    signed_lines: dict[int, list[tuple[int, str, bool, Decimal]]] = {}
+    for batch in _batched(sorted(set(entry_ids))):
+        marks = ",".join("?" * len(batch))
+        signed_lines.update(_read_signed_expandable_lines(conn, f"entry_id IN ({marks})", batch))
+    if not signed_lines:
+        return {}, {}, set()
+
+    direct, implied = _entry_documents_by_source(conn, sorted(signed_lines))
+    credit_shares: dict[tuple[int, str], tuple[tuple[Decimal, str], ...]] = {}
+    charge_shares: dict[tuple[int, str], tuple[tuple[Decimal, str], ...]] = {}
+    ambiguous: set[tuple[int, str]] = set()
+    for entry_id, entry_lines in signed_lines.items():
+        acct_by_line = {lid: acct for lid, acct, _is_d, _amt in entry_lines}
+        for source in (implied, direct):
+            for doc_id in source.get(entry_id, ()):
+                info = mixed.get(doc_id)
+                if info is None:
+                    continue
+                mode, pos_w, neg_w = _classify_mixed_credit_entry(entry_lines, doc_id, info)
+                if mode == "gross_split":
+                    credit_parts = tuple(
+                        (w, acct_by_line[lid]) for lid, w in pos_w.items() if w > _ZERO
+                    )
+                    charge_parts = tuple(
+                        (w, acct_by_line[lid]) for lid, w in neg_w.items() if w > _ZERO
+                    )
+                    if credit_parts:
+                        credit_shares[(entry_id, doc_id)] = credit_parts
+                    if charge_parts:
+                        charge_shares[(entry_id, doc_id)] = charge_parts
+                elif mode == "ambiguous":
+                    ambiguous.add((entry_id, doc_id))
+    return credit_shares, charge_shares, ambiguous
+
+
 def expansion_document_shares(
     conn: Connection, entry_ids: Collection[int]
 ) -> dict[tuple[int, str], tuple[tuple[Decimal, str], ...]]:
@@ -1279,6 +1472,30 @@ class VatExpansionAtom:
     recognition_date: str
     vat_rate: str
     vat_account: str
+    line_gross: Decimal = Decimal("0")
+
+
+def vat_line_delta(
+    line_gross: Decimal,
+    is_debit: bool,
+    total_vat: Decimal,
+    *,
+    in_window: bool = True,
+) -> tuple[Decimal, Decimal]:
+    """Return ``(debit_reduction, credit_reduction)`` for one journal line's VAT total.
+
+    Matches :func:`_render_entry_vat` and :func:`reports.account_ledger` identically:
+    when an in-window line's VAT reduction exceeds its raw ``line_gross`` (for instance
+    on a mixed-rate credit note whose net credit is smaller than the reversed VAT), the
+    excess flips onto the opposite debit/credit column rather than leaving a negative
+    debit or credit figure in aggregate reports.
+    """
+    if in_window:
+        net = line_gross - total_vat
+        if is_debit:
+            return (total_vat, _ZERO) if net >= _ZERO else (line_gross, net)
+        return (_ZERO, total_vat) if net >= _ZERO else (net, line_gross)
+    return (total_vat, _ZERO) if is_debit else (_ZERO, total_vat)
 
 
 def _register_override_lines(
@@ -1434,13 +1651,15 @@ def _vat_expansion_rows(
         implied_clause += " AND 0"
     return conn.execute(
         "SELECT line_id, entry_id, entry_date, recognition_date, implied_entry, document_id, "
-        "dvl_id, account_code, base_amount, vat_amount, vat_grid_code, is_debit, document_type, "
+        "dvl_id, account_code, base_amount, vat_amount, vat_grid_code, is_debit, line_gross, "
+        "document_type, "
         "account_type, allocated_amount, amount_incl_vat, vat_rate FROM ("
         "SELECT jel.id AS line_id, je.id AS entry_id, je.entry_date AS entry_date, "
         "d.document_date AS recognition_date, NULL AS implied_entry, "
         "d.id AS document_id, dvl.id AS dvl_id, jel.account_code, dvl.base_amount, dvl.vat_amount, "
         "dvl.vat_grid_code, "
         "CASE WHEN jel.debit > '0' THEN 1 ELSE 0 END AS is_debit, "
+        "CASE WHEN jel.debit > '0' THEN jel.debit ELSE jel.credit END AS line_gross, "
         "d.document_type, acc.account_type, "
         "a.allocated_amount, d.amount_incl_vat, dvl.vat_rate "
         "FROM journal_entry_lines jel "
@@ -1459,6 +1678,7 @@ def _vat_expansion_rows(
         "d.id AS document_id, dvl.id AS dvl_id, jel.account_code, dvl.base_amount, dvl.vat_amount, "
         "dvl.vat_grid_code, "
         "CASE WHEN jel.debit > '0' THEN 1 ELSE 0 END AS is_debit, "
+        "CASE WHEN jel.debit > '0' THEN jel.debit ELSE jel.credit END AS line_gross, "
         "d.document_type, acc.account_type, "
         "a.allocated_amount, d.amount_incl_vat, dvl.vat_rate "
         "FROM journal_entry_lines jel "
@@ -1479,6 +1699,7 @@ def _vat_expansion_rows(
         "d.id AS document_id, dvl.id AS dvl_id, jel.account_code, dvl.base_amount, dvl.vat_amount, "
         "dvl.vat_grid_code, "
         "CASE WHEN jel.debit > '0' THEN 1 ELSE 0 END AS is_debit, "
+        "CASE WHEN jel.debit > '0' THEN jel.debit ELSE jel.credit END AS line_gross, "
         "d.document_type, acc.account_type, "
         "edl.allocated_amount, d.amount_incl_vat, dvl.vat_rate "
         "FROM journal_entry_lines jel "
@@ -1541,6 +1762,37 @@ def _vat_expansion_atoms(
                 weights.update(_split_entry_document_weights(conn, batch))
             rows.extend(extra)
 
+    # Mixed credit notes (positive credited subtotals + negative charged subtotals)
+    # on a gross split entry (lines on both sides, e.g. Dr 600 121.00 for goods and
+    # Cr 416 150.00 for a returned deposit) attribute each subtotal strictly to the
+    # matching side so VAT is extracted exclusively from the taxable goods leg.
+    credit_doc_ids = {
+        row["document_id"] for row in rows if row["document_type"] in _CREDIT_NOTE_TYPES
+    }
+    mixed_credits = _mixed_credit_info(conn, credit_doc_ids) if credit_doc_ids else {}
+    mixed_split_cache: dict[
+        tuple[int, str], tuple[str, dict[int, Decimal], dict[int, Decimal]]
+    ] = {}
+    if mixed_credits:
+        mixed_entry_ids = sorted(
+            {row["entry_id"] for row in rows if row["document_id"] in mixed_credits}
+        )
+        signed_lines: dict[int, list[tuple[int, str, bool, Decimal]]] = {}
+        for batch in _batched(mixed_entry_ids):
+            marks = ",".join("?" * len(batch))
+            signed_lines.update(
+                _read_signed_expandable_lines(conn, f"entry_id IN ({marks})", batch)
+            )
+        for row in rows:
+            doc_id = row["document_id"]
+            if doc_id not in mixed_credits:
+                continue
+            key = (row["entry_id"], doc_id)
+            if key not in mixed_split_cache:
+                mixed_split_cache[key] = _classify_mixed_credit_entry(
+                    signed_lines.get(row["entry_id"], []), doc_id, mixed_credits[doc_id]
+                )
+
     vat_overrides = load_vat_deductibility_overrides(conn)
     atoms: list[VatExpansionAtom] = []
     # A VAT line's instalments share one rounding decision. Implied movements
@@ -1551,7 +1803,25 @@ def _vat_expansion_atoms(
         doc_abs = abs(Decimal(str(row["amount_incl_vat"])))
         alloc_abs = abs(Decimal(str(row["allocated_amount"])))
         proportion = alloc_abs / doc_abs if doc_abs else Decimal("1")
-        weight = weights.get((row["line_id"], row["document_id"]), _ONE)
+        raw_vat = Decimal(str(row["vat_amount"]))
+        raw_base_val = Decimal(str(row["base_amount"]))
+        mixed_split = mixed_split_cache.get((row["entry_id"], row["document_id"]))
+        if mixed_split is not None and mixed_split[0] == "gross_split":
+            _, pos_w, neg_w = mixed_split
+            if raw_vat < _ZERO or raw_base_val < _ZERO:
+                weight = neg_w.get(row["line_id"], _ZERO)
+                # On the charge side (e.g. Dr 600 121.00), extracting the charged
+                # goods' VAT reduces the debit line and debits 411: positive sign.
+                signed_vat = -raw_vat
+                signed_base = -raw_base_val
+            else:
+                weight = pos_w.get(row["line_id"], _ZERO)
+                signed_vat = raw_vat
+                signed_base = raw_base_val
+        else:
+            weight = weights.get((row["line_id"], row["document_id"]), _ONE)
+            signed_vat = raw_vat
+            signed_base = raw_base_val
         if weight == _ZERO:
             continue
         is_purchase = row["document_type"] in _PURCHASE_TYPES
@@ -1562,12 +1832,12 @@ def _vat_expansion_atoms(
         # input deduction, so the non-deductible VAT increases the cost/asset
         # (art. 3:14 AR/CSA) and creates the matching 451 liability.
         if is_purchase and not company_deductible and row["vat_grid_code"] in AUTOLIQUIDATION_GRIDS:
-            raw_base = Decimal(str(row["base_amount"])) * proportion * weight
+            raw_base = signed_base * proportion * weight
             key = (row["dvl_id"], row["recognition_date"], row["implied_entry"])
             rc_groups.setdefault(key, []).append((row, raw_base))
             continue
 
-        vat = (Decimal(str(row["vat_amount"])) * proportion * weight).quantize(Decimal("0.01"))
+        vat = (signed_vat * proportion * weight).quantize(Decimal("0.01"))
         deductibility = (
             resolve_vat_deductibility(acct, vat_overrides, company_deductible=company_deductible)
             if is_purchase
@@ -1591,6 +1861,7 @@ def _vat_expansion_atoms(
                 recognition_date=row["recognition_date"],
                 vat_rate=str(row["vat_rate"]),
                 vat_account=VAT_INPUT_ACCOUNT if is_purchase else VAT_OUTPUT_ACCOUNT,
+                line_gross=Decimal(str(row["line_gross"])),
             )
         )
 
@@ -1632,6 +1903,7 @@ def _vat_expansion_atoms(
                     recognition_date=row["recognition_date"],
                     vat_rate="0.21",
                     vat_account=VAT_OUTPUT_ACCOUNT,
+                    line_gross=Decimal(str(row["line_gross"])),
                 )
             )
 
@@ -1702,14 +1974,13 @@ def vat_expansion_adjustments(
     pnl_d411 = Decimal("0")
     pnl_c411 = Decimal("0")
 
+    by_line: dict[tuple[int, str, bool, Decimal, bool], Decimal] = {}
     for atom in vat_expansion_atoms(conn, from_date, to_date, exclude_ouv):
-        acct = atom.account_code
-        if acct not in adjustments:
-            adjustments[acct] = [Decimal("0"), Decimal("0")]
-        if atom.is_debit:
-            adjustments[acct][0] += atom.deductible_vat
-        else:
-            adjustments[acct][1] += atom.deductible_vat
+        in_window = (from_date is None or atom.entry_date >= from_date) and (
+            to_date is None or atom.entry_date <= to_date
+        )
+        line_key = (atom.line_id, atom.account_code, atom.is_debit, atom.line_gross, in_window)
+        by_line[line_key] = by_line.get(line_key, _ZERO) + atom.deductible_vat
         vat_on_debit = atom.is_debit if atom.deductible_vat > _ZERO else not atom.is_debit
         abs_vat = abs(atom.deductible_vat)
         if vat_on_debit:
@@ -1720,6 +1991,13 @@ def vat_expansion_adjustments(
             c411 += abs_vat
             if atom.is_pnl:
                 pnl_c411 += abs_vat
+
+    for (_line_id, acct, is_debit, line_gross, in_window), total_vat in by_line.items():
+        if acct not in adjustments:
+            adjustments[acct] = [Decimal("0"), Decimal("0")]
+        d_red, c_red = vat_line_delta(line_gross, is_debit, total_vat, in_window=in_window)
+        adjustments[acct][0] += d_red
+        adjustments[acct][1] += c_red
 
     adj_tuples = {k: (v[0], v[1]) for k, v in adjustments.items()}
     return adj_tuples, d411, c411, pnl_d411, pnl_c411

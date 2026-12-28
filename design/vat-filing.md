@@ -83,8 +83,20 @@ once. That avoids the payment-linked engine's de-duplication key, which has no l
   (`duplicate_of`, a warning), documents addressed to another entity (a warning), and the
   payroll entity's documents. Payroll VAT comes from `wage_redistribution_vat` at the date of
   its entry, as in the other engine.
-- Blockers: an addressee still unknown, a VAT line without a grid, a negative line (it is a
-  credit note), and a missing or stale exchange rate.
+- Blockers: an addressee still unknown, a VAT line without a grid, a negative line on an
+  invoice (it is a credit note), a negative line on a credit note without a strictly positive
+  net credit (e.g. a fully negative credit note), a VAT line whose base and VAT have opposite
+  signs (`mixed_sign_line`), a mixed credit note booked to an ambiguous same-side split entry
+  (`ambiguous_split_booking`), and a missing or stale exchange rate. On a **genuinely mixed
+  credit note** (positive net credit netting a charge against what it credits — e.g. returned
+  refundable packaging deposits on `OTHER` under art. 28, 4° CTVA against goods still charged
+  on the same credit note), the negative subtotal is placed with positive amounts in the
+  non-credit direction — purchase grids 81–83 and 59 (or sale grids 01–03 and 54 on an issued
+  credit note) — while the single document and its single bank payment stay intact. Its
+  purchase component is governed independently by the art. 4 AR n° 3 deduction deadline
+  (`deduction_lapsed`), while credit-side lines (`85`/`63`) remain declarable; on a gross
+  split booking (charged leg on the opposite side from the credited leg), VAT expansion and
+  deductibility attribute the charge VAT exclusively to the charge-side line(s).
 - For sales of the same kind to the same customer on the same day for the same
   amount and currency, two live copies with the same normalized number or a missing number block export.
   Correct the number and run `komptine doc detect-dupes` or mark the verified copy.

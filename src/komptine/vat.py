@@ -279,6 +279,11 @@ def compute_vat_return(
         if policy.never_deductible
         else document_deductibility_rates(conn, overrides, _cache=_cache)
     )
+    mixed_credit_rates, mixed_charge_rates = (
+        ({}, {})
+        if policy.never_deductible
+        else _mixed_credit_deductibility_rates(conn, rows, "je_id", overrides)
+    )
     # A year deposited before the line rules took effect keeps the earlier ones.
     new_rules = year not in vat_line_rules_legacy_years(conn, _cache=_cache)
 
@@ -313,11 +318,16 @@ def compute_vat_return(
         is_credit = doc_type in ("credit_note_purchase_reversal", "credit_note_sale_reversal")
         sign = Decimal("-1") if is_credit else Decimal("1")
 
-        deductibility = (
-            rates.get((row["je_id"], row["document_id"]), Decimal("1"))
-            if policy.deductible_on(row["recognition_date"])
-            else Decimal("0")
-        )
+        if not policy.deductible_on(row["recognition_date"]):
+            deductibility = Decimal("0")
+        else:
+            pair = (row["je_id"], row["document_id"])
+            if is_credit and (base < 0 or vat_amt < 0) and pair in mixed_charge_rates:
+                deductibility = mixed_charge_rates[pair]
+            elif is_credit and not (base < 0 or vat_amt < 0) and pair in mixed_credit_rates:
+                deductibility = mixed_credit_rates[pair]
+            else:
+                deductibility = rates.get(pair, Decimal("1"))
 
         if is_purchase and grid_code in ("81", "82", "83"):
             grids[grid_code] += base * sign
@@ -374,6 +384,8 @@ def _accumulate_vat_grids(
     *,
     new_rules: bool = True,
     company_deductible: bool = True,
+    mixed_credit_rates: dict[tuple[int, str], Decimal] | None = None,
+    mixed_charge_rates: dict[tuple[int, str], Decimal] | None = None,
 ) -> tuple[Decimal, Decimal]:
     """Apply VAT grid logic to rows and accumulate into grids dict.
 
@@ -420,11 +432,26 @@ def _accumulate_vat_grids(
         )
         sign = Decimal("-1") if is_credit else Decimal("1")
 
-        deductibility = (
-            rates.get((row["je_id"], row["document_id"]), Decimal("1"))
-            if company_deductible
-            else Decimal("0")
-        )
+        if not company_deductible:
+            deductibility = Decimal("0")
+        else:
+            pair = (row["je_id"], row["document_id"])
+            if (
+                is_credit
+                and (base < 0 or vat_amt < 0)
+                and mixed_charge_rates
+                and pair in mixed_charge_rates
+            ):
+                deductibility = mixed_charge_rates[pair]
+            elif (
+                is_credit
+                and not (base < 0 or vat_amt < 0)
+                and mixed_credit_rates
+                and pair in mixed_credit_rates
+            ):
+                deductibility = mixed_credit_rates[pair]
+            else:
+                deductibility = rates.get(pair, Decimal("1"))
 
         if is_purchase and grid_code in ("81", "82", "83"):
             grids[grid_code] += base * sign
@@ -547,10 +574,12 @@ def compute_vat_accrual_comparison(conn: Connection) -> VatBasisComparison:
     ).fetchall()
 
     policy = load_company_vat_policy(conn)
-    rates = (
-        {}
+    overrides = load_vat_deductibility_overrides(conn)
+    rates = {} if policy.never_deductible else document_deductibility_rates(conn, overrides)
+    mixed_credit_rates, mixed_charge_rates = (
+        ({}, {})
         if policy.never_deductible
-        else document_deductibility_rates(conn, load_vat_deductibility_overrides(conn))
+        else _mixed_credit_deductibility_rates(conn, rows, "je_id", overrides)
     )
     legacy = vat_line_rules_legacy_years(conn)
 
@@ -594,6 +623,8 @@ def compute_vat_accrual_comparison(conn: Connection) -> VatBasisComparison:
             rates,
             new_rules=int(cash_q[:4]) not in legacy,
             company_deductible=policy.deductible_on(row["entry_date"]),
+            mixed_credit_rates=mixed_credit_rates,
+            mixed_charge_rates=mixed_charge_rates,
         )
         cash_rc[cash_q] = (cash_rc[cash_q][0] + rc55, cash_rc[cash_q][1] + rc56)
         rc55, rc56 = _accumulate_vat_grids(
@@ -603,6 +634,8 @@ def compute_vat_accrual_comparison(conn: Connection) -> VatBasisComparison:
             rates,
             new_rules=int(accrual_q[:4]) not in legacy,
             company_deductible=policy.deductible_on(doc_date or row["entry_date"]),
+            mixed_credit_rates=mixed_credit_rates,
+            mixed_charge_rates=mixed_charge_rates,
         )
         accrual_rc[accrual_q] = (accrual_rc[accrual_q][0] + rc55, accrual_rc[accrual_q][1] + rc56)
 
@@ -896,6 +929,52 @@ def _capped_entry_ids(conn: Connection, overrides: dict[str, Decimal] | None) ->
     prefixes = sorted(DNA_VAT_DEDUCTIBILITY) + sorted(overrides or {})
     clause = " OR ".join(["account_code LIKE ?"] * len(prefixes))
     return expandable_line_entry_ids(conn, clause, [f"{p}%" for p in prefixes])
+
+
+def _mixed_credit_deductibility_rates(
+    conn: Connection,
+    rows: list,
+    je_col: str,
+    overrides: dict[str, Decimal] | None = None,
+) -> tuple[dict[tuple[int, str], Decimal], dict[tuple[int, str], Decimal]]:
+    """Per-side deductibility rates for mixed credit notes on gross split entries.
+
+    Shared by :func:`compute_vat_return`, :func:`vat_grid_detail` and
+    :func:`compute_vat_accrual_comparison` so the return grids and their drill-down
+    detail agree to the cent.
+    """
+    credit_rows = [
+        r
+        for r in rows
+        if r["document_type"] in ("credit_note_purchase_reversal", "credit_note_sale_reversal")
+    ]
+    if not credit_rows:
+        return {}, {}
+    from komptine.journal import expansion_mixed_credit_shares
+
+    c_shares, ch_shares, _ = expansion_mixed_credit_shares(
+        conn,
+        {r[je_col] for r in credit_rows},
+        {r["document_id"] for r in credit_rows},
+    )
+
+    def _weighted(
+        share_map: dict[tuple[int, str], tuple[tuple[Decimal, str], ...]],
+    ) -> dict[tuple[int, str], Decimal]:
+        out: dict[tuple[int, str], Decimal] = {}
+        for k, parts in share_map.items():
+            total_share = sum((s for s, _a in parts), Decimal("0"))
+            if total_share > 0:
+                out[k] = (
+                    sum(
+                        (s * resolve_vat_deductibility(a, overrides) for s, a in parts),
+                        Decimal("0"),
+                    )
+                    / total_share
+                )
+        return out
+
+    return _weighted(c_shares), _weighted(ch_shares)
 
 
 def document_deductibility_rates(
@@ -1390,6 +1469,11 @@ def vat_grid_detail(
 
     policy = load_company_vat_policy(conn)
     rates = {} if policy.never_deductible else document_deductibility_rates(conn, overrides)
+    mixed_credit_rates, mixed_charge_rates = (
+        ({}, {})
+        if policy.never_deductible
+        else _mixed_credit_deductibility_rates(conn, rows, "journal_entry_id", overrides)
+    )
 
     new_rules = year not in vat_line_rules_legacy_years(conn)
     seen = set()
@@ -1422,11 +1506,16 @@ def vat_grid_detail(
         )
         sign = Decimal("-1") if is_credit else Decimal("1")
 
-        deductibility = (
-            rates.get((row["journal_entry_id"], row["document_id"]), Decimal("1"))
-            if policy.deductible_on(row["recognition_date"])
-            else Decimal("0")
-        )
+        if not policy.deductible_on(row["recognition_date"]):
+            deductibility = Decimal("0")
+        else:
+            pair = (row["journal_entry_id"], row["document_id"])
+            if is_credit and (base < 0 or vat_amt < 0) and pair in mixed_charge_rates:
+                deductibility = mixed_charge_rates[pair]
+            elif is_credit and not (base < 0 or vat_amt < 0) and pair in mixed_credit_rates:
+                deductibility = mixed_credit_rates[pair]
+            else:
+                deductibility = rates.get(pair, Decimal("1"))
 
         contributes_to: dict[str, Decimal] = {}
         if is_purchase and grid_code in ("81", "82", "83"):

@@ -855,21 +855,29 @@ def _states_the_purchase(account: str) -> bool:
     return account[:1] in _PURCHASE_ACCOUNT_CLASSES
 
 
-def _bookings(conn: Connection, document_ids: list[str]) -> dict[str, _Booking]:
+def _bookings(
+    conn: Connection, document_ids: list[str]
+) -> tuple[dict[str, _Booking], dict[str, _Booking], set[str]]:
     """Deduction rate and main account of each purchase whose booking says what was bought.
+
+    Returns ``(bookings, charge_bookings, ambiguous_docs)``:
+
+    - ``bookings``: per-document booking for normal/credit lines (for a gross-split
+      mixed credit note, resolved strictly from the credit-side lines).
+    - ``charge_bookings``: for a gross-split mixed credit note, resolved strictly from
+      the charge-side lines (e.g. ``Dr 600 121.00`` alongside ``Cr 416 150.00``); absent
+      otherwise (callers fall back to ``bookings``).
+    - ``ambiguous_docs``: mixed credit notes booked to an ambiguous same-side split
+      (2+ expandable lines all on the same side).
 
     Each link of the document to an entry (an allocation to a booked payment, an
     entry–document link) is read through the apportionment every report uses
-    (``journal.expansion_document_shares``), and each line it reaches is
-    deductible at its own account's rate (``vat.resolve_vat_deductibility``) — the
-    per-line rule of ``vat.document_deductibility_rates``. Only the lines on a
-    class 2 or 6 account count (:data:`_PURCHASE_ACCOUNT_CLASSES`): a deposit on 406 or a
-    settlement on 440 / 499 carries no deductibility of its own, and an OD's class-2 line
-    is not an expandable line at all. A document none of whose links reaches such a line
-    is left out: its counterparty's rule decides, else it blocks — never a full deduction
-    by default.
+    (``journal.expansion_document_shares`` / ``journal.expansion_mixed_credit_shares``),
+    and each line it reaches is deductible at its own account's rate
+    (``vat.resolve_vat_deductibility``). Only lines on a class 2 or 6 account count
+    (:data:`_PURCHASE_ACCOUNT_CLASSES`).
     """
-    from komptine.journal import expansion_document_shares
+    from komptine.journal import expansion_document_shares, expansion_mixed_credit_shares
     from komptine.vat import (
         load_company_vat_policy,
         load_vat_deductibility_overrides,
@@ -877,7 +885,7 @@ def _bookings(conn: Connection, document_ids: list[str]) -> dict[str, _Booking]:
     )
 
     if not document_ids:
-        return {}
+        return {}, {}, set()
     marks = ",".join("?" * len(document_ids))
     links = conn.execute(
         "SELECT je.id AS je_id, a.document_id, d.document_date, a.allocated_amount AS amount"
@@ -894,33 +902,53 @@ def _bookings(conn: Connection, document_ids: list[str]) -> dict[str, _Booking]:
         (*document_ids, *document_ids),
     ).fetchall()
     if not links:
-        return {}
+        return {}, {}, set()
     policy = load_company_vat_policy(conn)
     overrides = load_vat_deductibility_overrides(conn)
-    shares = expansion_document_shares(conn, {r["je_id"] for r in links})
-    weights: dict[str, list[tuple[Decimal, Decimal]]] = {}
-    accounts: dict[str, dict[str, Decimal]] = {}
-    for r in links:
-        weight = abs(Decimal(str(r["amount"]))) or Decimal("1")
-        deductible = policy.deductible_on(r["document_date"])
-        for share, account in shares.get((r["je_id"], r["document_id"]), ()):
-            if not _states_the_purchase(account):
+    entry_ids = {r["je_id"] for r in links}
+    shares = expansion_document_shares(conn, entry_ids)
+    credit_shares, charge_shares, ambiguous_pairs = expansion_mixed_credit_shares(
+        conn, entry_ids, document_ids
+    )
+    ambiguous_docs = {doc_id for _je_id, doc_id in ambiguous_pairs}
+
+    def _accumulate(
+        share_map: dict[tuple[int, str], tuple[tuple[Decimal, str], ...]],
+        fallback_map: dict[tuple[int, str], tuple[tuple[Decimal, str], ...]] | None,
+    ) -> dict[str, _Booking]:
+        weights: dict[str, list[tuple[Decimal, Decimal]]] = {}
+        accounts: dict[str, dict[str, Decimal]] = {}
+        for r in links:
+            key = (r["je_id"], r["document_id"])
+            parts_for_link = share_map.get(key)
+            if parts_for_link is None and fallback_map is not None:
+                parts_for_link = fallback_map.get(key)
+            if not parts_for_link:
                 continue
-            part = share * weight
-            rate = resolve_vat_deductibility(account, overrides, company_deductible=deductible)
-            weights.setdefault(r["document_id"], []).append((part, rate))
-            per_doc = accounts.setdefault(r["document_id"], {})
-            per_doc[account] = per_doc.get(account, _ZERO) + part
-    result = {}
-    for doc_id, parts in weights.items():
-        total = sum((w for w, _ in parts), _ZERO)
-        if total <= _ZERO:
-            continue
-        rate = sum((w * rate for w, rate in parts), _ZERO) / total
-        by_account = accounts[doc_id]
-        main = max(by_account, key=lambda a: by_account[a])
-        result[doc_id] = _Booking(rate=rate, account=main)
-    return result
+            weight = abs(Decimal(str(r["amount"]))) or Decimal("1")
+            deductible = policy.deductible_on(r["document_date"])
+            for share, account in parts_for_link:
+                if not _states_the_purchase(account):
+                    continue
+                part = share * weight
+                rate = resolve_vat_deductibility(account, overrides, company_deductible=deductible)
+                weights.setdefault(r["document_id"], []).append((part, rate))
+                per_doc = accounts.setdefault(r["document_id"], {})
+                per_doc[account] = per_doc.get(account, _ZERO) + part
+        out: dict[str, _Booking] = {}
+        for doc_id, parts in weights.items():
+            total = sum((w for w, _ in parts), _ZERO)
+            if total <= _ZERO:
+                continue
+            rate = sum((w * rate for w, rate in parts), _ZERO) / total
+            by_account = accounts[doc_id]
+            main = max(by_account, key=lambda a: by_account[a])
+            out[doc_id] = _Booking(rate=rate, account=main)
+        return out
+
+    bookings = _accumulate(credit_shares, shares)
+    charge_bookings = _accumulate(charge_shares, shares)
+    return bookings, charge_bookings, ambiguous_docs
 
 
 def _rule_booking(
@@ -1180,8 +1208,12 @@ def _documents(conn: Connection, start: str, end: str) -> _Documents:
     # sale from the books when recomputing a previously closed year's grids.
     blockers.extend(_sale_duplicate_issues(counted))
 
-    purchase_ids = [d["id"] for d in counted if d["document_type"] in PURCHASE_TYPES]
-    booked = _bookings(conn, purchase_ids)
+    booking_doc_ids = [
+        d["id"]
+        for d in counted
+        if d["document_type"] in PURCHASE_TYPES or d["document_type"] in CREDIT_NOTE_TYPES
+    ]
+    booked, charge_booked, ambiguous_splits = _bookings(conn, booking_doc_ids)
     switched_on = _switched_on_at(conn)
     lines_by_doc: dict[str, list] = {}
     if counted:
@@ -1214,12 +1246,36 @@ def _documents(conn: Connection, start: str, end: str) -> _Documents:
             blockers.append(Issue("no_vat_lines", M_("no VAT lines"), doc_id))
             continue
         booking = None
+        charge_booking = None
         if doc_type in PURCHASE_TYPES:
-            booking = booked.get(doc_id) or _rule_booking(
-                conn, d["entity_id"], on_date=d["document_date"]
-            )
+            rule_bk = _rule_booking(conn, d["entity_id"], on_date=d["document_date"])
+            booking = booked.get(doc_id) or rule_bk
+            charge_booking = charge_booked.get(doc_id) or rule_bk
+        has_positive_line = any(
+            Decimal(str(ln["base_amount"])) > _ZERO or Decimal(str(ln["vat_amount"])) > _ZERO
+            for ln in lines
+        )
+        net_total = sum(
+            (Decimal(str(ln["base_amount"])) + Decimal(str(ln["vat_amount"])) for ln in lines),
+            _ZERO,
+        )
+        mixed_positive_credit = is_credit and has_positive_line and net_total > _ZERO
         blocked = False
         reverse_charged = False
+        if mixed_positive_credit and doc_id in ambiguous_splits:
+            blockers.append(
+                Issue(
+                    "ambiguous_split_booking",
+                    M_(
+                        "this credit note mixes credited and charged lines on a split booking"
+                        " whose lines are all on the same side: book the charged leg on the"
+                        " opposite side or net onto one account"
+                    ),
+                    doc_id,
+                )
+            )
+            blocked = True
+            continue
         for line in lines:
             grid = line["vat_grid_code"]
             line_id = line["id"]
@@ -1233,16 +1289,51 @@ def _documents(conn: Connection, start: str, end: str) -> _Documents:
                 continue
             base = _cents(Decimal(str(line["base_amount"])) * fx)
             vat = _cents(Decimal(str(line["vat_amount"])) * fx)
-            if base < _ZERO or vat < _ZERO:
+            line_is_credit = is_credit
+            if (base < _ZERO and vat > _ZERO) or (base > _ZERO and vat < _ZERO):
                 blockers.append(
                     Issue(
-                        "negative_line",
-                        M_("VAT line {line} is negative: record it as a credit note", line=line_id),
+                        "mixed_sign_line",
+                        M_("VAT line {line} has opposite signs on base and VAT", line=line_id),
                         doc_id,
                     )
                 )
                 blocked = True
                 continue
+            if base < _ZERO or vat < _ZERO:
+                if not is_credit:
+                    blockers.append(
+                        Issue(
+                            "negative_line",
+                            M_(
+                                "VAT line {line} is negative: record it as a credit note",
+                                line=line_id,
+                            ),
+                            doc_id,
+                        )
+                    )
+                    blocked = True
+                    continue
+                if not mixed_positive_credit:
+                    blockers.append(
+                        Issue(
+                            "negative_line",
+                            M_(
+                                "VAT line {line} is negative on a credit note without a positive"
+                                " net credit",
+                                line=line_id,
+                            ),
+                            doc_id,
+                        )
+                    )
+                    blocked = True
+                    continue
+                # A genuinely mixed credit note (positive net credit netting a charge against
+                # what it credits) carries the charge as a negative subtotal: place it as
+                # positive amounts in the non-credit direction (SPF notice: charges go to the
+                # purchase/sale grids, not 85/63 or 49/64).
+                base, vat = -base, -vat
+                line_is_credit = False
             src = {
                 "line_id": line_id,
                 "line_rate": Decimal(str(line["vat_rate"])),
@@ -1255,10 +1346,10 @@ def _documents(conn: Connection, start: str, end: str) -> _Documents:
                     blockers.append(_unconfirmed_46(line, switched_on, doc_id))
                     blocked = True
                     continue
-                if not _place_sale(add, blockers, d, line, grid, base, vat, is_credit, src):
+                if not _place_sale(add, blockers, d, line, grid, base, vat, line_is_credit, src):
                     blocked = True
                 continue
-            line_booking = booking
+            line_booking = charge_booking if (is_credit and not line_is_credit) else booking
             if line_booking is None or line_booking.rate is None:
                 if vat or grid in _REVERSE_CHARGE_GRIDS:
                     blockers.append(
@@ -1276,7 +1367,7 @@ def _documents(conn: Connection, start: str, end: str) -> _Documents:
                     continue
                 line_booking = _Booking(rate=Decimal("1"), account=None)  # no VAT to share
             reverse_charged = reverse_charged or grid in _REVERSE_CHARGE_GRIDS
-            _place_purchase(add, d, grid, base, vat, is_credit, line_booking, src)
+            _place_purchase(add, d, grid, base, vat, line_is_credit, line_booking, src)
         if reverse_charged:
             warnings.append(
                 Issue(
@@ -1566,19 +1657,46 @@ def _covered_quarters(mode: FilingMode, year: int, quarter: int) -> list[tuple[i
     return quarters
 
 
-def _declared(conn: Connection, before: tuple[int, int]) -> dict[str, dict[str, Decimal]]:
-    """What each document was declared to contribute, in its own right, by earlier filings."""
+def _declared(
+    conn: Connection, before: tuple[int, int]
+) -> tuple[dict[str, dict[str, Decimal]], dict[str, tuple[int, int]]]:
+    """What each document was declared to contribute, in its own right, by earlier filings,
+    plus the earliest ``(year, quarter)`` in which each document was first declared."""
     declared: dict[str, dict[str, Decimal]] = {}
+    first_quarter: dict[str, tuple[int, int]] = {}
     for r in conn.execute(
-        "SELECT l.source_id, l.grid, l.amount FROM vat_filing_lines l"
+        "SELECT l.source_id, l.grid, l.amount, f.year, f.period FROM vat_filing_lines l"
         " JOIN vat_filings f ON f.id = l.filing_id"
         " WHERE l.kind = 'natural' AND l.source = 'document'"
         " AND (f.year * 10 + f.period) < ?",
         (before[0] * 10 + before[1],),
     ):
-        per_doc = declared.setdefault(r["source_id"], {})
+        doc_id = r["source_id"]
+        per_doc = declared.setdefault(doc_id, {})
         per_doc[r["grid"]] = per_doc.get(r["grid"], _ZERO) + Decimal(r["amount"])
-    return declared
+        q = (int(r["year"]), int(r["period"]))
+        if doc_id not in first_quarter or q < first_quarter[doc_id]:
+            first_quarter[doc_id] = q
+    return declared, first_quarter
+
+
+def _strip_lapsed_purchase_contributions(
+    contributions: list[Contribution],
+) -> tuple[list[Contribution], bool]:
+    """Drop time-barred purchase-component contributions (negative subtotals on a purchase
+    credit note hitting 81/82/83 or 59), keeping credit-side lines (85/63) and reverse-charge
+    tax due (55/56)."""
+    kept: list[Contribution] = []
+    dropped = False
+    for c in contributions:
+        is_purchase_component = (c.line_base is not None and c.line_base < _ZERO) or (
+            c.line_vat is not None and c.line_vat < _ZERO
+        )
+        if is_purchase_component and c.grid in (*_NATURE_GRIDS, "59"):
+            dropped = True
+            continue
+        kept.append(c)
+    return kept, dropped
 
 
 def prepare_return(conn: Connection, year: int, quarter: int) -> PreparedReturn:
@@ -1640,7 +1758,7 @@ def prepare_return(conn: Connection, year: int, quarter: int) -> PreparedReturn:
     first_start = _quarter_dates(*mode.start)[0]
     start, end = _quarter_dates(year, quarter)
     docs = _documents(conn, first_start, end)
-    declared = _declared(conn, (year, quarter))
+    declared, first_declared = _declared(conn, (year, quarter))
 
     def relevant(day: str) -> bool:
         return _quarter_of(day) == (year, quarter) or _quarter_of(day) in filed_quarters
@@ -1666,6 +1784,17 @@ def prepare_return(conn: Connection, year: int, quarter: int) -> PreparedReturn:
         if doc_id in declared:
             if day is not None and doc_id not in docs.contributions:
                 continue  # blocked now: its blocker says why, nothing is corrected blindly
+            # If a mixed purchase credit note was first declared AFTER its art. 4 AR n° 3
+            # deduction deadline had already passed, its lapsed purchase component was
+            # excluded on first declaration and must stay excluded in later returns (never
+            # reappearing as a grid-62 correction).
+            if (
+                day is not None
+                and docs.types.get(doc_id) == "credit_note_purchase_reversal"
+                and (first_q := first_declared.get(doc_id)) is not None
+                and _deduction_lapsed(day, _quarter_dates(*first_q)[1])
+            ):
+                now, _ = _strip_lapsed_purchase_contributions(now)
             delta = _grid_sums(now)
             for grid, amount in declared[doc_id].items():
                 delta[grid] = delta.get(grid, _ZERO) - amount
@@ -1740,6 +1869,28 @@ def prepare_return(conn: Connection, year: int, quarter: int) -> PreparedReturn:
                 )
             )
             continue
+        if docs.types[doc_id] == "credit_note_purchase_reversal" and _deduction_lapsed(day, end):
+            # Credit-side lines (85 / 63) are VAT to give back and are never time-barred,
+            # but any purchase component netted inside the credit note (negative subtotal)
+            # is governed independently by the art. 4 AR n° 3 deduction deadline: drop
+            # ordinary purchase lines (81/82/83 + 59) and reverse-charge 59 while keeping
+            # any credit-side lines (85/63) and reverse-charge VAT due (55/56).
+            kept_now, dropped_lapsed = _strip_lapsed_purchase_contributions(now)
+            if dropped_lapsed:
+                warnings.append(
+                    Issue(
+                        "deduction_lapsed",
+                        M_(
+                            "dated {day}: the time limit to deduct its VAT has passed"
+                            " (art. 4 AR n° 3), it is left out of the return",
+                            day=day,
+                        ),
+                        doc_id,
+                    )
+                )
+                now = kept_now
+                if not now:
+                    continue
         late.append(doc_id)
         natural += now
         placed += now

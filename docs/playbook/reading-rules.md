@@ -36,7 +36,12 @@ batches that `doc ingest --text` writes.
 
 Every key is required, `null` when the document does not show it; no other key.
 
-- **Amounts** are strings with a dot and two decimals, positive even for a credit note. **Dates**
+- **Amounts** are strings with a dot and two decimals, positive even for a credit note — except
+  on a credit note that nets a charge against what it credits (e.g. returned pallet deposits
+  credited against goods still charged on the same credit note), where the credited subtotals
+  stay positive, the charged subtotal carries negative `base_amount` and `vat_amount`, and the
+  lines sum to the positive net credit `amount_incl_vat` (refundable packaging deposits are
+  outside VAT under art. 28, 4° CTVA → grid `OTHER`). **Dates**
   are `YYYY-MM-DD`, from the document itself: a file's name is a last resort, as a scan's name
   often carries the day it was scanned. `vat_rate` is one of `"0.00"`, `"0.06"`, `"0.12"`,
   `"0.21"`.
@@ -71,9 +76,13 @@ The lines add up to the cent: the bases to `amount_excl_vat`, the VAT to `vat_am
   rate's line takes the discounted base and the VAT as printed, and the discount is a `"0.00"`
   line on the same grid. The lines then add up to the printed total, and the VAT is the
   invoice's.
-- **A levy** (Recupel, Bebat, an eco levy) on which VAT is charged stays in that rate's base.
-  Only an amount outside the VAT base — a levy charged outside it, a deposit, a third party's
-  service on the same bill — gets its own `"0.00"` line, on the invoice's grid.
+- **A levy or refundable packaging deposit.** A levy (Recupel, Bebat, an eco levy) on which VAT
+  is charged stays in that rate's base. Qualifying refundable packaging deposits (« vidanges »,
+  « consignes d'emballages réutilisables », « statiegeld ») are excluded from the taxable base
+  under **art. 28, 4° CTVA** → put them on their own `"0.00"` line with grid `OTHER` (outside
+  the VAT return). Any other amount charged outside the VAT base (a non-taxable levy, a third
+  party's disbursement on the same bill) gets its own `"0.00"` line on `OTHER` (or `TAX` for a
+  government tax/levy), or on the invoice's grid when it belongs in the return's base grids.
 
 The grids:
 
