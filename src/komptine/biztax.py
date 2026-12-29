@@ -1877,6 +1877,21 @@ def save_constitution_date(conn: Connection, date: str, *, basis: str, username:
         raise ValueError(
             f"constitution date {date} contradicts the recorded bound « before {bound} »"
         )
+    from komptine.fixed_assets import list_assets, starting_year_limits_first_annuity
+
+    whole = [
+        str(asset.id)
+        for asset in list_assets(conn)
+        if asset.full_first_year
+        and starting_year_limits_first_annuity(date, asset.acquisition_date)
+    ]
+    if whole:
+        raise ValueError(
+            f"An activity started on {date} limits that year's first annuities to the "
+            "months of activity (Com.IR 92, n° 61/88 and 61/89), and fixed asset(s) "
+            f"{', '.join(whole)} acquired that year take a whole one. Set them back to "
+            "pro rata first: komptine fa set-first-year <asset_id> pro-rata --username <who>."
+        )
     conn.execute(
         "INSERT OR REPLACE INTO company_info (key, value) VALUES ('constitution_date', ?)",
         (date,),

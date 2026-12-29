@@ -6825,8 +6825,9 @@ def fa() -> None:
     "full_first_year",
     is_flag=True,
     default=False,
-    help="A whole annuity in the year of acquisition instead of the pro rata share. A sole "
-    "proprietor's choice: refused for a company (art. 196 §2 CIR92).",
+    help="Whole annuities instead of the pro rata shares: one in the year of acquisition, "
+    "none in the year of disposal. A sole proprietor's choice: refused for a company "
+    "(art. 196 §2 CIR92) and in the year the activity started.",
 )
 @click.pass_context
 def fa_add(
@@ -7077,19 +7078,23 @@ def fa_set_recoverable_vat(ctx: click.Context, asset_id: int, amount: str) -> No
 @fa.command("set-first-year")
 @click.argument("asset_id", type=int)
 @click.argument("annuity", type=click.Choice(["full", "pro-rata"]))
+@click.option("--username", required=True, help="Who chooses (audited).")
 @click.pass_context
-def fa_set_first_year(ctx: click.Context, asset_id: int, annuity: str) -> None:
+def fa_set_first_year(ctx: click.Context, asset_id: int, annuity: str, username: str) -> None:
     """Choose an asset's first annuity: 'full', or 'pro-rata' from the acquisition date.
 
     A company depreciates pro rata temporis in the year of acquisition (art. 196 §2
-    CIR92), so 'full' is a sole proprietor's choice and is refused for a company. The
-    whole schedule follows: refused once the acquisition year is closed.
+    CIR92), so 'full' is a sole proprietor's choice and is refused for a company. It is
+    refused too in the year the activity started, where the first annuity is limited to
+    the months of activity (Com.IR 92, n° 61/88 and 61/89). With 'full' the year of
+    disposal charges nothing. The whole schedule follows: refused once the acquisition
+    year is closed, and audited.
     """
-    from komptine.fixed_assets import depreciation_schedule, get_asset, update_asset
+    from komptine.fixed_assets import depreciation_schedule, get_asset, set_full_first_year
 
     conn = _get_conn(ctx)
     try:
-        update_asset(conn, asset_id, full_first_year=annuity == "full")
+        set_full_first_year(conn, asset_id, annuity == "full", username=username)
         asset = get_asset(conn, asset_id)
         schedule = ", ".join(
             f"{row.year}: {row.annual_depreciation}" for row in depreciation_schedule(asset)
@@ -7136,8 +7141,10 @@ def fa_show(ctx: click.Context, asset_id: int) -> None:
         if asset.depreciation_rate is not None:
             click.echo(f"  Rate:            {asset.depreciation_rate}%")
         click.echo(f"  Residual:        {asset.residual_value}")
-        if asset.is_depreciable and asset.prior_accumulated_through_year == 0:
-            first = "full annuity" if asset.full_first_year else "pro rata temporis"
+        if asset.first_annuity is not None:
+            first = "pro rata temporis"
+            if asset.full_first_year:
+                first = "full annuity (none in the year of disposal)"
             click.echo(f"  First year:      {first}")
         click.echo(f"  Asset account:   {asset.asset_account}")
         click.echo(f"  Amort. account:  {asset.accumulated_account}")

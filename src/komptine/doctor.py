@@ -313,6 +313,15 @@ def _books_queries(start: str, end: str) -> tuple[tuple[str, str, tuple], ...]:
             (end, end),
         ),
         (
+            # A sole proprietor's whole annuities move every year's charge. Its own
+            # query, and only the assets that take them (_COVERED_WHEN_PRESENT): a mark
+            # made before the column existed stands over books where no asset does.
+            "fixed_assets_full_first_year",
+            f"SELECT {q('id', 'full_first_year')} FROM fixed_assets"
+            " WHERE acquisition_date <= ? AND full_first_year != 0 ORDER BY id",
+            (end,),
+        ),
+        (
             "positions",
             f"SELECT {q('id', 'account_code', 'currency', 'open_date', 'quantity')},"
             f" {q('cost_rate_eur', 'cost_eur', 'revaluation_rule', 'paired_position_id')},"
@@ -516,6 +525,7 @@ _COVERED_WHEN_PRESENT = frozenset(
         "year_end_answers",
         "receivable_write_downs",
         "account_vat_deductibility_periods",
+        "fixed_assets_full_first_year",
     }
 )
 
