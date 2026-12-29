@@ -1,8 +1,9 @@
 # Contributing to komptine
 
-komptine improves through its maintainers' pull requests, most of them written by AI agents.
-**It takes no pull request from anyone else:** report a bug or a gap in an issue
-([Issues](#issues)), and the maintainers take it from there. This file is the protocol;
+komptine improves through pull requests, most of them written by AI agents: its maintainers',
+and anyone's from a fork ([From a fork](#from-a-fork)). A bug or a gap you do not fix yourself
+goes in an issue ([Issues](#issues)), and the maintainers take it from there. This file is the
+protocol;
 [`AGENTS.md`](AGENTS.md) is the short version every agent reads first, and
 [`REVIEW.md`](REVIEW.md) is the review rubric.
 
@@ -19,7 +20,7 @@ komptine improves through its maintainers' pull requests, most of them written b
    « Before you push » — ruff, the format of the changed files, the test suite and the privacy
    guard. Then say in the pull request what ran and with what result. The Claude review
    ([`REVIEW.md`](REVIEW.md)) is run by hand when a maintainer wants one.
-5. **Another maintainer approves and merges.** Nobody merges their own pull request, and an
+5. **A maintainer other than the author approves and merges.** Nobody merges their own pull request, and an
    agent merges only when its maintainer tells it to, never a pull request opened by the account
    it acts as. While the repository has a single maintainer account, its human reads and merges
    the pull requests the agent opened under it.
@@ -33,7 +34,9 @@ komptine improves through its maintainers' pull requests, most of them written b
 - An agent pushes, opens pull requests, comments, approves and merges as the GitHub account it is
   given, and commits under that account's name and noreply address. GitHub shows the account
   behind every action, and a commit keeps its author's address. Once the allowlist names the
-  accounts' addresses (`identity:` lines), the privacy guard refuses a commit by anyone else.
+  accounts' addresses (`identity:` lines), the privacy guard refuses a commit by anyone else on
+  a branch of this repository; from a fork it takes any GitHub noreply address
+  ([From a fork](#from-a-fork)).
 - Commit messages: a short subject, then a body that says why. AI-written commits end with the
   agent's `Co-Authored-By:` trailer.
 - A page's text is written in English and translated in the same pull request, an engine's
@@ -66,6 +69,8 @@ python .github/scripts/privacy_guard.py --base origin/master
 
 With uv, `uv sync` and `uv pip install "pytest==9.1.1" "ruff==0.15.22"` install them, and each
 command then starts with `uv run`.
+
+From a fork, the guard takes one more option ([From a fork](#from-a-fork)).
 
 These are the checks the pull request relies on. If gitleaks is installed, `gitleaks git --log-opts=origin/master..HEAD` (gitleaks 8.19 or
 later) also scans your commits for the credentials the privacy guard does not know.
@@ -151,14 +156,76 @@ issue and posts it only on its user's yes (`AGENTS.md`). Describe the situation 
 say what komptine does today and what it should do, and cite the legal basis when it is about
 accounting or tax.
 
+## From a fork
+
+Anyone may propose a change to komptine from a fork: a person, or their agent. The maintainers
+decide what merges, and may close a pull request that is not what komptine needs: the issue
+comes first, and is the place to ask.
+
+- **One issue, one pull request.** The issue exists first, with its synthetic reproduction; the
+  pull request closes it and does nothing else.
+- **Branch from komptine's current `master`**, in your fork (an agent names the branch
+  `agent/<issue>-<slug>`), and open the pull request against `master`. The guard is read from
+  the commit your branch starts from: one that starts from an older `master` is rebased first.
+- **Commit under your GitHub noreply address**, as author and as committer. A commit keeps its
+  addresses for good, so the privacy guard refuses any other one:
+
+  ```bash
+  git config user.email "<ID>+<login>@users.noreply.github.com"
+  ```
+
+  GitHub shows yours under Settings → Emails, once it keeps your e-mail addresses private.
+  GitHub's own address is accepted as the committer of what you do on its website (a suggestion
+  applied, a branch updated), never as the author. AI-written commits end with the agent's
+  `Co-Authored-By:` trailer.
+- **Change nothing under `.github/`.** The checks, the workflows that run them and the allowlist
+  are the maintainers', and the guard reports any change there. When it flags a value or a file
+  of yours that is synthetic or public, say so in the pull request: a maintainer adds it to the
+  allowlist.
+- **Run the checks of « Before you push »**, with the guard reading your branch as a fork's, and
+  say in the pull request what ran and with what result:
+
+  ```bash
+  python .github/scripts/privacy_guard.py --base upstream/master --from-fork
+  ```
+
+  (`upstream` being the remote of komptine's own repository.)
+- **The docs move in the same pull request**, as for any change.
+- **An agent keeping someone's books** proposes a fix only on its human's yes, from a clean
+  clone of their fork and never from inside a company's workspace, with nothing of the company
+  in it: no name, identifier, figure, date, document or story ([`AGENTS.md`](AGENTS.md)).
+- **The licence of what you contribute.** komptine as a whole stays under AGPL-3.0-or-later.
+  Outside code comes in under a permissive licence, which lets the maintainers keep choosing
+  the terms komptine is distributed under. So the description of the pull request carries a
+  statement from you, the person behind the account, in your own words and never posted by an
+  agent on its own. Something like:
+
+  > I wrote this contribution myself, with the tools of my choice, and I have the right to
+  > submit it: no employer, client or other person holds rights in it. It contains no data of a
+  > real company or person. I license it to everyone, free of charge, worldwide, irrevocably
+  > and for the whole term of the rights, under the MIT No Attribution licence (SPDX `MIT-0`,
+  > https://opensource.org/license/mit-0). This covers every commit I push to this pull
+  > request.
+
+  Without it, the pull request is closed and its issue stays open.
+
+What happens next: no check runs on a pull request from a fork until a maintainer has read it
+and approved the run, and the Claude review does not run on a fork
+([Review and merge](#review-and-merge)).
+
 ## Review and merge
 
 - Where GitHub Actions is enabled, the Claude review comments on every pull request from a branch
   of this repository that is not a draft, following [`REVIEW.md`](REVIEW.md) as it stands on the
   base branch: inline comments, and its summary in a comment of its own. It advises: fix what is
   blocking, or answer why it is not.
-- **A pull request from a fork is closed**, with a pointer to the issues: komptine takes no outside
-  code. Such a pull request is not reviewed automatically: GitHub gives its workflows no secrets,
+- **A pull request from a fork runs no workflow until a maintainer approves the run** (the
+  repository holds every run of an outside contributor). The workflow files of such a run are the
+  pull request's own, so the maintainer reads the diff first, and approves no run of a pull
+  request that changes anything under `.github/` (the guard reports it too, once it runs). An
+  agent approves a run only when its maintainer tells it to. Before merging, the maintainer also
+  finds in the description the licence statement of [From a fork](#from-a-fork).
+- **A pull request from a fork is not reviewed automatically**: GitHub gives its workflows no secrets,
   so the review job is skipped and the check `review (not run on a fork)` says so. A maintainer reviews it against `REVIEW.md` by hand, or has Claude review it: after
   reading the diff, and only if it changes nothing under `.github/` (the workflows of a branch of
   this repository run with its secrets), the maintainer pushes it to a branch here and opens a pull
@@ -170,8 +237,10 @@ accounting or tax.
   gh pr create --base <base of #N> --head review/pr-<N> --title "Review of #<N>" --body "Review of #<N>."
   ```
 
-  The review lands on that pull request; close it and delete the branch once it is read.
-- Another maintainer's account approves and merges, **by rebase**, on its owner's go: never by
+  The review lands on that pull request; close it and delete the branch once it is read. Its
+  `client data` check fails on the contributor's address, since a branch of this repository
+  takes the allowlist's identities alone: the pull request that merges is the fork's own.
+- A maintainer's account other than the author's approves and merges, **by rebase**, on its owner's go: never by
   squash or a merge commit. Every commit of the pull request enters `master` with its message, which
   is why the privacy guard reads every commit a branch adds, messages included.
 
@@ -186,7 +255,11 @@ accounting or tax.
   pull request.
 - **Commit identities**: the allowlist's `identity:` lines name the noreply addresses of the
   accounts that may commit. Once it names one, the privacy guard refuses a commit whose author or
-  committer is anyone else; with none, it does not check who commits.
+  committer is anyone else; with none, it does not check who commits. A pull request from a fork
+  is read otherwise: any GitHub noreply address, and nothing changed under `.github/`.
+- **Workflow runs from forks** (Settings → Actions → General): approval required for every
+  outside contributor's run, so that none starts before a maintainer has read the pull request;
+  read-only workflow permissions; Actions may not approve pull requests.
 - **Secret `ANTHROPIC_API_KEY`** (Settings → Secrets and variables → Actions): until it exists,
   the Claude review only says it is waiting for it. The optional **variable
   `CLAUDE_REVIEW_MODEL`** picks the model (`opus` by default; `sonnet` costs less).

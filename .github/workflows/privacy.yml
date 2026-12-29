@@ -61,15 +61,28 @@ jobs:
       # check that runs on it, nor drop the code owner's approval it requires for a change to
       # the allowlist. A change to this workflow needs a code owner's review (branch
       # protection, CONTRIBUTING.md).
+      # A pull request from a fork is read as one (--from-fork): its commits carry a GitHub
+      # noreply address, where a branch of this repository takes the allowlist's identities
+      # alone, and it changes nothing under .github/. One that starts from a master older than
+      # that option is rebased first.
       - name: Privacy guard, as the base branch has it
         env:
           BASE_REF: ${{ github.base_ref }}
+          FROM_FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
         run: |
           base=$(git merge-base "origin/$BASE_REF" HEAD)
           git show "$base:.github/scripts/privacy_guard.py" > "$RUNNER_TEMP/privacy_guard.py"
           mapfile -t approvers < "$RUNNER_TEMP/approved-by"
+          fork=()
+          if [ "$FROM_FORK" = "true" ]; then
+            if ! grep -q -- '"--from-fork"' "$RUNNER_TEMP/privacy_guard.py"; then
+              echo "::error::This pull request starts from a master that read no pull request from a fork: rebase it on the current $BASE_REF."
+              exit 1
+            fi
+            fork=(--from-fork)
+          fi
           python "$RUNNER_TEMP/privacy_guard.py" --base "origin/$BASE_REF" \
-            --approved-by "${approvers[@]}"
+            "${fork[@]}" --approved-by "${approvers[@]}"
 
   credentials:
     name: credentials (gitleaks)

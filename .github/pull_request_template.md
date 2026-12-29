@@ -13,4 +13,5 @@
 - [ ] Money stays `Decimal`; writes go through komptine's writers; a schema change has its migration (no hard-coded ids)
 - [ ] Any new accounting or tax rule cites its legal basis
 - [ ] Docs updated in this pull request: `CLAUDE.md` index line, `design/*.md`, `design/api-surface.md` + `GET /guide` for an endpoint, the playbook if the agent workflow changes
-- [ ] I will not merge this myself: the other maintainer's account approves and merges it
+- [ ] I will not merge this myself: a maintainer's account other than mine approves and merges it
+- [ ] From a fork only: my commits carry my GitHub noreply address, nothing under `.github/` changes, and the licence statement of [`CONTRIBUTING.md`](../CONTRIBUTING.md#from-a-fork) is in this description, in my own words

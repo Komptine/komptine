@@ -53,4 +53,5 @@ skill keeps the order, `doctor`, and steps 03, 05 and 06.
 - Never write raw SQL, never invent a figure, never file anything with an authority.
 - A missing capability (🚧 in the playbook) is worked around only in the way the playbook describes;
   otherwise log it, and draft an issue for the human as `AGENTS.md` says (« GitHub »): synthetic
-  data only, posted on their yes, never a pull request.
+  data only, posted on their yes. A fix of your own is a pull request from their fork, on their
+  yes too, prepared outside the workspace with nothing of the company in it.

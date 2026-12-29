@@ -9,12 +9,13 @@ where to read next.
 | You were asked to… | Mode | Read next |
 |---|---|---|
 | keep the accounts of a company, import its documents, prepare its filings, give tax advice | **Books** | [`docs/playbook/README.md`](docs/playbook/README.md) — follow it step by step; `compta <slug> doctor` says where the books stand and what is next |
-| fix a bug, add a feature, change the docs of komptine itself, for its maintainers | **Dev** | [`CLAUDE.md`](CLAUDE.md) (developer index and binding rules), [`DESIGN.md`](DESIGN.md), `CONTRIBUTING.md` |
+| fix a bug, add a feature, change the docs of komptine itself | **Dev** | [`CLAUDE.md`](CLAUDE.md) (developer index and binding rules), [`DESIGN.md`](DESIGN.md), `CONTRIBUTING.md` |
 
-komptine takes no pull request from outside its maintainers: Dev mode is for their own
-agents. In Books mode you will often discover gaps in komptine (an unsupported bank format, a
-missing command, a wrong rule). Do not patch komptine: log the gap in the workspace's
-`decisions.md`, and report it as « GitHub » below says.
+Dev mode is for the maintainers' agents, and for anyone's agent that proposes a change from a
+fork (« From a fork » below). In Books mode you will often discover gaps in komptine (an
+unsupported bank format, a missing command, a wrong rule). Do not patch the komptine you keep
+the books with: log the gap in the workspace's `decisions.md`, and report it as « GitHub »
+below says.
 
 ## Rules that always apply
 
@@ -65,13 +66,22 @@ missing command, a wrong rule). Do not patch komptine: log the gap in the worksp
 **Books mode: draft, then ask.** When a gap in komptine deserves an issue, search the open
 issues first, then draft one from a template with synthetic data only: never the company's
 names, figures, documents or story. Show the draft to the human and post it only on their yes,
-saying that it goes out under their own GitHub account. Never open a pull request.
+saying that it goes out under their own GitHub account.
+
+A fix of your own goes out the same way, and only on the human's yes: as a pull request from
+their fork (« From a fork » below), prepared in a clean clone of that fork, never inside a
+company's workspace. Nothing of the company goes with it: no name, identifier, figure, date,
+document or story. Write the reproduction from scratch, with synthetic data. Without their yes,
+the gap stays in `decisions.md`.
 
 **Dev mode, on this repository**: a commit keeps its author's address, and GitHub shows the
 account behind every action. Before you push, open a pull request, comment, approve or merge,
 check that `gh api user --jq .login` names the account you act as, and commit under its name and
 noreply address. A pull request one account opened is approved and merged by another account, on
 its owner's go.
+
+**Dev mode, from a fork**: you act as your human's own GitHub account, on their go for each
+pull request, and commit under that account's noreply address.
 
 ## Contribution protocol (Dev mode)
 
@@ -84,8 +94,26 @@ its owner's go.
 3. Update the docs the repository rules require in the same pull request (`CLAUDE.md` index line,
    the relevant `design/*.md`, `GET /guide` in `src/komptine/api.py` for endpoint changes).
 4. Open one focused pull request, and say in it what you ran in step 2 and the result. The
-   workflows in `.github/workflows` run the same checks where GitHub Actions is enabled. Another
-   maintainer's account approves and merges it.
+   workflows in `.github/workflows` run the same checks where GitHub Actions is enabled. A
+   maintainer's account other than the one that opened it approves and merges it.
+
+### From a fork
+
+Anyone's agent may propose a change from a fork of komptine. The four steps above apply, and:
+
+- one issue, one pull request: the issue exists first, the branch `agent/<issue>-<slug>` starts
+  from komptine's current `master`, and the pull request targets `master`;
+- every commit carries the GitHub noreply address of the account, as author and as committer
+  (`git config user.email "<ID>+<login>@users.noreply.github.com"`), and ends with your
+  `Co-Authored-By:` trailer: the privacy guard refuses any other address;
+- nothing under `.github/` changes: the checks, the workflows and the allowlist are the
+  maintainers';
+- the guard runs as a fork is read
+  (`python .github/scripts/privacy_guard.py --base <komptine's master> --from-fork`);
+- the description carries the licence statement of `CONTRIBUTING.md` (« From a fork »), in the
+  human's own words: never write it for them.
+
+A maintainer reads the diff before any check runs on it, and decides what merges.
 
 The full protocol, the pull-request checklist and the review rubric live in `CONTRIBUTING.md` and
 `REVIEW.md`.
