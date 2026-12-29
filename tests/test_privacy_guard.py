@@ -735,15 +735,32 @@ def _bash() -> str | None:
     return None
 
 
-def test_a_branch_that_disables_its_guard_still_meets_the_base_one(repo, tmp_path_factory):
-    """The workflow's step, run as it is: the branch turns the guard into a script that finds
-    nothing and adds an IBAN; the base's guard runs, and fails."""
+def _run_guard_step(repo: Path, runner: Path, **variables: str) -> subprocess.CompletedProcess:
+    """The guard step of the workflow, run as it is against ``origin/master`` = ``master``."""
     bash = _bash()
     if bash is None:
         pytest.skip("no POSIX bash to run the workflow's step")
     step = _jobs("privacy.yml")["guard"]["steps"][-1]
-    _on_master(repo, {".github/scripts/privacy_guard.py": _SCRIPT.read_bytes()})
     _git(repo, "update-ref", "refs/remotes/origin/master", "master")
+    (runner / "approved-by").write_bytes(b"")
+    env = {
+        **os.environ,
+        "BASE_REF": "master",
+        "RUNNER_TEMP": runner.as_posix(),
+        "PYTHONIOENCODING": "utf-8",
+        **variables,
+    }
+    python = Path(sys.executable).as_posix()
+    script = f'python() {{ "{python}" "$@"; }}\n{step["run"]}'
+    return subprocess.run(
+        [bash, "-e", "-c", script], cwd=repo, env=env, capture_output=True, encoding="utf-8"
+    )
+
+
+def test_a_branch_that_disables_its_guard_still_meets_the_base_one(repo, tmp_path_factory):
+    """The workflow's step, run as it is: the branch turns the guard into a script that finds
+    nothing and adds an IBAN; the base's guard runs, and fails."""
+    _on_master(repo, {".github/scripts/privacy_guard.py": _SCRIPT.read_bytes()})
     _commit(
         repo,
         {
@@ -751,19 +768,7 @@ def test_a_branch_that_disables_its_guard_still_meets_the_base_one(repo, tmp_pat
             "notes.md": f"pay {iban('BE', '735004821066')}\n".encode(),
         },
     )
-    runner = tmp_path_factory.mktemp("runner")
-    (runner / "approved-by").write_bytes(b"")
-    env = {
-        **os.environ,
-        "BASE_REF": "master",
-        "RUNNER_TEMP": runner.as_posix(),
-        "PYTHONIOENCODING": "utf-8",
-    }
-    python = Path(sys.executable).as_posix()
-    script = f'python() {{ "{python}" "$@"; }}\n{step["run"]}'
-    result = subprocess.run(
-        [bash, "-e", "-c", script], cwd=repo, env=env, capture_output=True, encoding="utf-8"
-    )
+    result = _run_guard_step(repo, tmp_path_factory.mktemp("runner"))
     assert result.returncode == 1, result.stdout + result.stderr
     assert "::error file=notes.md,line=1::" in result.stdout
     # The step that ran the branch's own copy would have passed it.
@@ -857,3 +862,180 @@ def test_main_names_the_commit_and_masks_the_address(repo, capsys):
     assert "::error::commit " in out
     assert "author is none of the allowlist's identities" in out
     assert "t@example.com" not in out
+
+
+# ---------------------------------------------------------------------------
+# A pull request from a fork
+# ---------------------------------------------------------------------------
+
+#: An outside contributor's noreply address, as GitHub gives it.
+OUTSIDER = "52000+exemple-dev@users.noreply.github.com"
+#: GitHub's own address, the committer of what is done on its website. Put together here:
+#: this file holds no address outside the reserved domains.
+GITHUB = "noreply@" + "github.com"
+NAMED = guard.Allowlist((), frozenset(), frozenset({BOT}))
+NOT_NOREPLY = "has no GitHub noreply address"
+NOT_A_FORKS = "changed by a pull request from a fork: the checks are the maintainers'"
+
+
+def _by(repo: Path, author: str, committer: str) -> None:
+    """Rewrite the last commit as authored and committed under these addresses."""
+    _git(
+        repo,
+        *("-c", f"user.email={committer}", "commit", "-q", "--amend", "--no-edit"),
+        f"--author=dev <{author}>",
+    )
+
+
+def _found_from_fork(repo: Path, allow=NAMED) -> set[tuple]:
+    return {
+        (f.path, f.line, f.kind) for f in guard.scan(repo, "master", "HEAD", allow, from_fork=True)
+    }
+
+
+@pytest.mark.parametrize(
+    "address",
+    [OUTSIDER, "exemple-dev@users.noreply.github.com", OUTSIDER.upper(), BOT],
+    ids=["id+login", "login", "capitals", "an identity of the allowlist"],
+)
+def test_from_a_fork_a_github_noreply_address_may_author_and_commit(repo, address):
+    _commit(repo, {"a.py": b"x = 1\n"})
+    _by(repo, address, address)
+    assert _found_from_fork(repo) == set()
+
+
+def test_on_a_branch_of_the_repository_only_the_allowlists_identities_commit(repo):
+    """A noreply address the allowlist does not name is still refused there: an account a
+    maintainer did not mean to commit with would otherwise sign the commit for good."""
+    _commit(repo, {"a.py": b"x = 1\n"})
+    _by(repo, OUTSIDER, OUTSIDER)
+    assert sorted(_found(repo, NAMED)) == [
+        (None, None, "author is none of the allowlist's identities"),
+        (None, None, "committer is none of the allowlist's identities"),
+    ]
+
+
+def test_from_a_fork_github_itself_may_commit_but_not_author(repo):
+    _commit(repo, {"a.py": b"x = 1\n"})
+    _by(repo, OUTSIDER, GITHUB)  # a suggestion applied, a branch updated on the website
+    assert _found_from_fork(repo) == set()
+    _by(repo, GITHUB, OUTSIDER)
+    assert _found_from_fork(repo) == {(None, None, f"author {NOT_NOREPLY}")}
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "jean@client.example",
+        "dev@users.noreply.github.com.example",
+        "users.noreply.github.com@client.example",
+        "dev@noreply.github.com.example",
+    ],
+)
+def test_from_a_fork_any_other_address_is_refused(repo, address):
+    _commit(repo, {"a.py": b"x = 1\n"})
+    _by(repo, address, OUTSIDER)
+    assert _found_from_fork(repo) == {(None, None, f"author {NOT_NOREPLY}")}
+    _by(repo, OUTSIDER, address)
+    assert _found_from_fork(repo) == {(None, None, f"committer {NOT_NOREPLY}")}
+
+
+def test_from_a_fork_too_nobody_is_checked_until_the_allowlist_names_identities(repo):
+    _commit(repo, {"a.py": b"x = 1\n"})  # by t@example.com
+    assert _found_from_fork(repo, NOTHING) == set()
+
+
+def test_a_pull_request_from_a_fork_changes_nothing_under_dot_github(repo):
+    _on_master(
+        repo,
+        {".github/workflows/ci.yml": b"on: push\n", ".github/CODEOWNERS": b"* @exemple-bot\n"},
+    )
+    _commit(
+        repo,
+        {
+            ".github/workflows/ci.yml": b"on: pull_request\n",  # changed
+            ".github/CODEOWNERS": None,  # deleted
+            ".github/scripts/new.py": b"x = 1\n",  # added
+            "docs/.github/notes.md": b"elsewhere\n",
+            ".githubx/notes.md": b"elsewhere\n",
+            "src/a.py": b"x = 1\n",
+        },
+    )
+    _by(repo, OUTSIDER, OUTSIDER)
+    assert _found_from_fork(repo) == {
+        (".github/workflows/ci.yml", None, NOT_A_FORKS),
+        (".github/CODEOWNERS", None, NOT_A_FORKS),
+        (".github/scripts/new.py", None, NOT_A_FORKS),
+    }
+    # A maintainer changes the checks on a branch of the repository.
+    assert _found(repo) == set()
+
+
+def test_a_fork_updated_with_its_base_is_not_blamed_for_what_the_base_changed(repo):
+    _commit(repo, {"work.md": b"one\n"})
+    _by(repo, OUTSIDER, OUTSIDER)
+    _git(repo, "checkout", "-q", "master")
+    _commit(repo, {".github/workflows/ci.yml": b"on: push\n"}, "on master")
+    _git(repo, "-c", f"user.email={BOT}", "commit", "-q", "--amend", "--no-edit", "--reset-author")
+    _git(repo, "checkout", "-q", "work")
+    _git(repo, "merge", "-q", "--no-ff", "--no-commit", "master")
+    _git(repo, "-c", f"user.email={GITHUB}", "commit", "-q", "-m", "merge master")
+    _by(repo, OUTSIDER, GITHUB)
+    assert _found_from_fork(repo) == set()
+
+
+def test_main_reads_a_fork_as_one_when_told(repo, capsys):
+    _on_master(repo, {".github/privacy-allowlist.txt": f"identity:{BOT}\n".encode()})
+    _commit(repo, {"a.py": b"x = 1\n"})
+    _by(repo, OUTSIDER, OUTSIDER)
+    assert guard.main(["--repo", str(repo), "--base", "master"]) == 1
+    out = capsys.readouterr().out
+    assert "author is none of the allowlist's identities" in out
+    assert "--from-fork" in out  # what to run from a fork
+    assert guard.main(["--repo", str(repo), "--base", "master", "--from-fork"]) == 0
+    capsys.readouterr()
+
+    _by(repo, "jean@client.example", OUTSIDER)
+    assert guard.main(["--repo", str(repo), "--base", "master", "--from-fork"]) == 1
+    out = capsys.readouterr().out
+    assert f"author {NOT_NOREPLY}" in out
+    assert "git config user.email" in out  # how to put it right
+    assert "jean@client.example" not in out
+
+
+def test_ci_reads_a_pull_request_from_a_fork_as_one():
+    step = _jobs("privacy.yml")["guard"]["steps"][-1]
+    assert step["env"]["FROM_FORK"] == (
+        "${{ github.event.pull_request.head.repo.full_name != github.repository }}"
+    )
+    assert 'if [ "$FROM_FORK" = "true" ]; then' in step["run"]
+    assert "fork=(--from-fork)" in step["run"]
+    assert '"${fork[@]}" --approved-by "${approvers[@]}"' in step["run"]
+
+
+def test_the_workflow_step_passes_a_fork_and_refuses_the_same_branch_here(repo, tmp_path_factory):
+    _on_master(
+        repo,
+        {
+            ".github/scripts/privacy_guard.py": _SCRIPT.read_bytes(),
+            ".github/privacy-allowlist.txt": f"identity:{BOT}\n".encode(),
+        },
+    )
+    _commit(repo, {"a.py": b"x = 1\n"})
+    _by(repo, OUTSIDER, OUTSIDER)
+    runner = tmp_path_factory.mktemp("runner")
+    fork = _run_guard_step(repo, runner, FROM_FORK="true")
+    assert fork.returncode == 0, fork.stdout + fork.stderr
+    here = _run_guard_step(repo, runner, FROM_FORK="false")
+    assert here.returncode == 1, here.stdout + here.stderr
+    assert "none of the allowlist's identities" in here.stdout
+
+
+def test_a_fork_that_starts_from_an_older_master_is_told_to_rebase(repo, tmp_path_factory):
+    """The step runs the merge base's guard: one from before forks were read does not know
+    the option, and the step says what to do instead of failing on it."""
+    _on_master(repo, {".github/scripts/privacy_guard.py": b"import sys\nsys.exit(0)\n"})
+    _commit(repo, {"a.py": b"x = 1\n"})
+    result = _run_guard_step(repo, tmp_path_factory.mktemp("runner"), FROM_FORK="true")
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "::error::" in result.stdout and "rebase it on" in result.stdout

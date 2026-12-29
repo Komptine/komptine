@@ -115,10 +115,10 @@ What the dashboard then shows (click a picture to enlarge it):
 ## How it improves itself
 
 When an agent keeping books with komptine meets something komptine can't do, it drafts an issue
-with made-up figures, and posts it only if its user says yes. The maintainers' agents turn issues
-into code. Each change passes the tests and a privacy check, is reviewed by a second agent, and
-merges only when a maintainer gives the go. komptine takes no pull requests from outside;
-issues are welcome.
+with made-up figures, and posts it only if its user says yes. Agents turn issues into code: the
+maintainers' own, and anyone's through a pull request from a fork
+([`CONTRIBUTING.md`](CONTRIBUTING.md#from-a-fork)). Each change passes the tests and a privacy
+check, is reviewed by a second agent, and merges only when a maintainer gives the go.
 
 ## Getting started
 

@@ -4,7 +4,8 @@ Run by CI on every pull request (`.github/workflows/privacy.yml`), and locally b
 
     python .github/scripts/privacy_guard.py --base origin/master
 
-With ``--all`` it reads every file of the tree instead, as CI does on every push to master.
+A pull request from a fork adds ``--from-fork``, as CI does for one. With ``--all`` the guard
+reads every file of the tree instead, as CI does on every push to master.
 
 On a pull request it reads every commit the branch adds, never the history before it: each
 commit's message, and the whole content of each file the commit adds or changes, taken from git's
@@ -27,7 +28,11 @@ objects. A file the branch deletes or moves later is read all the same, and neit
   lines, inline XBRL facts in an HTML file;
 * once the allowlist names the identities that may commit (`identity:` lines, the noreply
   addresses of the accounts that commit here), a commit whose author or committer is
-  anyone else: a commit keeps its addresses for good.
+  anyone else: a commit keeps its addresses for good. From a fork (``--from-fork``) a commit
+  may carry any GitHub noreply address instead, and GitHub itself as the committer of what is
+  done on its website — never a person's or a company's own address;
+* from a fork, any change under `.github/`: the checks, the workflows that run them and the
+  allowlist are the maintainers'.
 
 This guard is the only gate. CI runs this script as the merge base has it, so a branch that
 changes it cannot weaken the check that runs on it.
@@ -612,17 +617,48 @@ class _Objects:
 
 
 _IDENTITY = re.compile(rb"^(author|committer) .*<([^<>]*)> \d+ [+-]\d{4}$", re.M)
+#: The address GitHub gives an account that keeps its own private: `ID+login@…`, or the older
+#: `login@…`.
+_GITHUB_NOREPLY = re.compile(r"[^@\s]+@users\.noreply\.github\.com", re.IGNORECASE)
+#: GitHub's own address: the committer of what is done on its website (a suggestion applied, a
+#: branch updated with its base), never an author.
+_GITHUB_ITSELF = re.compile(r"noreply@github\.com", re.IGNORECASE)
+_NOT_NAMED = "is none of the allowlist's identities"
+_NOT_NOREPLY = "has no GitHub noreply address"
+#: The checks, the workflows that run them and the allowlist: `.github/CODEOWNERS` names who
+#: owns them.
+_CHECKS = ".github/"
+_NOT_A_FORKS = "changed by a pull request from a fork: the checks are the maintainers'"
 
 
-def _identities(headers: bytes, allow: Allowlist) -> list[Finding]:
-    """The author and committer of a commit that the allowlist's identities do not name."""
+def _may_commit(role: str, email: str, allow: Allowlist, from_fork: bool) -> bool:
+    if email.lower() in allow.identities:
+        return True
+    if not from_fork:
+        return False
+    return bool(
+        _GITHUB_NOREPLY.fullmatch(email)
+        or (role == "committer" and _GITHUB_ITSELF.fullmatch(email))
+    )
+
+
+def _identities(headers: bytes, allow: Allowlist, from_fork: bool = False) -> list[Finding]:
+    """The author and committer of a commit who may not be either.
+
+    On a branch of the repository: anyone the allowlist's identities do not name, so that an
+    account a maintainer did not mean to commit with never signs a commit. From a fork: anyone
+    who is neither one of them nor under a GitHub noreply address, GitHub itself being allowed
+    as the committer. Nobody is checked until the allowlist names an identity.
+    """
     if not allow.identities:
         return []
-    return [
-        Finding(None, None, f"{role.decode()} is none of the allowlist's identities", email)
-        for role, raw in _IDENTITY.findall(headers)
-        if (email := raw.decode("utf-8", "replace").strip()).lower() not in allow.identities
-    ]
+    why = _NOT_NOREPLY if from_fork else _NOT_NAMED
+    found = []
+    for role_raw, email_raw in _IDENTITY.findall(headers):
+        role, email = role_raw.decode(), email_raw.decode("utf-8", "replace").strip()
+        if not _may_commit(role, email, allow, from_fork):
+            found.append(Finding(None, None, f"{role} {why}", email))
+    return found
 
 
 def _commits(repo: Path, base: str, head: str) -> list[tuple[str, list[str]]]:
@@ -669,11 +705,14 @@ def _scan_file(
     return scan_lines(path, lines, added, allow)
 
 
-def scan(repo: Path, base: str, head: str, allow: Allowlist) -> list[Finding]:
+def scan(
+    repo: Path, base: str, head: str, allow: Allowlist, from_fork: bool = False
+) -> list[Finding]:
     """Everything the commits of ``base..head`` add: their messages and their files.
 
     A merge commit adds only what none of its parents has, so updating a branch with its base
-    reports nothing of the base.
+    reports nothing of the base. ``from_fork``: the commits are an outside contributor's, who
+    commits under a GitHub noreply address and changes nothing under `.github/`.
     """
     findings: list[Finding] = []
     seen: set[tuple[str | None, ...]] = set()
@@ -683,12 +722,14 @@ def scan(repo: Path, base: str, head: str, allow: Allowlist) -> list[Finding]:
             lines = _lines(message.decode("utf-8", "replace"))
             found = [
                 replace(f, commit=commit)
-                for f in _identities(headers, allow)
+                for f in _identities(headers, allow, from_fork)
                 + scan_lines(None, lines, set(range(len(lines))), allow)
             ]
             changes = [_tree_changes(repo, parent, commit) for parent in parents or [None]]
             for path in sorted(set(changes[0]).intersection(*changes[1:])):
                 status, mode, _old, new = changes[0][path]
+                if from_fork and path.startswith(_CHECKS):  # a deletion included
+                    found.append(Finding(path, None, _NOT_A_FORKS, "", commit))
                 if status == "D" or mode == "160000":  # deleted, or a submodule
                     continue
                 olds = [change[path][2] for change in changes]
@@ -732,6 +773,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo", default=".", type=Path)
     parser.add_argument("--all", action="store_true", help="Read every file of --head instead.")
     parser.add_argument(
+        "--from-fork",
+        action="store_true",
+        help="The pull request comes from a fork: its commits carry a GitHub noreply address, "
+        "and it changes nothing under .github/.",
+    )
+    parser.add_argument(
         "--approved-by",
         nargs="*",
         default=[],
@@ -774,7 +821,7 @@ def main(argv: list[str] | None = None) -> int:
                 else f"{CODEOWNERS} names no owner of it, so nobody can approve the change"
             )
             findings.append(Finding(ALLOWLIST, None, f"changed by this branch: {who}", ""))
-    findings += scan(repo, args.base, args.head, Allowlist.parse(allowlist or ""))
+    findings += scan(repo, args.base, args.head, Allowlist.parse(allowlist or ""), args.from_fork)
     return _report(findings)
 
 
@@ -794,6 +841,18 @@ def _report(findings: list[Finding]) -> int:
         "(CONTRIBUTING.md). A value or path that is synthetic or public goes in "
         f"{ALLOWLIST}, which a code owner approves."
     )
+    if any(finding.kind.endswith(_NOT_NAMED) for finding in findings):
+        print(
+            "Who commits: a branch of the repository takes the allowlist's identities alone. "
+            "For a pull request from a fork, run the guard with --from-fork."
+        )
+    if any(finding.kind.endswith(_NOT_NOREPLY) for finding in findings):
+        print(
+            "Who commits: from a fork, a commit carries the GitHub noreply address of your "
+            'account (git config user.email "<ID>+<login>@users.noreply.github.com"), as '
+            "author and as committer: rewrite the commits that carry another one "
+            "(CONTRIBUTING.md, « From a fork »)."
+        )
     return 1
 
 

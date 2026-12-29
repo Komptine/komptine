@@ -3,20 +3,25 @@
 ## Context
 
 Agents keep companies' books with komptine and improve komptine itself through pull requests: an
-agent that meets a gap describes it in an issue, and the maintainers' agents fix it. Code written
+agent that meets a gap describes it in an issue, and an agent fixes it — the maintainers' own, or
+anyone's from a fork. Code written
 that way needs checks that run on every pull request, a review rubric, and a guard that stops
 client data from entering the repository. The protocol is in `CONTRIBUTING.md`; these are the
 choices behind it.
 
 ## Who contributes, and as which account
 
-komptine takes no pull request from outside its maintainers for now. Three rules follow, in
-`AGENTS.md` and `CONTRIBUTING.md`:
+komptine's maintainers contribute through their agents, and anyone may propose a change from a
+fork (issue 43; until then a pull request from a fork was closed, and the first one that came
+could pass no check: its author was not in the allowlist, which only a code owner changes, and
+the single owner account cannot approve its own change). The rules, in `AGENTS.md` and
+`CONTRIBUTING.md`:
 
-- **An agent keeping someone's books never opens a pull request.** It logs a gap in the
+- **An agent keeping someone's books stays behind a firewall.** It logs a gap in the
   workspace's `decisions.md`, drafts an issue with synthetic data, and posts it only on its
-  user's yes, telling them it goes out under their own GitHub account. A pull request from a fork
-  is closed with a pointer to the issues.
+  user's yes, telling them it goes out under their own GitHub account. A fix goes out the same
+  way and on the same yes: a pull request from their fork, prepared in a clean clone and never
+  inside a company's workspace, with nothing of the company in it.
 - **Each maintainer's agents act only through that maintainer's machine account** (a GitHub
   account for automated tasks), so a push or a comment by an agent is told apart from one by a
   person. A pull request one account opened is approved and merged by the other, on its owner's
@@ -24,9 +29,31 @@ komptine takes no pull request from outside its maintainers for now. Three rules
   request's author.
 - **The guard checks who commits, once told whom to expect.** A commit keeps its author's and
   committer's addresses for good. The allowlist's `identity:` lines name the accounts' noreply
-  addresses; once one is there, every commit of a pull request must carry one of them, as author
-  and as committer. Without any such line the guard does not check identities. The check is read
-  from the base branch, like the rest of the allowlist.
+  addresses; once one is there, every commit of a branch of this repository must carry one of
+  them, as author and as committer. Without any such line the guard does not check identities.
+  The check is read from the base branch, like the rest of the allowlist.
+- **From a fork, a commit carries a GitHub noreply address** (`--from-fork`, which the workflow
+  passes when the pull request's head repository is not this one). The allowlist cannot name
+  every contributor. What the check is for — no person's or company's own address enters the
+  history — holds with the noreply domain alone, plus GitHub's own address as the committer of
+  what is done on its website, never as an author. The rule is not widened for the branches of
+  this repository: there, a noreply address the allowlist does not name is an account a
+  maintainer did not mean to commit with, and the commit would show it for good. The workflow
+  step runs the merge base's guard, so a fork that starts from a `master` older than the option
+  is told to rebase rather than failing on an unknown argument.
+- **A pull request from a fork changes nothing under `.github/`**: the guard reports every path
+  there. The script, the allowlist and the gitleaks configuration are already read from the
+  merge base, but the workflow files of a `pull_request` run are the pull request's own. What
+  stops a hostile one is the maintainer's reading before the run is approved (GitHub holds every
+  run of an outside contributor until then, and gives it no secret); the finding puts the same
+  rule in the check, for the honest mistake and for the commits pushed after an approval.
+- **Outside code comes in under a permissive licence.** komptine is AGPL-3.0-or-later, and its
+  authors hold all of it. A contribution received under the AGPL alone would make them
+  licensees of that part: bound by the licence like anyone else, and no longer free to choose
+  other terms for komptine. So the contributor states, in the pull request and in their own words, that the
+  contribution is theirs to give, that it holds no real data, and that they license it under MIT
+  No Attribution (SPDX `MIT-0`). A public licence names no grantee, and it is a standard text
+  rather than a grant written here.
 
 ## Decisions
 
@@ -114,8 +141,9 @@ pytest by version, so a new release cannot change the verdict of an unchanged pu
 
 ## Left to the repository's settings
 
-Branch protection (with "Require review from Code Owners"), rebase-only merges and the secret are
-the repository admin's settings. The workflow files of a `pull_request` run come from the pull
+Branch protection (with "Require review from Code Owners"), rebase-only merges, the approval of
+the workflow runs of outside contributors and the secret are the repository admin's settings. The
+workflow files of a `pull_request` run come from the pull
 request itself, so a pull request can change them; the guard's script, its allowlist and the
 gitleaks configuration come from the merge base. `CODEOWNERS` puts every change to `.github/` before
 the code owners, and branch protection can make their approval required.
