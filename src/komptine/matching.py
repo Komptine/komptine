@@ -719,6 +719,17 @@ def _check_attachment_moves_nothing(
 
 
 def _years_a_match_reaches(
+    conn: Connection, bank_tx_id: int, document_id: str, *args, **kwargs
+) -> frozenset[int]:
+    """The years a match reaches: the document's own, and those that read the payment's entry.
+
+    The document's VAT lands in its own year, and a new document on the entry can
+    move the share of the others.
+    """
+    return years_read_through(conn, bank_tx_ids=[bank_tx_id], document_ids=[document_id])
+
+
+def _year_the_override_answers_for(
     conn: Connection,
     bank_tx_id: int,
     document_id: str,
@@ -726,19 +737,17 @@ def _years_a_match_reaches(
     allow_filed_year: bool = False,
     **kwargs,
 ) -> frozenset[int]:
-    """The years that read the payment's entry, where a new document can move the others.
+    """The document's own year, under the filed-year override: the superuser's decision.
 
-    A document matched under the filed-year override enters its own year by the
-    superuser's decision: that year is not watched.
+    That year alone is not watched. The years after it carry its balances, and a
+    locked one among them still refuses the match.
     """
-    years = years_read_through(conn, bank_tx_ids=[bank_tx_id])
-    if allow_filed_year:
-        row = conn.execute(
-            "SELECT document_date FROM documents WHERE id = ?", (document_id,)
-        ).fetchone()
-        if row is not None:
-            years -= {int(row["document_date"][:4])}
-    return years
+    if not allow_filed_year:
+        return frozenset()
+    row = conn.execute(
+        "SELECT document_date FROM documents WHERE id = ?", (document_id,)
+    ).fetchone()
+    return frozenset() if row is None else frozenset({int(row["document_date"][:4])})
 
 
 def _years_an_unlink_reaches(
@@ -752,7 +761,11 @@ def _years_an_unlink_reaches(
     return years_read_through(conn, bank_tx_ids=[row["bank_transaction_id"]])
 
 
-@holds("Matching this document to the payment", years=_years_a_match_reaches)
+@holds(
+    "Matching this document to the payment",
+    years=_years_a_match_reaches,
+    exempt=_year_the_override_answers_for,
+)
 def _create_allocation(
     conn: Connection,
     bank_tx_id: int,
@@ -3391,6 +3404,18 @@ def book_by_hand(
 # --- Counterparty Rules ---
 
 
+def _years_reading_the_rules(conn: Connection, *args, **kwargs) -> frozenset[int]:
+    """The years that read a counterparty's rule: those whose return komptine prepares.
+
+    On the invoice basis an invoice not booked yet is deducted at the rate of the
+    account its counterparty's rule names. No other figure reads a rule.
+    """
+    from komptine.vat_filing import years_prepared
+
+    return years_prepared(conn)
+
+
+@holds("Changing this booking rule", years=_years_reading_the_rules)
 def add_rule(
     conn: Connection,
     entity_id: int | None = None,
@@ -3504,6 +3529,7 @@ def list_rules(conn: Connection) -> list[CounterpartyRule]:
     ]
 
 
+@holds("Changing this booking rule", years=_years_reading_the_rules)
 def remove_rule(conn: Connection, rule_id: int) -> bool:
     """Remove a counterparty rule by ID."""
     row = conn.execute("SELECT id FROM counterparty_rules WHERE id = ?", (rule_id,)).fetchone()
@@ -3515,6 +3541,7 @@ def remove_rule(conn: Connection, rule_id: int) -> bool:
     return True
 
 
+@holds("Changing this booking rule", years=_years_reading_the_rules)
 def update_rule(
     conn: Connection,
     rule_id: int,
@@ -4583,6 +4610,7 @@ def _is_transfer_account(code: str) -> bool:
     return code.startswith("55") or code.startswith("58")
 
 
+@holds("Changing the booking rules", years=_years_reading_the_rules)
 def seed_rules_from_history(
     conn: Connection,
     year: int,

@@ -29,7 +29,7 @@ from komptine.exceptions import (
     UnbalancedEntryError,
     ValidationError,
 )
-from komptine.locked_years import holds, years_read_through
+from komptine.locked_years import hold, holds, years_read_through
 from komptine.vat import (
     AUTOLIQUIDATION_GRIDS,
     document_is_vat_neutral,
@@ -347,10 +347,64 @@ def create_journal_entry(
         raise ValidationError(msg)
 
     _validate_lines(conn, lines)
-    if not allow_closed:
-        _check_year_closed(conn, date)
-        _check_payment_documents_free(conn, bank_transaction_id, date, "booking it", filed=False)
+    if allow_closed:
+        return _insert_entry(conn, date, journal_code, description, lines, bank_transaction_id)
+    _check_year_closed(conn, date)
+    _check_payment_documents_free(conn, bank_transaction_id, date, "booking it", filed=False)
+    with hold(
+        conn,
+        "Posting this entry",
+        lambda: _years_a_new_entry_reaches(conn, date, bank_transaction_id),
+        exempt=lambda: _filed_years_its_documents_answer_for(conn, date, bank_transaction_id),
+    ) as held:
+        return _insert_entry(held, date, journal_code, description, lines, bank_transaction_id)
 
+
+def _years_a_new_entry_reaches(
+    conn: Connection, date: str, bank_transaction_id: int | None
+) -> frozenset[int]:
+    """The years that will read an entry: its own, and those of its payment's documents."""
+    years = frozenset({int(date[:4])})
+    if bank_transaction_id is None:
+        return years
+    return years | years_read_through(conn, bank_tx_ids=[bank_transaction_id])
+
+
+def _filed_years_its_documents_answer_for(
+    conn: Connection, date: str, bank_transaction_id: int | None
+) -> frozenset[int]:
+    """The BNB-filed years a payment's documents were matched into, before the entry's own.
+
+    A document of a filed year reaches a later payment by the ``allow_filed_year``
+    override, and booking that payment completes the correction
+    (:func:`payment_document_hold`): that year is the superuser's, and is not
+    watched. The years after it are.
+    """
+    if bank_transaction_id is None:
+        return frozenset()
+    from komptine.year_close import bnb_filed_calendar_years
+
+    rows = conn.execute(
+        "SELECT DISTINCT substr(d.document_date, 1, 4) AS year FROM allocations a "
+        "JOIN documents d ON d.id = a.document_id AND d.is_void = 0 "
+        "WHERE a.bank_transaction_id = ?",
+        (bank_transaction_id,),
+    ).fetchall()
+    filed = bnb_filed_calendar_years(conn)
+    entry_year = int(date[:4])
+    years = {int(r["year"]) for r in rows if r["year"] and r["year"].isdigit()}
+    return frozenset(year for year in years if year < entry_year and year in filed)
+
+
+def _insert_entry(
+    conn: Connection,
+    date: str,
+    journal_code: str,
+    description: str,
+    lines: list[JournalEntryLine],
+    bank_transaction_id: int | None,
+) -> int:
+    """Write a checked entry and its lines; returns the entry ID."""
     cursor = conn.execute(
         "INSERT INTO journal_entries "
         "(entry_date, journal_code, description, bank_transaction_id) VALUES (?, ?, ?, ?)",

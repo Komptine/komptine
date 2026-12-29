@@ -29,6 +29,10 @@ def _conn():
         "action TEXT, entity_type TEXT, entity_id TEXT, changes TEXT, "
         "created_at TEXT DEFAULT CURRENT_TIMESTAMP)"
     )
+    # What says a year is locked: no year is, here.
+    conn.execute("CREATE TABLE annual_filings (year INTEGER PRIMARY KEY, bnb_filed_at TEXT)")
+    conn.execute("CREATE TABLE year_snapshots (year INTEGER, superseded_at TEXT)")
+    conn.execute("CREATE TABLE closed_year_correction_active (token TEXT)")
     for doc_id, date in (("a" * 32, "2023-10-17"), ("b" * 32, "2023-10-18")):
         conn.execute(
             "INSERT INTO documents (id, document_date, amount_incl_vat) VALUES (?, ?, '2400.00')",

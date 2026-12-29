@@ -22,6 +22,7 @@ from decimal import Decimal
 
 from komptine.db import Connection
 from komptine.exceptions import KomptineError, ValidationError
+from komptine.locked_years import holds, years_read_through
 
 
 @dataclass(frozen=True)
@@ -170,6 +171,14 @@ def _check_reading_entry_open(conn: Connection, bank_tx_id: int) -> None:
         check_year_closed_for_date(conn, row["entry_date"])
 
 
+def _years_reading_the_movement(
+    conn: Connection, bank_tx_id: int, *args, **kwargs
+) -> frozenset[int]:
+    """The years that read the movement's entry, where the implied VAT is recognised."""
+    return years_read_through(conn, bank_tx_ids=[bank_tx_id])
+
+
+@holds("Taking this movement's VAT from another", years=_years_reading_the_movement)
 def set_implied_vat(
     conn: Connection,
     bank_tx_id: int,
@@ -267,6 +276,7 @@ def set_implied_vat(
     )
 
 
+@holds("Removing this movement's implied VAT", years=_years_reading_the_movement)
 def clear_implied_vat(conn: Connection, bank_tx_id: int) -> None:
     """Remove the implied VAT link from a bank transaction."""
     tx_row = conn.execute(

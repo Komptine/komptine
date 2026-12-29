@@ -38,6 +38,7 @@ import datetime
 import hashlib
 import json
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from decimal import Decimal
 
@@ -46,6 +47,7 @@ from komptine.branding import display_name
 from komptine.db import Connection
 from komptine.exceptions import KomptineError, ValidationError
 from komptine.i18n import M_
+from komptine.locked_years import holds
 from komptine.vat import _quarter_dates, check_vat_period, check_vat_year
 
 #: Every grid of the Intervat periodic return (91 is obsolete since 2021).
@@ -560,6 +562,37 @@ class Regularisation:
     created_by: str
 
 
+def years_prepared(conn: Connection) -> frozenset[int]:
+    """The first year whose returns komptine prepares, for ``locked_years.hold``.
+
+    The invoice-basis return reads what the payment-linked one never does: every
+    document of a quarter for its date alone, the rule of its counterparty (the
+    deduction of an invoice not booked yet) and the regularisations. A writer of
+    those reaches every year komptine prepares, and the hold watches the locked
+    ones from this year on. Empty without the mode: nothing to watch.
+    """
+    mode = filing_mode(conn)
+    return frozenset() if mode is None else frozenset({mode.start[0]})
+
+
+def years_reading(conn: Connection, days: Iterable[str]) -> frozenset[int]:
+    """The years whose return reads a document dated one of ``days`` for that date alone.
+
+    A day or its month (``YYYY-MM``). A date in another form falls in no quarter:
+    the writer's own check says so.
+    """
+    mode = filing_mode(conn)
+    if mode is None:
+        return frozenset()
+    quarters = (_quarter_of(day) for day in days if re.match(r"\d{4}-(0[1-9]|1[0-2])", day))
+    return frozenset(year for year, quarter in quarters if mode.covers(year, quarter, "quarter"))
+
+
+def _year_of_a_regularisation(conn: Connection, reg_id: int, *args, **kwargs) -> frozenset[int]:
+    row = conn.execute("SELECT year FROM vat_regularisations WHERE id = ?", (reg_id,)).fetchone()
+    return frozenset() if row is None else frozenset({int(row["year"])})
+
+
 def _quarter_is_filed(conn: Connection, year: int, quarter: int) -> bool:
     from komptine.vat import submission_is_filed
 
@@ -616,6 +649,7 @@ def _refuse_after_export(
     )
 
 
+@holds("Regularising this quarter", years=lambda conn, year, *args, **kwargs: {year})
 def add_regularisation(
     conn: Connection,
     year: int,
@@ -680,6 +714,7 @@ def add_regularisation(
     return Regularisation(reg_id, year, quarter, grid, amount, basis.strip(), document_id, username)
 
 
+@holds("Removing this regularisation", years=_year_of_a_regularisation)
 def delete_regularisation(
     conn: Connection, reg_id: int, *, reason: str, username: str, not_uploaded: bool = False
 ) -> None:

@@ -51,6 +51,10 @@ def _setup_db():
             superseded_by TEXT
         );
 
+        -- With year_snapshots, what says a year is locked.
+        CREATE TABLE annual_filings (year INTEGER PRIMARY KEY, bnb_filed_at TEXT);
+        CREATE TABLE closed_year_correction_active (token TEXT);
+
         CREATE TABLE bank_transactions (
             id INTEGER PRIMARY KEY,
             bank_account TEXT NOT NULL DEFAULT 'BE00TEST',

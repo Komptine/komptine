@@ -35,7 +35,8 @@ worker came free within `KOMPTINE_DB_POOL_TIMEOUT`: nothing ran, the client retr
 
 A write after which a closed or BNB-filed year would no longer read as its snapshot answers
 **400** (« … would change closed year 2024: … ») and keeps nothing, whatever the route: a
-document, a link, an entry, a setting, a vehicle, an asset's deduction or a tax decision
+document, a link, an entry, a setting, a vehicle, an asset, a position, a counterparty rule, a
+VAT regularisation or a tax decision, dated in that year or in one before it
 (`design/core-principles.md`, « A locked year reads as its snapshot after any write »).
 
 A domain refusal answers **400** with `detail` and `error_type`. An error nobody foresaw answers

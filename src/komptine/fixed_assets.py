@@ -1243,6 +1243,35 @@ def update_asset(conn: Connection, asset_id: int, **fields) -> None:
     conn.commit()
 
 
+def _years_an_asset_reaches(
+    conn: Connection, asset_id: int, fields: dict | None = None, *args, **kwargs
+) -> frozenset[int]:
+    """The years an asset's cost and depreciation are read from, for ``locked_years``.
+
+    From its acquisition, or from the year its depreciation was taken through
+    elsewhere when that is earlier, and from a date about to be written. An asset
+    brought in with the opening balances is acquired in a year that was never
+    closed here and depreciates in the closed ones: the hold watches those. A
+    label or a note is read by no figure.
+    """
+    if fields is not None and not set(fields) - _NON_FINANCIAL_FIELDS:
+        return frozenset()
+    row = conn.execute(
+        "SELECT acquisition_date, prior_accumulated_through_year FROM fixed_assets WHERE id = ?",
+        (asset_id,),
+    ).fetchone()
+    if row is None:
+        return frozenset()  # the writer says it is not found
+    years = {int(row["acquisition_date"][:4])}
+    if row["prior_accumulated_through_year"]:
+        years.add(int(row["prior_accumulated_through_year"]))
+    for key in ("acquisition_date", "disposal_date"):
+        if fields and fields.get(key):
+            years.add(int(str(fields[key])[:4]))
+    return frozenset(years)
+
+
+@holds("Changing this asset", years=_years_an_asset_reaches)
 def write_asset_fields(conn: Connection, asset_id: int, fields: dict) -> None:
     """:func:`update_asset`'s checks and write, without its commit.
 
@@ -1354,6 +1383,7 @@ def write_asset_fields(conn: Connection, asset_id: int, fields: dict) -> None:
     conn.execute(f"UPDATE fixed_assets SET {sets} WHERE id = ?", [*values, asset_id])
 
 
+@holds("Voiding this asset", years=_years_an_asset_reaches)
 def void_asset(conn: Connection, asset_id: int) -> None:
     """Void an asset so it stops contributing to depreciation."""
     asset = get_asset(conn, asset_id)

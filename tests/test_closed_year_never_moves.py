@@ -3,14 +3,16 @@
 Each test builds real books, really closes 2024, then tries one write that carries no
 date in 2024 and yet reaches its figures: through the entry of a later payment, through
 the shares of an entry booked on several accounts, through a setting or a tax decision
-the provision is computed from. The judge is the integrity check of the year: the write
-is refused and the year still reads as its snapshot, or the write moves nothing and goes
-through.
+the provision is computed from, through the balances an earlier year carries into it,
+through the invoice-basis return, which reads a document for its date alone. The judge
+is the integrity check of the year: the write is refused and the year still reads as
+its snapshot, or the write moves nothing and goes through.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from decimal import Decimal
 
@@ -22,9 +24,28 @@ from komptine.accounts import add_account
 from komptine.api import create_app
 from komptine.bank import update_bank_transaction
 from komptine.db import init_db
-from komptine.documents import void_document
-from komptine.entities import delete_entity, merge_entities
-from komptine.exceptions import KomptineError
+from komptine.documents import (
+    DocumentVatLine,
+    ParseAndCreateError,
+    check_stated_document,
+    clear_duplicate_mark,
+    create_document_file,
+    create_document_from_parsed,
+    create_internal_document,
+    detect_duplicates,
+    import_documents_csv,
+    mark_duplicate,
+    set_not_invoice_or_assimilated,
+    void_document,
+)
+from komptine.entities import (
+    auto_link_document_entity,
+    backfill_entity_links,
+    delete_entity,
+    link_documents_to_entities,
+    merge_entities,
+)
+from komptine.exceptions import KomptineError, YearClosedError
 from komptine.implied_vat import set_implied_vat
 from komptine.journal import (
     JournalEntryLine,
@@ -32,8 +53,24 @@ from komptine.journal import (
     delete_journal_entry,
     update_journal_entry,
 )
-from komptine.matching import book_bank_transaction, delete_allocation, manual_match
-from komptine.year_close import close_year, integrity_check, mark_bnb_filed
+from komptine.matching import (
+    add_rule,
+    book_bank_transaction,
+    delete_allocation,
+    manual_match,
+    remove_rule,
+    update_rule,
+)
+from komptine.positions import create_position, void_position
+from komptine.vat_filing import add_regularisation, delete_regularisation, enable_vat_filing
+from komptine.year_close import (
+    close_year,
+    create_integrity_waiver,
+    integrity_check,
+    locked_years,
+    mark_bnb_filed,
+    year_lock,
+)
 from tests.synthetic import fake_iban
 
 WHO = "agent"
@@ -766,6 +803,527 @@ def test_an_asset_registered_later_cannot_bring_depreciation_into_the_closed_yea
     assert conn.execute("SELECT COUNT(*) FROM fixed_assets").fetchone()[0] == 1
 
 
+# --- what a year carries into the next ----------------------------------------------------
+
+
+def late_invoice_of_the_filed_year(conn):
+    """2024 deposited, 2025 closed, and an invoice of 2024 paid in 2026."""
+    profitable_2024(conn)
+    close(conn)
+    mark_bnb_filed(conn, 2024, WHO)
+    close(conn, 2025)
+    document(conn, "late", "2024-12-15", "121.00")
+    return movement(conn, "2026-01-15", "-121.00")
+
+
+NEXT = "would change closed year 2025"
+
+
+def test_a_filed_year_correction_is_refused_where_it_moves_the_next_closed_year(world):
+    """The override answers for the document's own year, not for the years that carry it."""
+    conn, _, _ = world
+    payment = late_invoice_of_the_filed_year(conn)
+    book_bank_transaction(conn, payment, "6120")
+    conn.commit()
+
+    refused(
+        conn,
+        lambda: manual_match(
+            conn, payment, "late", allow_filed_year=True, username=WHO, reason="late invoice"
+        ),
+        says="Matching this document to the payment " + NEXT,
+        year=2025,
+    )
+    assert integrity_check(conn, 2024)["is_clean"]
+
+
+def test_booking_the_payment_of_a_filed_year_correction_is_refused_there_too(world):
+    """Matched first, the document moves nothing; the entry of its payment would."""
+    conn, _, _ = world
+    payment = late_invoice_of_the_filed_year(conn)
+    manual_match(conn, payment, "late", allow_filed_year=True, username=WHO, reason="late invoice")
+    conn.commit()
+    assert integrity_check(conn, 2025)["is_clean"]
+
+    refused(
+        conn,
+        lambda: book_bank_transaction(conn, payment, "6120"),
+        says="Posting this entry " + NEXT,
+        year=2025,
+    )
+    assert integrity_check(conn, 2024)["is_clean"]
+
+
+def test_a_filed_year_correction_goes_through_while_no_later_year_is_locked(world):
+    conn, _, _ = world
+    profitable_2024(conn)
+    close(conn)
+    mark_bnb_filed(conn, 2024, WHO)
+    document(conn, "late", "2024-12-15", "121.00")
+    payment = movement(conn, "2025-01-15", "-121.00")
+
+    manual_match(conn, payment, "late", allow_filed_year=True, username=WHO, reason="late invoice")
+    book_bank_transaction(conn, payment, "6120")
+    conn.commit()
+
+    moved = {d["account_or_grid"] for d in integrity_check(conn, 2024)["diffs"]}
+    assert "grid_59" in moved  # the superuser's decision: the deposited year now deducts it
+
+
+def test_an_entry_dated_before_the_closed_year_is_refused(world):
+    """2023 was never closed here, and every balance of 2024 starts from it."""
+    conn, _, _ = world
+    profitable_2024(conn)
+    close(conn)
+
+    refused(
+        conn,
+        lambda: entry(conn, "2023-12-15", [("6120", "100.00", "0"), ("550", "0", "100.00")]),
+        says="Posting this entry " + CLOSED,
+    )
+    assert conn.execute("SELECT COUNT(*) FROM journal_entries").fetchone()[0] == 4
+
+
+def test_a_document_of_an_earlier_open_year_is_refused_where_it_moves_the_closed_one(world):
+    """Its VAT lands in 2023, and stays a claim on the State through closed 2024."""
+    conn, _, _ = world
+    profitable_2024(conn)
+    close(conn)
+    document(conn, "old", "2023-12-15", "121.00")
+    payment = movement(conn, "2025-01-15", "-121.00")
+    book_bank_transaction(conn, payment, "6120")
+    conn.commit()
+
+    refused(conn, lambda: manual_match(conn, payment, "old", username=WHO))
+    assert (
+        conn.execute("SELECT COUNT(*) FROM allocations WHERE document_id = 'old'").fetchone()[0]
+        == 0
+    )
+
+
+# --- what was there before the first closed year -----------------------------------------
+
+
+def asset_brought_in_with_the_opening(conn):
+    """A press of 2022 in the opening balances of 2024, with what was depreciated before."""
+    profitable_2024(conn)
+    for code, label in (("2400", "Equipment"), ("2409", "Depreciation taken")):
+        add_account(conn, code, label, "asset")
+    add_account(conn, "6302", "Depreciation", "expense")
+    entry(
+        conn,
+        "2024-01-01",
+        [("2400", "12000.00", "0"), ("2409", "0", "4400.00"), ("550", "0", "7600.00")],
+        journal="OUV",
+    )
+    asset = fixed_assets.add_asset(
+        conn,
+        "Old press",
+        "2400",
+        "6302",
+        "2409",
+        "2022-03-01",
+        "12000.00",
+        5,
+        prior_accumulated_depreciation="4400",
+        prior_accumulated_through_year=2023,
+    )
+    conn.commit()
+    close(conn)
+    return asset
+
+
+def test_an_asset_of_the_opening_balances_keeps_its_depreciation(world):
+    """Acquired in a year never closed here, it depreciates in the closed one."""
+    conn, _, _ = world
+    asset = asset_brought_in_with_the_opening(conn)
+
+    refused(
+        conn,
+        lambda: fixed_assets.update_asset(conn, asset, useful_life_years=10),
+        says="Changing this asset " + CLOSED,
+    )
+    refused(conn, lambda: fixed_assets.void_asset(conn, asset), says="Voiding this asset " + CLOSED)
+    goes_through(conn, lambda: fixed_assets.update_asset(conn, asset, label="Hydraulic press"))
+
+
+def test_an_asset_of_the_open_year_is_changed_without_a_question(world):
+    from komptine.locked_years import hold
+
+    conn, _, _ = world
+    asset_of_2024(conn)
+    asset = fixed_assets.add_asset(
+        conn, "Laptop", "2400", "6302", "2409", "2025-03-01", "1500.00", 3
+    )
+    conn.commit()
+
+    fixed_assets.update_asset(conn, asset, useful_life_years=4)
+    with hold(conn, "Writing", fixed_assets._years_an_asset_reaches(conn, asset, {})) as inner:
+        assert inner is conn
+    assert integrity_check(conn, 2024)["is_clean"]
+
+
+def test_a_position_opened_before_the_closed_year_keeps_valuing_it(world):
+    conn, _, _ = world
+    profitable_2024(conn)
+    add_account(conn, "5101", "Token wallet", "asset")
+    conn.execute(
+        "INSERT INTO company_info (key, value) VALUES ('non_monetary_currencies', ?)",
+        (json.dumps(["BTC"]),),
+    )
+    for day, rate in (("2023-12-31", "22000"), ("2024-12-31", "20000")):
+        conn.execute(
+            "INSERT INTO exchange_rates (from_currency, to_currency, rate_date, rate, source) "
+            "VALUES ('BTC', 'EUR', ?, ?, 'test')",
+            (day, rate),
+        )
+    bought = create_journal_entry(
+        conn,
+        "2023-06-01",
+        "OD",
+        "Two tokens bought",
+        [
+            JournalEntryLine(
+                "5101",
+                Decimal("2"),
+                Decimal("0"),
+                original_currency="BTC",
+                original_amount=Decimal("2"),
+            ),
+            JournalEntryLine("550", Decimal("0"), Decimal("50000")),
+        ],
+    )
+    position = create_position(
+        conn,
+        "5101",
+        "BTC",
+        "2023-06-01",
+        Decimal("2"),
+        Decimal("25000"),
+        "impairment_only",
+        journal_entry_id=bought,
+    )
+    conn.commit()
+    close(conn)
+
+    refused(
+        conn,
+        lambda: void_position(conn, position),
+        says="Voiding this position would leave closed year 2024 with figures that cannot",
+    )
+    assert (
+        conn.execute("SELECT is_void FROM positions WHERE id = ?", (position,)).fetchone()[0] == 0
+    )
+
+
+# --- a long first exercise, deposited once -------------------------------------------------
+
+
+def test_every_year_of_a_deposited_long_exercise_reads_as_filed(world):
+    """2023 and 2024 are one exercise: the deposit of 2024 is the deposit of both."""
+    conn, _, _ = world
+    conn.execute(
+        "INSERT INTO company_info (key, value) VALUES ('pnl_year_groups', '[[2023, 2024]]')"
+    )
+    conn.commit()
+    paid(conn, "a23", "2023-10-01", "2023-10-10")
+    profitable_2024(conn)
+    close_year(conn, 2023, closed_by=WHO, force_warnings=True)
+    close_year(conn, 2024, closed_by=WHO, force_warnings=True)
+    mark_bnb_filed(conn, 2024, WHO)
+    conn.commit()
+
+    assert year_lock(conn, 2023) == "BNB-filed"
+    assert locked_years(conn) == {2023: "BNB-filed", 2024: "BNB-filed"}
+    # A year of the deposit cannot be reopened: the refusal says what can be done.
+    refused(
+        conn,
+        lambda: entry(conn, "2022-12-15", [("6120", "100.00", "0"), ("550", "0", "100.00")]),
+        says="would change BNB-filed year 2023: .* Withdraw the BNB filing first",
+        year=2023,
+    )
+    # And a sanctioned correction of a closed year does not open it.
+    conn.execute("INSERT INTO closed_year_correction_active (token) VALUES ('t')")
+    assert locked_years(conn) == {2023: "BNB-filed", 2024: "BNB-filed"}
+    conn.rollback()
+
+
+# --- the invoice basis: a document is read for its date alone ------------------------------
+
+QUARTER = "would change closed year 2024: grid"
+
+
+def invoice_basis(conn):
+    """Komptine prepares the returns from 2024, and one invoice of November is not paid."""
+    conn.execute("INSERT INTO company_info (key, value) VALUES ('vat_regime', 'quarterly')")
+    enable_vat_filing(conn, start="2024-Q1", basis="komptine files", username=WHO)
+    own = conn.execute(
+        "INSERT INTO entities (name, entity_type) VALUES ('Alpha NV', 'other')"
+    ).lastrowid
+    conn.execute("INSERT INTO company_info (key, value) VALUES ('own_entity_id', ?)", (str(own),))
+    profitable_2024(conn)
+    document(conn, "unpaid", "2024-11-05", "121.00")
+    document(conn, "copy", "2024-11-06", "121.00")
+    conn.execute("UPDATE documents SET addressee_entity_id = ?", (own,))
+    rule = add_rule(conn, entity_id=1, account_code="6120")
+    conn.commit()
+    return own, rule.id
+
+
+def test_what_an_unpaid_invoice_is_cannot_change_in_a_closed_quarter(world):
+    conn, _, _ = world
+    invoice_basis(conn)
+    mark_duplicate(conn, "copy", "unpaid", username=WHO, reason="the same scan")
+    conn.commit()
+    close(conn)
+
+    refused(
+        conn,
+        lambda: set_not_invoice_or_assimilated(
+            conn, "unpaid", value=True, username=WHO, reason="a quote"
+        ),
+        says="Changing what this document is " + QUARTER,
+    )
+    refused(
+        conn,
+        lambda: clear_duplicate_mark(conn, "copy", username=WHO, reason="two invoices"),
+        says="Clearing this document's duplicate mark " + QUARTER,
+    )
+
+
+def test_marking_an_unpaid_invoice_as_a_duplicate_is_refused(world):
+    conn, _, _ = world
+    invoice_basis(conn)
+    close(conn)
+
+    refused(
+        conn,
+        lambda: mark_duplicate(conn, "copy", "unpaid", username=WHO, reason="the same scan"),
+        says="Marking this document as a duplicate " + QUARTER,
+    )
+
+
+def test_the_rule_an_unpaid_invoice_is_deducted_by_cannot_change(world):
+    conn, _, _ = world
+    _, rule = invoice_basis(conn)
+    close(conn)
+
+    refused(
+        conn,
+        lambda: update_rule(conn, rule, "6130"),
+        says="Changing this booking rule " + QUARTER,
+    )
+    refused(conn, lambda: remove_rule(conn, rule), says="Changing this booking rule " + QUARTER)
+    # A rule for a supplier with no invoice in the closed year moves nothing.
+    goes_through(conn, lambda: add_rule(conn, entity_id=3, account_code="6130"))
+
+
+def test_a_regularisation_of_a_closed_quarter_is_refused(world):
+    conn, _, _ = world
+    invoice_basis(conn)
+    kept = add_regularisation(
+        conn, 2024, 3, grid="62", amount=Decimal("10.00"), basis="a credit note", username=WHO
+    )
+    conn.commit()
+    close(conn)
+
+    refused(
+        conn,
+        lambda: add_regularisation(
+            conn, 2024, 4, grid="61", amount=Decimal("50.00"), basis="forgotten", username=WHO
+        ),
+        says="Regularising this quarter " + QUARTER,
+    )
+    refused(
+        conn,
+        lambda: delete_regularisation(conn, kept.id, reason="a mistake", username=WHO),
+        says="Removing this regularisation " + QUARTER,
+    )
+
+
+def test_a_document_recorded_into_a_closed_quarter_is_refused(world):
+    conn, client, connect = world
+    own, _ = invoice_basis(conn)
+    close(conn)
+
+    refused(
+        conn,
+        lambda: create_internal_document(
+            conn,
+            document_type="sale_invoice",
+            supplier_or_customer="Walk-in",
+            document_number="T-1",
+            document_date="2024-11-10",
+            vat_lines=[
+                DocumentVatLine(
+                    vat_rate=Decimal("21"),
+                    base_amount=Decimal("100"),
+                    vat_amount=Decimal("21"),
+                    vat_grid_code="03",
+                )
+            ],
+            description="a ticket sold at the door",
+            source_tag="ticket",
+            addressee_entity_id=own,
+        ),
+        says="Recording this document " + QUARTER,
+    )
+
+    # A scan read late, from the supplier whose rule says how its invoices are deducted.
+    scan = "0123456789abcdef0123456789abcdef"
+    create_document_file(conn, scan, "scan.pdf", "application/pdf", 100)
+    conn.execute(
+        "INSERT INTO entity_aliases (entity_id, alias, source) VALUES (1, 'Beta SRL', 'manual')"
+    )
+    conn.commit()
+    parsed = {
+        "document_type": "purchase_invoice",
+        "supplier_or_customer": "Beta SRL",
+        "document_number": "B-77",
+        "document_date": "2024-11-12",
+        "amount_incl_vat": "121.00",
+        "vat_lines": [
+            {
+                "vat_rate": "0.21",
+                "base_amount": "100.00",
+                "vat_amount": "21.00",
+                "vat_grid_code": "82",
+            }
+        ],
+    }
+    with pytest.raises(ParseAndCreateError) as refusal:  # what a batch reports for the file
+        create_document_from_parsed(
+            connect, scan, parsed, "scan.pdf", use_llm_fallback=False, addressee_entity_id=own
+        )
+    assert refusal.value.status_code == 400
+    assert re.match("Recording this document " + QUARTER, refusal.value.detail)
+    conn.commit()
+    assert conn.execute("SELECT 1 FROM documents WHERE document_number = 'B-77'").fetchone() is None
+    assert integrity_check(conn, 2024)["is_clean"]
+
+
+def test_a_document_that_states_its_date_was_already_refused_by_that_date(world, tmp_path):
+    """Three writers need no hold: their own date rule keeps a closed year's documents."""
+    conn, _, _ = world
+    invoice_basis(conn)
+    document(conn, "twin", "2024-11-05", "121.00")  # as ``unpaid``: same day, same amount
+    conn.execute("UPDATE documents SET addressee_entity_id = 4 WHERE id = 'twin'")
+    conn.commit()
+
+    def original_of_the_twin():
+        return conn.execute("SELECT duplicate_of FROM documents WHERE id = 'twin'").fetchone()[0]
+
+    detect_duplicates(conn)
+    assert original_of_the_twin() == "unpaid"  # the year is open: the rule marks it
+    clear_duplicate_mark(conn, "twin", username=WHO, reason="two invoices")
+    conn.commit()
+    close(conn)
+    lines = [
+        {"vat_rate": "21", "base_amount": "100.00", "vat_amount": "21.00", "vat_grid_code": "82"}
+    ]
+
+    # POST /documents and ``doc record`` both ask this before they write.
+    with pytest.raises(YearClosedError):
+        check_stated_document(
+            conn, document_date="2024-11-10", amount_incl_vat="121.00", vat_lines=lines
+        )
+
+    from tests.test_documents import SAMPLE_PURCHASE, _register_file_hashes, _write_documents_csv
+
+    row = {**SAMPLE_PURCHASE, "IssueDate": "10/11/2024"}
+    _register_file_hashes(conn, [row])
+    conn.commit()
+    listing = _write_documents_csv([row])
+    try:
+        with pytest.raises(YearClosedError):
+            import_documents_csv(conn, listing)
+    finally:
+        listing.unlink()
+    conn.rollback()
+    # And what they record has no addressee yet: the return counts it once the
+    # held ``PATCH`` gives it one, whatever its date.
+    row = {**row, "IssueDate": "10/02/2025"}
+    listing = _write_documents_csv([row])
+    try:
+        assert import_documents_csv(conn, listing).inserted == 1
+    finally:
+        listing.unlink()
+    conn.commit()
+    addressee = conn.execute(
+        "SELECT addressee_entity_id FROM documents WHERE id = ?", (row["file_hash"],)
+    ).fetchone()[0]
+    assert addressee is None
+
+    detect_duplicates(conn)
+    conn.commit()
+    assert original_of_the_twin() is None
+    assert conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0] == 8
+    assert integrity_check(conn, 2024)["is_clean"]
+
+
+def test_a_counterparty_found_for_an_unpaid_invoice_is_refused(world):
+    """Its counterparty's rule says how it is deducted: found later, the quarter would move."""
+    conn, _, _ = world
+    own, _ = invoice_basis(conn)
+    delta = conn.execute(
+        "INSERT INTO entities (name, entity_type) VALUES ('Delta SRL', 'supplier')"
+    ).lastrowid
+    conn.execute(
+        "INSERT INTO entity_aliases (entity_id, alias, source) VALUES (?, 'Delta SRL', 'manual')",
+        (delta,),
+    )
+    document(conn, "unknown", "2024-11-20", "242.00")
+    conn.execute(
+        "UPDATE documents SET entity_id = NULL, supplier_or_customer = 'Delta SRL', "
+        "addressee_entity_id = ? WHERE id = 'unknown'",
+        (own,),
+    )
+    add_rule(conn, entity_id=delta, account_code="6130")
+    conn.commit()
+    close(conn)
+
+    refused(
+        conn,
+        lambda: backfill_entity_links(conn),
+        says="Giving these records their counterparty " + QUARTER,
+    )
+    refused(
+        conn,
+        lambda: link_documents_to_entities(conn, ["unknown"]),
+        says="Giving these documents their counterparty " + QUARTER,
+    )
+    refused(
+        conn,
+        lambda: auto_link_document_entity(conn, "unknown"),
+        says="Giving this document its counterparty " + QUARTER,
+    )
+    assert (
+        conn.execute("SELECT entity_id FROM documents WHERE id = 'unknown'").fetchone()[0] is None
+    )
+
+
+def test_without_the_invoice_basis_an_unpaid_invoice_is_read_by_no_figure(world):
+    """The payment-linked return counts a document once it is paid and booked."""
+    conn, _, _ = world
+    profitable_2024(conn)
+    document(conn, "unpaid", "2024-11-05", "121.00")
+    document(conn, "copy", "2024-11-06", "121.00")
+    rule = add_rule(conn, entity_id=1, account_code="6120")
+    conn.commit()
+    close(conn)
+
+    goes_through(
+        conn,
+        lambda: set_not_invoice_or_assimilated(
+            conn, "unpaid", value=True, username=WHO, reason="a quote"
+        ),
+    )
+    goes_through(
+        conn, lambda: mark_duplicate(conn, "copy", "unpaid", username=WHO, reason="the same scan")
+    )
+    goes_through(conn, lambda: update_rule(conn, rule.id, "6130"))
+
+
 # --- the judge itself ---------------------------------------------------------------------
 
 
@@ -779,7 +1337,8 @@ def test_with_no_locked_year_a_hold_is_the_connection_itself(world):
         assert inner is conn
 
 
-def test_a_hold_watches_only_the_years_it_is_given(world):
+def test_a_hold_watches_the_locked_years_from_the_one_it_is_given(world):
+    """A year's balances open the next: a write that reaches 2023 reaches closed 2024."""
     from komptine.locked_years import hold
 
     conn, _, _ = world
@@ -788,8 +1347,90 @@ def test_a_hold_watches_only_the_years_it_is_given(world):
 
     with hold(conn, "Writing", [2025]) as inner:
         assert inner is conn
+    with hold(conn, "Writing", []) as inner:
+        assert inner is conn
     with hold(conn, "Writing", lambda: [2024]) as inner:
         assert inner is not conn
+    with hold(conn, "Writing", [2023, 2026]) as inner:
+        assert inner is not conn
+
+
+def test_a_hold_leaves_out_the_year_its_caller_answers_for_and_no_later_one(world):
+    from komptine.locked_years import hold
+
+    conn, _, _ = world
+    profitable_2024(conn)
+    close(conn)
+
+    with hold(conn, "Writing", [2024], exempt=[2024]) as inner:
+        assert inner is conn
+    close(conn, 2025)
+    with hold(conn, "Writing", [2024], exempt=lambda: [2024]) as inner:
+        assert inner is not conn  # 2025 carries what 2024 holds
+
+
+def test_a_held_block_that_fails_leaves_nothing_behind(world):
+    """The write is undone and no transaction stays open, whoever closes the connection."""
+    from komptine.locked_years import hold
+
+    conn, _, _ = world
+    profitable_2024(conn)
+    close(conn)
+
+    with pytest.raises(RuntimeError), hold(conn, "Writing", [2024]) as inner:
+        inner.execute("INSERT INTO company_info (key, value) VALUES ('motto', 'x')")
+        raise RuntimeError("the block fails after its write")
+
+    assert not conn.in_transaction
+    assert conn.execute("SELECT 1 FROM company_info WHERE key = 'motto'").fetchone() is None
+
+
+def test_a_held_write_stays_the_callers_to_commit(world):
+    """Judged and kept, not committed: releasing the savepoint here could commit it."""
+    from komptine.locked_years import hold
+
+    conn, _, connect = world
+    profitable_2024(conn)
+    close(conn)
+
+    with hold(conn, "Writing", [2024]) as inner:
+        inner.execute("INSERT INTO company_info (key, value) VALUES ('motto', 'x')")
+
+    other = connect()
+    assert other.execute("SELECT 1 FROM company_info WHERE key = 'motto'").fetchone() is None
+    other.close()
+    conn.rollback()
+    assert conn.execute("SELECT 1 FROM company_info WHERE key = 'motto'").fetchone() is None
+
+
+def test_a_waiver_kept_for_the_record_does_not_let_its_difference_come_back(world):
+    """The integrity check lists it with the figures of its day, and nothing differs now."""
+    conn, client, _ = world
+    profitable_2024(conn)
+    close(conn)
+    conn.execute("INSERT INTO company_info (key, value) VALUES ('is_sme', 'true')")
+    conn.commit()
+    for d in integrity_check(conn, 2024)["diffs"]:
+        create_integrity_waiver(
+            conn,
+            2024,
+            d["section"],
+            d["account_or_grid"],
+            str(d["snapshot_value"]),
+            str(d["computed_value"]),
+            str(d["delta"]),
+            "manual",
+            "accepted for now",
+            WHO,
+        )
+    conn.execute("DELETE FROM company_info WHERE key = 'is_sme'")
+    conn.commit()
+    listed = integrity_check(conn, 2024)
+    assert listed["is_clean"] and listed["waived_diffs"]
+    assert not any(d["live"] for d in listed["waived_diffs"])
+
+    answer_refused(conn, client.put("/company-info/is_sme", json={"value": "true"}))
+    assert conn.execute("SELECT 1 FROM company_info WHERE key = 'is_sme'").fetchone() is None
 
 
 def test_a_write_that_brings_the_year_back_to_its_snapshot_goes_through(world):

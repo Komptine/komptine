@@ -27,6 +27,7 @@ from decimal import Decimal
 from komptine.db import Connection, Row
 from komptine.exceptions import KomptineError, MissingRateError, ValidationError
 from komptine.i18n import M_
+from komptine.locked_years import holds
 
 IMPAIRMENT_EXPENSE_ACCOUNT = "651"
 # The reversal is a FINANCIAL product (rubric 75), not operating non-recurring
@@ -282,6 +283,40 @@ def _row_to_closure(row: Row) -> PositionClosure:
 # ---------------------------------------------------------------------------
 
 
+def _year_a_position_opens(
+    conn: Connection, account_code: str, currency: str, open_date: str, *args, **kwargs
+) -> frozenset[int]:
+    return frozenset({int(open_date[:4])})
+
+
+def _years_a_position_and_its_pair_open(
+    conn: Connection, position_id: int, *args, **kwargs
+) -> frozenset[int]:
+    rows = conn.execute(
+        "SELECT open_date FROM positions WHERE id = ? OR paired_position_id = ? "
+        "OR id = (SELECT paired_position_id FROM positions WHERE id = ?)",
+        (position_id, position_id, position_id),
+    ).fetchall()
+    return frozenset(int(r["open_date"][:4]) for r in rows)
+
+
+def _year_of_a_new_closure(
+    conn: Connection, position_id: int, closure_date: str, *args, **kwargs
+) -> frozenset[int]:
+    return frozenset({int(closure_date[:4])})
+
+
+def _year_of_a_closure(conn: Connection, closure_id: int, *args, **kwargs) -> frozenset[int]:
+    row = conn.execute(
+        "SELECT closure_date FROM position_closures WHERE id = ?", (closure_id,)
+    ).fetchone()
+    return frozenset() if row is None else frozenset({int(row["closure_date"][:4])})
+
+
+# A position values its account from its opening on, and a closure from its date
+# on: a year that was never closed here still carries into the closed ones after it
+# (``locked_years``), where the date of the write alone says nothing.
+@holds("Opening this position", years=_year_a_position_opens)
 def create_position(
     conn: Connection,
     account_code: str,
@@ -439,6 +474,7 @@ def update_position(
     conn.execute(f"UPDATE positions SET {sets} WHERE id = ?", vals)
 
 
+@holds("Voiding this position", years=_years_a_position_and_its_pair_open)
 def void_position(conn: Connection, position_id: int) -> None:
     """Void a position and its closures. If paired, void that too."""
     pos = get_position(conn, position_id)
@@ -469,6 +505,7 @@ def void_position(conn: Connection, position_id: int) -> None:
 # ---------------------------------------------------------------------------
 
 
+@holds("Closing this position", years=_year_of_a_new_closure)
 def create_closure(
     conn: Connection,
     position_id: int,
@@ -548,6 +585,7 @@ def create_closure(
     return closure_id
 
 
+@holds("Deleting this closure", years=_year_of_a_closure)
 def delete_closure(conn: Connection, closure_id: int) -> None:
     """Delete a closure and give its quantity back to the position.
 
