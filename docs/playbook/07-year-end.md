@@ -150,10 +150,13 @@ the calculation.
   decision, `--amount 0` to reverse it.
 - **Depreciation** is computed from the asset register; check it with
   `uv run compta <slug> fa list` and `fa show <asset_id>`. The first annuity is pro rata
-  temporis from the acquisition date. A sole proprietor may take a whole annuity that year
-  instead (a company may not, art. 196 §2 CIR92): the human's decision, asset by asset, with
-  `fa add … --full-first-year`, or `fa set-first-year <asset_id> full` on an asset already
-  registered. Never book the difference by hand: the register would charge it again in a
+  temporis from the acquisition date. A sole proprietor may take whole annuities instead
+  (a company may not, art. 196 §2 CIR92): a whole one in the year of acquisition, none in
+  the year the asset is sold. Not for an asset of the year the activity started, where the
+  first annuity is limited to the months of activity: komptine keeps the pro rata share
+  there. The human's decision, asset by asset, with `fa add … --full-first-year`, or
+  `fa set-first-year <asset_id> full --username <who>` on an asset already registered
+  (audited). Never book the difference by hand: the register would charge it again in a
   later year.
 - **Payroll:** `uv run compta <slug> wage status`. When it shows class 62 activity that is not
   gross payroll awaiting a split, record why with

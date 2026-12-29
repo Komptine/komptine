@@ -469,7 +469,7 @@ def _check_sole_proprietor_change(
             raise ValidationError(
                 f"Fixed asset(s) {', '.join(whole)} take a full first-year annuity, which a "
                 "company cannot (art. 196 §2 CIR92). Set them back to pro rata first: "
-                "komptine fa set-first-year <asset_id> pro-rata."
+                "komptine fa set-first-year <asset_id> pro-rata --username <who>."
             )
     filed_275f = conn.execute(
         "SELECT year FROM form_275f_data WHERE section_key = 'filed' ORDER BY year LIMIT 1"

@@ -8,6 +8,7 @@ company's books refuse it.
 
 from __future__ import annotations
 
+import json
 from contextlib import closing
 from decimal import Decimal
 
@@ -15,17 +16,20 @@ import pytest
 from click.testing import CliRunner
 from fastapi.testclient import TestClient
 
-from komptine import company
+from komptine import company, doctor
 from komptine.accounts import add_account
 from komptine.audit import run_audit
+from komptine.biztax import save_constitution_date
 from komptine.cli import main
 from komptine.db import get_connection
 from komptine.exceptions import ValidationError, YearClosedError
 from komptine.fixed_assets import (
+    accumulated_depreciation,
     add_asset,
     depreciation_schedule,
     get_asset,
     import_register_csv,
+    set_full_first_year,
     update_asset,
 )
 from komptine.journal import JournalEntryLine, create_journal_entry
@@ -134,11 +138,99 @@ def test_the_books_charge_the_cost_once_and_the_balance_sheet_follows(pp_db):
     assert book_value == [D("800.00"), D("400.00"), D("0"), D("0")]
 
 
-def test_a_disposal_year_still_counts_the_days_held(pp_db):
+def _bought(conn, on: str, **options) -> int:
+    return add_asset(
+        conn,
+        label="Desk",
+        asset_account="240",
+        depreciation_account="6302",
+        accumulated_account="2409",
+        acquisition_date=on,
+        acquisition_cost=D("1200.00"),
+        useful_life_years=3,
+        **options,
+    )
+
+
+def test_the_year_an_asset_leaves_charges_nothing(pp_db):
+    """Whole annuities: one for each year the asset is still there at its close, none in
+    the year it is sold (Com.IR 92, n° 61/100). A pro rata asset keeps its days."""
     asset_id = _laptop(pp_db, full_first_year=True)
     update_asset(pp_db, asset_id, disposal_date="2026-03-01")
+    assert _charges(pp_db, asset_id) == [(2025, D("400.00"))]
+    assert accumulated_depreciation(get_asset(pp_db, asset_id), 2027) == D("400.00")
+
+    by_days = _laptop(pp_db)
+    update_asset(pp_db, by_days, disposal_date="2026-03-01")
     # 59 days of 2026 before the transfer: 400.00 × 59 / 365.
-    assert _charges(pp_db, asset_id) == [(2025, D("400.00")), (2026, D("64.66"))]
+    assert _charges(pp_db, by_days) == [(2025, D("133.70")), (2026, D("64.66"))]
+
+
+@pytest.mark.parametrize(
+    ("bought", "sold", "charged"),
+    [
+        # One year of holding is one annuity, not two.
+        ("2025-12-30", "2026-12-31", [(2025, D("400.00"))]),
+        # Bought and sold within the year: never there at a year end.
+        ("2025-09-01", "2025-11-15", []),
+    ],
+)
+def test_an_asset_held_a_year_or_less(pp_db, bought, sold, charged):
+    asset_id = _bought(pp_db, bought, full_first_year=True)
+    update_asset(pp_db, asset_id, disposal_date=sold)
+    assert _charges(pp_db, asset_id) == charged
+
+
+def test_the_year_the_activity_starts_keeps_the_pro_rata_share(pp_db):
+    """Com.IR 92, n° 61/88 and 61/89: the first annuity of the starting year is limited
+    to the months of activity, so a whole one is refused there."""
+    save_constitution_date(pp_db, "2025-08-19", basis="KBO extract", username="tester")
+    with pytest.raises(ValidationError, match="61/88"):
+        _laptop(pp_db, full_first_year=True)
+    asset_id = _laptop(pp_db)
+    with pytest.raises(ValidationError, match="61/88"):
+        set_full_first_year(pp_db, asset_id, True, username="tester")
+    assert _charges(pp_db, asset_id) == PRO_RATA
+
+    next_year = _bought(pp_db, "2026-02-01", full_first_year=True)
+    assert [year for year, _ in _charges(pp_db, next_year)] == [2026, 2027, 2028]
+    # Nor is it moved back into the starting year with its whole annuity.
+    with pytest.raises(ValidationError, match="61/88"):
+        update_asset(pp_db, next_year, acquisition_date="2025-09-01")
+
+
+def test_an_activity_started_in_january_has_its_twelve_months(pp_db):
+    save_constitution_date(pp_db, "2025-01-20", basis="KBO extract", username="tester")
+    assert _charges(pp_db, _laptop(pp_db, full_first_year=True)) == FULL
+
+
+def test_a_start_date_is_refused_over_a_whole_annuity_of_that_year(pp_db):
+    asset_id = _laptop(pp_db, full_first_year=True)
+    with pytest.raises(ValueError, match="61/88"):
+        save_constitution_date(pp_db, "2025-08-19", basis="KBO extract", username="tester")
+    set_full_first_year(pp_db, asset_id, False, username="tester")
+    save_constitution_date(pp_db, "2025-08-19", basis="KBO extract", username="tester")
+
+
+def test_the_choice_makes_a_review_and_a_handover_stale(pp_db):
+    """It moves the year's result and balance sheet: what was reviewed or handed over
+    before it is no longer what the books say."""
+    asset_id = _laptop(pp_db)
+    steps = ("06", "09")
+    before = {step: doctor.books_fingerprint(pp_db, 2025, step) for step in steps}
+    later = {step: doctor.books_fingerprint(pp_db, 2026, step) for step in steps}
+    earlier = doctor.books_fingerprint(pp_db, 2024, "06")
+
+    set_full_first_year(pp_db, asset_id, True, username="tester")
+    for step in steps:
+        assert doctor.books_fingerprint(pp_db, 2025, step) != before[step]
+        assert doctor.books_fingerprint(pp_db, 2026, step) != later[step]
+    assert doctor.books_fingerprint(pp_db, 2024, "06") == earlier
+
+    # Back to pro rata, the digest is the one of books that never had the choice: a
+    # mark made before the column existed stands.
+    set_full_first_year(pp_db, asset_id, False, username="tester")
+    assert {step: doctor.books_fingerprint(pp_db, 2025, step) for step in steps} == before
 
 
 def test_a_company_cannot_take_it(company_db):
@@ -146,10 +238,10 @@ def test_a_company_cannot_take_it(company_db):
         _laptop(company_db, full_first_year=True)
     asset_id = _laptop(company_db)
     with pytest.raises(ValidationError, match="art. 196"):
-        update_asset(company_db, asset_id, full_first_year=True)
+        set_full_first_year(company_db, asset_id, True, username="tester")
     assert _charges(company_db, asset_id) == PRO_RATA
     # Saying "pro rata" on a company's asset changes nothing and is no error.
-    update_asset(company_db, asset_id, full_first_year=False)
+    set_full_first_year(company_db, asset_id, False, username="tester")
 
 
 def test_an_asset_with_no_first_year_here_cannot_take_it(pp_db):
@@ -166,17 +258,41 @@ def test_an_asset_with_no_first_year_here_cannot_take_it(pp_db):
         pp_db, prior_accumulated_depreciation=D("400.00"), prior_accumulated_through_year=2025
     )
     with pytest.raises(ValidationError, match="carried over"):
-        update_asset(pp_db, carried, full_first_year=True)
+        set_full_first_year(pp_db, carried, True, username="tester")
 
 
 def test_an_existing_asset_changes_while_its_year_is_open(pp_db):
     asset_id = _laptop(pp_db)
-    update_asset(pp_db, asset_id, full_first_year=True)
+    set_full_first_year(pp_db, asset_id, True, username="tester")
     assert _charges(pp_db, asset_id) == FULL
-    update_asset(pp_db, asset_id, full_first_year=False)
+    set_full_first_year(pp_db, asset_id, False, username="tester")
     assert _charges(pp_db, asset_id) == PRO_RATA
-    with pytest.raises(ValidationError, match="true or false"):
-        update_asset(pp_db, asset_id, full_first_year="yes")
+    # A choice on the tax return: who made it is kept, old value and new.
+    trail_sql = (
+        "SELECT username, changes FROM audit_log "
+        "WHERE entity_type = 'fixed_asset' AND entity_id = ? ORDER BY id"
+    )
+    trail = [
+        (row["username"], json.loads(row["changes"])["full_first_year"])
+        for row in pp_db.execute(trail_sql, (str(asset_id),))
+    ]
+    assert trail == [
+        ("tester", {"old": False, "new": True}),
+        ("tester", {"old": True, "new": False}),
+    ]
+    # Saying again what the asset already says writes nothing.
+    set_full_first_year(pp_db, asset_id, False, username="tester")
+    assert len(pp_db.execute(trail_sql, (str(asset_id),)).fetchall()) == 2
+
+    for not_a_choice in ("yes", 1, None):
+        with pytest.raises(ValidationError, match="true or false"):
+            set_full_first_year(pp_db, asset_id, not_a_choice, username="tester")
+    with pytest.raises(ValidationError, match="username"):
+        set_full_first_year(pp_db, asset_id, True, username=" ")
+    # The general writer does not take it: it would leave no trace.
+    with pytest.raises(ValidationError, match="set_full_first_year"):
+        update_asset(pp_db, asset_id, full_first_year=True)
+    assert _charges(pp_db, asset_id) == PRO_RATA
 
     pp_db.execute(
         "INSERT INTO year_snapshots "
@@ -186,7 +302,7 @@ def test_an_existing_asset_changes_while_its_year_is_open(pp_db):
     )
     pp_db.commit()
     with pytest.raises(YearClosedError):
-        update_asset(pp_db, asset_id, full_first_year=True)
+        set_full_first_year(pp_db, asset_id, True, username="tester")
     assert _charges(pp_db, asset_id) == PRO_RATA
 
 
@@ -195,7 +311,7 @@ def test_the_books_stay_a_sole_proprietors_while_an_asset_takes_it(pp_db):
     with pytest.raises(ValidationError, match="full first"):
         company.set_company(pp_db, {"legal_form": "SRL"}, username="setup")
     assert company.is_sole_proprietor(pp_db)
-    update_asset(pp_db, asset_id, full_first_year=False)
+    set_full_first_year(pp_db, asset_id, False, username="tester")
     company.set_company(pp_db, {"legal_form": "SRL"}, username="setup")
     assert not company.is_sole_proprietor(pp_db)
 
@@ -225,6 +341,22 @@ def test_the_opening_table_reads_the_column(pp_db, tmp_path):
         for row in pp_db.execute("SELECT label, full_first_year FROM fixed_assets")
     }
     assert by_label == {"Laptop": True, "Desk": False}
+
+
+def test_the_workbook_says_which_first_annuity(pp_db, tmp_path):
+    from openpyxl import load_workbook
+
+    from komptine.excel import write_workbook_xlsx
+
+    _laptop(pp_db, full_first_year=True)
+    _bought(pp_db, "2025-09-01")
+    out = tmp_path / "wb.xlsx"
+    write_workbook_xlsx(pp_db, out, 2025, company_name=None)
+    rows = list(load_workbook(out)["Fixed Assets"].iter_rows(values_only=True))
+    header = next(row for row in rows if "First annuity" in row)
+    label, first = header.index("Label"), header.index("First annuity")
+    said = {row[label]: row[first] for row in rows[rows.index(header) + 1 :] if row[label]}
+    assert said == {"Laptop": "full", "Desk": "pro rata"}
 
 
 def _workspace(tmp_path, monkeypatch) -> None:
@@ -281,7 +413,12 @@ def test_the_commands(tmp_path, monkeypatch):
     shown = runner.invoke(main, ["fa", "show", str(asset_id)])
     assert "full annuity" in shown.output, shown.output
 
-    changed = runner.invoke(main, ["fa", "set-first-year", str(asset_id), "pro-rata"])
+    # Who chooses is asked for: the change is audited.
+    unsigned = runner.invoke(main, ["fa", "set-first-year", str(asset_id), "pro-rata"])
+    assert unsigned.exit_code == 2 and "--username" in unsigned.output, unsigned.output
+    changed = runner.invoke(
+        main, ["fa", "set-first-year", str(asset_id), "pro-rata", "--username", "agent"]
+    )
     assert changed.exit_code == 0, changed.output
     assert "133.70" in changed.output
     with closing(get_connection()) as conn:
@@ -289,8 +426,16 @@ def test_the_commands(tmp_path, monkeypatch):
     shown = runner.invoke(main, ["fa", "show", str(asset_id)])
     assert "pro rata" in shown.output, shown.output
 
-    back = runner.invoke(main, ["fa", "set-first-year", str(asset_id), "full"])
+    back = runner.invoke(
+        main, ["fa", "set-first-year", str(asset_id), "full", "--username", "agent"]
+    )
     assert back.exit_code == 0 and "400.00" in back.output, back.output
+    with closing(get_connection()) as conn:
+        audited = conn.execute(
+            "SELECT COUNT(*) AS n FROM audit_log "
+            "WHERE entity_type = 'fixed_asset' AND username = 'agent'"
+        ).fetchone()["n"]
+    assert audited == 2
 
 
 def test_the_api(tmp_path, monkeypatch):
@@ -321,9 +466,19 @@ def test_the_api(tmp_path, monkeypatch):
         one = client.get(f"/fixed-assets/{asset_id}").json()
         assert one["asset"]["full_first_year"] is False
         assert [row["year"] for row in one["schedule"]] == [2025, 2026, 2027, 2028]
+        refused = client.patch(f"/fixed-assets/{asset_id}", json={"full_first_year": "yes"})
+        assert refused.status_code == 400, refused.text
 
         guide = client.get("/guide").text
         assert guide.count("full_first_year") >= 3
+    with closing(get_connection()) as conn:
+        changes = [
+            json.loads(row["changes"])
+            for row in conn.execute(
+                "SELECT changes FROM audit_log WHERE entity_type = 'fixed_asset'"
+            )
+        ]
+    assert changes == [{"full_first_year": {"old": True, "new": False}}]
 
 
 def test_the_dashboard_form(tmp_path, monkeypatch):
@@ -370,6 +525,8 @@ def test_the_dashboard_form(tmp_path, monkeypatch):
             follow_redirects=False,
         )
         assert posted.status_code == 303 and "error" not in posted.headers["location"]
+        register = client.get("/dashboard/fixed-assets", params={"year": "2025"})
+        assert 'data-first-year="full"' in register.text
     with closing(get_connection()) as conn:
         asset_id = conn.execute("SELECT id FROM fixed_assets").fetchone()["id"]
         assert _charges(conn, asset_id) == FULL

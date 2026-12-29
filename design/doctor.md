@@ -64,8 +64,8 @@ JSON (`komptine-doctor/1`) is for machines; the text is for the agent and the hu
   a SHA-256 read from the tables themselves (`doctor._COVERS`). The review (06) covers the
   exercise's books — entries and lines, documents and their VAT lines, the allocations of its bank
   movements and the document links of its entries, the bank movements with their offsets and
-  implied VAT, and what reports derive at read time (the asset register up to its end, the
-  position register, payroll VAT). The handover (09) covers those and what the year's tax reads
+  implied VAT, and what reports derive at read time (the asset register up to its end, a sole
+  proprietor's whole annuities included, the position register, payroll VAT). The handover (09) covers those and what the year's tax reads
   beside the books — its return (`compute_tax_return`) and its tax advice (`tax_facts`): the year's
   `biztax_filing_data` rows, the deductibility overrides, the vehicles and their expense
   accounts, the art. 75 verdicts and the disposal prices of the assets, the lost-VAT write-off

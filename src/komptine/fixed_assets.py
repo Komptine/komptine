@@ -89,13 +89,23 @@ class FixedAsset:
     #: not a car. Its depreciation is then capped at that vehicle's art. 66
     #: CIR92 rate (BizTax 1205) — see :func:`komptine.vehicles.set_asset_vehicle`.
     vehicle_id: str | None = None
-    #: A whole annuity in the year of acquisition instead of the pro rata share:
-    #: a sole proprietor's choice, refused in a company's books (art. 196 §2 CIR92).
+    #: Whole annuities instead of the pro rata shares: one in the year of acquisition,
+    #: none in the year of disposal. A sole proprietor's choice, refused in a company's
+    #: books (art. 196 §2 CIR92). Written at registration, then by
+    #: :func:`set_full_first_year` alone.
     full_first_year: bool = False
 
     @property
     def net_acquisition_cost(self) -> Decimal:
         return self.acquisition_cost - self.recoverable_vat
+
+    @property
+    def first_annuity(self) -> str | None:
+        """``full`` or ``pro rata``; None when the asset has no first annuity in these
+        books (it does not depreciate, or it was carried over with its depreciation)."""
+        if not self.is_depreciable or self.prior_accumulated_through_year > 0:
+            return None
+        return "full" if self.full_first_year else "pro rata"
 
 
 @dataclass(frozen=True)
@@ -1150,16 +1160,34 @@ def _ensure_or_create_depreciation_accounts(
         )
 
 
+def starting_year_limits_first_annuity(started: str | None, acquisition_date: str) -> bool:
+    """Whether ``acquisition_date`` falls in the year the activity started, after January.
+
+    In the year a sole proprietor starts, the first annuity is limited to the months of
+    activity, the starting month counted whole (Com.IR 92, n° 61/88 and 61/89): only a
+    start in January leaves the twelve months of a whole annuity.
+    """
+    return started is not None and started[:4] == acquisition_date[:4] and int(started[5:7]) > 1
+
+
 def _check_full_first_year(
-    conn: Connection, *, is_depreciable: bool, prior_accumulated_through_year: int
+    conn: Connection,
+    *,
+    is_depreciable: bool,
+    prior_accumulated_through_year: int,
+    acquisition_date: str,
 ) -> None:
     """Refuse a whole first annuity where the law or the asset leaves no room for one.
 
     Art. 196 §2 CIR92 gives a company the pro rata share of the first annuity and nothing
     more; it sits in the corporate-tax title, so a sole proprietor keeps the choice. An asset
     carried over, or one that never depreciates, has no first annuity here: the option
-    would say something the schedule does not do.
+    would say something the schedule does not do. And in the year the activity starts the
+    first annuity is limited to the months of activity
+    (:func:`starting_year_limits_first_annuity`): komptine does not compute that share, so
+    the asset keeps the pro rata one from its acquisition date.
     """
+    from komptine.biztax import load_constitution_date
     from komptine.company import is_sole_proprietor
 
     if not is_sole_proprietor(conn):
@@ -1175,6 +1203,14 @@ def _check_full_first_year(
     if not is_depreciable:
         raise ValidationError(
             "A full first-year annuity does not apply to an asset that does not depreciate."
+        )
+    started = load_constitution_date(conn)
+    if starting_year_limits_first_annuity(started, acquisition_date):
+        raise ValidationError(
+            f"A full first-year annuity does not apply in the year the activity started "
+            f"({started}): the first annuity is then limited to the months of activity "
+            "(Com.IR 92, n° 61/88 and 61/89). The asset keeps its pro rata share from its "
+            "acquisition date."
         )
 
 
@@ -1253,6 +1289,7 @@ def add_asset(
             conn,
             is_depreciable=is_depreciable,
             prior_accumulated_through_year=prior_accumulated_through_year,
+            acquisition_date=acquisition_date,
         )
 
     if bank_transaction_id is not None:
@@ -1462,6 +1499,10 @@ def write_asset_fields(conn: Connection, asset_id: int, fields: dict) -> None:
             f"{', '.join(decided)}: set through set_deduction_category / "
             "set_deduction_attestation, which audit the change with its reason"
         )
+    if "full_first_year" in fields:
+        raise ValidationError(
+            "full_first_year: set through set_full_first_year, which audits the change"
+        )
 
     asset = get_asset(conn, asset_id)
     if asset is None:
@@ -1485,18 +1526,15 @@ def write_asset_fields(conn: Connection, asset_id: int, fields: dict) -> None:
         if k in fields:
             _ensure_account(conn, fields[k])
 
-    if "full_first_year" in fields:
-        # The schedule of every year hangs on it: a financial field, held by the
-        # closed-year guard above like the useful life.
-        if fields["full_first_year"] not in (True, False):
-            raise ValidationError("full_first_year must be true or false")
-        if fields["full_first_year"]:
-            _check_full_first_year(
-                conn,
-                is_depreciable=asset.is_depreciable,
-                prior_accumulated_through_year=asset.prior_accumulated_through_year,
-            )
-        fields = {**fields, "full_first_year": 1 if fields["full_first_year"] else 0}
+    if asset.full_first_year and "acquisition_date" in fields:
+        # The whole annuity was accepted for the year the asset was acquired in:
+        # another year is judged again (the year the activity started refuses it).
+        _check_full_first_year(
+            conn,
+            is_depreciable=asset.is_depreciable,
+            prior_accumulated_through_year=asset.prior_accumulated_through_year,
+            acquisition_date=fields["acquisition_date"],
+        )
 
     if "bank_transaction_id" in fields and fields["bank_transaction_id"] is not None:
         _assert_one_asset_per_booking(
@@ -1548,6 +1586,62 @@ def write_asset_fields(conn: Connection, asset_id: int, fields: dict) -> None:
     sets = ", ".join(f"{k} = ?" for k in fields)
     values = [str(v) if isinstance(v, Decimal) else v for v in fields.values()]
     conn.execute(f"UPDATE fixed_assets SET {sets} WHERE id = ?", [*values, asset_id])
+
+
+@holds(
+    "Changing this asset's first annuity",
+    years=lambda conn, asset_id, *args, **kwargs: _years_an_asset_reaches(conn, asset_id),
+)
+def set_full_first_year(
+    conn: Connection,
+    asset_id: int,
+    full_first_year: bool,
+    *,
+    username: str,
+    _commit: bool = True,
+) -> None:
+    """Choose an existing asset's annuities, whole or pro rata, recording who chose.
+
+    The one writer of ``fixed_assets.full_first_year`` after registration. The
+    schedule of every year hangs on it, so the closed-year guard holds it like the
+    useful life; and it is a choice made on the tax return, so the old → new change
+    is audited under ``username``. Saying what the asset already says writes nothing.
+    """
+    from komptine.audit import log_audit
+    from komptine.year_close import check_year_closed_for_date
+
+    if not isinstance(full_first_year, bool):
+        raise ValidationError("full_first_year must be true or false")
+    who = str(username).strip()
+    if not who:
+        raise ValidationError("set_full_first_year requires a username")
+    asset = get_asset(conn, asset_id)
+    if asset is None:
+        raise KomptineError(f"Fixed asset {asset_id} not found")
+    if asset.full_first_year == full_first_year:
+        return
+    check_year_closed_for_date(conn, asset.acquisition_date)
+    if full_first_year:
+        _check_full_first_year(
+            conn,
+            is_depreciable=asset.is_depreciable,
+            prior_accumulated_through_year=asset.prior_accumulated_through_year,
+            acquisition_date=asset.acquisition_date,
+        )
+    conn.execute(
+        "UPDATE fixed_assets SET full_first_year = ? WHERE id = ?",
+        (1 if full_first_year else 0, asset_id),
+    )
+    log_audit(
+        conn,
+        who,
+        "update",
+        "fixed_asset",
+        asset_id,
+        {"full_first_year": {"old": asset.full_first_year, "new": full_first_year}},
+    )
+    if _commit:
+        conn.commit()
 
 
 @holds("Voiding this asset", years=_years_an_asset_reaches)
@@ -1605,7 +1699,8 @@ def _pro_rata_fraction(asset: FixedAsset) -> Decimal:
     Returns 1 for carry-over assets (pro rata already handled by prior system),
     and for an asset that takes a whole first annuity (``full_first_year``, a sole
     proprietor's choice): every year then charges the same amount and the schedule
-    has no tail year, since nothing of the first annuity is left to complete.
+    has no tail year, since nothing of the first annuity is left to complete. The
+    year such an asset is disposed of charges nothing (:func:`_yearly_charges`).
     """
     if asset.prior_accumulated_through_year > 0 or asset.full_first_year:
         return Decimal("1")
@@ -1719,6 +1814,13 @@ def _yearly_charges(asset: FixedAsset) -> dict[int, Decimal]:
     (:func:`_disposal_held_fraction`) — the symmetric complement of the
     acquisition-year proration, so a transfer effective January 1st charges nothing in the
     transfer year and the moins-value carries the whole NBV difference.
+
+    An asset that takes whole annuities (``full_first_year``) has no days to count on
+    either side: one annuity for each year at whose close it is still there, the year of
+    acquisition included, and none in the year it leaves (the administration's reading,
+    Com.IR 92, n° 61/100; courts have accepted a share of that year, Antwerp 13.12.2005,
+    Ghent 19.10.2010, which the register does not take). A whole annuity on the way in
+    and the days held on the way out would charge two years for one year of holding.
     """
     if asset.is_void or not asset.is_depreciable:
         return {}
@@ -1751,8 +1853,13 @@ def _yearly_charges(asset: FixedAsset) -> dict[int, Decimal]:
             expense = remaining
         if disposal_year is not None and year == disposal_year:
             # Pro rata to the transfer date — overrides the final-year plug:
-            # a sold asset is never plugged to its full base.
-            expense = (annual * _disposal_held_fraction(asset)).quantize(Decimal("0.01"))
+            # a sold asset is never plugged to its full base. Whole annuities
+            # leave nothing to the year the asset is no longer there at its close.
+            expense = (
+                Decimal("0")
+                if asset.full_first_year
+                else (annual * _disposal_held_fraction(asset)).quantize(Decimal("0.01"))
+            )
         charge = min(expense, remaining)
         if charge <= Decimal("0"):
             break

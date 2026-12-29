@@ -523,6 +523,7 @@ def write_workbook_xlsx(
         "Deprec acct",
         "Accum acct",
         "Notes",
+        "First annuity",
     ]
     asset_data = []
     for a in assets:
@@ -540,6 +541,7 @@ def write_workbook_xlsx(
             a.depreciation_account,
             a.accumulated_account,
             a.notes or "",
+            a.first_annuity or "",
         ]
         asset_data.append(row)
     _add_sheet("Fixed Assets", asset_headers, asset_data, money_cols=[4, 5, 6, 8])

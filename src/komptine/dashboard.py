@@ -1104,6 +1104,7 @@ def dashboard_fixed_assets(request: Request):
                     "depreciation_account": a.depreciation_account,
                     "is_void": a.is_void,
                     "deduction_category": a.deduction_category,
+                    "first_annuity": a.first_annuity,
                     "bank_transaction_id": a.bank_transaction_id,
                     "document_id": doc_by_bt.get(a.bank_transaction_id),
                 }

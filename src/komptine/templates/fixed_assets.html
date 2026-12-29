@@ -102,7 +102,8 @@
         <th>{{ _("Label") }}</th>
         <th>{{ _("Asset acct") }}</th>
         <th>{{ _("Life") }}</th>
-        {% if not sole_proprietor %}<th title="{{ _("Cadre VI investment-deduction category") }}">{{ _("Cat.") }}</th>{% endif %}
+        {% if not sole_proprietor %}<th title="{{ _("Cadre VI investment-deduction category") }}">{{ _("Cat.") }}</th>
+        {% else %}<th title="{{ _("First annuity: whole, or pro rata from the acquisition date") }}">{{ _("1st year") }}</th>{% endif %}
         <th style="text-align:center">{{ _("Doc") }}</th>
         <th class="right">{{ _("Cost (gross)") }}</th>
         <th class="right">{{ _("Cost (net)") }}</th>
@@ -156,6 +157,12 @@
           <span style="color:var(--warn,#b58900)" title="{{ _("Unclassified — ordinary rate for the draft, category required to file the 275U") }}">&#8212;</span>
           {%- endif -%}
         </td>
+        {% else %}
+        <td class="cell-muted"{% if r.first_annuity %} data-first-year="{{ r.first_annuity }}"{% endif %}>
+          {%- if r.first_annuity == "full" -%}{{ _("whole") }}
+          {%- elif r.first_annuity -%}{{ _("pro rata") }}
+          {%- endif -%}
+        </td>
         {% endif %}
         <td style="text-align:center">{% if r.document_id %}&#x2713;{% endif %}</td>
         <td class="amount">{{ r.cost_gross | euros }}</td>
@@ -176,13 +183,13 @@
       </tr>
       {% endfor %}
       {% if not rows %}
-      <tr><td colspan="{{ 12 if sole_proprietor else 13 }}" style="text-align:center;color:var(--ink-3);padding:2rem">{{ _("No fixed assets registered yet.") }}</td></tr>
+      <tr><td colspan="13" style="text-align:center;color:var(--ink-3);padding:2rem">{{ _("No fixed assets registered yet.") }}</td></tr>
       {% endif %}
     </tbody>
     {% if rows %}
     <tfoot>
       <tr class="total-row">
-        <td colspan="{{ 5 if sole_proprietor else 6 }}"></td>
+        <td colspan="6"></td>
         <td class="total-value">{{ total_cost_gross | euros }}</td>
         <td class="total-value">{{ total_cost_net | euros }}</td>
         <td></td>

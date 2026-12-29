@@ -1837,8 +1837,10 @@ def create_app() -> FastAPI:
                 "Skip the corporate workflows below. BNB, BizTax, tax advice, DNA and their "
                 "filing operations return 400. Vehicle records omit deductibility_pct. "
                 "A fixed asset depreciates pro rata temporis in its first year unless it is "
-                "registered with full_first_year: true (a whole annuity, which a sole "
-                "proprietor may take). "
+                "registered with full_first_year: true (whole annuities, which a sole "
+                "proprietor may take: one in the year of acquisition, none in the year of "
+                "disposal; refused in the year the activity started, where the first "
+                "annuity is limited to the months of activity). "
                 "Accounting close remains available. "
                 "Personal income tax is outside the books."
             ),
@@ -2522,8 +2524,9 @@ def create_app() -> FastAPI:
                                 "Pro rata temporis: first-year depreciation is "
                                 "proportional to the remaining days in the year. "
                                 "A sole proprietor may send full_first_year: true for a "
-                                "whole annuity that year; a company is refused (400, "
-                                "art. 196 §2 CIR92). "
+                                "whole annuity that year and none in the year of disposal; "
+                                "a company is refused (400, art. 196 §2 CIR92), and so is "
+                                "an asset of the year the activity started. "
                                 "Registration is REJECTED (400) while what the "
                                 "payment capitalises is declared outside grid 83: "
                                 "the grid follows the books (class 2 = grid 83, "
@@ -3204,14 +3207,17 @@ def create_app() -> FastAPI:
                     "deduction_category? ('standard', 'digital', 'energy', 'patent', "
                     "'none'=excluded, null=unclassified), full_first_year? (default false: "
                     "first annuity pro rata temporis; true = a whole annuity in the year of "
-                    "acquisition, a sole proprietor's choice, 400 for a company, art. 196 §2 "
-                    "CIR92)}. "
+                    "acquisition and none in the year of disposal, a sole proprietor's "
+                    "choice, 400 for a company (art. 196 §2 CIR92) and for an asset of the "
+                    "year the activity started (Com.IR 92, n° 61/88 and 61/89))}. "
                     "See agent_workflows.register_fixed_asset for the full workflow. "
                     "GET /fixed-assets — list all registered assets with depreciation. "
                     "GET /fixed-assets/{id} — single asset with full depreciation schedule. "
                     "PATCH /fixed-assets/{id} — update label, useful_life_years, notes, "
-                    "full_first_year (refused once the acquisition year is closed), "
-                    "etc. deduction_category and deduction_attestation are positions on the "
+                    "etc. full_first_year (true or false) goes through its own audited "
+                    "writer under the caller's name and is refused once the acquisition "
+                    "year is closed. "
+                    "deduction_category and deduction_attestation are positions on the "
                     "return: with either, add a non-empty 'reason' (400 otherwise); the change "
                     "is audited. "
                     "PUT /fixed-assets/{id}/disposal-proceeds {proceeds, basis} — the price "
@@ -11629,8 +11635,9 @@ def create_app() -> FastAPI:
         uses the ordinary rate, and the 275U PDF requires a recorded category.
 
         The first annuity is pro rata temporis from the acquisition date.
-        ``full_first_year: true`` charges a whole annuity that year instead: a sole
-        proprietor's choice, refused (400) for a company (art. 196 §2 CIR92).
+        ``full_first_year: true`` charges a whole annuity that year instead, and none
+        in the year of disposal: a sole proprietor's choice, refused (400) for a company
+        (art. 196 §2 CIR92) and for an asset of the year the activity started.
         """
         from decimal import Decimal
 
@@ -11761,9 +11768,11 @@ def create_app() -> FastAPI:
     def api_update_fixed_asset(asset_id: int, body: dict, request: Request):
         """Update an asset's fields, including label, useful_life_years and notes.
 
-        ``full_first_year`` (true or false) chooses between a whole first annuity and
-        the pro rata share: true is a sole proprietor's choice, refused for a company
-        (art. 196 §2 CIR92), and either is refused once the acquisition year is closed.
+        ``full_first_year`` (true or false) chooses between whole annuities and the pro
+        rata shares: true is a sole proprietor's choice, refused for a company (art. 196
+        §2 CIR92) and for an asset of the year the activity started, and either is
+        refused once the acquisition year is closed. Its own writer records the change
+        under the caller's name (``set_full_first_year``).
 
         ``deduction_category`` and ``deduction_attestation`` are positions taken
         on the tax return: with either, the body carries a non-empty ``reason``
@@ -11774,10 +11783,15 @@ def create_app() -> FastAPI:
             DEDUCTION_CATEGORIES,
             set_deduction_attestation,
             set_deduction_category,
+            set_full_first_year,
             write_asset_fields,
         )
 
         fields = dict(body)
+        chooses_first_year = "full_first_year" in fields
+        first_year = fields.pop("full_first_year", None)
+        if chooses_first_year and not isinstance(first_year, bool):
+            raise HTTPException(400, "full_first_year must be true or false")
         decisions = {k: fields.pop(k) for k in _ASSET_DECISION_FIELDS if k in fields}
         reason = str(fields.pop("reason", "") or "") if decisions else ""
         if decisions and not reason.strip():
@@ -11800,8 +11814,14 @@ def create_app() -> FastAPI:
         try:
             username = require_authenticated_user(request)
             try:
+                # Back to pro rata before the other fields, a whole annuity after
+                # them: either way the asset is judged with the date it ends up with.
+                if chooses_first_year and not first_year:
+                    set_full_first_year(conn, asset_id, False, username=username, _commit=False)
                 if fields:
                     write_asset_fields(conn, asset_id, fields)
+                if chooses_first_year and first_year:
+                    set_full_first_year(conn, asset_id, True, username=username, _commit=False)
                 if "deduction_category" in decisions:
                     set_deduction_category(
                         conn,
