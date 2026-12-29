@@ -155,6 +155,21 @@ def check_match_free(conn: Connection, bank_tx_id: int, action: str) -> bool:
     return any(link["id"] == bank_tx_id for link in links)
 
 
+def _check_reading_entry_open(conn: Connection, bank_tx_id: int) -> None:
+    """Refuse an implied link whose reading entry is dated in a closed year.
+
+    The link's VAT is recognised at the date of the movement's entry, which a hand
+    entry can date in another year than the movement itself.
+    """
+    from komptine.year_close import check_year_closed_for_date
+
+    row = conn.execute(
+        "SELECT entry_date FROM journal_entries WHERE bank_transaction_id = ?", (bank_tx_id,)
+    ).fetchone()
+    if row is not None:
+        check_year_closed_for_date(conn, row["entry_date"])
+
+
 def set_implied_vat(
     conn: Connection,
     bank_tx_id: int,
@@ -183,6 +198,7 @@ def set_implied_vat(
     from komptine.year_close import check_year_closed_for_date
 
     check_year_closed_for_date(conn, target["tx_date"])
+    _check_reading_entry_open(conn, bank_tx_id)
 
     source = conn.execute(
         "SELECT id, entity_id, amount FROM bank_transactions WHERE id = ?",
@@ -260,6 +276,7 @@ def clear_implied_vat(conn: Connection, bank_tx_id: int) -> None:
         from komptine.year_close import check_year_closed_for_date
 
         check_year_closed_for_date(conn, tx_row["tx_date"])
+        _check_reading_entry_open(conn, bank_tx_id)
 
     result = conn.execute(
         "DELETE FROM bank_transaction_implied_vat WHERE bank_transaction_id = ?",

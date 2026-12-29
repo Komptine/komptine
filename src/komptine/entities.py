@@ -9,6 +9,7 @@ from dataclasses import dataclass, field, replace
 
 from komptine.db import Connection, IntegrityError
 from komptine.exceptions import ValidationError
+from komptine.locked_years import holds
 from komptine.utils import looks_like_account_number
 
 logger = logging.getLogger("komptine.entities")
@@ -465,6 +466,26 @@ def update_entity(
     return get_entity(conn, entity_id)
 
 
+def _payroll_party_among(conn: Connection, entity_ids) -> frozenset[int] | None:
+    """Every locked year when the payroll party is among ``entity_ids``, else none.
+
+    The figures read a bank line's party in one place: the payments of the payroll
+    party keep their documents' VAT out of the direct expansion and of the return
+    (``journal._payroll_entity_id``). Moving lines to or from that party changes
+    every year they pay in.
+    """
+    from komptine.journal import _payroll_entity_id
+
+    payroll = _payroll_entity_id(conn)
+    if payroll is not None and payroll in {int(e) for e in entity_ids if e is not None}:
+        return None
+    return frozenset()
+
+
+@holds(
+    "Deleting this party",
+    years=lambda conn, entity_id, *a, **k: _payroll_party_among(conn, [entity_id]),
+)
 def delete_entity(conn: Connection, entity_id: int) -> None:
     row = conn.execute("SELECT id FROM entities WHERE id = ?", (entity_id,)).fetchone()
     if row is None:
@@ -491,6 +512,10 @@ class BulkDeleteResult:
     ibans_removed: int = 0
 
 
+@holds(
+    "Deleting these parties",
+    years=lambda conn, entity_ids, *a, **k: _payroll_party_among(conn, entity_ids),
+)
 def bulk_delete_entities(conn: Connection, entity_ids: list[int]) -> BulkDeleteResult:
     """Delete multiple entities and all their dependent data in a single transaction."""
     if not entity_ids:
@@ -1665,6 +1690,18 @@ class RecheckResult:
     details: list[dict] = field(default_factory=list)
 
 
+def _recheck_reach(
+    conn: Connection, *args, dry_run: bool = False, **kwargs
+) -> frozenset[int] | None:
+    """Every locked year once a payroll party is recorded: a recheck can name any line."""
+    from komptine.journal import _payroll_entity_id
+
+    if dry_run:
+        return frozenset()  # rolled back by the recheck itself
+    return None if _payroll_entity_id(conn) is not None else frozenset()
+
+
+@holds("Rechecking the party links", years=_recheck_reach)
 def recheck_entity_links(conn: Connection, *, dry_run: bool = False) -> RecheckResult:
     """Re-evaluate entity links for ALL documents and bank transactions.
 
@@ -1894,6 +1931,7 @@ def recheck_entity_links(conn: Connection, *, dry_run: bool = False) -> RecheckR
     return result
 
 
+@holds("Applying these party links", years=_recheck_reach)
 def apply_recheck_selection(conn: Connection, items: list[dict]) -> int:
     """Apply entity link changes for a user-selected subset of items."""
     from komptine.documents import validate_entity_id
@@ -2163,6 +2201,12 @@ def aggregate_entities(conn: Connection, *, dry_run: bool = False) -> AggregateR
     return result
 
 
+@holds(
+    "Merging these parties",
+    years=lambda conn, target_id, source_id, *a, **k: _payroll_party_among(
+        conn, [target_id, source_id]
+    ),
+)
 def merge_entities(
     conn: Connection,
     target_id: int,

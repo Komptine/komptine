@@ -27,6 +27,7 @@ from komptine.journal import (
     detect_journal_code,
     payment_document_hold,
 )
+from komptine.locked_years import holds, years_read_through
 from komptine.utils import StructuredComm
 from komptine.year_close import (
     check_year_closed_for_date,
@@ -717,6 +718,41 @@ def _check_attachment_moves_nothing(
         )
 
 
+def _years_a_match_reaches(
+    conn: Connection,
+    bank_tx_id: int,
+    document_id: str,
+    *args,
+    allow_filed_year: bool = False,
+    **kwargs,
+) -> frozenset[int]:
+    """The years that read the payment's entry, where a new document can move the others.
+
+    A document matched under the filed-year override enters its own year by the
+    superuser's decision: that year is not watched.
+    """
+    years = years_read_through(conn, bank_tx_ids=[bank_tx_id])
+    if allow_filed_year:
+        row = conn.execute(
+            "SELECT document_date FROM documents WHERE id = ?", (document_id,)
+        ).fetchone()
+        if row is not None:
+            years -= {int(row["document_date"][:4])}
+    return years
+
+
+def _years_an_unlink_reaches(
+    conn: Connection, allocation_id: int, *args, **kwargs
+) -> frozenset[int]:
+    row = conn.execute(
+        "SELECT bank_transaction_id FROM allocations WHERE id = ?", (allocation_id,)
+    ).fetchone()
+    if row is None:
+        return frozenset()
+    return years_read_through(conn, bank_tx_ids=[row["bank_transaction_id"]])
+
+
+@holds("Matching this document to the payment", years=_years_a_match_reaches)
 def _create_allocation(
     conn: Connection,
     bank_tx_id: int,
@@ -2431,6 +2467,7 @@ def _sync_fa_register_amount(conn: Connection, bank_tx_id: int, entry_id: int) -
     )
 
 
+@holds("Unlinking this document from the payment", years=_years_an_unlink_reaches)
 def delete_allocation(
     conn: Connection,
     allocation_id: int,

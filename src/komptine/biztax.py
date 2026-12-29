@@ -22,6 +22,7 @@ from komptine.branding import display_name
 from komptine.company import require_corporate
 from komptine.db import Connection, OperationalError, sql_money_sum
 from komptine.i18n import M_
+from komptine.locked_years import FILED_PROVISION_WAY_OUT, holds
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -1828,6 +1829,7 @@ def load_constituted_before(conn: Connection) -> str | None:
     return raw
 
 
+@holds("Recording this tax decision", filed_way_out=FILED_PROVISION_WAY_OUT)
 def save_constituted_before(conn: Connection, before: str, *, basis: str, username: str) -> None:
     """Record that the company was constituted strictly before ``before``, audited.
 
@@ -1855,6 +1857,7 @@ def save_constituted_before(conn: Connection, before: str, *, basis: str, userna
     )
 
 
+@holds("Recording this tax decision", filed_way_out=FILED_PROVISION_WAY_OUT)
 def save_constitution_date(conn: Connection, date: str, *, basis: str, username: str) -> None:
     """Record the exact constitution date (``company_info.constitution_date``), audited.
 
@@ -2802,6 +2805,7 @@ def load_small_company(conn: Connection, year: int) -> bool | None:
     return strict_flag(raw, f"small_company 'applies' for year {year}")
 
 
+@holds("Recording this tax decision", filed_way_out=FILED_PROVISION_WAY_OUT)
 def save_small_company(
     conn: Connection,
     year: int,
@@ -2912,6 +2916,7 @@ def load_linked_companies(conn: Connection, year: int) -> LinkedCompanies | None
     return LinkedCompanies(linked=linked, enterprise_numbers=numbers, basis=data["basis"])
 
 
+@holds("Recording this tax decision", filed_way_out=FILED_PROVISION_WAY_OUT)
 def save_linked_companies(
     conn: Connection,
     year: int,
@@ -3007,6 +3012,7 @@ def load_sme_rate(conn: Connection, year: int) -> bool | None:
     return strict_flag(raw, f"sme_rate 'applies' for year {year}")
 
 
+@holds("Recording this tax decision", filed_way_out=FILED_PROVISION_WAY_OUT)
 def save_sme_rate(
     conn: Connection,
     year: int,
@@ -3103,6 +3109,7 @@ def load_va_majoration_setting(conn: Connection, year: int) -> VaMajorationSetti
     return _va_setting_from_data(year, load_biztax_filing_data(conn, year, VA_MAJORATION_SECTION))
 
 
+@holds("Recording this tax decision", filed_way_out=FILED_PROVISION_WAY_OUT)
 def save_va_majoration(
     conn: Connection,
     year: int,
@@ -3366,6 +3373,7 @@ def load_enrolled_tax(conn: Connection, year: int) -> EnrolledTax | None:
     )
 
 
+@holds("Recording this tax decision", filed_way_out=FILED_PROVISION_WAY_OUT)
 def save_enrolled_tax(
     conn: Connection,
     year: int,
@@ -4214,6 +4222,28 @@ def load_biztax_filing_data(conn: Connection, year: int, section: str) -> dict |
     return None
 
 
+def _years_a_filing_section_reaches(
+    conn: Connection, year: int, section: str, *args, **kwargs
+) -> set[int] | None:
+    """Every locked year; for the deposited provision, every one but the year it names.
+
+    ``filed_provision`` states what the deposit of ``year`` carried, where the
+    snapshot holds what was computed at the close: it is the one decision meant to
+    move its own year. The difference it leaves goes to the first exercise not
+    filed, which is judged like any other year.
+    """
+    if section != FILED_PROVISION_SECTION:
+        return None
+    from komptine.year_close import locked_years
+
+    return set(locked_years(conn)) - {year}
+
+
+@holds(
+    "Recording this tax decision",
+    years=_years_a_filing_section_reaches,
+    filed_way_out=FILED_PROVISION_WAY_OUT,
+)
 def save_biztax_filing_data(
     conn: Connection,
     year: int,
@@ -4397,6 +4427,7 @@ def _clear_dedicated_section(
     _delete_filing_section(conn, year, section, username=username, reason=reason)
 
 
+@holds("Recording this tax decision", filed_way_out=FILED_PROVISION_WAY_OUT)
 def _delete_filing_section(
     conn: Connection, year: int, section: str, *, username: str, reason: str
 ) -> dict | None:

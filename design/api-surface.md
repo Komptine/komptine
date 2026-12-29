@@ -33,6 +33,11 @@ Every route may answer **503** with `Retry-After: 5` when no pooled database con
 worker came free within `KOMPTINE_DB_POOL_TIMEOUT`: nothing ran, the client retries
 (`design/db-transport.md`; listed in the guide's `common_errors`).
 
+A write after which a closed or BNB-filed year would no longer read as its snapshot answers
+**400** (« … would change closed year 2024: … ») and keeps nothing, whatever the route: a
+document, a link, an entry, a setting, a vehicle, an asset's deduction or a tax decision
+(`design/core-principles.md`, « A locked year reads as its snapshot after any write »).
+
 A domain refusal answers **400** with `detail` and `error_type`. An error nobody foresaw answers
 **500** with a `detail` that carries a reference and an `error_id`: the log holds the exception
 under that reference. Only a `ValueError`, which the engines raise with a sentence written for
