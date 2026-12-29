@@ -406,8 +406,9 @@ def test_the_maintainers_own_the_checks_and_the_allowlist():
 # ---------------------------------------------------------------------------
 
 
-def _git(repo: Path, *args: str) -> None:
-    subprocess.run(
+def _git(repo: Path, *args: str) -> str:
+    """Run git in ``repo``; what it prints."""
+    done = subprocess.run(
         [
             "git",
             *("-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "core.autocrlf=false"),
@@ -417,6 +418,7 @@ def _git(repo: Path, *args: str) -> None:
         check=True,
         capture_output=True,
     )
+    return done.stdout.decode().strip()
 
 
 @pytest.fixture
@@ -702,11 +704,13 @@ def test_ci_gives_the_guard_the_approvals_of_the_latest_commit():
     assert "$(cat" not in run["run"]
 
 
-def test_ci_runs_the_guard_as_the_merge_base_has_it():
+def test_ci_runs_the_guard_as_the_base_branch_has_it_now():
     run = _jobs("privacy.yml")["guard"]["steps"][-1]["run"]
+    assert 'base=$(git rev-parse "origin/$BASE_REF")' in run
     assert 'git show "$base:.github/scripts/privacy_guard.py" > "$RUNNER_TEMP/' in run
     assert 'python "$RUNNER_TEMP/privacy_guard.py"' in run
     assert "python .github/scripts/" not in run  # never the pull request's own copy
+    assert "merge-base" not in run  # nor the one of the commit it started from
 
 
 def test_ci_reads_the_pull_requests_own_commits_not_githubs_test_merge():
@@ -788,7 +792,9 @@ def test_gitleaks_reads_the_base_configuration_and_no_allow_comment():
     run = _jobs("privacy.yml")["credentials"]["steps"][-1]["run"]
     assert "--ignore-gitleaks-allow" in run
     assert "for file in .gitleaks.toml .gitleaksignore" in run
+    assert 'base=$(git rev-parse "origin/$BASE_REF")' in run  # as the base branch has it now
     assert 'git show "$base:$file"' in run
+    assert "merge-base" not in run
 
 
 def test_a_pull_request_from_a_fork_is_said_not_to_be_reviewed_automatically():
@@ -1031,11 +1037,351 @@ def test_the_workflow_step_passes_a_fork_and_refuses_the_same_branch_here(repo, 
     assert "none of the allowlist's identities" in here.stdout
 
 
-def test_a_fork_that_starts_from_an_older_master_is_told_to_rebase(repo, tmp_path_factory):
-    """The step runs the merge base's guard: one from before forks were read does not know
-    the option, and the step says what to do instead of failing on it."""
-    _on_master(repo, {".github/scripts/privacy_guard.py": b"import sys\nsys.exit(0)\n"})
+# What a fork may not change, however it gets there ---------------------------------------------
+
+NOT_A_FORKS_SETTINGS = (
+    "changed by a pull request from a fork: the settings an agent runs with are the maintainers'"
+)
+
+
+def _merge_what_is_staged(repo: Path, other: str) -> None:
+    """Commit the index as a merge of the branch with ``other``, by an outside contributor."""
+    tree = _git(repo, "write-tree")
+    author = ("-c", f"user.email={OUTSIDER}")
+    commit = _git(repo, *author, "commit-tree", tree, "-p", "HEAD", "-p", other, "-m", "merge")
+    _git(repo, "reset", "-q", "--hard", commit)
+
+
+def test_a_fork_cannot_merge_its_base_and_keep_the_dot_github_it_had(repo):
+    """``git merge -s ours``: the merge differs from the fork's own parent in nothing, so no
+    commit of the branch changes `.github/`, and yet the branch undoes what the base did there."""
+    _on_master(repo, {".github/workflows/ci.yml": b"on: push\n"})
+    _commit(repo, {"work.md": b"one\n"})
+    _by(repo, OUTSIDER, OUTSIDER)
+    _git(repo, "checkout", "-q", "master")
+    files = {".github/workflows/ci.yml": b"on: pull_request\n", ".github/security.yml": b"x\n"}
+    _commit(repo, files, "on master")
+    _git(repo, "checkout", "-q", "work")
+    _merge_what_is_staged(repo, "master")
+    assert _git(repo, "merge-base", "master", "HEAD") == _git(repo, "rev-parse", "master")
+    assert _found_from_fork(repo) == {
+        (".github/workflows/ci.yml", None, NOT_A_FORKS),
+        (".github/security.yml", None, NOT_A_FORKS),
+    }
+
+
+def test_a_fork_cannot_bring_back_the_dot_github_of_an_older_base(repo):
+    """A merge with a commit the base has left behind, holding that commit's `.github/`: it
+    differs from that parent in nothing there."""
+    _on_master(repo, {".github/workflows/ci.yml": b"on: push\n"})
+    older = _git(repo, "rev-parse", "master")
+    _on_master(repo, {".github/workflows/ci.yml": b"on: pull_request\n"})
+    _commit(repo, {"work.md": b"one\n"})
+    _by(repo, OUTSIDER, OUTSIDER)
+    _git(repo, "checkout", "-q", older, "--", ".github/workflows/ci.yml")
+    _merge_what_is_staged(repo, older)
+    assert _found_from_fork(repo) == {(".github/workflows/ci.yml", None, NOT_A_FORKS)}
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        ".github/workflows/ci.yml",
+        ".GitHub/workflows/ci.yml",
+        ".github",  # a file, a link or a submodule in its place
+        ".GITHUB",
+        ".github./ci.yml",
+        ".github /ci.yml",
+        ".git\u200chub/ci.yml",
+        ".g\u0131thub/ci.yml",
+        ".github::$INDEX_ALLOCATION/ci.yml",
+        ".github\\workflows\\ci.yml",
+        "GITHUB~1/ci.yml",
+    ],
+)
+def test_every_spelling_that_lands_in_dot_github_is_the_maintainers(path):
+    assert guard._maintainers_own(path) == NOT_A_FORKS
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        ".mcp.json",
+        ".MCP.json",
+        "tools/.mcp.json",
+        ".claude.json",
+        ".claude/settings.json",
+        ".claude/settings.local.json",
+        ".Claude/Settings.json",
+        "src/.claude/settings.json",
+    ],
+)
+def test_the_settings_an_agent_runs_with_are_the_maintainers(path):
+    assert guard._maintainers_own(path) == NOT_A_FORKS_SETTINGS
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "docs/.github/notes.md",
+        ".githubx/notes.md",
+        "github/ci.yml",
+        "github~1.py",
+        "src/a.py",
+        "CLAUDE.md",
+        ".claude/skills/books/SKILL.md",
+        ".claude/agents/reader.md",
+        "docs/mcp.json",
+        "settings.json",
+    ],
+)
+def test_what_a_fork_may_change(path):
+    assert guard._maintainers_own(path) is None
+
+
+def test_a_fork_cannot_reach_dot_github_under_another_spelling(repo):
+    _commit(repo, {".GitHub/workflows/new.yml": b"on: push\n", "src/a.py": b"x = 1\n"})
+    _by(repo, OUTSIDER, OUTSIDER)
+    assert _found_from_fork(repo) == {(".GitHub/workflows/new.yml", None, NOT_A_FORKS)}
+
+
+def test_a_fork_cannot_put_a_submodule_where_dot_github_is(repo):
+    head = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "update-index", "--add", "--cacheinfo", f"160000,{head},.github")
+    _git(repo, "commit", "-q", "-m", "a submodule")
+    _by(repo, OUTSIDER, OUTSIDER)
+    assert _found_from_fork(repo) == {(".github", None, NOT_A_FORKS)}
+
+
+def test_from_a_fork_the_settings_an_agent_runs_with_are_not_changed(repo):
+    """Even where the allowlist admits the files: without it they are refused as `.json` files."""
+    _on_master(repo, {".claude/settings.json": b"{}\n"})
+    _commit(
+        repo,
+        {
+            ".claude/settings.json": b'{"hooks": {}}\n',
+            ".mcp.json": b"{}\n",
+            ".claude/skills/books/SKILL.md": b"# Books\n",
+        },
+    )
+    _by(repo, OUTSIDER, OUTSIDER)
+    paths = (".claude/settings.json", ".mcp.json")
+    assert _found_from_fork(repo, guard.Allowlist(paths, frozenset(), frozenset({BOT}))) == {
+        (".claude/settings.json", None, NOT_A_FORKS_SETTINGS),
+        (".mcp.json", None, NOT_A_FORKS_SETTINGS),
+    }
+    # A maintainer changes them on a branch of the repository.
+    assert _found(repo, guard.Allowlist(paths, frozenset())) == set()
+
+
+# Who commits, read strictly ---------------------------------------------------------------------
+
+
+def test_the_names_a_commit_carries_are_read(repo, capsys):
+    """An author's or a committer's name enters the history with the commit, like its address."""
+    account, number = iban("BE", "735004821066"), enterprise("04613820")
+    address = "jean@" + "client-company.org"  # put together here, like GITHUB above
     _commit(repo, {"a.py": b"x = 1\n"})
+    _git(
+        repo,
+        *("-c", f"user.email={OUTSIDER}", "-c", f"user.name=Dev {number}"),
+        *("commit", "-q", "--amend", "--no-edit", f"--author={address} {account} <{OUTSIDER}>"),
+    )
+    expected = {
+        (None, None, "author's name: e-mail address"),
+        (None, None, "author's name: IBAN"),
+        (None, None, "committer's name: Belgian enterprise/VAT number"),
+    }
+    assert _found_from_fork(repo) == expected
+    assert _found(repo) == expected  # on a branch of the repository too
+    assert guard.main(["--repo", str(repo), "--base", "master", "--from-fork"]) == 1
+    out = capsys.readouterr().out
+    assert "author's name: IBAN" in out
+    assert account not in out and address not in out and number not in out
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "jean.exemple@users.noreply.github.com",
+        "jean_exemple@users.noreply.github.com",
+        "-dev@users.noreply.github.com",
+        "dev-@users.noreply.github.com",
+        "exemple--dev@users.noreply.github.com",
+        "52000+@users.noreply.github.com",
+        "dev+exemple-dev@users.noreply.github.com",
+    ],
+)
+def test_from_a_fork_a_noreply_address_is_one_a_github_account_can_have(repo, address):
+    _commit(repo, {"a.py": b"x = 1\n"})
+    _by(repo, address, OUTSIDER)
+    assert _found_from_fork(repo) == {(None, None, f"author {NOT_NOREPLY}")}
+
+
+def _headers(author: str, committer: str) -> bytes:
+    return f"tree {'0' * 40}\nauthor {author}\ncommitter {committer}".encode()
+
+
+def test_a_commit_whose_author_or_committer_cannot_be_read_is_found():
+    """Git takes the first `<…>` of a line for the address: a line with two, or with none, is
+    not guessed at."""
+    who = f"dev <{OUTSIDER}> 1700000000 +0000"
+    assert guard._identities(_headers(who, who), NAMED, True) == []
+    for broken in (
+        f"dev <jean@client.example> <{OUTSIDER}> 1700000000 +0000",
+        f"dev {OUTSIDER} 1700000000 +0000",
+        f"dev <{OUTSIDER}>",
+    ):
+        found = guard._identities(_headers(broken, who), NAMED, True)
+        assert kinds(found) == ["author line cannot be read"]
+        found = guard._identities(_headers(who, broken), NAMED, True)
+        assert kinds(found) == ["committer line cannot be read"]
+    twice = _headers(who, who) + f"\nauthor dev <{BOT}> 1700000000 +0000".encode()
+    assert kinds(guard._identities(twice, NAMED, True)) == ["author line cannot be read"]
+    assert kinds(guard._identities(b"tree " + b"0" * 40, NOTHING)) == [
+        "author line cannot be read",
+        "committer line cannot be read",
+    ]
+
+
+def test_a_github_account_id_in_a_noreply_address_is_no_enterprise_number():
+    """One account id in 97 has the key of an enterprise number: a `Co-authored-by:` trailer
+    that GitHub writes would fail the pull request."""
+    nine, ten = enterprise("04613820")[1:], enterprise("10461382")
+    for digits in (nine, ten):
+        trailer = f"Co-authored-by: Dev <{digits}+exemple-dev@users.noreply.github.com>"
+        assert kinds(guard.scan_line(None, 1, trailer, NOTHING)) == []
+        # The same digits anywhere else are still read.
+        for text in (f"total = {digits}+1", f"{digits}+dev@client.example"):
+            assert kinds(guard.scan_line(None, 1, text, NOTHING)) == [
+                "Belgian enterprise/VAT number"
+            ]
+
+
+# The allowlist and the guard, as the base branch has them now --------------------------------
+
+
+def _then_on_master(repo: Path, files: dict[str, bytes | None]) -> None:
+    """Commit on master and come back: the branch now starts from an older master."""
+    _git(repo, "checkout", "-q", "master")
+    _commit(repo, files, "on master")
+    _git(repo, "checkout", "-q", "work")
+
+
+def test_from_a_fork_no_approval_puts_the_forks_allowlist_in_force(repo, capsys):
+    """A maintainer approves a fork's pull request before merging it: that approval admits
+    nothing the fork wrote into the allowlist."""
+    number = enterprise("04613820")
+    _on_master(
+        repo,
+        {
+            ".github/privacy-allowlist.txt": f"identity:{BOT}\n".encode(),
+            ".github/CODEOWNERS": b"/.github/ @exemple-bot\n",
+        },
+    )
+    _commit(
+        repo,
+        {
+            ".github/privacy-allowlist.txt": f"identity:{BOT}\nvalue:{number}\n".encode(),
+            "a.py": f"x = '{number}'\n".encode(),
+        },
+    )
+    _by(repo, OUTSIDER, OUTSIDER)
+    args = ["--repo", str(repo), "--base", "master", "--from-fork"]
+    assert guard.main([*args, "--approved-by", "exemple-bot"]) == 1
+    out = capsys.readouterr().out
+    assert "::error file=a.py,line=1::" in out  # its own entry admits nothing
+    assert "::error file=.github/privacy-allowlist.txt::" in out and NOT_A_FORKS in out
+    assert "approved its latest commit" not in out and "changed by this branch" not in out
+
+
+def test_a_branch_meets_the_allowlist_as_its_base_has_it_now(repo, capsys):
+    """An entry the base branch has withdrawn since admits nothing more, wherever the branch
+    started; one it has added since admits what it names."""
+    old, new = enterprise("04613820"), enterprise("04613821")
+    _on_master(repo, {".github/privacy-allowlist.txt": f"value:{old}\n".encode()})
+    _commit(repo, {"old.py": f"x = '{old}'\n".encode()})
+    args = ["--repo", str(repo), "--base", "master"]
+    assert guard.main(args) == 0
+    _then_on_master(repo, {".github/privacy-allowlist.txt": f"value:{new}\n".encode()})
+    _commit(repo, {"new.py": f"x = '{new}'\n".encode()})
+    capsys.readouterr()
+    assert guard.main(args) == 1
+    out = capsys.readouterr().out
+    assert "::error file=old.py,line=1::" in out
+    assert "new.py" not in out and "changed by this branch" not in out
+
+
+def test_a_code_owner_is_one_the_base_names_now(repo, capsys):
+    number = enterprise("04613820")
+    _on_master(repo, {".github/CODEOWNERS": b"/.github/ @owner-one\n"})
+    _commit(repo, {".github/privacy-allowlist.txt": f"value:{number}\n".encode()})
+    _then_on_master(repo, {".github/CODEOWNERS": b"/.github/ @owner-two\n"})
+    args = ["--repo", str(repo), "--base", "master", "--approved-by"]
+    assert guard.main([*args, "owner-one"]) == 1
+    assert "a code owner (@owner-two) approves" in capsys.readouterr().out
+    assert guard.main([*args, "owner-two"]) == 0
+    capsys.readouterr()
+
+
+def test_an_approved_change_to_the_allowlist_starts_from_the_base_as_it_is_now(repo, capsys):
+    """The branch's copy still holds an entry the base has withdrawn since: approved as it is,
+    it would admit what that entry names."""
+    old, new = enterprise("04613820"), enterprise("04613821")
+    _on_master(
+        repo,
+        {
+            ".github/CODEOWNERS": b"/.github/ @owner-one\n",
+            ".github/privacy-allowlist.txt": f"value:{old}\n".encode(),
+        },
+    )
+    _commit(
+        repo,
+        {
+            ".github/privacy-allowlist.txt": f"value:{old}\nvalue:{new}\n".encode(),
+            "old.py": f"x = '{old}'\n".encode(),
+        },
+    )
+    _then_on_master(repo, {".github/privacy-allowlist.txt": b"# nothing\n"})
+    args = ["--repo", str(repo), "--base", "master", "--approved-by", "owner-one"]
+    assert guard.main(args) == 1
+    out = capsys.readouterr().out
+    assert "on the base branch since it started: rebase" in out
+    assert "::error file=old.py,line=1::" in out
+    assert "approved its latest commit" not in out
+    # A branch that holds the base's own copy brings no change to approve.
+    _commit(repo, {".github/privacy-allowlist.txt": b"# nothing\n", "old.py": None})
+    assert guard.main(["--repo", str(repo), "--base", "master"]) == 1
+    out = capsys.readouterr().out
+    assert "changed by this branch" not in out and "::error file=old.py,line=1::" in out
+
+
+def test_a_branch_from_an_older_base_meets_the_guard_the_base_has_now(repo, tmp_path_factory):
+    """The workflow's step, run as it is: the base's guard found nothing when the fork started,
+    and has been put right since. A fix to the guard holds for every open pull request."""
+    lenient = b'import sys  # takes "--from-fork"\nsys.exit(0)\n'
+    _on_master(repo, {".github/scripts/privacy_guard.py": lenient})
+    _commit(repo, {"notes.md": f"pay {iban('BE', '735004821066')}\n".encode()})
+    _by(repo, OUTSIDER, OUTSIDER)
+    _then_on_master(repo, {".github/scripts/privacy_guard.py": _SCRIPT.read_bytes()})
     result = _run_guard_step(repo, tmp_path_factory.mktemp("runner"), FROM_FORK="true")
     assert result.returncode == 1, result.stdout + result.stderr
-    assert "::error::" in result.stdout and "rebase it on" in result.stdout
+    assert "::error file=notes.md,line=1::" in result.stdout
+
+
+# The review and the key -------------------------------------------------------------------------
+
+#: The commit of the review action whose `src/github/operations/restore-config.ts` was read: on
+#: a pull request it deletes `.claude/`, `.mcp.json`, `.claude.json`, `.gitmodules`,
+#: `.ripgreprc`, `CLAUDE.md`, `CLAUDE.local.md` and `.husky/` from the checkout and takes them
+#: from the base branch, before Claude Code reads any of them.
+REVIEW_ACTION = "anthropics/claude-code-action@38c80c1a32cdbc0c6f34042464a0669d89363dde"
+
+
+def test_the_review_action_is_the_one_whose_restore_was_read():
+    """What keeps the API key from a pull request's own agent settings (a hook, a server, another
+    address for the API) is the action itself. Moving the pin means reading that file again in
+    the new version, then changing this test."""
+    review = _jobs("claude-review.yml")["review"]
+    action = next(s for s in review["steps"] if s.get("uses", "").startswith("anthropics/"))
+    assert action["uses"] == REVIEW_ACTION

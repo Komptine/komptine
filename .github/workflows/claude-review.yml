@@ -8,9 +8,16 @@
 # CLAUDE_REVIEW_MODEL, Opus by default.
 #
 # Nothing a pull request writes can make the review publish a secret: its rubric is REVIEW.md
-# from the base branch (the action restores CLAUDE.md from the base itself); it posts only through
-# the action's own comment and inline comments, which redact credentials; the commands it runs
-# get an environment without credentials; it reads nothing outside the checkout; it cannot commit.
+# from the base branch; it posts only through the action's own comment and inline comments, which
+# redact credentials; the commands it runs get an environment without credentials; it reads
+# nothing outside the checkout; it cannot commit.
+#
+# Nor can a pull request hand the key to its own agent settings (a hook, a server, another address
+# for the API): before Claude Code starts, the action deletes `.claude/`, `.mcp.json`,
+# `.claude.json`, `.gitmodules`, `.ripgreprc`, `CLAUDE.md`, `CLAUDE.local.md` and `.husky/` from
+# the checkout and takes them from the base branch. That is the action's doing, read in its
+# `src/github/operations/restore-config.ts` at the commit pinned below: whoever moves the pin
+# reads that file again in the new version (tests/test_privacy_guard.py holds the pin).
 name: Claude review
 
 on:

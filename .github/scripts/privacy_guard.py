@@ -8,9 +8,10 @@ A pull request from a fork adds ``--from-fork``, as CI does for one. With ``--al
 reads every file of the tree instead, as CI does on every push to master.
 
 On a pull request it reads every commit the branch adds, never the history before it: each
-commit's message, and the whole content of each file the commit adds or changes, taken from git's
-objects. A file the branch deletes or moves later is read all the same, and neither
-`.gitattributes` nor a diff driver can hide what a file holds. It fails on:
+commit's message, the names of its author and committer, and the whole content of each file the
+commit adds or changes, taken from git's objects. A file the branch deletes or moves later is
+read all the same, and neither `.gitattributes` nor a diff driver can hide what a file holds. It
+fails on:
 
 * a file of a kind that carries client documents or data (PDF, image, SVG, spreadsheet,
   database, SQL, JSON or log file, XBRL/XML filing, iXBRL, notebook, e-mail, archive, key,
@@ -29,17 +30,22 @@ objects. A file the branch deletes or moves later is read all the same, and neit
 * once the allowlist names the identities that may commit (`identity:` lines, the noreply
   addresses of the accounts that commit here), a commit whose author or committer is
   anyone else: a commit keeps its addresses for good. From a fork (``--from-fork``) a commit
-  may carry any GitHub noreply address instead, and GitHub itself as the committer of what is
-  done on its website — never a person's or a company's own address;
-* from a fork, any change under `.github/`: the checks, the workflows that run them and the
-  allowlist are the maintainers'.
+  may carry instead any GitHub noreply address an account can have, and GitHub itself as the
+  committer of what is done on its website — never a person's or a company's own address;
+* a commit whose author or committer line cannot be read;
+* from a fork, a commit that does not hold `.github/` as the base it builds on does, however
+  the path is spelled and whatever merge brought it there: the checks, the workflows that run
+  them and the allowlist are the maintainers'. So are the settings an agent runs with
+  (`.mcp.json`, `.claude.json`, `.claude/settings*`).
 
-This guard is the only gate. CI runs this script as the merge base has it, so a branch that
-changes it cannot weaken the check that runs on it.
+This guard is the only gate. CI runs this script as the base branch has it now, not as the
+branch or the commit it started from has it: a branch cannot weaken the check that runs on it,
+nor keep an older one.
 
-The allowlist (`.github/privacy-allowlist.txt`) is read from the merge base, never from the
-branch. A branch that changes it fails until a code owner of the allowlist (`.github/CODEOWNERS`)
-has approved its latest commit; CI passes the approvals with `--approved-by`.
+The allowlist (`.github/privacy-allowlist.txt`) is the base branch's too, as it stands, never
+the branch's. A branch of the repository that changes it fails until a code owner of the
+allowlist (`.github/CODEOWNERS`, as the base branch has it) has approved its latest commit; CI
+passes the approvals with `--approved-by`. A fork's change to it is never taken.
 
 Values are printed masked. Names of real people and companies cannot be recognised by a pattern:
 the reviewers look for those.
@@ -109,8 +115,13 @@ _ENTERPRISE_PATTERNS = (
     ),
     # 0123.456.749, 0123 456 749, 0123-456-749, 0123/456/749, and the nine digits 123.456.749
     re.compile(rf"(?<![\d.,])([01]?\d{{3}}{_GROUP_SEP}+\d{{3}}{_GROUP_SEP}+\d{{3}})(?!\d|[.,]\d)"),
-    # 0123456749: ten bare digits, starting with 0 or 1; or nine (123456749)
-    re.compile(r"(?<![\d.+/])([01]\d{9}|\d{9})(?![\d./])"),
+    # 0123456749: ten bare digits, starting with 0 or 1; or nine (123456749). Not the id of
+    # a GitHub account in its noreply address (`123456749+login@users.noreply.github.com`,
+    # which GitHub writes in a `Co-authored-by:` trailer): one id in 97 has the right key.
+    re.compile(
+        r"(?<![\d.+/])([01]\d{9}|\d{9})"
+        r"(?![\d./]|\+[^@\s]*@(?i:users\.noreply\.github\.com))"
+    ),
 )
 # A run of digit groups, one space, dash, dot or slash between two of them: a national register
 # number is read out of consecutive groups whose lengths are a way of writing it
@@ -616,10 +627,17 @@ class _Objects:
         return text_of(self.read(name))
 
 
-_IDENTITY = re.compile(rb"^(author|committer) .*<([^<>]*)> \d+ [+-]\d{4}$", re.M)
+#: What follows `author ` or `committer ` in a commit: the name, the address, the date. Git
+#: takes the first `<…>` of the line for the address, where a looser pattern would take the
+#: last: a line that is not exactly this one is reported, never guessed at.
+_IDENTITY = re.compile(rb"([^<>\n]*)<([^<>\n]*)> \d+ [+-]\d{4}")
 #: The address GitHub gives an account that keeps its own private: `ID+login@…`, or the older
-#: `login@…`.
-_GITHUB_NOREPLY = re.compile(r"[^@\s]+@users\.noreply\.github\.com", re.IGNORECASE)
+#: `login@…`; an app's login ends in `[bot]`. A login is letters and digits, with single
+#: hyphens inside: an address no account can have (a first and a last name with a dot) is not
+#: one.
+_GITHUB_NOREPLY = re.compile(
+    r"(?:\d+\+)?[a-z0-9]+(?:-[a-z0-9]+)*(?:\[bot\])?@users\.noreply\.github\.com", re.IGNORECASE
+)
 #: GitHub's own address: the committer of what is done on its website (a suggestion applied, a
 #: branch updated with its base), never an author.
 _GITHUB_ITSELF = re.compile(r"noreply@github\.com", re.IGNORECASE)
@@ -627,8 +645,40 @@ _NOT_NAMED = "is none of the allowlist's identities"
 _NOT_NOREPLY = "has no GitHub noreply address"
 #: The checks, the workflows that run them and the allowlist: `.github/CODEOWNERS` names who
 #: owns them.
-_CHECKS = ".github/"
+_CHECKS = ".github"
 _NOT_A_FORKS = "changed by a pull request from a fork: the checks are the maintainers'"
+#: What an agent reads in a checkout before anything else, and acts on: the commands to run
+#: (hooks, servers) and where to send its key.
+_AGENT_SETTINGS = (
+    "changed by a pull request from a fork: the settings an agent runs with are the maintainers'"
+)
+
+
+def _folded(name: str) -> str:
+    """One name of a path as a file system that folds names holds it (NTFS, APFS, HFS+):
+    without invisible characters, an NTFS stream (``name:stream``) or trailing dots and
+    spaces, and in one case."""
+    visible = "".join(ch for ch in name if unicodedata.category(ch) != "Cf")
+    # Upper case first, as NTFS folds: a dotless ı is an I there.
+    return visible.split(":", 1)[0].rstrip(". ").upper().lower()
+
+
+def _maintainers_own(path: str) -> str | None:
+    """Why a pull request from a fork may not change ``path``, or None if it may.
+
+    `.github` is matched as any file system resolves it, its short NTFS name included
+    (``GITHUB~1``): on Windows or macOS a checkout writes `.GitHub/x` into `.github/`. In its
+    place, a file, a link or a submodule counts too.
+    """
+    *folders, name = map(_folded, re.split(r"[/\\]", path))
+    top = folders[0] if folders else name
+    if top == _CHECKS or re.fullmatch(r"github~\d+", top):
+        return _NOT_A_FORKS
+    if name in (".mcp.json", ".claude.json") or (
+        folders[-1:] == [".claude"] and name.startswith("settings")
+    ):
+        return _AGENT_SETTINGS
+    return None
 
 
 def _may_commit(role: str, email: str, allow: Allowlist, from_fork: bool) -> bool:
@@ -643,20 +693,30 @@ def _may_commit(role: str, email: str, allow: Allowlist, from_fork: bool) -> boo
 
 
 def _identities(headers: bytes, allow: Allowlist, from_fork: bool = False) -> list[Finding]:
-    """The author and committer of a commit who may not be either.
+    """What is wrong with the author and the committer of a commit.
 
-    On a branch of the repository: anyone the allowlist's identities do not name, so that an
-    account a maintainer did not mean to commit with never signs a commit. From a fork: anyone
-    who is neither one of them nor under a GitHub noreply address, GitHub itself being allowed
-    as the committer. Nobody is checked until the allowlist names an identity.
+    Their names are read like a line of the message: a commit keeps them for good, like its
+    addresses. Who may be either: on a branch of the repository, only those the allowlist's
+    identities name, so that an account a maintainer did not mean to commit with never signs a
+    commit; from a fork, one of them or anyone under a GitHub noreply address, GitHub itself
+    being allowed as the committer. Nobody's address is checked until the allowlist names an
+    identity. A commit that does not hold one line for each, written as git writes it, is
+    reported: what cannot be read is not passed.
     """
-    if not allow.identities:
-        return []
     why = _NOT_NOREPLY if from_fork else _NOT_NAMED
-    found = []
-    for role_raw, email_raw in _IDENTITY.findall(headers):
-        role, email = role_raw.decode(), email_raw.decode("utf-8", "replace").strip()
-        if not _may_commit(role, email, allow, from_fork):
+    found: list[Finding] = []
+    for role in ("author", "committer"):
+        lines = re.findall(rb"^%b (.*)$" % role.encode(), headers, re.M)
+        identity = _IDENTITY.fullmatch(lines[0]) if len(lines) == 1 else None
+        if identity is None:
+            found.append(Finding(None, None, f"{role} line cannot be read", ""))
+            continue
+        name, email = (part.decode("utf-8", "replace").strip() for part in identity.groups())
+        found += [
+            replace(finding, line=None, kind=f"{role}'s name: {finding.kind}")
+            for finding in scan_line(None, 0, name, allow)
+        ]
+        if allow.identities and not _may_commit(role, email, allow, from_fork):
             found.append(Finding(None, None, f"{role} {why}", email))
     return found
 
@@ -684,6 +744,24 @@ def _tree_changes(repo: Path, parent: str | None, commit: str) -> dict[str, tupl
     return changes
 
 
+def _maintainers_paths(repo: Path, base: str, commit: str) -> list[tuple[str, str]]:
+    """The maintainers' paths that ``commit`` does not hold as the base it builds on does (its
+    merge base with ``base``), each with the reason.
+
+    Compared with that base and not with the commit's parents: a merge that keeps the fork's
+    side of `.github/` (``git merge -s ours``), or takes it from an older base, differs there
+    from one of its parents in nothing. A branch updated with its base holds the base's files,
+    and reports nothing.
+    """
+    builds_on = subprocess.run(["git", "merge-base", base, commit], cwd=repo, capture_output=True)
+    if builds_on.returncode:  # no history in common: all it holds is its own
+        listed = _git(repo, "ls-tree", "-r", "-z", "--name-only", commit).split(b"\0")[:-1]
+        paths = [path.decode("utf-8", "replace") for path in listed]
+    else:
+        paths = list(_tree_changes(repo, builds_on.stdout.decode().strip(), commit))
+    return [(path, why) for path in sorted(paths) if (why := _maintainers_own(path))]
+
+
 def _scan_file(
     objects: _Objects, path: str, status: str, new: str, olds: list[str], allow: Allowlist
 ) -> list[Finding]:
@@ -708,11 +786,13 @@ def _scan_file(
 def scan(
     repo: Path, base: str, head: str, allow: Allowlist, from_fork: bool = False
 ) -> list[Finding]:
-    """Everything the commits of ``base..head`` add: their messages and their files.
+    """Everything the commits of ``base..head`` add: their messages, who made them and their
+    files.
 
     A merge commit adds only what none of its parents has, so updating a branch with its base
     reports nothing of the base. ``from_fork``: the commits are an outside contributor's, who
-    commits under a GitHub noreply address and changes nothing under `.github/`.
+    commits under a GitHub noreply address, and none of them holds anything of the
+    maintainers' (`.github/`, an agent's settings) otherwise than the base it builds on.
     """
     findings: list[Finding] = []
     seen: set[tuple[str | None, ...]] = set()
@@ -725,11 +805,14 @@ def scan(
                 for f in _identities(headers, allow, from_fork)
                 + scan_lines(None, lines, set(range(len(lines))), allow)
             ]
+            if from_fork:  # a deletion included
+                found += [
+                    Finding(path, None, why, "", commit)
+                    for path, why in _maintainers_paths(repo, base, commit)
+                ]
             changes = [_tree_changes(repo, parent, commit) for parent in parents or [None]]
             for path in sorted(set(changes[0]).intersection(*changes[1:])):
                 status, mode, _old, new = changes[0][path]
-                if from_fork and path.startswith(_CHECKS):  # a deletion included
-                    found.append(Finding(path, None, _NOT_A_FORKS, "", commit))
                 if status == "D" or mode == "160000":  # deleted, or a submodule
                     continue
                 olds = [change[path][2] for change in changes]
@@ -776,7 +859,7 @@ def main(argv: list[str] | None = None) -> int:
         "--from-fork",
         action="store_true",
         help="The pull request comes from a fork: its commits carry a GitHub noreply address, "
-        "and it changes nothing under .github/.",
+        "and it changes nothing under .github/ nor an agent's settings.",
     )
     parser.add_argument(
         "--approved-by",
@@ -794,20 +877,33 @@ def main(argv: list[str] | None = None) -> int:
         return _report(scan_tree(repo, args.head, allow))
     merge_base = _git(repo, "merge-base", args.base, args.head).decode().strip()
     with _Objects(repo) as objects:
+        held = objects.text(f"{args.base}:{ALLOWLIST}")
         before = objects.text(f"{merge_base}:{ALLOWLIST}")
         after = objects.text(f"{args.head}:{ALLOWLIST}")
         # Until the base has a CODEOWNERS, the branch that adds it names the owners.
-        owners_file = objects.text(f"{merge_base}:{CODEOWNERS}")
+        owners_file = objects.text(f"{args.base}:{CODEOWNERS}")
         if owners_file is None:
             owners_file = objects.text(f"{args.head}:{CODEOWNERS}") or ""
 
     findings: list[Finding] = []
-    allowlist = before
-    if after != before:
+    # In force: the allowlist of the base branch as it stands, wherever the branch started. An
+    # entry withdrawn since admits nothing more, and an owner removed since approves nothing.
+    allowlist = held
+    # A fork's change to the allowlist is never taken, whoever approves its pull request: the
+    # scan reports it with the rest of `.github/`. A branch whose copy is the base's own brings
+    # no change to approve.
+    if after not in (before, held) and not args.from_fork:
         owners = sorted(code_owners(owners_file, ALLOWLIST), key=str.lower)
         approvals = {login.lower() for login in args.approved_by}
         approvers = [owner for owner in owners if owner.lower() in approvals]
-        if approvers:
+        if before != held:
+            # The branch's copy may still hold what the base has withdrawn.
+            why = (
+                "changed by this branch, and on the base branch since it started: rebase the "
+                "branch, so that a code owner approves the change that merges"
+            )
+            findings.append(Finding(ALLOWLIST, None, why, ""))
+        elif approvers:
             allowlist = after
             print(
                 f"::notice file={ALLOWLIST}::The allowlist changes in this pull request: "

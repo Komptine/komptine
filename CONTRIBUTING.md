@@ -127,8 +127,8 @@ with the names changed. One that must be committed goes where
 
 **The privacy guard** ([`.github/scripts/privacy_guard.py`](.github/scripts/privacy_guard.py), run
 by you before every push and by `.github/workflows/privacy.yml` where Actions is enabled) reads
-every commit of the pull request: its message, and the whole of each file it adds or changes,
-even one that a later commit deletes or moves. It fails on:
+every commit of the pull request: its message, the names of its author and committer, and the
+whole of each file it adds or changes, even one that a later commit deletes or moves. It fails on:
 
 - a PDF, image, spreadsheet, CSV, database, XBRL/XML, e-mail, archive, `.env` or `users.json`, or
   any other binary file, outside the paths
@@ -140,9 +140,11 @@ even one that a later commit deletes or moves. It fails on:
   variable. gitleaks scans the commits for many more kinds.
 
 When it flags something truly synthetic or public, add that exact value or path to the allowlist
-with a comment. The guard reads the allowlist from the base branch, never from your pull request:
-a pull request that changes it fails until a code owner ([`.github/CODEOWNERS`](.github/CODEOWNERS))
-has approved its latest commit and re-run the check. Never allowlist real data — replace it.
+with a comment. CI runs the guard, and reads the allowlist, as the base branch has them now: never
+from your pull request, nor from the commit it started from. A pull request that changes the
+allowlist fails until a code owner ([`.github/CODEOWNERS`](.github/CODEOWNERS)) has approved its
+latest commit and re-run the check; if the allowlist has changed on the base branch since the
+branch started, rebase first. Never allowlist real data — replace it.
 
 If client data reached a commit anyway, deleting it in a new commit is not enough, since the guard
 reads every commit: tell a maintainer, because the branch has to be rewritten before it is merged.
@@ -165,8 +167,8 @@ comes first, and is the place to ask.
 - **One issue, one pull request.** The issue exists first, with its synthetic reproduction; the
   pull request closes it and does nothing else.
 - **Branch from komptine's current `master`**, in your fork (an agent names the branch
-  `agent/<issue>-<slug>`), and open the pull request against `master`. The guard is read from
-  the commit your branch starts from: one that starts from an older `master` is rebased first.
+  `agent/<issue>-<slug>`), and open the pull request against `master`. CI runs the guard, and
+  reads the allowlist, as the current `master` has them, wherever your branch starts from.
 - **Commit under your GitHub noreply address**, as author and as committer. A commit keeps its
   addresses for good, so the privacy guard refuses any other one:
 
@@ -176,12 +178,18 @@ comes first, and is the place to ask.
 
   GitHub shows yours under Settings → Emails, once it keeps your e-mail addresses private.
   GitHub's own address is accepted as the committer of what you do on its website (a suggestion
-  applied, a branch updated), never as the author. AI-written commits end with the agent's
+  applied, a branch updated), never as the author. The address is the one GitHub gives your
+  account, never one made up from a name, and the name in your commits is read like their
+  message: no address and no identifier in it. AI-written commits end with the agent's
   `Co-Authored-By:` trailer.
 - **Change nothing under `.github/`.** The checks, the workflows that run them and the allowlist
-  are the maintainers', and the guard reports any change there. When it flags a value or a file
-  of yours that is synthetic or public, say so in the pull request: a maintainer adds it to the
-  allowlist.
+  are the maintainers', and the guard reports any commit that does not hold them as the `master`
+  it builds on does, however the path is spelled. So update your branch by rebasing it on
+  `master`, or by merging `master` as it is: a merge that keeps your side of `.github/` is
+  reported. The settings an agent runs with (`.mcp.json`, `.claude.json`, `.claude/settings*`)
+  are the maintainers' too. When the guard flags a value or a file of yours that is synthetic or
+  public, say so in the pull request: a maintainer adds it to the allowlist, and no approval
+  admits what a fork writes there.
 - **Run the checks of « Before you push »**, with the guard reading your branch as a fork's, and
   say in the pull request what ran and with what result:
 
@@ -222,14 +230,16 @@ and approved the run, and the Claude review does not run on a fork
 - **A pull request from a fork runs no workflow until a maintainer approves the run** (the
   repository holds every run of an outside contributor). The workflow files of such a run are the
   pull request's own, so the maintainer reads the diff first, and approves no run of a pull
-  request that changes anything under `.github/` (the guard reports it too, once it runs). An
+  request that changes anything under `.github/` or an agent's settings (the guard reports it
+  too, once it runs). An
   agent approves a run only when its maintainer tells it to. Before merging, the maintainer also
   finds in the description the licence statement of [From a fork](#from-a-fork).
 - **A pull request from a fork is not reviewed automatically**: GitHub gives its workflows no secrets,
   so the review job is skipped and the check `review (not run on a fork)` says so. A maintainer reviews it against `REVIEW.md` by hand, or has Claude review it: after
   reading the diff, and only if it changes nothing under `.github/` (the workflows of a branch of
-  this repository run with its secrets), the maintainer pushes it to a branch here and opens a pull
-  request from that branch, which the review runs on:
+  this repository run with its secrets) nor an agent's settings (`.mcp.json`, `.claude.json`,
+  `.claude/settings*`), the maintainer pushes it to a branch here and opens a pull request from
+  that branch, which the review runs on:
 
   ```bash
   git fetch origin pull/<N>/head
@@ -239,7 +249,11 @@ and approved the run, and the Claude review does not run on a fork
 
   The review lands on that pull request; close it and delete the branch once it is read. Its
   `client data` check fails on the contributor's address, since a branch of this repository
-  takes the allowlist's identities alone: the pull request that merges is the fork's own.
+  takes the allowlist's identities alone: the pull request that merges is the fork's own. The
+  review reads `.claude/`, `.mcp.json` and `CLAUDE.md` as the base branch has them, not as the
+  pull request does: the review action replaces them before Claude Code starts, so a pull
+  request's own hooks, servers or API address never meet the key
+  ([`claude-review.yml`](.github/workflows/claude-review.yml) says where that was read).
 - A maintainer's account other than the author's approves and merges, **by rebase**, on its owner's go: never by
   squash or a merge commit. Every commit of the pull request enters `master` with its message, which
   is why the privacy guard reads every commit a branch adds, messages included.
@@ -256,7 +270,8 @@ and approved the run, and the Claude review does not run on a fork
 - **Commit identities**: the allowlist's `identity:` lines name the noreply addresses of the
   accounts that may commit. Once it names one, the privacy guard refuses a commit whose author or
   committer is anyone else; with none, it does not check who commits. A pull request from a fork
-  is read otherwise: any GitHub noreply address, and nothing changed under `.github/`.
+  is read otherwise: any GitHub noreply address an account can have, and nothing changed under
+  `.github/` nor in an agent's settings.
 - **Workflow runs from forks** (Settings → Actions → General): approval required for every
   outside contributor's run, so that none starts before a maintainer has read the pull request;
   read-only workflow permissions; Actions may not approve pull requests.

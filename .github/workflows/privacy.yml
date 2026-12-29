@@ -56,29 +56,25 @@ jobs:
           gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews"
           --jq '.[] | select(.state == "APPROVED" and .commit_id == env.HEAD_SHA) | .user.login'
           > "$RUNNER_TEMP/approved-by"
-      # The guard is the merge base's script, never the pull request's, as the gitleaks job
-      # takes its configuration: a pull request that changes the script cannot weaken the
-      # check that runs on it, nor drop the code owner's approval it requires for a change to
-      # the allowlist. A change to this workflow needs a code owner's review (branch
+      # The guard is the base branch's script as it stands now, never the pull request's nor
+      # the one of the commit the pull request started from, as the gitleaks job takes its
+      # configuration: a pull request cannot weaken the check that runs on it, keep an older
+      # one by starting from an older commit, nor drop the code owner's approval a change to
+      # the allowlist requires. A change to this workflow needs a code owner's review (branch
       # protection, CONTRIBUTING.md).
       # A pull request from a fork is read as one (--from-fork): its commits carry a GitHub
       # noreply address, where a branch of this repository takes the allowlist's identities
-      # alone, and it changes nothing under .github/. One that starts from a master older than
-      # that option is rebased first.
+      # alone, and it changes nothing under .github/.
       - name: Privacy guard, as the base branch has it
         env:
           BASE_REF: ${{ github.base_ref }}
           FROM_FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
         run: |
-          base=$(git merge-base "origin/$BASE_REF" HEAD)
+          base=$(git rev-parse "origin/$BASE_REF")
           git show "$base:.github/scripts/privacy_guard.py" > "$RUNNER_TEMP/privacy_guard.py"
           mapfile -t approvers < "$RUNNER_TEMP/approved-by"
           fork=()
           if [ "$FROM_FORK" = "true" ]; then
-            if ! grep -q -- '"--from-fork"' "$RUNNER_TEMP/privacy_guard.py"; then
-              echo "::error::This pull request starts from a master that read no pull request from a fork: rebase it on the current $BASE_REF."
-              exit 1
-            fi
             fork=(--from-fork)
           fi
           python "$RUNNER_TEMP/privacy_guard.py" --base "origin/$BASE_REF" \
@@ -107,9 +103,9 @@ jobs:
         env:
           BASE_REF: ${{ github.base_ref }}
         run: |
-          # The configuration and the ignore list are the base branch's, and a gitleaks:allow
-          # comment counts for nothing: a pull request cannot silence gitleaks.
-          base=$(git merge-base "origin/$BASE_REF" HEAD)
+          # The configuration and the ignore list are the base branch's as it stands now, and
+          # a gitleaks:allow comment counts for nothing: a pull request cannot silence gitleaks.
+          base=$(git rev-parse "origin/$BASE_REF")
           for file in .gitleaks.toml .gitleaksignore; do
             if git cat-file -e "$base:$file" 2>/dev/null; then
               git show "$base:$file" > "$file"
