@@ -41,7 +41,7 @@ from komptine.db import (
     sql_money_sum,
 )
 from komptine.exceptions import KomptineError
-from komptine.locked_years import watch, years_read_through
+from komptine.locked_years import hold, years_read_through
 from komptine.utils import export_file, export_response
 
 logger = logging.getLogger("komptine.api")
@@ -1662,23 +1662,22 @@ def create_app() -> FastAPI:
                 set_company(conn, {key: body.value}, username=username)
             else:
                 # A setting has no date: the figures of every year read it.
-                judge_locked_years = watch(conn, f"Setting {key}")
-                old = conn.execute(
-                    "SELECT value FROM company_info WHERE key = ?", (key,)
-                ).fetchone()
-                conn.execute(
-                    "INSERT OR REPLACE INTO company_info (key, value) VALUES (?, ?)",
-                    (key, body.value),
-                )
-                log_audit(
-                    conn,
-                    username,
-                    "update",
-                    "company_info",
-                    key,
-                    {"value": {"old": old["value"] if old else None, "new": body.value}},
-                )
-                judge_locked_years()
+                with hold(conn, f"Setting {key}") as conn:
+                    old = conn.execute(
+                        "SELECT value FROM company_info WHERE key = ?", (key,)
+                    ).fetchone()
+                    conn.execute(
+                        "INSERT OR REPLACE INTO company_info (key, value) VALUES (?, ?)",
+                        (key, body.value),
+                    )
+                    log_audit(
+                        conn,
+                        username,
+                        "update",
+                        "company_info",
+                        key,
+                        {"value": {"old": old["value"] if old else None, "new": body.value}},
+                    )
             conn.commit()
             stored = conn.execute("SELECT value FROM company_info WHERE key = ?", (key,)).fetchone()
             return {"key": key, "value": stored["value"] if stored else None}
@@ -2676,7 +2675,15 @@ def create_app() -> FastAPI:
                     "one more document on a payment booked on several accounts that "
                     "carries a document of that year, a setting, a vehicle, an asset's "
                     "investment-deduction category or a tax decision that changes its "
-                    "provision. A BNB-filed year takes a tax decision once the provision "
+                    "provision. A year's balances open the next, so the same holds for "
+                    "an entry, a document, an asset or a position of a year before the "
+                    "closed one, and an allow_filed_year correction is refused while a "
+                    "year after the filed one is closed (reopen that year first). For a "
+                    "company whose VAT returns komptine prepares, a closed quarter reads "
+                    "its documents for their date alone: a document recorded, marked as a "
+                    "duplicate or as not an invoice, a counterparty rule or a "
+                    "regularisation that would move its grids is refused the same way. "
+                    "A BNB-filed year takes a tax decision once the provision "
                     "of its deposit is recorded (komptine biztax set-filed-provision): "
                     "it keeps that figure and the difference goes to the first exercise "
                     "not filed. To "
@@ -5357,8 +5364,8 @@ def create_app() -> FastAPI:
         The headline amounts, the lines, one audit row (``replace_vat_lines``,
         the old and new lines and amounts) when a value changes, then the
         document's allocations recalculated against its new gross.  The
-        caller commits, after the judge of ``locked_years.watch``: the document
-        can sit on an entry a closed year reads.
+        caller commits, inside ``locked_years.hold``: the document can sit on an
+        entry a closed year reads.
         """
         from komptine.audit import log_audit
         from komptine.matching import recalculate_document_allocations
@@ -5894,62 +5901,60 @@ def create_app() -> FastAPI:
                             f"Fix the supplier VAT or choose the matching entity.",
                         )
 
-            judge_locked_years = watch(
+            with hold(
                 conn,
                 f"Changing document {doc_id}",
                 lambda: years_read_through(conn, document_ids=[doc_id]),
-            )
-            if updates:
-                old_values = {k: getattr(doc, k, None) for k in updates}
-                changes = {
-                    k: {"old": old_values[k], "new": v}
-                    for k, v in updates.items()
-                    if str(old_values[k] or "") != str(v or "")
-                }
+            ) as conn:
+                if updates:
+                    old_values = {k: getattr(doc, k, None) for k in updates}
+                    changes = {
+                        k: {"old": old_values[k], "new": v}
+                        for k, v in updates.items()
+                        if str(old_values[k] or "") != str(v or "")
+                    }
 
-                set_clause = ", ".join(f"{k} = ?" for k in updates)
-                values = list(updates.values()) + [doc_id]
-                conn.execute(
-                    f"UPDATE documents SET {set_clause} WHERE id = ?",
-                    values,
-                )
-
-                if changes:
-                    username = require_authenticated_user(request)
-                    log_audit(conn, username, "update", "document", doc_id, changes)
-
-            if not_invoice_input is not None:
-                # Own writer: mandatory reason in the audit entry, and refuses to
-                # exclude a document that is still a payment's pièce justificative.
-                set_not_invoice_or_assimilated(
-                    conn,
-                    doc_id,
-                    value=not_invoice_input,
-                    username=require_authenticated_user(request),
-                    reason=body.not_invoice_reason,
-                )
-
-            if vat_lines_replacement is not None:
-                _write_vat_lines_replacement(conn, doc_id, vat_lines_replacement)
-
-            # Recompute composite_hash if identifying fields changed
-            hash_fields = {"supplier_or_customer", "document_number", "document_date"}
-            if updates.keys() & hash_fields:
-                from komptine.utils import compute_composite_hash
-
-                updated_doc = get_document(conn, doc_id)
-                new_hash = compute_composite_hash(
-                    updated_doc.supplier_or_customer,
-                    updated_doc.document_number,
-                    updated_doc.document_date,
-                )
-                if new_hash != updated_doc.composite_hash:
+                    set_clause = ", ".join(f"{k} = ?" for k in updates)
+                    values = list(updates.values()) + [doc_id]
                     conn.execute(
-                        "UPDATE documents SET composite_hash = ? WHERE id = ?",
-                        (new_hash, doc_id),
+                        f"UPDATE documents SET {set_clause} WHERE id = ?",
+                        values,
                     )
 
-            judge_locked_years()
+                    if changes:
+                        username = require_authenticated_user(request)
+                        log_audit(conn, username, "update", "document", doc_id, changes)
+
+                if not_invoice_input is not None:
+                    # Own writer: mandatory reason in the audit entry, and refuses to
+                    # exclude a document that is still a payment's pièce justificative.
+                    set_not_invoice_or_assimilated(
+                        conn,
+                        doc_id,
+                        value=not_invoice_input,
+                        username=require_authenticated_user(request),
+                        reason=body.not_invoice_reason,
+                    )
+
+                if vat_lines_replacement is not None:
+                    _write_vat_lines_replacement(conn, doc_id, vat_lines_replacement)
+
+                # Recompute composite_hash if identifying fields changed
+                hash_fields = {"supplier_or_customer", "document_number", "document_date"}
+                if updates.keys() & hash_fields:
+                    from komptine.utils import compute_composite_hash
+
+                    updated_doc = get_document(conn, doc_id)
+                    new_hash = compute_composite_hash(
+                        updated_doc.supplier_or_customer,
+                        updated_doc.document_number,
+                        updated_doc.document_date,
+                    )
+                    if new_hash != updated_doc.composite_hash:
+                        conn.execute(
+                            "UPDATE documents SET composite_hash = ? WHERE id = ?",
+                            (new_hash, doc_id),
+                        )
             conn.commit()
 
             from komptine.year_close import year_lock
@@ -6011,13 +6016,12 @@ def create_app() -> FastAPI:
                 new_date=None,
                 allow_empty=True,
             )
-            judge_locked_years = watch(
+            with hold(
                 conn,
                 f"Replacing the VAT lines of document {doc_id}",
                 lambda: years_read_through(conn, document_ids=[doc_id]),
-            )
-            _write_vat_lines_replacement(conn, doc_id, replacement)
-            judge_locked_years()
+            ) as conn:
+                _write_vat_lines_replacement(conn, doc_id, replacement)
             conn.commit()
 
             doc = get_document(conn, doc_id)
@@ -6503,54 +6507,52 @@ def create_app() -> FastAPI:
                     allow_empty=False,
                 )
 
-            judge_locked_years = watch(
+            with hold(
                 conn,
                 f"Changing document {doc_id}",
                 lambda: years_read_through(conn, document_ids=[doc_id]),
-            )
-            if field_updates:
-                set_clause = ", ".join(f"{k} = ?" for k in field_updates)
-                values = list(field_updates.values()) + [doc_id]
-                conn.execute(
-                    f"UPDATE documents SET {set_clause} WHERE id = ?",
-                    values,
-                )
-                changes = {
-                    k: {"old": getattr(doc, k, None), "new": v}
-                    for k, v in field_updates.items()
-                    if str(getattr(doc, k, None) or "") != str(v or "")
-                }
-                if changes:
-                    from komptine.audit import log_audit
-                    from komptine.auth import require_authenticated_user
-
-                    changes["source"] = {"old": None, "new": "apply-reparse"}
-                    log_audit(
-                        conn,
-                        require_authenticated_user(request),
-                        "update",
-                        "document",
-                        doc_id,
-                        changes,
+            ) as conn:
+                if field_updates:
+                    set_clause = ", ".join(f"{k} = ?" for k in field_updates)
+                    values = list(field_updates.values()) + [doc_id]
+                    conn.execute(
+                        f"UPDATE documents SET {set_clause} WHERE id = ?",
+                        values,
                     )
+                    changes = {
+                        k: {"old": getattr(doc, k, None), "new": v}
+                        for k, v in field_updates.items()
+                        if str(getattr(doc, k, None) or "") != str(v or "")
+                    }
+                    if changes:
+                        from komptine.audit import log_audit
+                        from komptine.auth import require_authenticated_user
 
-            if vat_lines_replacement is not None:
-                _write_vat_lines_replacement(conn, doc_id, vat_lines_replacement)
+                        changes["source"] = {"old": None, "new": "apply-reparse"}
+                        log_audit(
+                            conn,
+                            require_authenticated_user(request),
+                            "update",
+                            "document",
+                            doc_id,
+                            changes,
+                        )
 
-            # Recompute composite_hash if identifying fields changed
-            updated_doc = get_document(conn, doc_id)
-            new_hash = compute_composite_hash(
-                updated_doc.supplier_or_customer,
-                updated_doc.document_number,
-                updated_doc.document_date,
-            )
-            if new_hash != updated_doc.composite_hash:
-                conn.execute(
-                    "UPDATE documents SET composite_hash = ? WHERE id = ?",
-                    (new_hash, doc_id),
+                if vat_lines_replacement is not None:
+                    _write_vat_lines_replacement(conn, doc_id, vat_lines_replacement)
+
+                # Recompute composite_hash if identifying fields changed
+                updated_doc = get_document(conn, doc_id)
+                new_hash = compute_composite_hash(
+                    updated_doc.supplier_or_customer,
+                    updated_doc.document_number,
+                    updated_doc.document_date,
                 )
-
-            judge_locked_years()
+                if new_hash != updated_doc.composite_hash:
+                    conn.execute(
+                        "UPDATE documents SET composite_hash = ? WHERE id = ?",
+                        (new_hash, doc_id),
+                    )
             conn.commit()
 
             if "supplier_or_customer" in field_updates or "supplier_vat" in field_updates:
@@ -7857,45 +7859,43 @@ def create_app() -> FastAPI:
             allocated = min(remaining_entry, remaining_doc).quantize(Decimal("0.01"))
 
             # The entry's other documents share its lines with the new one: the years
-            # that read them stay as they are. The link's own year is the caller's
-            # decision under the filed-year override, and is open after a reopening.
-            judge_locked_years = watch(
+            # that read them stay as they are, and so do the years after the link's
+            # own. That one is the caller's decision under the filed-year override,
+            # and is open after a reopening.
+            with hold(
                 conn,
                 f"Linking document {body.document_id} to entry {entry_id}",
-                lambda: (
-                    years_read_through(conn, entry_ids=[entry_id])
-                    - ({vat_year} if body.allow_filed_year else set())
-                ),
-            )
-            if reopen:  # committed with the link below, or not at all
-                reopen_year(conn, vat_year, reopened_by=username, reason=body.reason)
-            conn.execute(
-                "INSERT INTO entry_document_links "
-                "(entry_id, document_id, allocated_amount, vat_date) "
-                "VALUES (?, ?, ?, ?)",
-                (entry_id, body.document_id, str(allocated), body.vat_date),
-            )
-            link_changes = {
-                "entry_id": {"old": None, "new": entry_id},
-                "document_id": {"old": None, "new": body.document_id},
-                "allocated_amount": {"old": None, "new": str(allocated)},
-                "vat_date": {"old": None, "new": body.vat_date},
-            }
-            if body.allow_filed_year or reopen:
-                link_changes["reason"] = body.reason.strip()
-            if body.allow_filed_year:
-                link_changes["allow_filed_year"] = {"old": None, "new": True}
-            if reopen:
-                link_changes["reopen_closed_year"] = {"old": None, "new": True}
-            log_audit(
-                conn,
-                username,
-                "create",
-                "entry_document_link",
-                entry_id,
-                link_changes,
-            )
-            judge_locked_years()
+                lambda: years_read_through(conn, entry_ids=[entry_id]) | {vat_year},
+                exempt={vat_year} if body.allow_filed_year else (),
+            ) as conn:
+                if reopen:  # committed with the link below, or not at all
+                    reopen_year(conn, vat_year, reopened_by=username, reason=body.reason)
+                conn.execute(
+                    "INSERT INTO entry_document_links "
+                    "(entry_id, document_id, allocated_amount, vat_date) "
+                    "VALUES (?, ?, ?, ?)",
+                    (entry_id, body.document_id, str(allocated), body.vat_date),
+                )
+                link_changes = {
+                    "entry_id": {"old": None, "new": entry_id},
+                    "document_id": {"old": None, "new": body.document_id},
+                    "allocated_amount": {"old": None, "new": str(allocated)},
+                    "vat_date": {"old": None, "new": body.vat_date},
+                }
+                if body.allow_filed_year or reopen:
+                    link_changes["reason"] = body.reason.strip()
+                if body.allow_filed_year:
+                    link_changes["allow_filed_year"] = {"old": None, "new": True}
+                if reopen:
+                    link_changes["reopen_closed_year"] = {"old": None, "new": True}
+                log_audit(
+                    conn,
+                    username,
+                    "create",
+                    "entry_document_link",
+                    entry_id,
+                    link_changes,
+                )
             conn.commit()
 
             return {
@@ -7960,25 +7960,24 @@ def create_app() -> FastAPI:
                         )
                     ),
                 )
-            judge_locked_years = watch(
+            with hold(
                 conn,
                 f"Unlinking document {document_id} from entry {entry_id}",
                 lambda: years_read_through(conn, entry_ids=[entry_id]),
-            )
-            conn.execute(
-                "DELETE FROM entry_document_links WHERE id = ?",
-                (row["id"],),
-            )
-            changes = {
-                "entry_id": {"old": entry_id, "new": None},
-                "document_id": {"old": document_id, "new": None},
-                "allocated_amount": {"old": row["allocated_amount"], "new": None},
-                "vat_date": {"old": row["vat_date"], "new": None},
-                "reason": reason,
-            }
-            log_audit(conn, username, "delete", "entry_document_link", entry_id, changes)
-            log_audit(conn, username, "entry_document_unlink", "document", document_id, changes)
-            judge_locked_years()
+            ) as conn:
+                conn.execute(
+                    "DELETE FROM entry_document_links WHERE id = ?",
+                    (row["id"],),
+                )
+                changes = {
+                    "entry_id": {"old": entry_id, "new": None},
+                    "document_id": {"old": document_id, "new": None},
+                    "allocated_amount": {"old": row["allocated_amount"], "new": None},
+                    "vat_date": {"old": row["vat_date"], "new": None},
+                    "reason": reason,
+                }
+                log_audit(conn, username, "delete", "entry_document_link", entry_id, changes)
+                log_audit(conn, username, "entry_document_unlink", "document", document_id, changes)
             conn.commit()
             return {"status": "deleted"}
         finally:

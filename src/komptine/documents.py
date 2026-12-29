@@ -16,7 +16,7 @@ from pathlib import Path
 
 from komptine.db import Connection, OperationalError, Row
 from komptine.exceptions import ValidationError
-from komptine.locked_years import holds, years_read_through
+from komptine.locked_years import hold, holds, years_read_through
 from komptine.utils import (
     compute_composite_hash,
     normalize_vat_number,
@@ -94,6 +94,32 @@ def derive_headline_from_vat_lines(
     return excl, vat, excl + vat
 
 
+def _years_reading_a_document(conn: Connection, doc_id: str, *args, **kwargs) -> frozenset[int]:
+    return years_read_through(conn, document_ids=[doc_id])
+
+
+def _years_reading_two_documents(
+    conn: Connection, doc_id: str, original_id: str, *args, **kwargs
+) -> frozenset[int]:
+    return years_read_through(conn, document_ids=[doc_id, original_id])
+
+
+def _years_reading_a_new_document(conn: Connection, document_date: str) -> frozenset[int]:
+    """The years that read a document for its date alone: no link gives it another yet.
+
+    Those of the quarters whose return komptine prepares, on the invoice basis.
+    """
+    from komptine.vat_filing import years_reading
+
+    return years_reading(conn, [document_date])
+
+
+@holds(
+    "Recording this document",
+    years=lambda conn, *, document_date, **stated: _years_reading_a_new_document(
+        conn, document_date
+    ),
+)
 def create_internal_document(
     conn: Connection,
     *,
@@ -1045,6 +1071,7 @@ def _refuse_while_booked_unpaid(conn: Connection, doc_id: str) -> None:
         raise ValidationError(hold)
 
 
+@holds("Changing what this document is", years=_years_reading_a_document)
 def set_not_invoice_or_assimilated(
     conn: Connection,
     doc_id: str,
@@ -1280,6 +1307,7 @@ def repair_mangled_document_numbers(
     return found
 
 
+@holds("Marking this document as a duplicate", years=_years_reading_two_documents)
 def mark_duplicate(
     conn: Connection,
     doc_id: str,
@@ -1373,6 +1401,7 @@ def mark_duplicate(
     return True
 
 
+@holds("Clearing this document's duplicate mark", years=_years_reading_a_document)
 def clear_duplicate_mark(
     conn: Connection,
     doc_id: str,
@@ -3310,64 +3339,74 @@ def create_document_from_parsed(
         validate_entity_id(conn, addressee_entity_id)
 
         t_insert = time.monotonic()
-        conn.execute(
-            "INSERT INTO documents "
-            "(id, composite_hash, document_type, supplier_or_customer, "
-            "document_number, document_date, due_date, amount_excl_vat, "
-            "vat_amount, amount_incl_vat, currency, description, "
-            "source_file, structured_comm, payment_reference, "
-            "supplier_country_code, supplier_vat, "
-            "entity_id, file_key, duplicate_of, import_batch, addressee_entity_id) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-            "?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                doc_id,
-                composite_hash,
-                doc_type,
-                supplier,
-                doc_number,
-                doc_date,
-                parsed.get("due_date"),
-                amount_excl_vat,
-                vat_amount,
-                amount_incl,
-                parsed.get("currency", "EUR"),
-                parsed.get("description"),
-                db_filename,
-                norm_structured_comm,
-                parsed.get("payment_reference"),
-                parsed.get("supplier_country_code"),
-                supplier_vat,
-                entity.id,
-                file_id,
-                duplicate_of,
-                import_batch,
-                addressee_entity_id,
-            ),
-        )
+        # A document parsed late into a quarter of a locked year: the invoice-basis
+        # return reads it for its date alone (``locked_years``).
+        try:
+            with hold(
+                conn,
+                "Recording this document",
+                lambda: _years_reading_a_new_document(conn, doc_date),
+            ) as conn:
+                conn.execute(
+                    "INSERT INTO documents "
+                    "(id, composite_hash, document_type, supplier_or_customer, "
+                    "document_number, document_date, due_date, amount_excl_vat, "
+                    "vat_amount, amount_incl_vat, currency, description, "
+                    "source_file, structured_comm, payment_reference, "
+                    "supplier_country_code, supplier_vat, "
+                    "entity_id, file_key, duplicate_of, import_batch, addressee_entity_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+                    "?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        doc_id,
+                        composite_hash,
+                        doc_type,
+                        supplier,
+                        doc_number,
+                        doc_date,
+                        parsed.get("due_date"),
+                        amount_excl_vat,
+                        vat_amount,
+                        amount_incl,
+                        parsed.get("currency", "EUR"),
+                        parsed.get("description"),
+                        db_filename,
+                        norm_structured_comm,
+                        parsed.get("payment_reference"),
+                        parsed.get("supplier_country_code"),
+                        supplier_vat,
+                        entity.id,
+                        file_id,
+                        duplicate_of,
+                        import_batch,
+                        addressee_entity_id,
+                    ),
+                )
 
-        for vl in vat_lines:
-            conn.execute(
-                "INSERT INTO document_vat_lines "
-                "(document_id, vat_rate, base_amount, "
-                "vat_amount, vat_grid_code) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (
-                    doc_id,
-                    str(vl.get("vat_rate", "")),
-                    str(vl.get("base_amount", "")),
-                    str(vl.get("vat_amount", "")),
-                    vl.get("vat_grid_code"),
-                ),
-            )
+                for vl in vat_lines:
+                    conn.execute(
+                        "INSERT INTO document_vat_lines "
+                        "(document_id, vat_rate, base_amount, "
+                        "vat_amount, vat_grid_code) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (
+                            doc_id,
+                            str(vl.get("vat_rate", "")),
+                            str(vl.get("base_amount", "")),
+                            str(vl.get("vat_amount", "")),
+                            vl.get("vat_grid_code"),
+                        ),
+                    )
 
-        restore_document_notes(conn, doc_id, predecessor_notes)
+                restore_document_notes(conn, doc_id, predecessor_notes)
 
-        # Link file to document and clear any prior parse error
-        conn.execute(
-            "UPDATE document_files SET document_id = ?, parse_error = NULL WHERE id = ?",
-            (doc_id, file_id),
-        )
+                # Link file to document and clear any prior parse error
+                conn.execute(
+                    "UPDATE document_files SET document_id = ?, parse_error = NULL WHERE id = ?",
+                    (doc_id, file_id),
+                )
+        except ValidationError as exc:
+            raise ParseAndCreateError(400, str(exc)) from exc
         conn.commit()
         logger.info(
             "parse-and-create [%s]: insert+commit %.1fs", file_id, time.monotonic() - t_insert

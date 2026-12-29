@@ -432,6 +432,7 @@ def integrity_check(conn: Connection, year: int, snapshot_id: int | None = None)
             d["waiver_reason"] = w["reason"]
             d["waiver_by"] = w["waived_by"]
             d["waiver_at"] = w["waived_at"]
+            d["live"] = True
             waived_diffs.append(d)
             matched_waiver_keys.add(key)
         else:
@@ -457,6 +458,7 @@ def integrity_check(conn: Connection, year: int, snapshot_id: int | None = None)
                     "waiver_reason": w["reason"],
                     "waiver_by": w["waived_by"],
                     "waiver_at": w["waived_at"],
+                    "live": False,  # the figures of the day it was written
                 }
             )
 
@@ -995,11 +997,12 @@ def check_year_closed_for_date(conn: Connection, date: str) -> None:
 def year_lock(conn: Connection, year: int) -> str | None:
     """Why a year's figures must not move now: ``"BNB-filed"``, ``"closed"`` or None.
 
-    A filed year reads as filed (it is closed too). A closed year stands down
-    while a sanctioned closed-year correction is active, as
-    :func:`check_year_closed` does.
+    A filed year reads as filed (it is closed too), and so does every year of a
+    long first exercise, deposited once on its end year
+    (:func:`bnb_filed_calendar_years`). A closed year stands down while a
+    sanctioned closed-year correction is active, as :func:`check_year_closed` does.
     """
-    if is_bnb_filed(conn, year):
+    if year in bnb_filed_calendar_years(conn):
         return M_("BNB-filed", ctx="year_lock")
     if is_year_closed(conn, year) and not _closed_year_correction_active(conn):
         return M_("closed", ctx="year_lock")
@@ -1010,8 +1013,9 @@ def locked_years(conn: Connection) -> dict[int, str]:
     """Every year :func:`year_lock` locks now, with its lock, in one query.
 
     The same rule as :func:`year_lock`, for a caller that asks about every year at
-    once (``locked_years.hold``): a filed year reads as filed, a closed one as
-    closed unless a sanctioned closed-year correction is active.
+    once (``locked_years.hold``): a filed year reads as filed, with every year of
+    its exercise, a closed one as closed unless a sanctioned closed-year correction
+    is active.
     """
     rows = conn.execute(
         "SELECT year, 'filed' AS state FROM annual_filings WHERE bnb_filed_at IS NOT NULL "
@@ -1021,6 +1025,11 @@ def locked_years(conn: Connection) -> dict[int, str]:
     ).fetchall()
     states = {(r["state"], r["year"]) for r in rows}
     filed = {year for state, year in states if state == "filed"}
+    if filed:  # a long exercise is deposited once, under its last year
+        from komptine.biztax import _pnl_year_group_map
+
+        groups = _pnl_year_group_map(conn)
+        filed = {member for year in filed for member in groups.get(year, (year,))}
     closed = {year for state, year in states if state == "closed"} - filed
     if ("correcting", None) in states:
         closed = set()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import unicodedata
@@ -625,6 +626,43 @@ def remove_alias(conn: Connection, alias_id: int) -> None:
     conn.commit()
 
 
+def _years_reading_a_counterparty(
+    conn: Connection, doc_ids: list[str] | None = None, *, unlinked: bool = True
+) -> frozenset[int]:
+    """The years that read which counterparty a document has, for ``locked_years``.
+
+    On the invoice basis an invoice not booked yet is deducted by its counterparty's
+    rule (``vat_filing``), so a counterparty found later moves the quarter of the
+    document's date. No other figure reads a document's counterparty. ``doc_ids``
+    narrows it to those documents, ``unlinked`` to the ones that have none yet:
+    what a writer that only fills a missing counterparty can reach.
+    """
+    from komptine.vat_filing import years_reading
+
+    sql = "SELECT DISTINCT substr(document_date, 1, 7) AS month FROM documents WHERE is_void = 0"
+    params: tuple = ()
+    if unlinked:
+        sql += " AND entity_id IS NULL"
+    if doc_ids is not None:
+        sql += " AND id IN (SELECT value FROM json_each(?))"
+        params = (json.dumps(sorted(set(doc_ids))),)
+    months = conn.execute(sql, params).fetchall()
+    return years_reading(conn, [r["month"] for r in months if r["month"]])
+
+
+def _years_reading_unlinked_documents(conn: Connection, *args, **kwargs) -> frozenset[int]:
+    return _years_reading_a_counterparty(conn)
+
+
+def _years_reading_this_document(conn: Connection, doc_id: str) -> frozenset[int]:
+    return _years_reading_a_counterparty(conn, [doc_id], unlinked=False)
+
+
+def _years_reading_these_documents(conn: Connection, doc_ids: list[str]) -> frozenset[int]:
+    return _years_reading_a_counterparty(conn, doc_ids)
+
+
+@holds("Giving these records their counterparty", years=_years_reading_unlinked_documents)
 def map_name(
     conn: Connection,
     entity_id: int,
@@ -1378,6 +1416,7 @@ def resolve_or_create_entity(
     return entity, True
 
 
+@holds("Giving this document its counterparty", years=_years_reading_this_document)
 def auto_link_document_entity(conn: Connection, doc_id: str) -> int | None:
     """Resolve entity for a single document by supplier_vat then supplier_or_customer.
 
@@ -1408,6 +1447,7 @@ def auto_link_document_entity(conn: Connection, doc_id: str) -> int | None:
     return None
 
 
+@holds("Giving these documents their counterparty", years=_years_reading_these_documents)
 def link_documents_to_entities(
     conn: Connection,
     doc_ids: list[str],
@@ -1580,6 +1620,7 @@ def _backfill_vat_numbers(conn: Connection) -> None:
         _ensure_vat_number(conn, row["entity_id"], row["supplier_vat"])
 
 
+@holds("Giving these records their counterparty", years=_years_reading_unlinked_documents)
 def backfill_entity_links(conn: Connection, *, dry_run: bool = False) -> int:
     """Link all documents and bank transactions that have a known alias but no entity_id.
 
@@ -2066,6 +2107,7 @@ def _pick_canonical(names: list[str]) -> str:
     return max(names, key=len)
 
 
+@holds("Giving these records their counterparty", years=_years_reading_unlinked_documents)
 def aggregate_entities(conn: Connection, *, dry_run: bool = False) -> AggregateResult:
     """Scan bank_transactions and documents for counterparty names, group by
     normalized form, create entities and aliases, then link records.

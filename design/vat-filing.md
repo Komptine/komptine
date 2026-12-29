@@ -246,6 +246,13 @@ filings before it left over:
   63 / 85, 64 / 49). When 44, 46 or 48 is filled, `intra_listing_due` reminds that the
   quarter's intra-Community listing has the same deadline.
 
+**A closed year's quarters.** A quarter not filed is computed at every reading, and the snapshot
+of a closed year holds its grids. So whatever the return reads beside the entries is written
+inside `locked_years.hold` (`design/core-principles.md`): a document's date, type, duplicate mark
+and counterparty, the counterparty's rule, a regularisation. The write is refused when a grid of a
+closed or BNB-filed year would move, and the way out is the one of any closed year: a superuser
+reopens it.
+
 ## The Intervat XML
 
 **Decision:** `intervat.render_vat_return` writes the `VATConsignment` file of the official
