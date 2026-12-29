@@ -17,7 +17,7 @@ from komptine.fixed_assets import (
     pending_fixed_assets,
     update_asset,
 )
-from komptine.journal import get_journal_entry
+from komptine.journal import JournalEntryLine, create_journal_entry, get_journal_entry
 from komptine.matching import book_bank_transaction, manual_match
 
 
@@ -572,3 +572,186 @@ def test_update_asset_rejects_relinking_to_bad_grid(fa_flow_db):
     _link_doc_to_furniture_tx(fa_flow_db, "DOC81", "81")
     with pytest.raises(ValidationError, match="grid 83"):
         update_asset(fa_flow_db, asset_id, bank_transaction_id=tx_id)
+
+
+# --- A booking split between class 2 and a charge: only the capitalised part is grid 83 ---
+#
+# The furniture payment (447.70) settles a chair the books capitalise (320.00 + 67.20 VAT =
+# 387.20 on 240) and paper they charge to the year (50.00 + 10.50 VAT = 60.50 on 6110).
+
+
+def _furniture_tx(conn) -> int:
+    return conn.execute("SELECT id FROM bank_transactions ORDER BY id").fetchone()["id"]
+
+
+def _book_furniture_tx(conn, debits, credited=()) -> int:
+    """Book the furniture payment: ``[(account, amount)]`` debited, and credited beside the bank."""
+    tx_id = _furniture_tx(conn)
+    paid = sum((Decimal(a) for _, a in debits), Decimal("0")) - sum(
+        (Decimal(a) for _, a in credited), Decimal("0")
+    )
+    create_journal_entry(
+        conn,
+        "2025-04-08",
+        "FIN",
+        "Furniture and supplies",
+        [JournalEntryLine(account, Decimal(amount), Decimal("0")) for account, amount in debits]
+        + [JournalEntryLine(account, Decimal("0"), Decimal(amount)) for account, amount in credited]
+        + [JournalEntryLine("5501", Decimal("0"), paid)],
+        bank_transaction_id=tx_id,
+    )
+    conn.commit()
+    return tx_id
+
+
+def _invoice(conn, doc_id, lines, *, allocated=None, doc_type="purchase_invoice") -> None:
+    """A document with a VAT line per ``(base, vat, grid)``, allocated to the furniture payment."""
+    excl = sum((Decimal(base) for base, _, _ in lines), Decimal("0"))
+    vat = sum((Decimal(v) for _, v, _ in lines), Decimal("0"))
+    conn.execute(
+        "INSERT INTO documents "
+        "(id, composite_hash, document_type, amount_excl_vat, vat_amount, "
+        "amount_incl_vat, supplier_or_customer, document_number, document_date, source_file) "
+        "VALUES (?, ?, ?, ?, ?, ?, 'Exemple Mobilier', ?, '2025-04-08', 'test.pdf')",
+        (doc_id, f"hash-{doc_id}", doc_type, str(excl), str(vat), str(excl + vat), doc_id),
+    )
+    for base, line_vat, grid in lines:
+        conn.execute(
+            "INSERT INTO document_vat_lines "
+            "(document_id, vat_rate, base_amount, vat_amount, vat_grid_code) "
+            "VALUES (?, '0.21', ?, ?, ?)",
+            (doc_id, base, line_vat, grid),
+        )
+    conn.execute(
+        "INSERT INTO allocations (bank_transaction_id, document_id, allocated_amount) "
+        "VALUES (?, ?, ?)",
+        (_furniture_tx(conn), doc_id, allocated or str(excl + vat)),
+    )
+    conn.commit()
+
+
+def _register_the_chair(conn, tx_id, cost="387.20"):
+    return add_asset(
+        conn,
+        label="Chair",
+        asset_account="240",
+        depreciation_account="6304",
+        accumulated_account="2490",
+        acquisition_date="2025-04-08",
+        acquisition_cost=Decimal(cost),
+        useful_life_years=5,
+        bank_transaction_id=tx_id,
+    )
+
+
+CHAIR = ("320.00", "67.20")
+PAPER = ("50.00", "10.50")
+CHAIR_AND_PAPER = [("240", "387.20"), ("6110", "60.50")]
+
+
+@pytest.mark.parametrize("grid", ["81", "82", "86", "87", "88", "45", None])
+def test_a_mixed_invoice_registers_its_capitalised_part(fa_flow_db, grid):
+    """The paper charged to the year keeps its own grid: it is no part of the asset."""
+    tx_id = _book_furniture_tx(fa_flow_db, CHAIR_AND_PAPER)
+    _invoice(fa_flow_db, "MIX", [(*CHAIR, "83"), (*PAPER, grid)])
+
+    assert fixed_asset_vat_grid_violations(fa_flow_db, tx_id) == []
+    asset = get_asset(fa_flow_db, _register_the_chair(fa_flow_db, tx_id))
+    assert asset.acquisition_cost == Decimal("387.20")
+
+
+def test_a_mixed_invoice_nets_the_vat_of_the_capitalised_part_only(fa_flow_db):
+    tx_id = _book_furniture_tx(fa_flow_db, CHAIR_AND_PAPER)
+    _invoice(fa_flow_db, "MIX", [(*CHAIR, "83"), (*PAPER, "82")])
+
+    asset = get_asset(fa_flow_db, _register_the_chair(fa_flow_db, tx_id))
+    assert asset.recoverable_vat == Decimal("67.20")
+    assert asset.net_acquisition_cost == Decimal("320.00")
+
+
+def test_the_capitalised_part_of_a_mixed_invoice_still_goes_on_83(fa_flow_db):
+    """Both lines on 82: 447.70 on that grid, and the booking charges 60.50 only."""
+    tx_id = _book_furniture_tx(fa_flow_db, CHAIR_AND_PAPER)
+    _invoice(fa_flow_db, "MIX", [(*CHAIR, "82"), (*PAPER, "82")])
+
+    assert fixed_asset_vat_grid_violations(fa_flow_db, tx_id) == [("MIX", "82"), ("MIX", "82")]
+    with pytest.raises(ValidationError, match="grid 83") as refused:
+        _register_the_chair(fa_flow_db, tx_id)
+    assert "447.70" in str(refused.value)
+    assert "60.50" in str(refused.value)
+
+
+def test_a_cent_charged_to_the_year_does_not_lift_the_rule(fa_flow_db):
+    tx_id = _book_furniture_tx(fa_flow_db, [("240", "447.69"), ("6110", "0.01")])
+    _invoice(fa_flow_db, "ALL82", [("370.00", "77.70", "82")])
+
+    with pytest.raises(ValidationError, match="grid 83"):
+        _register_the_chair(fa_flow_db, tx_id, cost="447.69")
+
+
+def test_two_invoices_settled_by_one_payment(fa_flow_db):
+    tx_id = _book_furniture_tx(fa_flow_db, CHAIR_AND_PAPER)
+    _invoice(fa_flow_db, "CHAIR", [(*CHAIR, "83")])
+    _invoice(fa_flow_db, "PAPER", [(*PAPER, "82")])
+
+    assert fixed_asset_vat_grid_violations(fa_flow_db, tx_id) == []
+    assert _register_the_chair(fa_flow_db, tx_id)
+
+
+def test_a_mixed_invoice_paid_by_half(fa_flow_db):
+    """The amounts on each grid are scaled to what the payment settles."""
+    tx_id = _book_furniture_tx(fa_flow_db, CHAIR_AND_PAPER)
+    _invoice(
+        fa_flow_db,
+        "HALF",
+        [("640.00", "134.40", "83"), ("100.00", "21.00", "82")],
+        allocated="447.70",
+    )
+
+    assert fixed_asset_vat_grid_violations(fa_flow_db, tx_id) == []
+
+
+def test_two_asset_accounts_leave_nothing_for_another_grid(fa_flow_db):
+    """A payment split between two class 2 accounts is capitalised whole."""
+    add_account(fa_flow_db, "230", "Installations", "asset")
+    tx_id = _book_furniture_tx(fa_flow_db, [("240", "387.20"), ("230", "60.50")])
+    _invoice(fa_flow_db, "MIX", [(*CHAIR, "83"), (*PAPER, "82")])
+
+    assert fixed_asset_vat_grid_violations(fa_flow_db, tx_id) == [("MIX", "82")]
+
+
+def test_a_financial_fixed_asset_is_outside_grid_83(fa_flow_db):
+    """Grid 83 takes classes 20 to 27, not 28 (the notice, n° 155 and 156)."""
+    add_account(fa_flow_db, "288", "Cautionnements", "asset")
+    tx_id = _book_furniture_tx(fa_flow_db, [("240", "387.20"), ("288", "60.50")])
+    _invoice(fa_flow_db, "MIX", [(*CHAIR, "83"), (*PAPER, "82")])
+
+    assert fixed_asset_vat_grid_violations(fa_flow_db, tx_id) == []
+
+
+def test_a_credit_note_on_the_charge_is_a_movement_outside_class_2(fa_flow_db):
+    """A chair (508.20 on 240) paid net of a credit note on paper (60.50 back on 6110)."""
+    tx_id = _book_furniture_tx(fa_flow_db, [("240", "508.20")], credited=[("6110", "60.50")])
+    _invoice(fa_flow_db, "CHAIR", [("420.00", "88.20", "83")])
+    _invoice(fa_flow_db, "CN", [(*PAPER, "82")], doc_type="credit_note_purchase_reversal")
+
+    assert fixed_asset_vat_grid_violations(fa_flow_db, tx_id) == []
+
+
+def test_the_refusal_says_why_and_both_ways_out(fa_flow_db):
+    """The case of the small equipment read on 82 and booked on 240."""
+    tx_id = _book_furniture_tx(fa_flow_db, [("240", "447.70")])
+    _invoice(fa_flow_db, "DOC82", [("370.00", "77.70", "82")])
+
+    with pytest.raises(ValidationError) as refused:
+        _register_the_chair(fa_flow_db, tx_id, cost="447.70")
+    message = str(refused.value)
+    # Why: the grid follows the books.
+    assert "class 2" in message and "grid 83" in message
+    # What is wrong: the document, its grid and its amount.
+    assert "document DOC82: 447.70 on grid 82" in message
+    # The two ways out: the line to 83, or the payment to a charge.
+    assert "PUT /documents/{doc_id}/vat-lines" in message
+    assert "class 6" in message
+    # And what does not decide it.
+    assert "1,000" in message

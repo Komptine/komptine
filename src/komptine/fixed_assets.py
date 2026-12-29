@@ -882,38 +882,128 @@ def _inject_recoverable_vat(
     ]
 
 
+#: The accounts the books capitalise on: PCMN classes 20 to 27. The notice of the periodic
+#: VAT return puts their movement in grid 83 (n° 156), and leaves 28 and 29 out of it.
+_CAPITALISED_CLASSES = ("20", "21", "22", "23", "24", "25", "26", "27")
+
+_CENT = Decimal("0.01")
+
+
+@dataclass(frozen=True)
+class _OutsideGrid83:
+    """What a payment's documents carry outside grid 83, and what its booking charges."""
+
+    #: ``(document id, grid, amount incl. VAT the payment settles)`` per VAT line whose grid is
+    #: neither 83 nor a non-VAT one.
+    lines: list[tuple[str, str | None, Decimal]]
+    #: What the payment's entry books outside the accounts of classes 20 to 27.
+    charged: Decimal
+
+    @property
+    def fits(self) -> bool:
+        """Can every such line belong to what the booking does not capitalise?
+
+        With nothing charged, a line outside grid 83 is on the capitalised purchase,
+        whatever its amount. Otherwise the lines must fit in what is charged, to a cent a
+        line (each is scaled to the share of its document the payment settles).
+        """
+        if not self.lines:
+            return True
+        if not self.charged:
+            return False
+        amount = sum((line for _, _, line in self.lines), Decimal("0"))
+        return amount <= self.charged + _CENT * len(self.lines)
+
+
+def _outside_grid_83(conn: Connection, bank_transaction_id: int) -> _OutsideGrid83:
+    """Read both sides of the grid 83 rule for one payment.
+
+    The amounts are incl. VAT, as the booking is (an entry is stored gross), and in the
+    bank account's currency: a line is scaled by ``allocated / document``, the ratio
+    :func:`_allocated_document_vat` scales its VAT by.
+
+    A document dated in a closed or BNB-filed year is left out: it was declared as it
+    stands. Its lines can no longer be replaced, nor the payment that settles it be
+    rebooked, so a refusal there would leave no way to register the asset with its payment.
+    """
+    from komptine.vat import NON_VAT_GRIDS
+    from komptine.year_close import year_lock
+
+    accepted = {"83"} | set(NON_VAT_GRIDS)
+    locked: dict[str, bool] = {}
+    lines: list[tuple[str, str | None, Decimal]] = []
+    for r in conn.execute(
+        "SELECT d.id AS document_id, d.document_date, dvl.vat_grid_code, dvl.base_amount, "
+        "dvl.vat_amount, d.amount_incl_vat, a.allocated_amount "
+        "FROM allocations a "
+        "JOIN documents d ON d.id = a.document_id AND d.is_void = 0 "
+        "JOIN document_vat_lines dvl ON dvl.document_id = d.id "
+        "WHERE a.bank_transaction_id = ? "
+        "ORDER BY a.id, dvl.id",
+        (bank_transaction_id,),
+    ).fetchall():
+        if r["vat_grid_code"] in accepted:
+            continue
+        year = (r["document_date"] or "")[:4]
+        if year:
+            if year not in locked:
+                locked[year] = year_lock(conn, int(year)) is not None
+            if locked[year]:
+                continue
+        document = abs(Decimal(str(r["amount_incl_vat"])))
+        settled = abs(Decimal(str(r["allocated_amount"]))) / document if document else Decimal("1")
+        line = abs(Decimal(str(r["base_amount"])) + Decimal(str(r["vat_amount"])))
+        lines.append((r["document_id"], r["vat_grid_code"], line * settled))
+
+    # The counterpart lines (the bank leg is the payment itself), netted per account: a
+    # credit on a charge, a credit note settled with the invoice, is a movement outside
+    # class 2 as much as a debit.
+    by_account: dict[str, Decimal] = {}
+    for r in conn.execute(
+        "SELECT jel.account_code, jel.debit, jel.credit "
+        "FROM journal_entries je "
+        "JOIN bank_transactions bt ON bt.id = je.bank_transaction_id "
+        "JOIN journal_entry_lines jel ON jel.entry_id = je.id "
+        "WHERE je.bank_transaction_id = ? AND jel.account_code != bt.account_code",
+        (bank_transaction_id,),
+    ).fetchall():
+        if r["account_code"][:2] in _CAPITALISED_CLASSES:
+            continue
+        net = Decimal(str(r["debit"])) - Decimal(str(r["credit"]))
+        by_account[r["account_code"]] = by_account.get(r["account_code"], Decimal("0")) + net
+    charged = sum((abs(net) for net in by_account.values()), Decimal("0"))
+    return _OutsideGrid83(lines=lines, charged=charged)
+
+
 def fixed_asset_vat_grid_violations(
     conn: Connection,
     bank_transaction_id: int,
 ) -> list[tuple[str, str | None]]:
-    """VAT lines on the linked document(s) that are mis-classified for a capital good.
+    """VAT lines of the linked document(s) that leave a capitalised purchase outside grid 83.
 
-    A capitalised fixed asset is a *bien d'investissement*: its input VAT base
-    must be reported in grid 83. The only other acceptable grids are the
-    non-VAT ones (TAX/OTHER/WRITEOFF), which cover purchases from non-taxable
-    sellers, government levies, and rounding write-offs that carry no
-    reclaimable VAT. Any other grid — 81 (goods), 82 (services), the
-    reverse-charge regime grids (86/87/88/45), or an unclassified NULL grid —
-    is wrong for a capitalised asset.
+    The grid follows the books: what a company capitalises in class 2 is declared on
+    grid 83 (notice of the periodic VAT return, n° 155 and 156). The other acceptable
+    grids are the non-VAT ones (TAX/OTHER/WRITEOFF): a purchase from a non-taxable
+    seller, a levy, a rounding write-off, with no reclaimable VAT. A line on 81 or 82,
+    on a reverse-charge grid (86/87/88/45) or on no grid is wrong for what is capitalised.
 
-    Returns ``[(document_id, vat_grid_code), ...]`` for each offending VAT line
-    on documents linked to ``bank_transaction_id`` through allocations. Returns
-    an empty list when no document is linked (the link is optional).
+    Only for what is capitalised. A payment may settle more than the asset: a laptop
+    booked on 240 and paper booked on a charge account, on one invoice or two. The
+    paper's line keeps its own grid, so lines outside grid 83 are accepted up to the
+    amount the booking takes outside classes 20 to 27 (:class:`_OutsideGrid83`). Beyond
+    it, part of the capitalised purchase is on those lines.
+
+    Nor for what a closed year has declared: the lines of a document dated in a closed
+    or BNB-filed year can no longer change, and are taken as they were declared.
+
+    Returns ``[(document_id, vat_grid_code), ...]``, one per VAT line outside grid 83
+    on the documents allocated to ``bank_transaction_id``, when they do not fit; an
+    empty list when they do, or when no document is linked (the link is optional).
     """
-    from komptine.vat import NON_VAT_GRIDS
-
-    accepted = {"83"} | set(NON_VAT_GRIDS)
-    rows = conn.execute(
-        "SELECT d.id AS document_id, dvl.vat_grid_code "
-        "FROM allocations a "
-        "JOIN documents d ON d.id = a.document_id AND d.is_void = 0 "
-        "JOIN document_vat_lines dvl ON dvl.document_id = d.id "
-        "WHERE a.bank_transaction_id = ?",
-        (bank_transaction_id,),
-    ).fetchall()
-    return [
-        (r["document_id"], r["vat_grid_code"]) for r in rows if r["vat_grid_code"] not in accepted
-    ]
+    found = _outside_grid_83(conn, bank_transaction_id)
+    if found.fits:
+        return []
+    return [(document_id, grid) for document_id, grid, _ in found.lines]
 
 
 def _assert_one_asset_per_booking(
@@ -959,21 +1049,40 @@ def _assert_fixed_asset_vat_classification(
     conn: Connection,
     bank_transaction_id: int,
 ) -> None:
-    """Raise :class:`ValidationError` if a linked document's VAT lines are not
-    classified as grid 83 (capital goods). No-op when no document is linked."""
-    violations = fixed_asset_vat_grid_violations(conn, bank_transaction_id)
-    if not violations:
+    """Refuse an asset whose capitalised purchase is declared outside grid 83.
+
+    No-op when no document is linked. The message gives the rule and its source, what
+    is wrong, and both ways out: the line to grid 83, or the payment to a charge.
+    """
+    found = _outside_grid_83(conn, bank_transaction_id)
+    if found.fits:
         return
+    by_document: dict[tuple[str, str | None], Decimal] = {}
+    for document_id, grid, amount in found.lines:
+        key = (document_id, grid)
+        by_document[key] = by_document.get(key, Decimal("0")) + amount
     detail = ", ".join(
-        f"document {doc_id} grid {grid or 'NULL'}"
-        # dict.fromkeys dedupes repeated (doc, grid) pairs, preserving order
-        for doc_id, grid in dict.fromkeys(violations)
+        f"document {document_id}: {amount.quantize(_CENT)} "
+        + (f"on grid {grid}" if grid else "on no grid")
+        for (document_id, grid), amount in by_document.items()
+    )
+    charged = (
+        f"only {found.charged.quantize(_CENT)} of the payment is"
+        if found.charged
+        else "nothing of the payment is"
     )
     raise ValidationError(
-        f"Fixed asset linked to bank transaction {bank_transaction_id} has "
-        f"document VAT lines not classified as grid 83 (capital goods): "
-        f"{detail}. Re-classify these VAT lines as grid 83 (or a non-VAT grid "
-        f"if the purchase carries no reclaimable VAT) before registering the asset."
+        f"Fixed asset linked to bank transaction {bank_transaction_id}: what the books "
+        f"capitalise in class 2 is declared on VAT grid 83 (notice of the periodic VAT "
+        f"return, n° 155 and 156), and here it is not: {detail}, while {charged} booked "
+        f"outside class 2. Either move the lines of the capitalised purchase to grid 83, "
+        f"or to a non-VAT grid when it carries no reclaimable VAT "
+        f"(PUT /documents/{{doc_id}}/vat-lines): that changes the base grids of the "
+        f"return, never the VAT deducted. Or, if the company charges this purchase to "
+        f"the year instead of capitalising it, rebook the payment on a class 6 account "
+        f"(PUT /bank/transactions/{{tx_id}}/rebook): the line keeps its grid and no asset "
+        f"is registered. The EUR 1,000 limit on small equipment decides the revision of "
+        f"the deduction, not the grid of a capitalised purchase."
     )
 
 

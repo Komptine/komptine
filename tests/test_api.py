@@ -3284,6 +3284,199 @@ class TestBiztax:
         assert seeded_client.get("/fixed-assets/pending").json() == []
 
 
+class TestFixedAssetGridFollowsTheBooks:
+    """What the books capitalise is declared on grid 83; what they charge keeps its grid."""
+
+    REGISTER = "/fixed-assets/from-booking"
+
+    @staticmethod
+    def _purchase(lines, booking, *, invoiced="2025-09-01", paid="2025-09-01") -> int:
+        """An invoice of ``[(base, vat, grid)]``, paid and booked over ``[(account, amount)]``."""
+        from komptine.db import get_connection
+        from komptine.journal import JournalEntryLine, create_journal_entry
+
+        iban = fake_iban(46)
+        excl = sum((Decimal(base) for base, _, _ in lines), Decimal("0"))
+        vat = sum((Decimal(line_vat) for _, line_vat, _ in lines), Decimal("0"))
+        incl = excl + vat
+        conn = get_connection()
+        conn.execute(
+            "INSERT INTO bank_accounts (iban, currency, account_code) VALUES (?, 'EUR', '550')",
+            (iban,),
+        )
+        conn.execute(
+            "INSERT INTO bank_transactions "
+            "(bank_account, tx_date, booking_date, amount, counterparty_name, "
+            "bank_ref, import_batch, account_code) "
+            "VALUES (?, ?, ?, ?, 'Alpha NV', 'REF-46', 'b1', '550')",
+            (iban, paid, paid, str(-incl)),
+        )
+        tx_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        create_journal_entry(
+            conn,
+            paid,
+            "FIN",
+            "Alpha NV",
+            [
+                JournalEntryLine(account, Decimal(amount), Decimal("0"))
+                for account, amount in booking
+            ]
+            + [JournalEntryLine("550", Decimal("0"), incl)],
+            bank_transaction_id=tx_id,
+        )
+        conn.execute(
+            "INSERT INTO documents "
+            "(id, composite_hash, document_type, amount_excl_vat, vat_amount, "
+            "amount_incl_vat, supplier_or_customer, document_number, document_date, source_file) "
+            "VALUES ('inv46', 'h-inv46', 'purchase_invoice', ?, ?, ?, 'Alpha NV', 'F-46', "
+            "?, 'inv46.pdf')",
+            (str(excl), str(vat), str(incl), invoiced),
+        )
+        for base, line_vat, grid in lines:
+            conn.execute(
+                "INSERT INTO document_vat_lines "
+                "(document_id, vat_rate, base_amount, vat_amount, vat_grid_code) "
+                "VALUES ('inv46', '0.21', ?, ?, ?)",
+                (base, line_vat, grid),
+            )
+        conn.execute(
+            "INSERT INTO allocations (bank_transaction_id, document_id, allocated_amount) "
+            "VALUES (?, 'inv46', ?)",
+            (tx_id, str(incl)),
+        )
+        conn.commit()
+        conn.close()
+        return tx_id
+
+    @staticmethod
+    def _grids() -> dict[str, Decimal]:
+        """Grids 82, 83 and 59 of the third quarter of 2025."""
+        from komptine.db import get_connection
+        from komptine.vat import compute_vat_return
+
+        conn = get_connection()
+        try:
+            grids = compute_vat_return(conn, 2025, 3).grids
+            return {grid: grids[grid] for grid in ("82", "83", "59")}
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _note_ties(client) -> bool:
+        checks = client.get("/audit?year=2025").json()["checks"]
+        return next(c for c in checks if c["name"] == "Fixed-asset note vs balance sheet")["passed"]
+
+    def test_a_laptop_and_small_tools_on_one_invoice(self, seeded_client):
+        """The laptop is capitalised on 240 (grid 83), the tools charged on 6122 (grid 82)."""
+        tx_id = self._purchase(
+            [("1500.00", "315.00", "83"), ("100.00", "21.00", "82")],
+            [("240", "1815.00"), ("6122", "121.00")],
+        )
+
+        resp = seeded_client.post(
+            self.REGISTER, json={"bank_transaction_id": tx_id, "useful_life_years": 3}
+        )
+        assert resp.status_code == 201, resp.text
+        asset = seeded_client.get(f"/fixed-assets/{resp.json()['id']}").json()["asset"]
+        assert Decimal(asset["acquisition_cost"]) == Decimal("1815.00")
+        assert Decimal(asset["net_acquisition_cost"]) == Decimal("1500.00")
+        # The register and the balance sheet agree, and nothing is left to register.
+        assert self._note_ties(seeded_client)
+        assert seeded_client.get("/fixed-assets/pending").json() == []
+        # Each line is declared on its own grid.
+        assert self._grids() == {
+            "82": Decimal("100.00"),
+            "83": Decimal("1500.00"),
+            "59": Decimal("336.00"),
+        }
+
+    def test_equipment_read_on_82_and_capitalised_goes_to_83(self, seeded_client):
+        """A chair at 600.00 read on grid 82 and booked on 240: refused with its reason,
+        then registered once its line is on 83. No VAT moves."""
+        tx_id = self._purchase([("600.00", "126.00", "82")], [("240", "726.00")])
+        body = {"bank_transaction_id": tx_id, "useful_life_years": 3}
+
+        resp = seeded_client.post(self.REGISTER, json=body)
+        assert resp.status_code == 400
+        detail = resp.json()["detail"]
+        assert "document inv46: 726.00 on grid 82" in detail
+        assert "n° 155 and 156" in detail
+        before = self._grids()
+
+        line = {
+            "vat_rate": "21",
+            "base_amount": "600.00",
+            "vat_amount": "126.00",
+            "vat_grid_code": "83",
+        }
+        put = seeded_client.put("/documents/inv46/vat-lines", json={"vat_lines": [line]})
+        assert put.status_code == 200, put.text
+        assert seeded_client.post(self.REGISTER, json=body).status_code == 201
+
+        after = self._grids()
+        assert (before["82"], before["83"]) == (Decimal("600.00"), Decimal("0"))
+        assert (after["82"], after["83"]) == (Decimal("0"), Decimal("600.00"))
+        assert before["59"] == after["59"] == Decimal("126.00")
+        assert self._note_ties(seeded_client)
+
+    def test_the_same_equipment_charged_to_the_year_stays_on_82(self, seeded_client):
+        """The other way out: the payment rebooked on a charge, and no asset."""
+        tx_id = self._purchase([("600.00", "126.00", "82")], [("240", "726.00")])
+
+        resp = seeded_client.put(
+            f"/bank/transactions/{tx_id}/rebook", json={"account_code": "6122"}
+        )
+        assert resp.status_code == 200, resp.text
+        assert seeded_client.get("/fixed-assets/pending").json() == []
+        assert self._grids() == {
+            "82": Decimal("600.00"),
+            "83": Decimal("0"),
+            "59": Decimal("126.00"),
+        }
+        assert self._note_ties(seeded_client)
+
+    def test_an_invoice_of_a_closed_year_is_taken_as_declared(self, seeded_client):
+        """Invoiced in December 2024 on grid 82, paid and capitalised in January 2025.
+
+        Once 2024 is closed neither way out is left: the line cannot move, nor the
+        payment be rebooked. The asset is registered with the grid as it was declared.
+        """
+        from komptine.db import get_connection
+        from komptine.year_close import close_year
+
+        tx_id = self._purchase(
+            [("600.00", "126.00", "82")],
+            [("240", "726.00")],
+            invoiced="2024-12-20",
+            paid="2025-01-10",
+        )
+        body = {"bank_transaction_id": tx_id, "useful_life_years": 3}
+        assert seeded_client.post(self.REGISTER, json=body).status_code == 400
+
+        conn = get_connection()
+        close_year(conn, 2024, "agent", force_warnings=True)
+        conn.commit()
+        conn.close()
+        line = {
+            "vat_rate": "21",
+            "base_amount": "600.00",
+            "vat_amount": "126.00",
+            "vat_grid_code": "83",
+        }
+        put = seeded_client.put("/documents/inv46/vat-lines", json={"vat_lines": [line]})
+        assert put.status_code == 400
+        rebook = seeded_client.put(
+            f"/bank/transactions/{tx_id}/rebook", json={"account_code": "6122"}
+        )
+        assert rebook.status_code == 400
+
+        resp = seeded_client.post(self.REGISTER, json=body)
+        assert resp.status_code == 201, resp.text
+        asset = seeded_client.get(f"/fixed-assets/{resp.json()['id']}").json()["asset"]
+        assert Decimal(asset["net_acquisition_cost"]) == Decimal("600.00")
+        assert self._note_ties(seeded_client)
+
+
 class TestFiledYearAllocationGuard:
     """BNB-filed-year guards: POST /match/manual and POST .../link-document."""
 

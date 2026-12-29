@@ -376,6 +376,28 @@ def test_a_declared_document_that_changes_is_regularised(books):
     assert prepare_return(books.conn, 2027, 1).corrections == {}
 
 
+def test_a_declared_purchase_moved_to_grid_83_changes_no_return(books):
+    """The asset register wants what the books capitalise on grid 83. A line already
+    declared on 82 may move there: the filed quarter stays as filed, and the base is
+    not declared again."""
+    books.doc("sale_invoice", [("0.21", "1000.00", "210.00", "03")])
+    purchase = books.doc(
+        "purchase_invoice", [("0.21", "600.00", "126.00", "82")], entity=books.supplier
+    )
+    _file(books)
+    books.conn.execute(
+        "UPDATE document_vat_lines SET vat_grid_code = '83' WHERE document_id = ?", (purchase,)
+    )
+
+    filed = prepare_return(books.conn, 2026, 3)
+    assert (filed.grids["82"], filed.grids["83"]) == (Decimal("600.00"), Decimal("0"))
+    assert filed.grids["59"] == Decimal("126.00")
+    following = prepare_return(books.conn, 2026, 4)
+    assert following.corrections == {}
+    assert (following.grids["82"], following.grids["83"]) == (Decimal("0"), Decimal("0"))
+    assert (following.grids["61"], following.grids["62"]) == (Decimal("0"), Decimal("0"))
+
+
 def test_credit_notes_the_grids_could_not_absorb_are_carried(books):
     books.doc(
         "credit_note_purchase_reversal", [("0.21", "80.00", "16.80", "82")], entity=books.supplier

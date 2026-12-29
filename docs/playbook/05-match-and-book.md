@@ -64,6 +64,13 @@ once, or one invoice in several payments, is matched by hand.
 | Director's current account | 489 (or a dedicated 48x) |
 | Fixed assets | 2x; the register entry is created from the booking (`POST /fixed-assets/from-booking`) |
 
+A purchase booked in class 2 is declared on VAT grid 83, whatever it cost: the register refuses
+an asset whose invoice line is on another grid, and its message says what to change. Whether
+small equipment is capitalised or charged to the year is the company's own valuation rule, not a
+VAT threshold: follow last year's accounts, or the human's answer. Charged to a 61 account, it
+keeps grid 81 or 82 and needs no register entry. One payment may do both (a laptop on 240, paper
+on a 61 account): split the booking, and only the laptop's line must be on 83.
+
 Accounts that never need a document (transfers, taxes paid to the administration, loan
 repayments) are exempt from the coverage checks by komptine's rules; a single movement that has no
 document and never will is marked with a written reason:
