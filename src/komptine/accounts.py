@@ -11,6 +11,7 @@ from itertools import chain
 from pathlib import Path
 
 from komptine.db import Connection, IntegrityError, Row, shipped_path
+from komptine.locked_years import FILED_PROVISION_WAY_OUT, holds
 
 logger = logging.getLogger("komptine.accounts")
 
@@ -510,6 +511,26 @@ def _check_vat_decision_dependencies(
             )
         if parts:
             raise ValidationError(f"Account {code} affects a journal entry locked through {year}")
+
+
+@holds("Changing this account's income deduction", filed_way_out=FILED_PROVISION_WAY_OUT)
+def set_income_deductibility(
+    conn: Connection, account_code: str, rate: Decimal, note: str | None
+) -> None:
+    """Record the share of an account's charges the corporate tax deducts.
+
+    The override has no date: the tax of every year reads it, so one that would
+    change the provision of a closed or BNB-filed year is refused
+    (``locked_years.hold``). The caller commits.
+    """
+    conn.execute(
+        "INSERT INTO account_income_deductibility (account_code, rate, note) "
+        "VALUES (?, ?, ?) "
+        "ON CONFLICT(account_code) DO UPDATE SET "
+        "rate = excluded.rate, note = excluded.note, "
+        "updated_at = datetime('now')",
+        (account_code, str(rate), note),
+    )
 
 
 def set_vat_deductibility(

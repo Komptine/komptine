@@ -152,6 +152,18 @@ leave the audit to their caller are audited by `biztax.record_decision`, with th
 new payload, as `record_small_company` is. `set-enrolled-tax` keeps what an update leaves out,
 as `PUT /biztax/filing-data/enrolled_tax` does.
 
+**A decision never restates a locked year.** The provision is computed at every reading, so a
+decision recorded after the close would change the 670/450 of the closed year. Every writer
+of `biztax_filing_data` and of the constitution date runs inside `locked_years.hold`
+(`design/core-principles.md`). On a closed year the decision is refused until a superuser
+reopens it. On a BNB-filed year it is refused until the provision of the deposit is recorded
+(`set-filed-provision`): the year then keeps that figure and the difference goes to the first
+exercise not filed. `filed_provision` states what the deposit carried, so the year it names
+is not judged, and the others are. A decision that leaves every locked year as its snapshot
+has it (the default made explicit, an enrolled assessment) is recorded as before. The same
+holds for what else the provision reads: the vehicle register, an asset's deduction category
+and art. 75 verdict, an account's income deduction, `is_sme`.
+
 ## The 275U refuses to file, never to compute
 
 **Decision.** `form275u.compute_275u` always returns a figure; the *document*

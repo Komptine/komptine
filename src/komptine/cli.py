@@ -539,14 +539,9 @@ def accounts_set_income_deductibility(
                 f"account {code} is not capped by any DNA prefix; overrides only adjust "
                 "the prefix cap"
             )
-        conn.execute(
-            "INSERT INTO account_income_deductibility (account_code, rate, note) "
-            "VALUES (?, ?, ?) "
-            "ON CONFLICT(account_code) DO UPDATE SET "
-            "rate = excluded.rate, note = excluded.note, "
-            "updated_at = datetime('now')",
-            (code, str(rate), note),
-        )
+        from komptine.accounts import set_income_deductibility
+
+        set_income_deductibility(conn, code, rate, note)
         conn.commit()
         click.echo(f"Set income deductibility for {code} = {rate}")
     finally:

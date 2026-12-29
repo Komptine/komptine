@@ -1006,6 +1006,29 @@ def year_lock(conn: Connection, year: int) -> str | None:
     return None
 
 
+def locked_years(conn: Connection) -> dict[int, str]:
+    """Every year :func:`year_lock` locks now, with its lock, in one query.
+
+    The same rule as :func:`year_lock`, for a caller that asks about every year at
+    once (``locked_years.hold``): a filed year reads as filed, a closed one as
+    closed unless a sanctioned closed-year correction is active.
+    """
+    rows = conn.execute(
+        "SELECT year, 'filed' AS state FROM annual_filings WHERE bnb_filed_at IS NOT NULL "
+        "UNION ALL SELECT year, 'closed' FROM year_snapshots WHERE superseded_at IS NULL "
+        "UNION ALL SELECT NULL, 'correcting' "
+        "WHERE EXISTS (SELECT 1 FROM closed_year_correction_active)"
+    ).fetchall()
+    states = {(r["state"], r["year"]) for r in rows}
+    filed = {year for state, year in states if state == "filed"}
+    closed = {year for state, year in states if state == "closed"} - filed
+    if ("correcting", None) in states:
+        closed = set()
+    locks = {year: M_("BNB-filed", ctx="year_lock") for year in filed}
+    locks.update({year: M_("closed", ctx="year_lock") for year in closed})
+    return locks
+
+
 def lock_way_out(lock: str, year: int) -> str:
     """What a refusal on a :func:`year_lock` tells its reader to do first."""
     if lock == "BNB-filed":

@@ -41,6 +41,7 @@ from komptine.db import (
     sql_money_sum,
 )
 from komptine.exceptions import KomptineError
+from komptine.locked_years import watch, years_read_through
 from komptine.utils import export_file, export_response
 
 logger = logging.getLogger("komptine.api")
@@ -1660,6 +1661,8 @@ def create_app() -> FastAPI:
             if key in SETTING_KEYS:
                 set_company(conn, {key: body.value}, username=username)
             else:
+                # A setting has no date: the figures of every year read it.
+                judge_locked_years = watch(conn, f"Setting {key}")
                 old = conn.execute(
                     "SELECT value FROM company_info WHERE key = ?", (key,)
                 ).fetchone()
@@ -1675,6 +1678,7 @@ def create_app() -> FastAPI:
                     key,
                     {"value": {"old": old["value"] if old else None, "new": body.value}},
                 )
+                judge_locked_years()
             conn.commit()
             stored = conn.execute("SELECT value FROM company_info WHERE key = ?", (key,)).fetchone()
             return {"key": key, "value": stored["value"] if stored else None}
@@ -2666,7 +2670,16 @@ def create_app() -> FastAPI:
                     "than its own is not booked, rebooked, unbooked or given other "
                     "accounts either (400; its date and description stay free; the first "
                     "booking passes when that year is BNB-filed, completing an "
-                    "allow_filed_year correction). To "
+                    "allow_filed_year correction). Beyond these, any write after which "
+                    "a closed or BNB-filed year would no longer read as its snapshot is "
+                    "undone and refused (400, '... would change closed year YYYY: ...'): "
+                    "one more document on a payment booked on several accounts that "
+                    "carries a document of that year, a setting, a vehicle, an asset's "
+                    "investment-deduction category or a tax decision that changes its "
+                    "provision. A BNB-filed year takes a tax decision once the provision "
+                    "of its deposit is recorded (komptine biztax set-filed-provision): "
+                    "it keeps that figure and the difference goes to the first exercise "
+                    "not filed. To "
                     "make corrections in a closed year, either a superuser reopens "
                     "the year (POST /fiscal-periods/reopen-year, superuser only, with a "
                     "reason, or reopen_closed_year=true with a reason on POST /match/manual or "
@@ -5344,7 +5357,8 @@ def create_app() -> FastAPI:
         The headline amounts, the lines, one audit row (``replace_vat_lines``,
         the old and new lines and amounts) when a value changes, then the
         document's allocations recalculated against its new gross.  The
-        caller commits.
+        caller commits, after the judge of ``locked_years.watch``: the document
+        can sit on an entry a closed year reads.
         """
         from komptine.audit import log_audit
         from komptine.matching import recalculate_document_allocations
@@ -5880,6 +5894,11 @@ def create_app() -> FastAPI:
                             f"Fix the supplier VAT or choose the matching entity.",
                         )
 
+            judge_locked_years = watch(
+                conn,
+                f"Changing document {doc_id}",
+                lambda: years_read_through(conn, document_ids=[doc_id]),
+            )
             if updates:
                 old_values = {k: getattr(doc, k, None) for k in updates}
                 changes = {
@@ -5930,6 +5949,7 @@ def create_app() -> FastAPI:
                         (new_hash, doc_id),
                     )
 
+            judge_locked_years()
             conn.commit()
 
             from komptine.year_close import year_lock
@@ -5991,7 +6011,13 @@ def create_app() -> FastAPI:
                 new_date=None,
                 allow_empty=True,
             )
+            judge_locked_years = watch(
+                conn,
+                f"Replacing the VAT lines of document {doc_id}",
+                lambda: years_read_through(conn, document_ids=[doc_id]),
+            )
             _write_vat_lines_replacement(conn, doc_id, replacement)
+            judge_locked_years()
             conn.commit()
 
             doc = get_document(conn, doc_id)
@@ -6477,6 +6503,11 @@ def create_app() -> FastAPI:
                     allow_empty=False,
                 )
 
+            judge_locked_years = watch(
+                conn,
+                f"Changing document {doc_id}",
+                lambda: years_read_through(conn, document_ids=[doc_id]),
+            )
             if field_updates:
                 set_clause = ", ".join(f"{k} = ?" for k in field_updates)
                 values = list(field_updates.values()) + [doc_id]
@@ -6519,6 +6550,7 @@ def create_app() -> FastAPI:
                     (new_hash, doc_id),
                 )
 
+            judge_locked_years()
             conn.commit()
 
             if "supplier_or_customer" in field_updates or "supplier_vat" in field_updates:
@@ -7824,6 +7856,17 @@ def create_app() -> FastAPI:
 
             allocated = min(remaining_entry, remaining_doc).quantize(Decimal("0.01"))
 
+            # The entry's other documents share its lines with the new one: the years
+            # that read them stay as they are. The link's own year is the caller's
+            # decision under the filed-year override, and is open after a reopening.
+            judge_locked_years = watch(
+                conn,
+                f"Linking document {body.document_id} to entry {entry_id}",
+                lambda: (
+                    years_read_through(conn, entry_ids=[entry_id])
+                    - ({vat_year} if body.allow_filed_year else set())
+                ),
+            )
             if reopen:  # committed with the link below, or not at all
                 reopen_year(conn, vat_year, reopened_by=username, reason=body.reason)
             conn.execute(
@@ -7852,6 +7895,7 @@ def create_app() -> FastAPI:
                 entry_id,
                 link_changes,
             )
+            judge_locked_years()
             conn.commit()
 
             return {
@@ -7916,6 +7960,11 @@ def create_app() -> FastAPI:
                         )
                     ),
                 )
+            judge_locked_years = watch(
+                conn,
+                f"Unlinking document {document_id} from entry {entry_id}",
+                lambda: years_read_through(conn, entry_ids=[entry_id]),
+            )
             conn.execute(
                 "DELETE FROM entry_document_links WHERE id = ?",
                 (row["id"],),
@@ -7929,6 +7978,7 @@ def create_app() -> FastAPI:
             }
             log_audit(conn, username, "delete", "entry_document_link", entry_id, changes)
             log_audit(conn, username, "entry_document_unlink", "document", document_id, changes)
+            judge_locked_years()
             conn.commit()
             return {"status": "deleted"}
         finally:

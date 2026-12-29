@@ -16,6 +16,7 @@ from pathlib import Path
 
 from komptine.db import Connection, OperationalError, Row
 from komptine.exceptions import ValidationError
+from komptine.locked_years import holds, years_read_through
 from komptine.utils import (
     compute_composite_hash,
     normalize_vat_number,
@@ -2286,6 +2287,12 @@ def link_files(conn: Connection) -> LinkFilesResult:
     return LinkFilesResult(linked=linked, already_linked=0, no_match=unlinked_remaining)
 
 
+def _years_reading_document(conn: Connection, doc_id: str, *args, **kwargs) -> frozenset[int]:
+    """The years a document's figures are read by: its own, and those of every entry it sits on."""
+    return years_read_through(conn, document_ids=[doc_id])
+
+
+@holds("Voiding this document", years=_years_reading_document)
 def void_document(conn: Connection, doc_id: str, *, reason: str, username: str) -> bool:
     """Void a document and cascade-clean allocations and journal entries.
 
@@ -2350,6 +2357,7 @@ def void_document(conn: Connection, doc_id: str, *, reason: str, username: str) 
     return True
 
 
+@holds("Restoring this document", years=_years_reading_document)
 def unvoid_document(
     conn: Connection,
     doc_id: str,

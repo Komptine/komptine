@@ -38,6 +38,7 @@ from decimal import Decimal
 from komptine.db import Connection, Row, sql_money_sum
 from komptine.exceptions import KomptineError, ValidationError
 from komptine.i18n import M_
+from komptine.locked_years import FILED_PROVISION_WAY_OUT, holds
 
 logger = logging.getLogger("komptine.vehicles")
 
@@ -248,6 +249,7 @@ def _check_order_date(order_date: object, acquisition_date: object) -> None:
         )
 
 
+@holds("Changing the vehicle register", filed_way_out=FILED_PROVISION_WAY_OUT)
 def add_vehicle(
     conn: Connection,
     *,
@@ -326,6 +328,7 @@ def list_vehicles(
     ]
 
 
+@holds("Changing the vehicle register", filed_way_out=FILED_PROVISION_WAY_OUT)
 def update_vehicle(
     conn: Connection, vehicle_id: str, *, _commit: bool = True, **fields: object
 ) -> None:
@@ -372,6 +375,7 @@ def update_vehicle(
         conn.commit()
 
 
+@holds("Changing the vehicle register", filed_way_out=FILED_PROVISION_WAY_OUT)
 def delete_vehicle(
     conn: Connection, vehicle_id: str, *, username: str, _commit: bool = True
 ) -> None:
@@ -411,6 +415,7 @@ def delete_vehicle(
 # ---------------------------------------------------------------------------
 
 
+@holds("Changing the vehicle register", filed_way_out=FILED_PROVISION_WAY_OUT)
 def add_expense_account(
     conn: Connection, vehicle_id: str, account_code: str, *, _commit: bool = True
 ) -> None:
@@ -431,6 +436,7 @@ def add_expense_account(
         conn.commit()
 
 
+@holds("Changing the vehicle register", filed_way_out=FILED_PROVISION_WAY_OUT)
 def remove_expense_account(
     conn: Connection, vehicle_id: str, account_code: str, *, _commit: bool = True
 ) -> None:
@@ -458,6 +464,7 @@ def list_expense_accounts(conn: Connection, vehicle_id: str) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
+@holds("Changing the vehicle register", filed_way_out=FILED_PROVISION_WAY_OUT)
 def set_asset_vehicle(
     conn: Connection,
     asset_id: int,

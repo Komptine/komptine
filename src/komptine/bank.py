@@ -18,6 +18,7 @@ from pathlib import Path
 
 from komptine.db import Connection, Row
 from komptine.exceptions import ValidationError
+from komptine.locked_years import holds, years_read_through
 from komptine.statements import (
     STATEMENT_FORMATS,
     ImportPlan,
@@ -1819,6 +1820,29 @@ _UPDATABLE_FIELDS = (
 )
 
 
+def _years_a_party_change_reaches(
+    conn: Connection, tx_id: int, updates: dict, *args, **kwargs
+) -> frozenset[int]:
+    """The years that read the line's entry, when its party changes to or from payroll.
+
+    The payroll party's payments keep their documents' VAT out of the expansion and
+    of the return, and a payment's documents can be dated in another year than the
+    line (``locked_years``).
+    """
+    from komptine.journal import _payroll_entity_id
+
+    if "entity_id" not in updates:
+        return frozenset()
+    payroll = _payroll_entity_id(conn)
+    if payroll is None:
+        return frozenset()
+    row = conn.execute("SELECT entity_id FROM bank_transactions WHERE id = ?", (tx_id,)).fetchone()
+    if row is None or payroll not in (row["entity_id"], updates["entity_id"]):
+        return frozenset()
+    return years_read_through(conn, bank_tx_ids=[tx_id])
+
+
+@holds("Changing this bank line's party", years=_years_a_party_change_reaches)
 def update_bank_transaction(
     conn: Connection,
     tx_id: int,

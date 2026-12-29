@@ -37,6 +37,7 @@ from komptine.company import require_corporate
 from komptine.db import Connection, OperationalError, Row, sql_money_sum
 from komptine.exceptions import KomptineError, ValidationError
 from komptine.i18n import M_
+from komptine.locked_years import FILED_PROVISION_WAY_OUT, holds
 
 if TYPE_CHECKING:
     from komptine.vat import VatOverrides
@@ -209,6 +210,7 @@ def get_deduction_verdict(conn: Connection, asset_id: int) -> DeductionVerdict |
     return load_deduction_verdicts(conn).get(asset_id)
 
 
+@holds("Changing what this asset gives in tax", filed_way_out=FILED_PROVISION_WAY_OUT)
 def set_deduction_verdict(
     conn: Connection,
     asset_id: int,
@@ -279,6 +281,7 @@ def set_deduction_verdict(
     conn.commit()
 
 
+@holds("Changing what this asset gives in tax", filed_way_out=FILED_PROVISION_WAY_OUT)
 def clear_deduction_verdict(conn: Connection, asset_id: int, *, username: str, reason: str) -> None:
     """Drop an asset's verdict, returning it to "never assessed" (retained in full)."""
     from komptine.audit import log_audit
@@ -305,6 +308,7 @@ def clear_deduction_verdict(conn: Connection, asset_id: int, *, username: str, r
     conn.commit()
 
 
+@holds("Changing what this asset gives in tax", filed_way_out=FILED_PROVISION_WAY_OUT)
 def set_deduction_category(
     conn: Connection,
     asset_id: int,
@@ -354,6 +358,7 @@ def set_deduction_category(
         conn.commit()
 
 
+@holds("Changing what this asset gives in tax", filed_way_out=FILED_PROVISION_WAY_OUT)
 def set_deduction_attestation(
     conn: Connection,
     asset_id: int,
@@ -434,6 +439,7 @@ def load_disposal_proceeds(conn: Connection) -> dict[int, DisposalProceeds]:
     }
 
 
+@holds("Changing what this asset gives in tax", filed_way_out=FILED_PROVISION_WAY_OUT)
 def set_disposal_proceeds(
     conn: Connection,
     asset_id: int,
@@ -1031,6 +1037,7 @@ def _ensure_or_create_depreciation_accounts(
         )
 
 
+@holds("Registering this asset", filed_way_out=FILED_PROVISION_WAY_OUT)
 def add_asset(
     conn: Connection,
     label: str,

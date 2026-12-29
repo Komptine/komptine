@@ -29,6 +29,7 @@ from komptine.exceptions import (
     UnbalancedEntryError,
     ValidationError,
 )
+from komptine.locked_years import holds, years_read_through
 from komptine.vat import (
     AUTOLIQUIDATION_GRIDS,
     document_is_vat_neutral,
@@ -395,6 +396,12 @@ def lines_snapshot(lines: list[JournalEntryLine]) -> list[dict]:
     ]
 
 
+def _years_reading_entry(conn: Connection, entry_id: int, *args, **kwargs) -> frozenset[int]:
+    """The years an entry's figures are read by: its own, and its documents' (``locked_years``)."""
+    return years_read_through(conn, entry_ids=[entry_id])
+
+
+@holds("Deleting this journal entry", years=_years_reading_entry)
 def delete_journal_entry(
     conn: Connection,
     entry_id: int,
@@ -500,6 +507,7 @@ def _check_not_held(conn: Connection, entry_id: int) -> None:
         raise ValidationError(hold)
 
 
+@holds("Changing this journal entry", years=_years_reading_entry)
 def update_journal_entry(
     conn: Connection,
     entry_id: int,
