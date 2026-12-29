@@ -33,8 +33,33 @@ recorded invoice-basis filing). Doctor step `06` invalidates for exercises
 whose VAT is affected by the owner-account rule, alongside step `09` handover.
 Withdraw a mistaken partnership decision first. Before returning to a corporate
 form, clear PP provisions and outstanding write-down decisions that lack a
-corporate tax treatment. A tax decision cannot be inferred from its absence.
+corporate tax treatment, and set back to pro rata the assets that take a full
+first annuity (below). A tax decision cannot be inferred from its absence.
 Incorporation starts a new workspace.
+
+## Depreciation
+
+Art. 196 §2 CIR92 gives a company the first annuity of an asset in proportion to the
+part of the year it was held. The article sits in the corporate-tax title: a sole
+proprietor may charge the whole annuity in the year of acquisition, and may also
+keep to the pro rata share.
+
+So the choice is the asset's own, `fixed_assets.full_first_year`, and pro rata
+unless it says otherwise: a register that changed its schedules because the legal
+form is PP would decide for the taxpayer. `fixed_assets._pro_rata_fraction` is the
+one place that reads it. With it, every year charges the same amount and no tail
+year follows. For 1,200.00 bought on 1 September over three years, that is 400.00
+in each of three years, where the pro rata schedule charges 133.70, 400.00, 400.00
+and 266.30.
+
+A company's books refuse it (`_check_full_first_year`), and the form cannot leave PP
+while an asset holds it. Changing it moves the schedule of every year, so the
+closed-year guard holds it like the useful life.
+
+Booking the whole annuity by hand next to a pro rata register is no substitute.
+The first year looks right, but the register still charges its own later years:
+on the same example the profit and loss account charges 1,466.30 for an asset of
+1,200.00, and the audit reports the year after as an error.
 
 ## Owner movements
 

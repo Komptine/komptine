@@ -75,6 +75,12 @@
               <option value="5">{{ _("{n}y", n=5) }}</option>
               <option value="10">{{ _("{n}y", n=10) }}</option>
             </select>
+            {% if sole_proprietor %}
+            <label style="font-size:11px;display:flex;gap:4px;align-items:center;white-space:nowrap"
+                   title="{{ _("A whole annuity in the year of acquisition instead of the pro rata share") }}">
+              <input type="checkbox" name="full_first_year" value="1">{{ _("Full first year") }}
+            </label>
+            {% endif %}
             <button type="submit" class="btn-primary" style="font-size:11px;padding:4px 10px">{{ _("Register", ctx="action") }}</button>
           </form>
         </td>

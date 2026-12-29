@@ -428,6 +428,7 @@ class FixedAssetIn(BaseModel):
     document_id: str | None = None
     notes: str | None = None
     deduction_category: str | None = None
+    full_first_year: bool = False
 
 
 ALLOWED_USEFUL_LIFE_YEARS = {3, 5, 10, 20}
@@ -443,6 +444,7 @@ class FixedAssetFromBookingIn(BaseModel):
     is_depreciable: bool = True
     notes: str | None = None
     deduction_category: str | None = None
+    full_first_year: bool = False
 
     @field_validator("useful_life_years")
     @classmethod
@@ -1834,6 +1836,9 @@ def create_app() -> FastAPI:
                 "GET /reports/pnl returns corporate_tax_applicable=false with no provision. "
                 "Skip the corporate workflows below. BNB, BizTax, tax advice, DNA and their "
                 "filing operations return 400. Vehicle records omit deductibility_pct. "
+                "A fixed asset depreciates pro rata temporis in its first year unless it is "
+                "registered with full_first_year: true (a whole annuity, which a sole "
+                "proprietor may take). "
                 "Accounting close remains available. "
                 "Personal income tax is outside the books."
             ),
@@ -2516,6 +2521,9 @@ def create_app() -> FastAPI:
                                 "acquisition_cost from the booking. "
                                 "Pro rata temporis: first-year depreciation is "
                                 "proportional to the remaining days in the year. "
+                                "A sole proprietor may send full_first_year: true for a "
+                                "whole annuity that year; a company is refused (400, "
+                                "art. 196 §2 CIR92). "
                                 "Registration is REJECTED (400) while what the "
                                 "payment capitalises is declared outside grid 83: "
                                 "the grid follows the books (class 2 = grid 83, "
@@ -3194,11 +3202,15 @@ def create_app() -> FastAPI:
                     "Body: {bank_transaction_id, useful_life_years (must be 3, 5, 10, or 20), "
                     'residual_value? (default "0"), is_depreciable? (default true), notes?, '
                     "deduction_category? ('standard', 'digital', 'energy', 'patent', "
-                    "'none'=excluded, null=unclassified)}. "
+                    "'none'=excluded, null=unclassified), full_first_year? (default false: "
+                    "first annuity pro rata temporis; true = a whole annuity in the year of "
+                    "acquisition, a sole proprietor's choice, 400 for a company, art. 196 §2 "
+                    "CIR92)}. "
                     "See agent_workflows.register_fixed_asset for the full workflow. "
                     "GET /fixed-assets — list all registered assets with depreciation. "
                     "GET /fixed-assets/{id} — single asset with full depreciation schedule. "
                     "PATCH /fixed-assets/{id} — update label, useful_life_years, notes, "
+                    "full_first_year (refused once the acquisition year is closed), "
                     "etc. deduction_category and deduction_attestation are positions on the "
                     "return: with either, add a non-empty 'reason' (400 otherwise); the change "
                     "is audited. "
@@ -3214,12 +3226,13 @@ def create_app() -> FastAPI:
                     "accumulated_account, acquisition_date, acquisition_cost, "
                     "useful_life_years, residual_value?, prior_accumulated_depreciation?, "
                     "prior_accumulated_through_year?, depreciation_rate?, is_depreciable?, "
-                    "document_id?, notes?, deduction_category?} — register an asset typed "
-                    "by hand, one bought before the books for instance. "
+                    "document_id?, notes?, deduction_category?, full_first_year?} — register "
+                    "an asset typed by hand, one bought before the books for instance. "
                     "POST /fixed-assets/import-csv — an opening depreciation table "
                     "(multipart, field: file; columns label, asset_account, "
                     "depreciation_account, accumulated_account, acquisition_date, "
-                    "acquisition_cost, useful_life_years, residual_value?, notes?). "
+                    "acquisition_cost, useful_life_years, residual_value?, notes?, "
+                    "full_first_year?). "
                     "Both superuser only (403 for any other role)."
                 ),
                 "positions": (
@@ -11598,6 +11611,7 @@ def create_app() -> FastAPI:
                 document_id=data.document_id,
                 notes=data.notes,
                 deduction_category=data.deduction_category,
+                full_first_year=data.full_first_year,
             )
             return {"id": asset_id}
         finally:
@@ -11613,6 +11627,10 @@ def create_app() -> FastAPI:
         See the guide's agent_workflows.register_fixed_asset for the sequence.
         A null deduction_category leaves the asset unclassified. The estimate
         uses the ordinary rate, and the 275U PDF requires a recorded category.
+
+        The first annuity is pro rata temporis from the acquisition date.
+        ``full_first_year: true`` charges a whole annuity that year instead: a sole
+        proprietor's choice, refused (400) for a company (art. 196 §2 CIR92).
         """
         from decimal import Decimal
 
@@ -11673,6 +11691,7 @@ def create_app() -> FastAPI:
                 notes=data.notes,
                 bank_transaction_id=data.bank_transaction_id,
                 deduction_category=data.deduction_category,
+                full_first_year=data.full_first_year,
             )
             return {"id": asset_id}
         finally:
@@ -11741,6 +11760,10 @@ def create_app() -> FastAPI:
     @app.patch("/fixed-assets/{asset_id}", tags=["fixed-assets"])
     def api_update_fixed_asset(asset_id: int, body: dict, request: Request):
         """Update an asset's fields, including label, useful_life_years and notes.
+
+        ``full_first_year`` (true or false) chooses between a whole first annuity and
+        the pro rata share: true is a sole proprietor's choice, refused for a company
+        (art. 196 §2 CIR92), and either is refused once the acquisition year is closed.
 
         ``deduction_category`` and ``deduction_attestation`` are positions taken
         on the tax return: with either, the body carries a non-empty ``reason``

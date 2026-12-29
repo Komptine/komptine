@@ -461,6 +461,16 @@ def _check_sole_proprietor_change(
             f"Year {closed['year']} is closed. Switching to or from PP would change how "
             "tax is calculated. Use a separate workspace for a different business."
         )
+    if not entering:
+        from komptine.fixed_assets import list_assets
+
+        whole = [str(asset.id) for asset in list_assets(conn) if asset.full_first_year]
+        if whole:
+            raise ValidationError(
+                f"Fixed asset(s) {', '.join(whole)} take a full first-year annuity, which a "
+                "company cannot (art. 196 §2 CIR92). Set them back to pro rata first: "
+                "komptine fa set-first-year <asset_id> pro-rata."
+            )
     filed_275f = conn.execute(
         "SELECT year FROM form_275f_data WHERE section_key = 'filed' ORDER BY year LIMIT 1"
     ).fetchone()
