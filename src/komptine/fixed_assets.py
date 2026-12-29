@@ -89,6 +89,9 @@ class FixedAsset:
     #: not a car. Its depreciation is then capped at that vehicle's art. 66
     #: CIR92 rate (BizTax 1205) — see :func:`komptine.vehicles.set_asset_vehicle`.
     vehicle_id: str | None = None
+    #: A whole annuity in the year of acquisition instead of the pro rata share:
+    #: a sole proprietor's choice, refused in a company's books (art. 196 §2 CIR92).
+    full_first_year: bool = False
 
     @property
     def net_acquisition_cost(self) -> Decimal:
@@ -538,6 +541,7 @@ def _row_to_asset(row: Row) -> FixedAsset:
         deduction_attestation=_opt(row, "deduction_attestation"),
         recoverable_vat_override=_override_from_row(row),
         vehicle_id=_opt(row, "vehicle_id"),
+        full_first_year=bool(_opt(row, "full_first_year")),
     )
 
 
@@ -1146,6 +1150,34 @@ def _ensure_or_create_depreciation_accounts(
         )
 
 
+def _check_full_first_year(
+    conn: Connection, *, is_depreciable: bool, prior_accumulated_through_year: int
+) -> None:
+    """Refuse a whole first annuity where the law or the asset leaves no room for one.
+
+    Art. 196 §2 CIR92 gives a company the pro rata share of the first annuity and nothing
+    more; it sits in the corporate-tax title, so a sole proprietor keeps the choice. An asset
+    carried over, or one that never depreciates, has no first annuity here: the option
+    would say something the schedule does not do.
+    """
+    from komptine.company import is_sole_proprietor
+
+    if not is_sole_proprietor(conn):
+        raise ValidationError(
+            "A full first-year annuity is for a sole proprietor (PP) only: a company "
+            "depreciates pro rata temporis in the year of acquisition (art. 196 §2 CIR92)."
+        )
+    if prior_accumulated_through_year > 0:
+        raise ValidationError(
+            "A full first-year annuity does not apply to an asset carried over with its "
+            "depreciation: its first year was charged before these books."
+        )
+    if not is_depreciable:
+        raise ValidationError(
+            "A full first-year annuity does not apply to an asset that does not depreciate."
+        )
+
+
 @holds("Registering this asset", filed_way_out=FILED_PROVISION_WAY_OUT)
 def add_asset(
     conn: Connection,
@@ -1167,6 +1199,7 @@ def add_asset(
     bank_transaction_id: int | None = None,
     deduction_category: str | None = None,
     deduction_attestation: str | None = None,
+    full_first_year: bool = False,
 ) -> int:
     """Register a new fixed asset.  Returns the new asset ID.
 
@@ -1176,6 +1209,10 @@ def add_asset(
     to and including that year as fully covered and starts charging from
     (prior_accumulated_through_year + 1). For greenfield assets registered at
     acquisition, both default to zero.
+
+    ``full_first_year`` charges a whole annuity in the year of acquisition instead
+    of the pro rata share: a sole proprietor's choice, refused in a company's books
+    (:func:`_check_full_first_year`).
     """
     if method != "linear":
         raise ValidationError(f"Unsupported depreciation method: {method!r}")
@@ -1211,6 +1248,12 @@ def add_asset(
     if deduction_category is not None or (deduction_attestation or "").strip():
         require_corporate(conn)
     _validate_deduction_category(deduction_category)
+    if full_first_year:
+        _check_full_first_year(
+            conn,
+            is_depreciable=is_depreciable,
+            prior_accumulated_through_year=prior_accumulated_through_year,
+        )
 
     if bank_transaction_id is not None:
         _assert_one_asset_per_booking(conn, bank_transaction_id)
@@ -1252,8 +1295,8 @@ def add_asset(
         "residual_value, prior_accumulated_depreciation, "
         "prior_accumulated_through_year, depreciation_rate, is_depreciable, "
         "document_id, notes, bank_transaction_id, deduction_category, "
-        "deduction_attestation) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "deduction_attestation, full_first_year) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             label,
             asset_account,
@@ -1273,6 +1316,7 @@ def add_asset(
             bank_transaction_id,
             deduction_category,
             deduction_attestation,
+            1 if full_first_year else 0,
         ),
     )
     conn.commit()
@@ -1288,7 +1332,7 @@ def get_asset(conn: Connection, asset_id: int) -> FixedAsset | None:
         "depreciation_rate, is_depreciable, document_id, "
         "disposal_date, notes, is_void, bank_transaction_id, deduction_category, "
         "deduction_attestation, "
-        "recoverable_vat_override, vehicle_id "
+        "recoverable_vat_override, vehicle_id, full_first_year "
         "FROM fixed_assets WHERE id = ?",
         (asset_id,),
     ).fetchone()
@@ -1323,7 +1367,7 @@ def list_assets(
         "depreciation_rate, is_depreciable, document_id, "
         "disposal_date, notes, is_void, bank_transaction_id, deduction_category, "
         "deduction_attestation, "
-        "recoverable_vat_override, vehicle_id FROM fixed_assets"
+        "recoverable_vat_override, vehicle_id, full_first_year FROM fixed_assets"
     )
     conditions: list[str] = []
     params: list[str] = []
@@ -1405,6 +1449,7 @@ def write_asset_fields(conn: Connection, asset_id: int, fields: dict) -> None:
         "bank_transaction_id",
         "deduction_category",
         "deduction_attestation",
+        "full_first_year",
     }
     unknown = set(fields) - allowed
     if unknown:
@@ -1439,6 +1484,19 @@ def write_asset_fields(conn: Connection, asset_id: int, fields: dict) -> None:
     for k in ("asset_account", "depreciation_account", "accumulated_account"):
         if k in fields:
             _ensure_account(conn, fields[k])
+
+    if "full_first_year" in fields:
+        # The schedule of every year hangs on it: a financial field, held by the
+        # closed-year guard above like the useful life.
+        if fields["full_first_year"] not in (True, False):
+            raise ValidationError("full_first_year must be true or false")
+        if fields["full_first_year"]:
+            _check_full_first_year(
+                conn,
+                is_depreciable=asset.is_depreciable,
+                prior_accumulated_through_year=asset.prior_accumulated_through_year,
+            )
+        fields = {**fields, "full_first_year": 1 if fields["full_first_year"] else 0}
 
     if "bank_transaction_id" in fields and fields["bank_transaction_id"] is not None:
         _assert_one_asset_per_booking(
@@ -1544,9 +1602,12 @@ def _pro_rata_fraction(asset: FixedAsset) -> Decimal:
     """Day-fraction of the acquisition year for pro rata temporis depreciation.
 
     Belgian practice: count from acquisition date through Dec 31, inclusive.
-    Returns 1 for carry-over assets (pro rata already handled by prior system).
+    Returns 1 for carry-over assets (pro rata already handled by prior system),
+    and for an asset that takes a whole first annuity (``full_first_year``, a sole
+    proprietor's choice): every year then charges the same amount and the schedule
+    has no tail year, since nothing of the first annuity is left to complete.
     """
-    if asset.prior_accumulated_through_year > 0:
+    if asset.prior_accumulated_through_year > 0 or asset.full_first_year:
         return Decimal("1")
     acq = _date.fromisoformat(asset.acquisition_date)
     year_end = _date(acq.year, 12, 31)
@@ -2121,6 +2182,18 @@ class FixedAssetImportResult:
     warnings: list[str]
 
 
+# A yes/no column of the opening table, as a spreadsheet writes it.
+_CSV_FLAG = {
+    "": False,
+    "0": False,
+    "false": False,
+    "no": False,
+    "1": True,
+    "true": True,
+    "yes": True,
+}
+
+
 def import_register_csv(
     conn: Connection,
     csv_path: Path,
@@ -2131,7 +2204,8 @@ def import_register_csv(
     ``label,asset_account,depreciation_account,accumulated_account,``
     ``acquisition_date,acquisition_cost,useful_life_years,residual_value,notes``
 
-    ``residual_value`` and ``notes`` are optional.
+    ``residual_value`` and ``notes`` are optional, and so is ``full_first_year``
+    (``1``/``true``/``yes`` for a whole first annuity, a sole proprietor's choice).
     """
     inserted = 0
     warnings: list[str] = []
@@ -2155,6 +2229,11 @@ def import_register_csv(
 
         for row_num, row in enumerate(reader, start=2):
             try:
+                first_year = (row.get("full_first_year") or "").strip().lower()
+                if first_year not in _CSV_FLAG:
+                    raise ValidationError(
+                        f"full_first_year {first_year!r}: 1, true or yes, 0, false or no, or empty"
+                    )
                 add_asset(
                     conn,
                     label=row["label"].strip(),
@@ -2172,6 +2251,7 @@ def import_register_csv(
                     ),
                     notes=(row.get("notes") or "").strip() or None,
                     deduction_category=(row.get("deduction_category") or "").strip() or None,
+                    full_first_year=_CSV_FLAG[first_year],
                 )
                 inserted += 1
             except (ValidationError, ValueError) as e:

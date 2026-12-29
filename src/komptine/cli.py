@@ -6820,6 +6820,14 @@ def fa() -> None:
     help="Cadre VI investment-deduction category ('none' = excluded, e.g. "
     "passenger cars). Unclassified assets use the ordinary draft rate and block the filing 275U.",
 )
+@click.option(
+    "--full-first-year",
+    "full_first_year",
+    is_flag=True,
+    default=False,
+    help="A whole annuity in the year of acquisition instead of the pro rata share. A sole "
+    "proprietor's choice: refused for a company (art. 196 §2 CIR92).",
+)
 @click.pass_context
 def fa_add(
     ctx: click.Context,
@@ -6837,6 +6845,7 @@ def fa_add(
     non_depreciable: bool,
     notes: str | None,
     deduction_category: str | None,
+    full_first_year: bool,
 ) -> None:
     """Register a new fixed asset."""
     from decimal import Decimal
@@ -6861,6 +6870,7 @@ def fa_add(
             is_depreciable=not non_depreciable,
             notes=notes,
             deduction_category=deduction_category,
+            full_first_year=full_first_year,
         )
         click.echo(f"Fixed asset created (ID: {asset_id})")
     finally:
@@ -7064,6 +7074,31 @@ def fa_set_recoverable_vat(ctx: click.Context, asset_id: int, amount: str) -> No
         conn.close()
 
 
+@fa.command("set-first-year")
+@click.argument("asset_id", type=int)
+@click.argument("annuity", type=click.Choice(["full", "pro-rata"]))
+@click.pass_context
+def fa_set_first_year(ctx: click.Context, asset_id: int, annuity: str) -> None:
+    """Choose an asset's first annuity: 'full', or 'pro-rata' from the acquisition date.
+
+    A company depreciates pro rata temporis in the year of acquisition (art. 196 §2
+    CIR92), so 'full' is a sole proprietor's choice and is refused for a company. The
+    whole schedule follows: refused once the acquisition year is closed.
+    """
+    from komptine.fixed_assets import depreciation_schedule, get_asset, update_asset
+
+    conn = _get_conn(ctx)
+    try:
+        update_asset(conn, asset_id, full_first_year=annuity == "full")
+        asset = get_asset(conn, asset_id)
+        schedule = ", ".join(
+            f"{row.year}: {row.annual_depreciation}" for row in depreciation_schedule(asset)
+        )
+        click.echo(f"Asset #{asset_id} ({asset.label}): first annuity {annuity} -> {schedule}")
+    finally:
+        conn.close()
+
+
 @fa.command("list")
 @click.pass_context
 def fa_list(ctx: click.Context) -> None:
@@ -7101,6 +7136,9 @@ def fa_show(ctx: click.Context, asset_id: int) -> None:
         if asset.depreciation_rate is not None:
             click.echo(f"  Rate:            {asset.depreciation_rate}%")
         click.echo(f"  Residual:        {asset.residual_value}")
+        if asset.is_depreciable and asset.prior_accumulated_through_year == 0:
+            first = "full annuity" if asset.full_first_year else "pro rata temporis"
+            click.echo(f"  First year:      {first}")
         click.echo(f"  Asset account:   {asset.asset_account}")
         click.echo(f"  Amort. account:  {asset.accumulated_account}")
         click.echo(f"  Expense account: {asset.depreciation_account}")

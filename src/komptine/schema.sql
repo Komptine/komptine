@@ -400,9 +400,13 @@ CREATE TABLE IF NOT EXISTS fixed_assets (
         -- '0' = none is recoverable, depreciate the GROSS (non-deductible VAT is
         -- part of the acquisition value, art. 3:13 KB WVV).
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    vehicle_id TEXT REFERENCES vehicles(id)
+    vehicle_id TEXT REFERENCES vehicles(id),
         -- the registered vehicle this asset IS: its depreciation is capped at
         -- that vehicle's art. 66 CIR92 rate (BizTax 1205). NULL = not a car.
+    full_first_year INTEGER NOT NULL DEFAULT 0
+        -- 0 = first annuity pro rata temporis from the acquisition date (a company
+        -- has no choice, art. 196 §2 CIR92); 1 = a whole annuity in the year of
+        -- acquisition, which a sole proprietor may take.
 );
 CREATE INDEX IF NOT EXISTS idx_fixed_assets_acq ON fixed_assets(acquisition_date);
 CREATE INDEX IF NOT EXISTS idx_fixed_assets_doc ON fixed_assets(document_id);

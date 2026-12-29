@@ -1251,6 +1251,8 @@ async def dashboard_register_fixed_asset(request: Request):
                 acquisition_cost=Decimal(str(line["debit"])),
                 useful_life_years=useful_life_years,
                 bank_transaction_id=bank_tx_id,
+                # The box a sole proprietor's page shows; a company's books refuse it.
+                full_first_year=form.get("full_first_year") == "1",
             )
         except ValidationError as exc:
             return RedirectResponse(
