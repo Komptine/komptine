@@ -38,12 +38,28 @@ the single owner account cannot approve its own change). The rules, in `AGENTS.m
   history — holds with the noreply domain alone, plus GitHub's own address as the committer of
   what is done on its website, never as an author. The rule is not widened for the branches of
   this repository: there, a noreply address the allowlist does not name is an account a
-  maintainer did not mean to commit with, and the commit would show it for good. The workflow
-  step runs the merge base's guard, so a fork that starts from a `master` older than the option
-  is told to rebase rather than failing on an unknown argument.
-- **A pull request from a fork changes nothing under `.github/`**: the guard reports every path
-  there. The script, the allowlist and the gitleaks configuration are already read from the
-  merge base, but the workflow files of a `pull_request` run are the pull request's own. What
+  maintainer did not mean to commit with, and the commit would show it for good. The address
+  must be one an account can have: an optional id and `+`, then a login of letters, digits and
+  single hyphens (`[bot]` after an app's). A first and a last name with a dot is no GitHub
+  address, and an agent that guesses one would write a person's name into the history.
+- **The guard reads who made a commit as strictly as git does.** An author's or a committer's
+  name stays in the history like the address, so it is read like a line of the message. Git takes
+  the first `<…>` of the line for the address, where a looser pattern takes the last: a commit
+  that does not hold one author line and one committer line written as git writes them is
+  reported, never guessed at. The id in a noreply address (`123456789+login@…`, which GitHub
+  writes in a `Co-authored-by:` trailer) is not read as an enterprise number: one id in 97 has
+  the right key.
+- **A pull request from a fork changes nothing under `.github/`.** The guard compares each commit
+  of the branch with the commit of the base it builds on (their merge base), not with the
+  commit's parents: a merge can keep the fork's side of `.github/` (`git merge -s ours`), or take
+  it from an older base, and differ there from one of its parents in nothing. A branch updated
+  with its base holds the base's files and reports nothing. The path is matched as a file system
+  that folds names resolves it (`.GitHub/`, a trailing dot, an invisible character, the short
+  NTFS name), since a checkout on Windows or macOS writes such a path into `.github/`; a file, a
+  link or a submodule in its place counts too. The settings an agent runs with (`.mcp.json`,
+  `.claude.json`, `.claude/settings*`) are held to the same rule: an agent started in a checkout
+  acts on them before anything else, on a maintainer's machine as in a workflow. The script, the
+  allowlist and the gitleaks configuration are read from the base branch, but the workflow files of a `pull_request` run are the pull request's own. What
   stops a hostile one is the maintainer's reading before the run is approved (GitHub holds every
   run of an outside contributor until then, and gives it no secret); the finding puts the same
   rule in the check, for the honest mistake and for the commits pushed after an approval.
@@ -101,10 +117,22 @@ It blocks:
   without honouring `gitleaks:allow` comments.
 
 **The allowlist is the base branch's.** Synthetic values and fixture paths go in
-`.github/privacy-allowlist.txt`, which the guard reads from the merge base — a pull request cannot
+`.github/privacy-allowlist.txt`, which the guard reads from the base branch — a pull request cannot
 admit its own values or paths — and scans like any other file. A pull request that changes it
 fails until a code owner of the allowlist (`.github/CODEOWNERS`) has approved its latest commit and
-re-run the check; the workflow reads the approvals from the pull request's reviews. In a path
+re-run the check; the workflow reads the approvals from the pull request's reviews. A fork's
+change to it is never taken, whoever approves the pull request: a maintainer approves a fork's
+pull request before merging it, and that approval must admit nothing the fork wrote there.
+
+**The guard, the allowlist, the owners and the gitleaks configuration are the base branch's as it
+stands now**, not those of the commit the pull request started from. Read from the merge base, a
+correction to the guard or an entry withdrawn from the allowlist would hold only for the branches
+started after it: any pull request, a fork's included, could keep the older ones by starting from
+an older commit, and what it then added would be found on `master` only after the merge. The merge
+base still says whether the branch itself changes the allowlist; when the base's has changed
+since, the branch is rebased before its change can be approved, since its copy may still hold what
+the base has withdrawn. A branch that is behind may therefore fail on a rule added since it
+started: that is the point. In a path
 pattern `*` stays within one directory, and the patterns name only the kinds needed: the chart of
 accounts, and synthetic text fixtures (CSV, XML, XBRL), which the guard still reads line by line. A
 binary fixture gets a line of its own. Names of real people and
@@ -126,14 +154,24 @@ secrets to a run reading a fork's content, is not used.
 
 **The pull request cannot steer the review into publishing a secret.** Its title, description,
 diff and comments are the reviewer's input, so the review is built so that following them still
-shows none: the rubric is `REVIEW.md` from the base branch, passed in the prompt (the action
-restores `CLAUDE.md` from the base itself); the review posts only through the action's own comment
+shows none: the rubric is `REVIEW.md` from the base branch, passed in the prompt; the review posts only through the action's own comment
 (`track_progress`) and inline comments, which redact credentials — `gh pr comment`, which can post
 any file, is not allowed; Claude Code strips credentials from the environment of every command it
 starts (`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`), refuses reads outside the checkout
 (`blockReadsOutsideWorkingDirectories`, so no `/proc/…/environ`), and may not commit. Each run
 opens a comment of its own: the action updates one comment across runs only when it posts as the
 Claude GitHub App.
+
+**Nor can it hand the key to its own agent settings.** Claude Code acts on what it finds in the
+checkout before any permission applies: the hooks, servers, environment and key helper of
+`.claude/settings*.json` and `.mcp.json`. On a pull request the action deletes `.claude/`,
+`.mcp.json`, `.claude.json`, `.gitmodules`, `.ripgreprc`, `CLAUDE.md`, `CLAUDE.local.md` and
+`.husky/` from the checkout and takes them from the base branch before Claude Code starts. That
+matters for a fork's pull request pushed to a branch here for review, the one place where outside
+content meets the key. It is the action's doing, not this repository's, so the workflow says where
+it was read and a test holds the pin: moving it means reading the action's
+`src/github/operations/restore-config.ts` again in the new version. The guard's rule on an agent's
+settings tells the contributor and the maintainer before that.
 
 **Supply chain.** Every third-party action is pinned to a commit (the release tag in a comment)
 chosen at least two weeks after its release; gitleaks is pinned by version and checksum; ruff and
@@ -145,5 +183,5 @@ Branch protection (with "Require review from Code Owners"), rebase-only merges, 
 the workflow runs of outside contributors and the secret are the repository admin's settings. The
 workflow files of a `pull_request` run come from the pull
 request itself, so a pull request can change them; the guard's script, its allowlist and the
-gitleaks configuration come from the merge base. `CODEOWNERS` puts every change to `.github/` before
+gitleaks configuration come from the base branch as it stands. `CODEOWNERS` puts every change to `.github/` before
 the code owners, and branch protection can make their approval required.

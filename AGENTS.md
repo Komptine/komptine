@@ -105,9 +105,12 @@ Anyone's agent may propose a change from a fork of komptine. The four steps abov
   from komptine's current `master`, and the pull request targets `master`;
 - every commit carries the GitHub noreply address of the account, as author and as committer
   (`git config user.email "<ID>+<login>@users.noreply.github.com"`), and ends with your
-  `Co-Authored-By:` trailer: the privacy guard refuses any other address;
-- nothing under `.github/` changes: the checks, the workflows and the allowlist are the
-  maintainers';
+  `Co-Authored-By:` trailer: the privacy guard refuses any other address, and reads the name
+  in the commit like its message (no address, no identifier in it);
+- nothing under `.github/` changes, at any commit, nor the settings an agent runs with
+  (`.mcp.json`, `.claude.json`, `.claude/settings*`): the checks, the workflows, the allowlist
+  and those settings are the maintainers'. Update the branch by rebasing it on `master`, or by
+  merging `master` as it is;
 - the guard runs as a fork is read
   (`python .github/scripts/privacy_guard.py --base <komptine's master> --from-fork`);
 - the description carries the licence statement of `CONTRIBUTING.md` (« From a fork »), in the
