@@ -87,8 +87,13 @@ The lines add up to the cent: the bases to `amount_excl_vat`, the VAT to `vat_am
 The grids:
 
 - **Purchases with Belgian VAT** (6, 12 or 21 %): `81` goods, raw materials, tools, fuel; `82`
-  services and everything else; `83` capital goods (an item lasting several years and costing
-  roughly €1,000 or more excluding VAT: a machine, a vehicle, an installation).
+  services and everything else; `83` what the company capitalises (a machine, a vehicle, an
+  installation, furniture, a computer). The grid follows the books, not the price: a purchase
+  booked in class 2 is declared on `83` whatever it cost, and the asset register refuses it on
+  another grid; equipment the company charges to the year (small tools, supplies) stays on
+  `81` or `82`. Reading an invoice before its booking is known, take `83` for an item that
+  lasts several years and costs roughly €1,000 or more excluding VAT; when the booking decides
+  otherwise, the line is corrected (`PUT /documents/{doc_id}/vat-lines`, a superuser).
 - **Purchases at 0 %** — decide why before choosing:
   - reverse charge (« autoliquidation », « TVA due par le cocontractant », « btw verlegd »,
     « medecontractant », an intra-Community exemption, or a supplier from another country
