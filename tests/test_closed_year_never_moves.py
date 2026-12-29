@@ -16,7 +16,6 @@ from decimal import Decimal
 
 import pytest
 from fastapi.testclient import TestClient
-from synthetic import fake_iban
 
 from komptine import biztax, fixed_assets, vehicles
 from komptine.accounts import add_account
@@ -35,6 +34,7 @@ from komptine.journal import (
 )
 from komptine.matching import book_bank_transaction, delete_allocation, manual_match
 from komptine.year_close import close_year, integrity_check, mark_bnb_filed
+from tests.synthetic import fake_iban
 
 WHO = "agent"
 BASIS = "decision of the general meeting"
