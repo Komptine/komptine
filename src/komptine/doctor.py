@@ -365,16 +365,22 @@ def _tax_input_queries(
     The year's recorded BizTax decisions and data; the deductibility overrides; the
     vehicles acquired by the end (a disposal once it falls by the end) and their expense
     accounts; the art. 75 verdicts of the assets acquired by the end, and the price of
-    those disposed of within the exercise; the lost-VAT write-off of each of its expiry
-    years with its pool's decisions (a confirmation by its expiry year, a rate by the one
-    its writer gives the document); the corporate-tax write-off booked in it; the company
-    settings above. Bases, authors and times are left out.
+    those disposed of within the exercise; the lost-VAT write-off of each expiry year whose
+    31 December, the day it is booked on, falls in the exercise, with its pool's decisions
+    (a confirmation by its expiry year, a rate by the one its writer gives the document);
+    the corporate-tax write-off booked in it; the company settings above. Bases, authors and
+    times are left out.
     """
     from komptine.vat import DEDUCTION_WINDOW_YEARS
 
     q = _quoted
     years = tuple(closing.exercises_touched(start, end))
     marks = ",".join("?" * len(years))
+    # A calendar year, whatever the closing date: the deduction window closes with it.
+    expiry_years = tuple(
+        y for y in range(int(start[:4]), int(end[:4]) + 1) if start <= f"{y}-12-31" <= end
+    )
+    expiry_marks = ",".join("?" * len(expiry_years))
     settings = ",".join("?" * len(_TAX_SETTINGS))
     return (
         (
@@ -446,22 +452,22 @@ def _tax_input_queries(
             "vat_write_offs",
             f"SELECT {q('id', 'expiry_year', 'amount', 'deductible_amount', 'dna_amount')},"
             f" {q('document_count', 'breakdown_json', 'entry_id')}"
-            f" FROM vat_write_offs WHERE expiry_year IN ({marks}) ORDER BY id",
-            years,
+            f" FROM vat_write_offs WHERE expiry_year IN ({expiry_marks}) ORDER BY id",
+            expiry_years,
         ),
         (
             "lost_deduction_confirmations",
             f"SELECT {q('document_id', 'expiry_year')} FROM lost_deduction_confirmations"
-            f" WHERE expiry_year IN ({marks}) ORDER BY document_id",
-            years,
+            f" WHERE expiry_year IN ({expiry_marks}) ORDER BY document_id",
+            expiry_years,
         ),
         (
             "lost_vat_rate_overrides",
             f"SELECT {q('o.document_id', 'o.rate')} FROM lost_vat_rate_overrides o"
             " JOIN documents d ON d.id = o.document_id"
-            f" WHERE CAST(substr(d.document_date, 1, 4) AS INTEGER) + ? IN ({marks})"
+            f" WHERE CAST(substr(d.document_date, 1, 4) AS INTEGER) + ? IN ({expiry_marks})"
             " ORDER BY o.document_id",
-            (DEDUCTION_WINDOW_YEARS, *years),
+            (DEDUCTION_WINDOW_YEARS, *expiry_years),
         ),
         (
             "tax_write_offs",

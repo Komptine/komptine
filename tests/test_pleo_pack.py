@@ -452,6 +452,59 @@ def test_pleo_pack_skips_cross_year_bnb_filed(pack_db, tmp_path, mocked_services
     assert _q(pack_db, "SELECT COUNT(*) AS n FROM allocations")[0]["n"] == 0
 
 
+def _pack_of_a_june_company(factory, tmp_path, *, filed: int, paid: str) -> str:
+    """Attach the receipt dated 2024-12-30 to its payment of ``paid``, for a company closing
+    on 30 June whose exercise ``filed`` is BNB-filed; returns the command's output."""
+    from komptine.company import set_company
+
+    conn = factory()
+    set_company(conn, {"financial_year_end": "06-30"}, username="test", basis="art. 10")
+    conn.execute(
+        "INSERT INTO annual_filings (year, bnb_filed_at, bnb_filed_by) "
+        "VALUES (?, '2025-12-15T00:00:00', 'test')",
+        (filed,),
+    )
+    # The payment is recognised as another entity than the one the receipt names.
+    conn.execute(
+        "INSERT INTO entities (id, name, entity_type) VALUES (901, 'Card merchant', 'supplier')"
+    )
+    conn.execute("INSERT INTO entity_aliases (entity_id, alias) VALUES (901, 'CARD MERCHANT')")
+    conn.commit()
+    conn.close()
+
+    pack = tmp_path / "pack-june"
+    _write_pleo_xlsx(pack / "export.xlsx", [_row(paid, "2600010", "99.00", "CARD MERCHANT")])
+    (pack / "receipts").mkdir()
+    (pack / "receipts" / "2600010.pdf").write_bytes(OLDYEAR_PDF)
+    options = ["--dir", str(pack), "--bank-account", "PLEO", "--attach-receipts"]
+    result = _invoke(["import", "pleo-pack", *options])
+    assert result.exit_code == 0, result.output
+    return result.output
+
+
+def test_pleo_pack_attaches_within_an_exercise_across_31_december(
+    pack_db, tmp_path, mocked_services
+):
+    """Closing on 30 June: December 2024 and January 2025 are both in exercise 2025, open."""
+    output = _pack_of_a_june_company(pack_db, tmp_path, filed=2024, paid="05.01.2025")
+    assert "1 attached, 0 skipped" in output
+    assert _q(pack_db, "SELECT COUNT(*) AS n FROM allocations")[0]["n"] == 1
+
+
+def test_pleo_pack_leaves_a_document_of_a_filed_exercise_as_it_is(
+    pack_db, tmp_path, mocked_services
+):
+    """Exercise 2025 is filed, the payment is in exercise 2026: skipped before any write."""
+    output = _pack_of_a_june_company(pack_db, tmp_path, filed=2025, paid="05.07.2025")
+    assert "BNB-filed year 2025" in output and "0 attached, 1 skipped" in output
+    assert "match failed" not in output
+    [doc] = _q(
+        pack_db,
+        "SELECT e.name FROM documents d JOIN entities e ON e.id = d.entity_id",
+    )
+    assert doc["name"] == "Old Supplier"
+
+
 def test_pleo_pack_skips_hash_already_a_document(pack_db, tmp_path, mocked_services):
     """A receipt file whose hash is already a document is skipped, not re-parsed."""
     pack = tmp_path / "pack4"

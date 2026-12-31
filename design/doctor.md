@@ -69,9 +69,9 @@ JSON (`komptine-doctor/1`) is for machines; the text is for the agent and the hu
   beside the books — its return (`compute_tax_return`) and its tax advice (`tax_facts`): the year's
   `biztax_filing_data` rows, the deductibility overrides, the vehicles and their expense
   accounts, the art. 75 verdicts and the disposal prices of the assets, the lost-VAT write-off
-  of an expiry year in the exercise with its pool's decisions, the corporate-tax write-off
-  booked in it, and the company settings the tax reads (the constitution, the company-wide
-  reduced-rate flag). It also covers what the handover says becomes of the annual accounts
+  of an expiry year whose 31 December is in the exercise with its pool's decisions, the
+  corporate-tax write-off booked in it, and the company settings the tax reads (the
+  constitution, the company-wide reduced-rate flag). It also covers what the handover says becomes of the annual accounts
   (`_handover_queries`): the company's form when it is a partnership's, and each year's « no
   deposit » decision by its ground — recording, changing or withdrawing it turns « deposit »
   into « the partners approve, attach to the return », or back. These two were added after

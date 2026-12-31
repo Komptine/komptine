@@ -106,11 +106,6 @@ class JournalEntry:
     bank_transaction_id: int | None
     lines: list[JournalEntryLine]
 
-    @property
-    def year(self) -> int:
-        """Derive fiscal year from entry_date."""
-        return int(self.entry_date[:4])
-
 
 def _check_year_closed(conn: Connection, date: str) -> None:
     """Raise YearClosedError if the year of the given date has a snapshot."""

@@ -165,8 +165,94 @@ def test_what_is_not_converted_refuses(june_db):
         add_vehicle(june_db, description="Car", fuel_type="diesel", acquisition_date="2025-08-01")
 
 
+def test_a_part_not_converted_records_nothing_either(june_db, tmp_path):
+    from komptine.bnb_import import import_prior_comparatives
+    from komptine.form275f import mark_275f_filed, save_275f_filing_data, set_payment_nature
+
+    filed = tmp_path / "filed.xbrl"  # refused before the file is read
+    for record in (
+        lambda: import_prior_comparatives(
+            june_db, filed, year=2026, source_name=filed.name, username="test"
+        ),
+        lambda: save_275f_filing_data(june_db, 2026, "note", {}),
+        lambda: set_payment_nature(june_db, 2026, 1, "services"),
+        lambda: mark_275f_filed(june_db, 2026),
+    ):
+        with pytest.raises(ValidationError, match="not supported yet"):
+            record()
+
+
 def test_a_calendar_company_is_never_refused(db_conn):
     require_calendar_year(db_conn, "anything")
+
+
+def _change_closing(conn, to="09-30"):
+    set_company(conn, {"financial_year_end": to}, username="test", basis="new statutes")
+
+
+def test_a_reopened_year_holds_the_closing_date(june_db):
+    """Reopening keeps the snapshot, superseded: it still names an exercise by its number."""
+    from komptine.year_close import reopen_year
+
+    _two_exercises(june_db)
+    _close_2025(june_db)
+    reopen_year(june_db, 2025, reopened_by="test", reason="a late invoice")
+    with pytest.raises(ValidationError, match="closed years"):
+        _change_closing(june_db)
+
+
+@pytest.mark.parametrize(
+    ("held", "statement"),
+    [
+        (
+            "answers about the wages of a year",
+            "INSERT INTO wage_reconciliation_waivers"
+            " (year, item_type, ref_id, amount, explanation, validated_by)"
+            " VALUES (2025, 'no_payroll', '62', '900', 'no staff', 'test')",
+        ),
+        (
+            "accepted differences with a closed year",
+            "INSERT INTO integrity_waivers (year, section, account_or_grid, snapshot_value,"
+            " computed_value, delta, waiver_type, reason, waived_by)"
+            " VALUES (2025, 'bs', '550', '1', '2', '1', 'correction', 'why', 'test')",
+        ),
+        (
+            "data for the 275F",
+            "INSERT INTO form_275f_data (year, section_key, data)"
+            " VALUES (2025, 'payment_natures', '{}')",
+        ),
+        (
+            "a corporate tax write-off",
+            "INSERT INTO tax_write_offs (year, aer_reference, enrolled_amount, computed_total,"
+            " amount, entry_id, booked_year, basis, created_by)"
+            " SELECT 2024, 'AER', '100', '90', '10', id, 2025, 'why', 'test'"
+            " FROM journal_entries LIMIT 1",
+        ),
+    ],
+    ids=["wages", "integrity", "275F", "tax write-off"],
+)
+def test_what_is_recorded_by_exercise_holds_the_closing_date(june_db, held, statement):
+    _two_exercises(june_db)
+    assert june_db.execute(statement).rowcount == 1
+    with pytest.raises(ValidationError, match=held):
+        _change_closing(june_db)
+
+
+def test_a_whole_first_annuity_holds_the_closing_date(db_conn):
+    """Whole in the second exercise under 31 December, it would fall in the first under 30 June."""
+    from komptine.biztax import save_constitution_date
+
+    for code, label, kind in (
+        ("241", "Matériel", "asset"),
+        ("2419", "Amortissements", "asset"),
+        ("6302", "Dotations", "expense"),
+    ):
+        add_account(db_conn, code, label, kind)
+    set_company(db_conn, {"name": "Jean Exemple", "legal_form": "pp"}, username="test")
+    save_constitution_date(db_conn, "2025-09-15", basis="the KBO", username="test")
+    _asset(db_conn, "2026-03-01", full_first_year=True)
+    with pytest.raises(ValidationError, match="assets with a whole first annuity"):
+        _change_closing(db_conn, "06-30")
 
 
 # --- the figures ---------------------------------------------------------------------------
@@ -304,6 +390,80 @@ def test_doctor_opens_on_the_exercise_that_is_over(june_db):
     assert "2026" in str(diagnosis.steps[6].findings[0].message)
 
 
+def test_an_exercise_that_is_over_asks_for_its_wage_redistribution(june_db, monkeypatch):
+    """Closed on 30 June 2025, exercise 2025 is no longer running in the rest of 2025."""
+    from click.testing import CliRunner
+
+    from komptine.audit import _check_wage_redistribution
+    from komptine.cli import main
+
+    add_account(june_db, "62", "Rémunérations", "expense")
+    _book(june_db, "2025-03-01", "62", "550", "900")
+    _book(june_db, "2025-08-01", "62", "550", "300")
+    last_day = _check_wage_redistribution(june_db, today=datetime.date(2025, 6, 30))
+    assert last_day.passed and "2025: 900 still running" in str(last_day.details)
+    over = _check_wage_redistribution(june_db, today=datetime.date(2025, 7, 1))
+    assert not over.passed and "2025: 900" in str(over.details)
+    assert "2026" not in str(over.details)  # the exercise that began on 1 July
+
+    class September(datetime.date):
+        @classmethod
+        def today(cls):
+            return cls(2025, 9, 1)
+
+    monkeypatch.setattr(datetime, "date", September)
+    monkeypatch.setattr("komptine.cli._get_conn", lambda ctx: june_db)
+    result = CliRunner().invoke(main, ["wage", "status"])
+    assert result.exit_code == 0, result.output
+    ended, running = result.output.strip().splitlines()
+    assert ended.startswith("2025") and "UNRESOLVED" in ended
+    assert running.startswith("2026") and "still running" in running
+
+
+def test_the_handover_covers_the_lost_vat_written_off_in_its_exercise(june_db):
+    """Lost VAT is written off on 31 December of its expiry year, a calendar year: exercise
+    2026 holds 31 December 2025, and the pool of 2026 belongs to exercise 2027."""
+    from komptine.doctor import books_fingerprint
+
+    _two_exercises(june_db)
+    entry = june_db.execute("SELECT MIN(id) FROM journal_entries").fetchone()[0]
+
+    def decisions(expiry_year):
+        doc_id = f"lapsed-{expiry_year}"
+        june_db.execute(
+            "INSERT INTO documents (id, composite_hash, document_type, supplier_or_customer,"
+            " document_number, document_date, amount_excl_vat, vat_amount, amount_incl_vat,"
+            " source_file) VALUES (?, ?, 'purchase_invoice', 'Alpha NV', ?, ?, '100', '21',"
+            " '121', 'f.pdf')",
+            (doc_id, doc_id, doc_id, f"{expiry_year - 3}-05-01"),
+        )
+        return (
+            (
+                "INSERT INTO lost_deduction_confirmations"
+                " (document_id, expiry_year, basis, confirmed_by) VALUES (?, ?, 'b', 'test')",
+                (doc_id, expiry_year),
+            ),
+            (
+                "INSERT INTO lost_vat_rate_overrides (document_id, rate, basis, decided_by)"
+                " VALUES (?, '0.5', 'b', 'test')",
+                (doc_id,),
+            ),
+            (
+                "INSERT INTO vat_write_offs (expiry_year, amount, deductible_amount, dna_amount,"
+                " document_count, breakdown_json, entry_id, basis, created_by)"
+                " VALUES (?, '21', '0', '21', 1, '[]', ?, 'b', 'test')",
+                (expiry_year, entry),
+            ),
+        )
+
+    for expiry_year, reopens in ((2026, False), (2025, True)):
+        for statement, params in decisions(expiry_year):
+            before = books_fingerprint(june_db, 2026, "09")
+            june_db.execute(statement, params)
+            changed = books_fingerprint(june_db, 2026, "09") != before
+            assert changed is reopens, (expiry_year, statement)
+
+
 # --- migration -----------------------------------------------------------------------------
 
 
@@ -411,6 +571,16 @@ def test_pages_and_exports_carry_the_exercise_dates(tmp_path, monkeypatch):
     assert calendar.status_code == 400
     assert client.get("/export/balance-sheet.xlsx?date=2026-06-30").status_code == 200
     assert client.get("/export/balance-sheet.xlsx?date=2026-12-31").status_code == 400
+
+
+def test_a_long_first_exercise_needs_a_31_december_closing(tmp_path, monkeypatch):
+    route, body = "/company-info/pnl_year_groups", {"value": "[[2025, 2026]]"}
+    june = _web(tmp_path, monkeypatch, "06-30")
+    refused = june.put(route, json=body)
+    assert refused.status_code == 400
+    assert "not supported yet for a financial year closing on 06-30" in refused.json()["detail"]
+    assert june.get(route).status_code == 404
+    assert _web(tmp_path, monkeypatch, "12-31").put(route, json=body).status_code == 200
 
 
 def test_cli_records_the_closing_date(tmp_path, monkeypatch):

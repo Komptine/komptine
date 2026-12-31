@@ -23,10 +23,17 @@ year, and what is refused for now.
 `komptine company set --year-end 06-30 --basis "art. 10 of the statutes" --username …`
 
 - The basis is mandatory and audited.
-- The setting is **refused once data exists by exercise**: a closed or filed year, recorded filing
-  data, tax advice, accruals, wage redistributions, a long first exercise, an asset with earlier
-  depreciation, a vehicle, a position. Those rows name an exercise by its number, and changing the
-  closing date would silently move them to other dates. It is a setting to make at setup.
+- The setting is **refused once data exists by exercise**: a closed year (one that was reopened
+  too: its superseded snapshot stays), a filed year, an accepted integrity difference, recorded
+  filing data (275 F included), a corporate tax write-off, tax advice, accruals, wage
+  redistributions and the answers about the wages (« no staff », a waiver), a long first exercise,
+  an asset with earlier depreciation or a whole first annuity, a vehicle, a position. Those rows
+  name an exercise by its number, or are valued by it, and changing the closing date would
+  silently move them to other dates. It is a setting to make at setup.
+- `company._HELD_PER_EXERCISE` is that list. **A new table with a `year` that names an exercise
+  goes in it**; one whose `year` is a calendar year (VAT, 281.xx, the accountant's journal) does
+  not. The AI review's runs are left out on purpose: a log, which nobody could delete to correct
+  a closing date recorded wrongly.
 
 ## What follows the exercise
 
@@ -56,14 +63,22 @@ closed-year locks, accruals, write-downs, the audit checks, the doctor and the d
 VAT returns and listings, the 281.xx slips, and the time limit to deduct input VAT: the law sets
 them on the calendar year whatever the statutes say.
 
+The write-off of the input VAT lost at that limit is booked on 31 December of its expiry year, so
+it lands in the exercise that holds that day: for a company closing on 30 June, the pool of 2025
+is in exercise 2026. The handover (`design/doctor.md`) watches the pools of its exercise that way.
+
 ## What is refused
 
 A part that was not converted calls `require_calendar_year(conn, what)` and raises. A refusal is
-better than a figure over the wrong twelve months. Refused today:
+better than a figure over the wrong twelve months. **What records data tied to those twelve
+months refuses too**, not only what computes them: the comparatives of a filed XBRL, the 275 F's
+filing data, `pnl_year_groups`. What only names the exercise is accepted (the BNB identity, the
+reassessed debts, the filing marks): it stays right once the part is converted. Refused today:
 
 | Part | Why it is not a change of dates only |
 |---|---|
-| BNB annual accounts (XBRL/iXBRL), import of a filed XBRL | contexts and comparatives name calendar periods |
+| BNB annual accounts (XBRL/iXBRL), import of a filed XBRL (CLI and the export page's upload) | contexts and comparatives name calendar periods |
+| A long first exercise (`pnl_year_groups`) | it merges calendar years |
 | BizTax fill sheet and PDF, 275 U, 275 F, the tax-advice facts | advance-payment dates and per-year rates follow the exercise |
 | Vehicle register | rates are set by calendar year of use |
 | Foreign-currency positions | revalued at 31 December rates |

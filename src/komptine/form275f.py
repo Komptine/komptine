@@ -60,6 +60,7 @@ from xml.sax.saxutils import escape as esc
 from komptine.company import require_corporate
 from komptine.db import Connection, OperationalError
 from komptine.exceptions import KomptineError, ValidationError
+from komptine.exercise import require_calendar_year
 from komptine.fiches import _RateBook  # payment-date FX: exact → nearest-prior → year-end
 from komptine.i18n import M_
 from komptine.utils import decimal_or_zero as _d
@@ -298,6 +299,13 @@ def load_form275f_beneficiaries(conn: Connection) -> dict[int, Beneficiary275F]:
 _FILED_SECTION = "filed"
 
 
+def _require_275f(conn: Connection) -> None:
+    """Refuse what komptine makes no 275F for: a sole proprietor, and a financial year that
+    does not close on 31 December. Computing and recording ask the same."""
+    require_corporate(conn)
+    require_calendar_year(conn, "the 275F form")
+
+
 def load_275f_filing_data(conn: Connection, year: int, section: str) -> dict | None:
     """Load one section of 275F filing data (or None)."""
     row = conn.execute(
@@ -341,8 +349,8 @@ def is_275f_filed(conn: Connection, year: int) -> bool:
 
 
 def check_275f_not_filed(conn: Connection, year: int) -> None:
-    """Raise if the 275F for *year* is marked filed (data locked)."""
-    require_corporate(conn)
+    """Raise if the 275F for *year* is marked filed (data locked), or not made here."""
+    _require_275f(conn)
     if is_275f_filed(conn, year):
         raise KomptineError(
             f"Year {year} form 275F is marked filed — withdraw the filing "
@@ -352,7 +360,7 @@ def check_275f_not_filed(conn: Connection, year: int) -> None:
 
 def mark_275f_filed(conn: Connection, year: int, reference: str | None = None) -> None:
     """Record the 275F filing for *year*. Caller commits."""
-    require_corporate(conn)
+    _require_275f(conn)
     data = {"filed_at": _dt.date.today().isoformat(), "reference": reference}
     conn.execute(
         "INSERT INTO form_275f_data (year, section_key, data, updated_at) "
@@ -446,10 +454,7 @@ def compute_275f(
     otherwise every one is *below_threshold*. See the module docstring for the
     legal basis and the annual-list caveat.
     """
-    from komptine.exercise import require_calendar_year
-
-    require_corporate(conn)
-    require_calendar_year(conn, "the 275F form")
+    _require_275f(conn)
     result = Form275FResult(year=year, threshold=DEFAULT_THRESHOLD)
     result.jurisdictions = [
         JurisdictionBasis(code=code, description=desc)
