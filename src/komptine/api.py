@@ -41,7 +41,13 @@ from komptine.db import (
     sql_money_sum,
 )
 from komptine.exceptions import KomptineError
-from komptine.exercise import exercise_end, exercise_of, exercise_start, load_closing
+from komptine.exercise import (
+    exercise_end,
+    exercise_of,
+    exercise_start,
+    load_closing,
+    require_calendar_year,
+)
 from komptine.locked_years import hold, years_read_through
 from komptine.utils import export_file, export_response
 
@@ -1656,7 +1662,8 @@ def create_app() -> FastAPI:
         form, the address, the contact) goes through ``company.set_company``, which
         validates it and refuses a new enterprise or VAT number or model once
         something was filed under them. Any other key is stored as
-        given, with its previous value in the audit log.
+        given, with its previous value in the audit log; ``pnl_year_groups`` (a long
+        first exercise) only for a financial year closing on 31 December.
         """
         from komptine.audit import log_audit
         from komptine.auth import require_authenticated_user
@@ -1673,6 +1680,9 @@ def create_app() -> FastAPI:
                         "company.set_company and cannot be overwritten directly"
                     ),
                 )
+            if key == "pnl_year_groups":
+                # It merges calendar years into one exercise.
+                require_calendar_year(conn, "a long first financial year")
             if key in SETTING_KEYS:
                 set_company(conn, {key: body.value}, username=username, basis=body.basis)
             else:
@@ -4035,12 +4045,13 @@ def create_app() -> FastAPI:
                 "company_info": (
                     "GET /companies — {default: <company name>}. GET /company-info/{key} — "
                     "one company_info value (404 when unset). PUT /company-info/{key} "
-                    "{value} — superuser only: a company setting (name, numbers, legal "
+                    "{value, basis?} — superuser only: a company setting (name, numbers, legal "
                     "form, address, contact) is validated by company.set_company, which "
                     "refuses a new enterprise or VAT number or model once something was "
-                    "filed under them; financial_year_end (MM-DD) also needs a basis and is "
-                    "refused once data exists by exercise; any other key is stored as "
-                    "given; audited with its previous value."
+                    "filed under them; financial_year_end (MM-DD) needs the basis and is "
+                    "refused once data exists by exercise; pnl_year_groups (a long first "
+                    "financial year) is refused unless the year closes on 31 December; any "
+                    "other key is stored as given; audited with its previous value."
                 ),
                 "api_tokens": (
                     "GET /auth/tokens?username=... — the API tokens: everyone's for a "

@@ -778,10 +778,13 @@ def import_prior_comparatives(
     :func:`komptine.bnb.parse_filed_xbrl`: balance sheet and income statement only)
     through the same enterprise, exercise and totals checks — it names no model.
     Replaces a recorded ``prior_override``, audited with the old and new rows.  The
-    caller commits.
+    caller commits.  Refused, like :func:`import_prior_xbrl`, for a financial year that
+    does not close on 31 December.
     """
     from komptine.audit import log_audit
+    from komptine.exercise import require_calendar_year
 
+    require_calendar_year(conn, "the import of a previous deposit")
     who = _username(username, "import_prior_comparatives")
     path = Path(xbrl_path)
     _prefixes, root = _read_instance(path)

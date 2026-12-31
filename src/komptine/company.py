@@ -842,18 +842,27 @@ def preserve_legacy_vat_policy(conn: Connection, *, username: str) -> None:
 #: What is recorded per exercise, or valued at its closing date: ``(what, query)``. Another
 #: closing date would give it to other dates.
 _HELD_PER_EXERCISE = (
-    ("closed years", "SELECT 1 FROM year_snapshots WHERE superseded_at IS NULL"),
+    # A reopened year keeps its superseded snapshot, under the same number.
+    ("closed years (reopened ones included)", "SELECT 1 FROM year_snapshots"),
+    ("accepted differences with a closed year", "SELECT 1 FROM integrity_waivers"),
     ("filed years", "SELECT 1 FROM annual_filings"),
     ("data for the annual accounts", "SELECT 1 FROM bnb_filing_data"),
     ("data for the corporate tax return", "SELECT 1 FROM biztax_filing_data"),
+    ("data for the 275F", "SELECT 1 FROM form_275f_data"),
+    ("a corporate tax write-off", "SELECT 1 FROM tax_write_offs"),
     ("a published tax advice", "SELECT 1 FROM tax_advice"),
     ("playbook steps marked done", "SELECT 1 FROM playbook_steps"),
     ("prepaid or deferred amounts", "SELECT 1 FROM accruals"),
     ("a yearly breakdown of the wages", "SELECT 1 FROM wage_redistributions"),
+    ("answers about the wages of a year", "SELECT 1 FROM wage_reconciliation_waivers"),
     ("a long first exercise", "SELECT 1 FROM company_info WHERE key = 'pnl_year_groups'"),
     (
         "assets with an earlier depreciation",
         "SELECT 1 FROM fixed_assets WHERE is_void = 0 AND prior_accumulated_through_year > 0",
+    ),
+    (
+        "assets with a whole first annuity",
+        "SELECT 1 FROM fixed_assets WHERE is_void = 0 AND full_first_year != 0",
     ),
     ("stock or provisions answered at a year end", "SELECT 1 FROM year_end_answers"),
     ("write-downs of customer invoices", "SELECT 1 FROM receivable_write_downs"),

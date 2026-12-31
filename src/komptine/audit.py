@@ -2277,7 +2277,7 @@ def _check_wage_redistribution(
     check = functools.partial(
         AuditCheck, M_("Wage redistribution"), severity="warning", description=desc
     )
-    today = today or datetime.date.today()
+    current = exercise_of(conn, (today or datetime.date.today()).isoformat())
     activity = class62_activity(conn, year)
 
     if not activity:
@@ -2290,7 +2290,7 @@ def _check_wage_redistribution(
     missing: list[str] = []
     for activity_year in sorted(activity):
         total = activity[activity_year]
-        if activity_year >= today.year:
+        if activity_year >= current:
             resolved.append(
                 M_(
                     "{year}: {total} still running — the redistribution is a year-end entry",

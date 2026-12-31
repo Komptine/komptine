@@ -7860,6 +7860,7 @@ def wage_status(ctx: click.Context, year: int | None) -> None:
     """Show each year's class 62 activity and how it is resolved."""
     import datetime
 
+    from komptine.exercise import exercise_of
     from komptine.year_close import class62_activity, load_no_payroll_declaration
 
     conn = _get_conn(ctx)
@@ -7868,7 +7869,7 @@ def wage_status(ctx: click.Context, year: int | None) -> None:
         if not activity:
             click.echo("No class 62 activity.")
             return
-        this_year = datetime.date.today().year
+        current = exercise_of(conn, datetime.date.today().isoformat())
         for activity_year in sorted(activity):
             redist = conn.execute(
                 "SELECT entry_id FROM wage_redistributions WHERE year = ?", (activity_year,)
@@ -7876,7 +7877,7 @@ def wage_status(ctx: click.Context, year: int | None) -> None:
             declaration = load_no_payroll_declaration(conn, activity_year)
             if redist:
                 state = f"redistributed (entry {redist['entry_id']})"
-            elif activity_year >= this_year:
+            elif activity_year >= current:
                 # The audit reports this year as still running, not as a gap;
                 # saying UNRESOLVED here would contradict it.
                 state = "still running — the redistribution is a year-end entry"
