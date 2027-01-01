@@ -27,7 +27,7 @@ year, and what is refused for now.
   too: its superseded snapshot stays), a filed year, an accepted integrity difference, recorded
   filing data (275 F included), a corporate tax write-off, tax advice, accruals, wage
   redistributions and the answers about the wages (« no staff », a waiver), a long first exercise,
-  an asset with earlier depreciation or a whole first annuity, a vehicle, a position. Those rows
+  an asset with earlier depreciation or a whole first annuity, a position. Those rows
   name an exercise by its number, or are valued by it, and changing the closing date would
   silently move them to other dates. It is a setting to make at setup.
 - `company._HELD_PER_EXERCISE` is that list. **A new table with a `year` that names an exercise
@@ -66,6 +66,10 @@ closed-year locks, accruals, write-downs, the audit checks, the doctor and the d
   day falls back on the closing date's. An exercise closing before 31 December 2025 files the
   275 U of EI 2025, which has codes of its own for the purchases from 1 January 2025
   (`design/biztax.md`).
+- **The cars** (`design/biztax.md`): the costs, the depreciation and the disposals of the
+  exercise, at the rate of the calendar year the exercise starts in — the one each step of the
+  law of 25 November 2021 names. The benefit in kind (1206) is recorded for the months of the
+  exercise.
 - **VAT quarters in a snapshot**: the four quarters that end inside the exercise.
 - **The annual accounts for the BNB**: figures, comparatives and notes of the exercise; every fact
   is stated at the closing date, and the taxonomy version goes by it (NBB technical guide 26.0.15,
@@ -94,7 +98,6 @@ Refused today:
 |---|---|
 | A long first exercise (`pnl_year_groups`) | it merges calendar years |
 | BizTax fill sheet, the tax-advice facts | per-year rates and the tests on size follow the exercise |
-| Vehicle register | rates are set by calendar year of use |
 | Foreign-currency positions | revalued at 31 December rates |
 | SAF-T | periods are numbered from January |
 

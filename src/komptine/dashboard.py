@@ -2402,6 +2402,7 @@ def dashboard_vehicles(request: Request):
         compute_vehicle_dna,
         list_expense_accounts,
         list_vehicles,
+        period_start_year,
     )
 
     conn = _conn(request)
@@ -2432,7 +2433,8 @@ def dashboard_vehicles(request: Request):
                 "expense_accounts": list_expense_accounts(conn, v.id),
             }
             if isinstance(year, int) and not ctx["sole_proprietor"]:
-                d["deductibility_pct"] = compute_vehicle_deductibility(v, year)
+                start_year = period_start_year(load_closing(conn), year)
+                d["deductibility_pct"] = compute_vehicle_deductibility(v, start_year)
             vehicle_data.append(d)
         ctx["vehicles"] = vehicle_data
         if isinstance(year, int) and not ctx["sole_proprietor"]:

@@ -3457,8 +3457,8 @@ def create_app() -> FastAPI:
                     "to emit; mandatory basis, filed-lock enforced, audited by the "
                     "writer; CLI komptine biztax set-small-company), car_benefit ({atn_amount, "
                     "employer_pays_fuel, vehicle_id?, basis, note?} or {clear: true, "
-                    "reason} — keyed by CALENDAR year: the car benefits in kind of the year "
-                    "as the pay "
+                    "reason} — keyed by CALENDAR year (by exercise for another closing date "
+                    "than 31 December): the car benefits in kind of the year as the pay "
                     "slips carry them; 17 % of it (40 % when the employer pays private "
                     "fuel) is BizTax code 1206 (art. 198 §1 9° CIR92), a DNA that art. "
                     "206/3 §1 carves out of the result before every deduction and adds "
@@ -10114,17 +10114,23 @@ def create_app() -> FastAPI:
         separate. plugin_hybrid_diesel/plugin_hybrid_gasoline are PHEVs: fossil
         fuel on 6140 has its own cap, other costs follow the order-date regime.
         """
-        from komptine.vehicles import compute_vehicle_deductibility, list_vehicles
+        from komptine.exercise import load_closing
+        from komptine.vehicles import (
+            compute_vehicle_deductibility,
+            list_vehicles,
+            period_start_year,
+        )
 
         conn = _conn()
         try:
             vehicles = list_vehicles(conn, include_inactive=include_inactive)
             show_rate = year is not None and not is_sole_proprietor(conn)
+            start_year = period_start_year(load_closing(conn), year) if show_rate else None
             results = []
             for v in vehicles:
                 d = _dataclass_to_dict(v)
                 if show_rate:
-                    d["deductibility_pct"] = str(compute_vehicle_deductibility(v, year))
+                    d["deductibility_pct"] = str(compute_vehicle_deductibility(v, start_year))
                 results.append(d)
             return results
         finally:
@@ -10148,10 +10154,12 @@ def create_app() -> FastAPI:
     @app.get("/vehicles/{vehicle_id}", tags=["vehicles"])
     def api_get_vehicle(vehicle_id: str, year: int | None = None):
         """Fetch a vehicle and its expense accounts. PP books omit deductibility_pct."""
+        from komptine.exercise import load_closing
         from komptine.vehicles import (
             compute_vehicle_deductibility,
             get_vehicle,
             list_expense_accounts,
+            period_start_year,
         )
 
         conn = _conn()
@@ -10162,7 +10170,8 @@ def create_app() -> FastAPI:
             result = _dataclass_to_dict(v)
             result["expense_accounts"] = list_expense_accounts(conn, vehicle_id)
             if year is not None and not is_sole_proprietor(conn):
-                result["deductibility_pct"] = str(compute_vehicle_deductibility(v, year))
+                start_year = period_start_year(load_closing(conn), year)
+                result["deductibility_pct"] = str(compute_vehicle_deductibility(v, start_year))
             return result
         finally:
             conn.close()

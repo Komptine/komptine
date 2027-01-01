@@ -1210,7 +1210,11 @@ depreciation at 75 % → a quarter of it added back.
 Loi du 25.11.2021 (art. 66 §1 al. 3, art. 550, art. 11): a non-zero-emission
 car ORDERED 01.07.2023–31.12.2025 keeps the ordinary formula through the tax
 period starting in 2024, then — without the 50 % floor — is capped at **75 %
-(2025), 50 % (2026), 25 % (2027), 0 % (2028+)**; ordered from 2026, 0 %. The
+(2025), 50 % (2026), 25 % (2027), 0 % (2028+)**; ordered from 2026, 0 %. Each
+step is in force for the assessment year « se rattachant à une période imposable
+qui débute au plus tôt le 1er janvier » of its year (art. 10 to 12 of that law),
+so a rate goes by the calendar year the exercise STARTS in
+(`vehicles.period_start_year`): closing on 30 June 2026, 75 %. The
 formula's coefficient is 1 for diesel and **0,95** for petrol and hybrids,
 and the floor is **40 % from 200 g/km**. The order date decides — for a lease the
 day its contract was signed, for a used car the buyer's own contract date (circ.
@@ -1271,7 +1275,8 @@ out of the result (1420 → 1427) before every deduction and comes back in the
 base (**1460 = 1450 + 1206**). It is taxed even in a loss year.
 
 **Recorded, not derived.** komptine holds no payroll register; the benefit is on
-the pay slips the social secretariat issues. Section `car_benefit` — keyed by CALENDAR year,
+the pay slips the social secretariat issues. Section `car_benefit` — keyed by CALENDAR year
+(by exercise for a company closing on another date: the pay slips of its months),
 `{atn_amount, employer_pays_fuel, vehicle_id?, basis, note}` — has a dedicated
 audited writer (`save_car_benefit` / `clear_car_benefit`, filed-lock guarded,
 mandatory basis naming the pay-slip evidence; CLI `komptine biztax

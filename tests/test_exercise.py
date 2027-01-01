@@ -156,12 +156,9 @@ def test_setting_is_refused_once_a_year_is_closed(june_db):
 
 def test_what_is_not_converted_refuses(june_db):
     from komptine.biztax_fillsheet import compute_fill_sheet
-    from komptine.vehicles import add_vehicle
 
     with pytest.raises(ValidationError, match="not supported yet"):
         compute_fill_sheet(june_db, 2026, linked_conn=None)
-    with pytest.raises(ValidationError, match="not supported yet"):
-        add_vehicle(june_db, description="Car", fuel_type="diesel", acquisition_date="2025-08-01")
 
 
 def test_a_calendar_company_is_never_refused(db_conn):
@@ -1226,3 +1223,105 @@ def test_the_275f_declares_the_payments_of_the_exercise(twins, tmp_path):
         out
     )
     mark_275f_filed(conn, 2026)
+
+
+# --- the cars -------------------------------------------------------------------------------
+
+
+def _car(conn):
+    """60 g/km, ordered during the phase-out of the law of 25 November 2021: 90 % by the
+    formula, then at most 75, 50 and 25 %. Its insurance is on 6141."""
+    from komptine.vehicles import add_expense_account, add_vehicle
+
+    add_account(conn, "6141", "Assurance voiture", "expense")
+    car = add_vehicle(
+        conn, description="Car", fuel_type="diesel", co2_gkm=60, acquisition_date="2024-07-01"
+    )
+    add_expense_account(conn, car, "6141")
+    return car
+
+
+def test_a_car_takes_the_rate_of_the_year_its_exercise_starts_in(june_db):
+    """The 75 % is for a period that starts in 2025 at the earliest: closing on 30 June, 2026."""
+    from komptine.vehicles import compute_vehicle_dna, vehicle_income_deductibility_overrides
+
+    _car(june_db)
+    rates = [
+        vehicle_income_deductibility_overrides(june_db, year)["6141"] for year in range(2025, 2030)
+    ]
+    assert rates == [D("0.90"), D("0.75"), D("0.50"), D("0.25"), D("0")]
+    for day, amount in (
+        ("2025-06-30", "100"),
+        ("2025-07-01", "400"),
+        ("2026-06-30", "600"),
+        ("2026-07-01", "100"),
+    ):
+        _book(june_db, day, "6141", "550", amount)
+    costs = compute_vehicle_dna(june_db, 2026)
+    assert (costs.total_expense, costs.total_non_deductible) == (D("1000.00"), D("250.00"))
+
+
+def test_a_car_sold_is_settled_in_the_exercise_of_its_sale(june_db):
+    """Kept for the exercise 2025 at 90 %, sold in the next one: the loss at that ratio."""
+    from komptine.fixed_assets import set_disposal_proceeds, update_asset
+    from komptine.reports import dna_report
+    from komptine.vehicles import set_asset_vehicle, vehicle_disposals
+
+    car = _car(june_db)
+    asset = _asset(june_db, "2024-07-01")
+    set_asset_vehicle(june_db, asset, car, username="test", reason="the car itself")
+    update_asset(june_db, asset, disposal_date="2025-07-01")
+    set_disposal_proceeds(june_db, asset, "1920", basis="the invoice", username="test")
+    assert vehicle_disposals(june_db, 2025).computed == ()
+    (sale,) = vehicle_disposals(june_db, 2026).computed
+    assert (sale.booked_depreciation, sale.accepted_depreciation) == (D("730.00"), D("657.00"))
+    assert (sale.result, sale.non_deductible_loss) == (D("-1000.00"), D("100.00"))
+    (row,) = [r for r in dna_report(june_db, 2026).rows if r.asset_id == asset]
+    assert row.non_deductible_amount == D("100.00")
+
+
+def test_the_lost_vat_of_a_car_cost_takes_the_rate_of_its_exercise(june_db):
+    """Two invoices of 2025, one time limit: March is in exercise 2025, September in 2026."""
+    from komptine.vat import lost_vat_breakdown
+
+    _car(june_db)
+    for doc_id, day in (("march", "2025-03-01"), ("september", "2025-09-01")):
+        june_db.execute(
+            "INSERT INTO documents (id, composite_hash, document_type, supplier_or_customer,"
+            " document_number, document_date, amount_excl_vat, vat_amount, amount_incl_vat,"
+            " source_file) VALUES (?, ?, 'purchase_invoice', 'Alpha NV', ?, ?, '100', '21',"
+            " '121', 'f.pdf')",
+            (doc_id, doc_id, doc_id, day),
+        )
+        june_db.execute(
+            "INSERT INTO document_vat_lines (document_id, vat_rate, base_amount, vat_amount,"
+            " vat_grid_code) VALUES (?, '21', '100', '21', '82')",
+            (doc_id,),
+        )
+        june_db.execute(
+            "INSERT INTO entry_document_links (entry_id, document_id, allocated_amount, vat_date)"
+            " VALUES (?, ?, '121', ?)",
+            (_book(june_db, day, "6141", "550", "121"), doc_id, day),
+        )
+    pool = lost_vat_breakdown(june_db, today=datetime.date(2029, 2, 1))[2028]
+    assert {d.document_id: d.rate for d in pool.documents} == {
+        "march": D("0.9000"),
+        "september": D("0.7500"),
+    }
+
+
+def test_the_register_and_its_page_show_the_rate_of_the_exercise(tmp_path, monkeypatch):
+    client = _web(tmp_path, monkeypatch, "06-30")
+    car = {
+        "description": "Car",
+        "fuel_type": "diesel",
+        "co2_gkm": 60,
+        "acquisition_date": "2024-07-01",
+    }
+    assert client.post("/vehicles", json=car).status_code == 201
+    (shown,) = client.get("/vehicles", params={"year": 2026}).json()
+    assert shown["deductibility_pct"] == "0.75"
+    one = client.get(f"/vehicles/{shown['id']}", params={"year": 2026}).json()
+    assert one["deductibility_pct"] == "0.75"
+    page = client.get("/dashboard/vehicles", params={"year": 2026}).text
+    assert re.search(r"75(\.0+)?\s*%", page) and not re.search(r"50(\.0+)?\s*%", page)
