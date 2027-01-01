@@ -3266,7 +3266,7 @@ def net_assets(
 
 
 def _year_end_rows(conn: Connection, year: int, snapshots: dict[int, str]):
-    """``(liabilities_equity, assets)`` rows of the balance sheet at ``year``-12-31.
+    """``(liabilities_equity, assets)`` rows of the balance sheet closing exercise ``year``.
 
     A closed year reads its CURRENT snapshot — the frozen figures its accounts
     were filed on, and no recomputation (a remote balance sheet costs tens of

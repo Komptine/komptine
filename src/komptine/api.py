@@ -4040,7 +4040,8 @@ def create_app() -> FastAPI:
                     "are valued with them). POST /fx/rates/seed — superuser only: the ECB "
                     "year-end EUR/USD rates komptine ships, for the years after every "
                     "closed or BNB-filed year where the company holds neither direction; "
-                    "a company's own rates are never overwritten."
+                    "a company's own rates are never overwritten; refused (400) when the "
+                    "financial year closes on another date than 31 December."
                 ),
                 "company_info": (
                     "GET /companies — {default: <company name>}. GET /company-info/{key} — "
@@ -12028,10 +12029,13 @@ def create_app() -> FastAPI:
             result = _dataclass_to_dict(pos)
             as_of: str | None = _datetime.date.today().isoformat()
             if pos.currency != "EUR":
+                # A closing date is the last day of its month: the day after is a 1st.
                 row = conn.execute(
                     "SELECT MAX(rate_date) AS d FROM exchange_rates WHERE from_currency = ? "
-                    "AND to_currency = 'EUR' AND rate_date LIKE '%-12-31' AND rate_date <= ?",
-                    (pos.currency, as_of),
+                    "AND to_currency = 'EUR' AND rate_date <= ? "
+                    "AND CAST(substr(rate_date, 6, 2) AS INTEGER) = ? "
+                    "AND strftime('%d', rate_date, '+1 day') = '01'",
+                    (pos.currency, as_of, load_closing(conn).month),
                 ).fetchone()
                 as_of = row["d"] if row else None
             values = compute_all_position_values(conn, as_of).get(position_id) if as_of else None

@@ -27,9 +27,9 @@ year, and what is refused for now.
   too: its superseded snapshot stays), a filed year, an accepted integrity difference, recorded
   filing data (275 F included), a corporate tax write-off, tax advice, accruals, wage
   redistributions and the answers about the wages (« no staff », a waiver), a long first exercise,
-  an asset with earlier depreciation or a whole first annuity, a position. Those rows
-  name an exercise by its number, or are valued by it, and changing the closing date would
-  silently move them to other dates. It is a setting to make at setup.
+  an asset with earlier depreciation or a whole first annuity. Those rows name an exercise by its
+  number, or are valued by it, and changing the closing date would silently move them to other
+  dates. It is a setting to make at setup.
 - `company._HELD_PER_EXERCISE` is that list. **A new table with a `year` that names an exercise
   goes in it**; one whose `year` is a calendar year (VAT, 281.xx, the accountant's journal) does
   not. The AI review's runs are left out on purpose: a log, which nobody could delete to correct
@@ -75,6 +75,10 @@ closed-year locks, accruals, write-downs, the audit checks, the doctor and the d
   year is declared in the exercise that holds its 31 December. A linked company that closes on
   another date gives, for codes 1872 to 1874, its last exercise closed by this company's closing
   date; the sheet says so.
+- **Positions in other currencies** (`design/positions-and-fx.md`): revalued at the rate of the
+  closing date, which the company records or imports: komptine ships those of 31 December only.
+  The size check that suggests a match between two currencies keeps the last rate of the calendar
+  year; it feeds no booked figure.
 - **The SAF-T file**: the entries, the balances and the selection dates of the exercise.
   `Period` is the month of the exercise (`Closing.month_of`: July is 1 when closing on 30 June)
   and `PeriodYear` the year it closes in.
@@ -99,20 +103,15 @@ is in exercise 2026. The handover (`design/doctor.md`) watches the pools of its 
 
 A part that was not converted calls `require_calendar_year(conn, what)` and raises. A refusal is
 better than a figure over the wrong twelve months. **What records data tied to those twelve
-months refuses too**, not only what computes them: `pnl_year_groups`.
-Refused today:
+months refuses too**, not only what computes them. Refused today:
 
-| Part | Why it is not a change of dates only |
-|---|---|
-| A long first exercise (`pnl_year_groups`) | it merges calendar years |
-| Foreign-currency positions | revalued at 31 December rates |
-
-Two foreign-currency helpers keep the 31 December rate of the calendar year, and feed no booked
-figure: the size check that suggests a match between two currencies, and the EUR reference column
-of `reports.compte_courant_by_currency`.
-
-Also not supported: a **transitional exercise**, shorter or longer than twelve months, when a
-company changes its closing date.
+- **A long first exercise** (`pnl_year_groups`). Merged, its figures already come out as those of
+  a 31 December company, except its cars: each member year takes the rate of its own start, where
+  the law goes by the start of the whole taxable period. A 31 December company has the same gap,
+  so it is to be settled for both.
+- **A transitional exercise**, shorter or longer than twelve months, when a company changes its
+  closing date. An exercise is named after the year it closes in, and two can then close in the
+  same year: 30 June and 31 December 2026.
 
 ## Tests
 

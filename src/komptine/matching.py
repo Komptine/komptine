@@ -3027,6 +3027,7 @@ def allocation_audit(conn: Connection) -> dict:
         doc_allocs[doc_id] = (ddate, sup, amt, ccy, total + Decimal(r["allocated_amount"] or "0"))
     from komptine.fx import to_reporting_currency
 
+    closing = load_closing(conn)
     fx_tolerance = Decimal("0.20")
     doc_over: list[dict] = []
     doc_partial: list[dict] = []
@@ -3039,11 +3040,11 @@ def allocation_audit(conn: Connection) -> dict:
             # bank-vs-reference spread) to catch a grossly mis-sized 1:1 match.
             # Skip when no rate exists — a native comparison would falsely flag
             # every FX doc (native amounts dwarf their EUR value).
-            fiscal_year = int(ddate[:4]) if ddate else None
-            if fiscal_year is None:
+            if not ddate:
                 continue
+            rate_date = closing.end(closing.year_of(ddate))
             try:
-                doc_eur = to_reporting_currency(doc_abs, doc_ccy, fiscal_year, conn)
+                doc_eur = to_reporting_currency(doc_abs, doc_ccy, rate_date, conn)
             except Exception:
                 continue
             band = doc_eur * fx_tolerance + Decimal("0.01")

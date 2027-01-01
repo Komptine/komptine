@@ -66,24 +66,24 @@ def test_list_rates_empty(db_conn):
 
 
 def test_to_reporting_currency_eur_passthrough(db_conn):
-    result = to_reporting_currency(Decimal("100.00"), "EUR", 2025, db_conn)
+    result = to_reporting_currency(Decimal("100.00"), "EUR", "2025-12-31", db_conn)
     assert result == Decimal("100.00")
 
 
 def test_to_reporting_currency_conversion(db_conn):
     set_rate(db_conn, "USD", "EUR", "2025-12-31", Decimal("0.92"))
-    result = to_reporting_currency(Decimal("100.00"), "USD", 2025, db_conn)
+    result = to_reporting_currency(Decimal("100.00"), "USD", "2025-12-31", db_conn)
     assert result == Decimal("92.00")
 
 
 def test_to_reporting_currency_missing_rate(db_conn):
     with pytest.raises(MissingRateError, match="USD"):
-        to_reporting_currency(Decimal("100.00"), "USD", 2025, db_conn)
+        to_reporting_currency(Decimal("100.00"), "USD", "2025-12-31", db_conn)
 
 
 def test_to_reporting_currency_rounding(db_conn):
     set_rate(db_conn, "GBP", "EUR", "2025-12-31", Decimal("1.17"))
-    result = to_reporting_currency(Decimal("333.33"), "GBP", 2025, db_conn)
+    result = to_reporting_currency(Decimal("333.33"), "GBP", "2025-12-31", db_conn)
     assert result == Decimal("390.00")  # 333.33 * 1.17 = 389.9961 → 390.00
 
 
@@ -114,7 +114,7 @@ def test_usd_to_eur_uses_the_yearly_rate(db_conn):
     from komptine.fx import set_yearly_reporting_rates
 
     set_yearly_reporting_rates(db_conn, 2021, Decimal("1.1326"), Decimal("40000"))
-    result = to_reporting_currency(Decimal("100.00"), "USD", 2021, db_conn)
+    result = to_reporting_currency(Decimal("100.00"), "USD", "2021-12-31", db_conn)
     expected = (Decimal("100.00") / Decimal("1.1326")).quantize(Decimal("0.01"))
     assert result == expected
 
@@ -124,7 +124,7 @@ def test_btc_to_eur_goes_through_usd(db_conn):
     from komptine.fx import set_yearly_reporting_rates
 
     set_yearly_reporting_rates(db_conn, 2021, Decimal("1.1326"), Decimal("40000"))
-    result = to_reporting_currency(Decimal("1"), "BTC", 2021, db_conn)
+    result = to_reporting_currency(Decimal("1"), "BTC", "2021-12-31", db_conn)
     expected = (Decimal("40000") / Decimal("1.1326")).quantize(Decimal("0.01"))
     assert result == expected
 

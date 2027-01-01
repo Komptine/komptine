@@ -14,7 +14,7 @@ import komptine.dashboard
 from komptine.accounts import add_account
 from komptine.company import load_company, set_company
 from komptine.db import shipped_path
-from komptine.exceptions import ValidationError, YearClosedError
+from komptine.exceptions import MissingRateError, ValidationError, YearClosedError
 from komptine.exercise import CALENDAR, Closing, load_closing, parse_closing, require_calendar_year
 from komptine.fixed_assets import (
     accumulated_depreciation,
@@ -158,13 +158,6 @@ def test_setting_is_refused_once_a_year_is_closed(june_db):
     assert not set_company(
         june_db, {"financial_year_end": "06-30"}, username="test", basis="art. 10"
     )
-
-
-def test_what_is_not_converted_refuses(june_db):
-    from komptine.positions import create_position
-
-    with pytest.raises(ValidationError, match="not supported yet"):
-        create_position(june_db, "550", "USD", "2025-08-01", D("10"), D("0.9"), "mark_to_market")
 
 
 def test_a_calendar_company_is_never_refused(db_conn):
@@ -940,6 +933,9 @@ _DECEMBER_DATES = ("2025-01-01", "2025-12-31", "2026-01-01", "2026-12-31")
 #: The day of each exercise's sale.
 _JUNE_SALES = ("2024-09-10", "2026-02-15")
 _DECEMBER_SALES = ("2025-03-10", "2026-08-15")
+#: The day of each exercise's trades in other currencies.
+_JUNE_TRADES = ("2024-10-01", "2025-11-03")
+_DECEMBER_TRADES = ("2025-04-01", "2026-05-03")
 
 
 def _srl(conn, closing_date):
@@ -998,7 +994,11 @@ def twins():
 
 def _as_december(text):
     """A document of the 30 June company, with the dates of the 31 December one."""
-    dates = zip(_JUNE_DATES + _JUNE_SALES, _DECEMBER_DATES + _DECEMBER_SALES, strict=True)
+    dates = zip(
+        _JUNE_DATES + _JUNE_SALES + _JUNE_TRADES,
+        _DECEMBER_DATES + _DECEMBER_SALES + _DECEMBER_TRADES,
+        strict=True,
+    )
     for june, december in dates:
         text = text.replace(june, december)
     return text
@@ -1401,3 +1401,189 @@ def test_the_saft_file_covers_the_exercise(twins, tmp_path):
     assert "<Period>1</Period>" in june and "<Period>8</Period>" in june
     assert set(re.findall(r"<PeriodYear>(\d+)</PeriodYear>", june)) == {"2026"}
     assert _as_december(june) == december
+
+
+# --- positions in other currencies ----------------------------------------------------------
+
+
+def _trade(conn, date, *legs):
+    """An entry of ``(account, amount, currency)`` legs, a debit positive."""
+    lines = [
+        JournalEntryLine(
+            account_code=account,
+            debit=max(D(amount), D("0")),
+            credit=max(-D(amount), D("0")),
+            original_currency=currency,
+            original_amount=None if currency is None else abs(D(amount)),
+        )
+        for account, amount, currency in legs
+    ]
+    return create_journal_entry(conn, date, "OD", "trade", lines)
+
+
+def _trades(conn):
+    """1 000 dollars earned then 400 sold, 0.1 bitcoin bought then 0.04 sold."""
+    from komptine.fx import set_rate
+    from komptine.positions import create_closure, create_position
+
+    closing = load_closing(conn)
+    first, second = _DECEMBER_TRADES if closing.is_calendar else _JUNE_TRADES
+    add_account(conn, "5511", "Banque en dollars", "asset")
+    add_account(conn, "5110", "Crypto-actifs", "asset")
+    conn.execute(
+        "INSERT INTO company_info (key, value) VALUES ('non_monetary_currencies', '[\"BTC\"]')"
+    )
+    for year, dollar, bitcoin in ((2025, "0.90", "80000"), (2026, "0.85", "50000")):
+        set_rate(conn, "USD", "EUR", closing.end(year), D(dollar))
+        set_rate(conn, "BTC", "EUR", closing.end(year), D(bitcoin))
+    earned = _trade(conn, first, ("5511", "1000", "USD"), ("700", "-1000", "USD"))
+    bought = _trade(conn, first, ("5110", "0.1", "BTC"), ("550", "-6000", None))
+    dollars = create_position(
+        conn, "5511", "USD", first, D("1000"), D("0.92"), "mark_to_market", journal_entry_id=earned
+    )
+    bitcoin = create_position(
+        conn, "5110", "BTC", first, D("0.1"), D("60000"), "impairment_only", journal_entry_id=bought
+    )
+    changed = _trade(conn, second, ("550", "340", None), ("5511", "-400", "USD"))
+    create_closure(conn, dollars, second, D("400"), journal_entry_id=changed)
+    sold = _trade(conn, second, ("550", "3000", None), ("5110", "-0.04", "BTC"))
+    create_closure(conn, bitcoin, second, D("0.04"), journal_entry_id=sold)
+    conn.commit()
+    return dollars, bitcoin
+
+
+def test_a_position_is_valued_at_the_closing_date(twins, tmp_path):
+    from komptine.biztax_fillsheet import compute_fill_sheet
+    from komptine.fx import balance_by_currency, set_rate
+    from komptine.positions import compute_all_position_values, position_yearly_pnl
+    from komptine.saft import write_saft_xml
+
+    def figures(conn):
+        positions, closing = _trades(conn), load_closing(conn)
+        # The rate of a day that closes no exercise counts nowhere.
+        set_rate(conn, "USD", "EUR", "2025-09-30", D("0.10"))
+        out = {}
+        for year in (2025, 2026):
+            start, end = closing.bounds(year)
+            report, bs = profit_and_loss(conn, start, end), balance_sheet(conn, end)
+            assert bs.total_assets == bs.total_liabilities_equity
+            out[year] = (
+                {r.account_code: r.amount for r in report.rows},
+                {r.account_code: r.balance for r in bs.assets + bs.liabilities_equity},
+                compute_all_position_values(conn, end),
+                balance_by_currency(conn, year),
+            )
+        out["yearly"] = [
+            y for p in positions for y in position_yearly_pnl(conn, p) if y.year <= 2026
+        ]
+        out["sheet"] = {**compute_fill_sheet(conn, 2026).as_dict(), "assessment_year": None}
+        write_saft_xml(conn, tmp_path / "saft.xml", 2026)
+        out["saft"] = (tmp_path / "saft.xml").read_text(encoding="utf-8")
+        return out
+
+    june, december = (figures(conn) for conn in twins)
+    result, balance, *_ = june[2026]
+    # 1 000 dollars from 0.90 to 0.85, 400 of them sold at 0.85.
+    assert balance["5511"] == D("510.00") and result["655"] == D("50.00")
+    # 0.04 bitcoin of 2 400 sold for 3 000; 0.06 of 3 600 worth 3 000 at the closing date.
+    assert balance["5110"] == D("3000.00")
+    assert result["752"] == D("600.00") and result["651"] == D("600.00")
+    for part in (2025, 2026, "yearly"):
+        assert june[part] == december[part]
+    assert json.loads(_as_december(json.dumps(june["sheet"]))) == december["sheet"]
+    assert _as_december(june["saft"]) == december["saft"]
+
+
+def test_a_closed_exercise_holds_its_positions_and_their_rates(june_db):
+    from komptine.fx import set_rate
+    from komptine.positions import all_position_carrying, create_position
+    from komptine.year_close import integrity_check
+
+    for code, label, kind in (
+        ("651", "Réductions de valeur", "expense"),
+        ("655", "Écarts de conversion", "expense"),
+        ("752", "Plus-values", "income"),
+        ("755", "Écarts de conversion", "income"),
+    ):
+        add_account(june_db, code, label, kind)
+    _two_exercises(june_db)
+    _trades(june_db)
+    _close_2025(june_db)
+    assert integrity_check(june_db, 2025)["diffs"] == []
+
+    def open_position(date):
+        return create_position(june_db, "5511", "USD", date, D("1"), D("0.9"), "mark_to_market")
+
+    with pytest.raises(YearClosedError):
+        open_position("2025-06-30")
+    with pytest.raises(YearClosedError):
+        set_rate(june_db, "USD", "EUR", "2025-06-30", D("0.95"))
+    set_rate(june_db, "USD", "EUR", "2025-12-31", D("0.95"))
+    open_position("2025-07-01")
+    # A rate that is missing is asked for at the closing date.
+    with pytest.raises(MissingRateError, match="EUR at 2027-06-30.*fx set USD EUR 2027-06-30"):
+        all_position_carrying(june_db, "2026-09-01")
+
+
+def test_the_yearly_rates_are_those_of_the_closing_date(june_db):
+    from komptine.fx import list_rates, seed_known_year_end_rates, set_yearly_reporting_rates
+
+    set_yearly_reporting_rates(june_db, 2026, D("1.25"))
+    assert {(r.from_currency, r.rate_date, r.rate) for r in list_rates(june_db)} == {
+        ("EUR", "2026-06-30", D("1.25")),
+        ("USD", "2026-06-30", D("0.80")),
+    }
+    # komptine ships the rates of 31 December: none is one this company is valued at.
+    with pytest.raises(ValidationError, match="31 December.*closing on 06-30.*fx set-yearly"):
+        seed_known_year_end_rates(june_db)
+
+
+def test_an_amount_in_dollars_is_read_at_the_rate_of_its_exercise(june_db):
+    """Where a euro figure only informs: the allocation audit and the current account."""
+    from komptine.fx import set_rate
+    from komptine.matching import allocation_audit
+    from komptine.reports import compte_courant_by_currency
+
+    set_rate(june_db, "USD", "EUR", "2026-06-30", D("0.50"))
+    june_db.execute(
+        "INSERT INTO bank_accounts (iban, currency, account_code) VALUES ('BE-TEST', 'EUR', '550')"
+    )
+    june_db.execute(
+        "INSERT INTO bank_transactions (id, tx_date, booking_date, bank_account, currency, amount,"
+        " bank_ref, import_batch, account_code)"
+        " VALUES (1, '2025-09-12', '2025-09-12', 'BE-TEST', 'EUR', '-1000', 'R1', 'test', '550')"
+    )
+    june_db.execute(
+        "INSERT INTO documents (id, composite_hash, source_file, document_type, document_number,"
+        " document_date, supplier_or_customer, amount_excl_vat, vat_amount, amount_incl_vat,"
+        " currency) VALUES ('usd', 'h', 'f', 'purchase_invoice', 'F1', '2025-09-10', 'Alpha Inc',"
+        " '1000', '0', '1000', 'USD')"
+    )
+    june_db.execute(
+        "INSERT INTO allocations (bank_transaction_id, document_id, allocated_amount)"
+        " VALUES (1, 'usd', '1000')"
+    )
+    (over,) = allocation_audit(june_db)["errors"]["doc_over_allocated"]
+    assert over["amount"] == "500.00 (from USD 1000)"
+
+    add_account(june_db, "416", "Compte courant", "asset")
+    _trade(june_db, "2025-09-15", ("416", "100", "USD"), ("700", "-100", "USD"))
+    (row,) = compte_courant_by_currency(june_db, "2026-06-30")
+    assert row.eur_equivalent == D("50.00")
+
+
+def test_the_position_pages_show_the_closing_date(tmp_path, monkeypatch):
+    client = _web(tmp_path, monkeypatch, "06-30")
+    conn = komptine.dashboard.get_connection()
+    dollars, _bitcoin = _trades(conn)
+    conn.execute(
+        "INSERT INTO exchange_rates (from_currency, to_currency, rate_date, rate)"
+        " VALUES ('USD', 'EUR', '2026-12-31', '0.10')"
+    )
+    conn.commit()
+    conn.close()
+    page = client.get("/dashboard/positions", params={"year": 2026}).text
+    assert "2026-06-30" in page and "510.00" in page
+    assert client.get(f"/dashboard/position/{dollars}").status_code == 200
+    valuation = client.get(f"/positions/{dollars}").json()["latest_valuation"]
+    assert valuation["as_of_date"] == "2026-06-30" and valuation["market_eur"] == "510.00"

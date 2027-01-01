@@ -867,7 +867,6 @@ _HELD_PER_EXERCISE = (
     ("stock or provisions answered at a year end", "SELECT 1 FROM year_end_answers"),
     ("write-downs of customer invoices", "SELECT 1 FROM receivable_write_downs"),
     ("invoices booked unpaid and settled", "SELECT 1 FROM open_item_settlements"),
-    ("positions in other currencies", "SELECT 1 FROM positions WHERE is_void = 0"),
 )
 
 

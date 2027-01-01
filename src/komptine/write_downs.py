@@ -294,9 +294,9 @@ def share_losses(conn: Connection, from_date: str, to_date: str, *, _cache: dict
     510 account the register holds a position on) is a disposal, and its net
     debit on a loss-on-realisation account (652, 661) is a realised loss
     (1217). EUR lines are read as booked; a non-EUR loss line takes its EUR
-    anchor from the position register (full calendar year only, like the P&L).
+    anchor from the position register (full financial year only, like the P&L).
 
-    **Read-time** (a full calendar year only — the P&L carries the register's
+    **Read-time** (a full financial year only — the P&L carries the register's
     atoms for whole years): a position on 280 / 282 / 284
     (:func:`is_share_position`) with an impairment on 651 (1217), a reversal
     on 7562 (1052 blocker) or a realisation loss on 652 (1217).
