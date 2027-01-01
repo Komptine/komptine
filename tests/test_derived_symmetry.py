@@ -72,15 +72,17 @@ def test_residuals_are_zero_for_a_plain_register(sym_db):
         assert residuals["depreciation"] == Decimal("0"), (year, residuals)
 
 
-def test_residuals_zero_across_a_booked_disposal(sym_db):
-    """The shape: dotations booked, then a disposal debiting the 2x9.
+@pytest.mark.parametrize("booked", [3, 1, 0])
+def test_residuals_zero_across_a_disposal(sym_db, booked):
+    """The shape: dotations booked or left to the register, then a disposal debiting the 2x9.
 
-    The disposal removes gross AND accumulated from the ledger; the derived
-    rows must leave with them, so every year still nets to zero.
+    What the register added stays on the derived row for that debit to take off, so
+    every year still nets to zero.
     """
     _acquire(sym_db)
     asset_id = _building(sym_db)
-    for date, amount in (("2020-12-31", "2732.24"), ("2021-12-31", "5000"), ("2022-06-30", "5000")):
+    dotations = (("2020-12-31", "2732.24"), ("2021-12-31", "5000"), ("2022-06-30", "5000"))
+    for date, amount in dotations[:booked]:
         create_journal_entry(
             sym_db,
             date,

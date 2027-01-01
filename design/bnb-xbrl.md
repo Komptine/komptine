@@ -331,7 +331,7 @@ Two guards are all-or-nothing — `_gl_accum_balance` returns None when the acco
 
 ## A disposed asset leaves the note's closing accumulated depreciation
 
-`fixed_assets.accumulated_depreciation` is **FROZEN, not zeroed, at the disposal year** (a sold asset stops depreciating). Summed into `closing_depr` unconditionally, beside the disposal column (`depr_disposed`), it would keep the disposed asset's accumulated in the closing balance, and the note's NBV would understate the balance sheet — whose derived layer excludes disposed assets outright — by exactly the reprise.
+`fixed_assets.accumulated_depreciation` is **FROZEN, not zeroed, at the disposal year** (a sold asset stops depreciating). Summed into `closing_depr` unconditionally, beside the disposal column (`depr_disposed`), it would keep the disposed asset's accumulated in the closing balance, and the note's NBV would understate the balance sheet — where the entry of the sale has taken it off — by exactly the reprise.
 
 **Rule:** an asset disposed inside the fiscal window contributes its **at-disposal** accumulated (`accumulated_depreciation(asset, year)`, which the freeze makes include the disposal-year pro-rata charge) to `depr_disposed` and **nothing** to `closing_depr`; `depr_charged` keeps the pro-rata charge, so the per-asset identity `closing = opening + charged − disposed` foots to zero and the CBSO assertion `22/27 = 8199 + 8259 − 8329` holds. The *opening* accumulated would be right for a Jan-1 disposal only.
 

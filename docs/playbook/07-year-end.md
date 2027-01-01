@@ -158,6 +158,14 @@ the calculation.
   `fa set-first-year <asset_id> full --username <who>` on an asset already registered
   (audited). Never book the difference by hand: the register would charge it again in a
   later year.
+- **A fixed asset sold in the year:** record the day with `PATCH /fixed-assets/{id}`
+  (`{"disposal_date": "2025-07-01"}`), also when the year it was bought in is closed. Its
+  depreciation stops the day before, and `fa show <asset_id>` gives the total. Then book the
+  sale (`POST /journal/entries`): credit the asset at its cost less the VAT deducted, debit its
+  `2x9` account for that **whole** total, booked or left to the register. The gain goes on
+  `741` and the loss on `641` for an ordinary replacement, on `763` and `663` for a sale that
+  does not recur. The audit's « Fixed-asset note vs balance sheet » names the difference when
+  the entry takes off another amount.
 - **Payroll:** `uv run compta <slug> wage status`. When it shows class 62 activity that is not
   gross payroll awaiting a split, record why with
   `uv run compta <slug> wage no-payroll --year <year> --reason "<why>"`. With no class 62 activity

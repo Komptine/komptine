@@ -15,7 +15,6 @@ from komptine.fixed_assets import (
     DERIVED_DEPRECIATION_JOURNAL,
     _pro_rata_fraction,
     accumulated_by_account,
-    accumulated_charge_shortfall_by_account,
     accumulated_depreciation,
     add_asset,
     annual_depreciation,
@@ -393,8 +392,8 @@ def test_balance_sheet_injects_accumulated(fa_db):
 # --- Shortfall-aware injection: booked dotation ODs net against the register ---
 
 
-def _book_dotation(conn, amount, entry_date="2021-12-31"):
-    """Book a year-end dotation OD: debit 6302, credit 2219."""
+def _book_dotation(conn, amount, entry_date="2021-12-31", accumulated="2219"):
+    """Book a year-end dotation OD: debit 6302, credit the accumulated account."""
     from komptine.journal import JournalEntryLine, create_journal_entry
 
     create_journal_entry(
@@ -404,7 +403,7 @@ def _book_dotation(conn, amount, entry_date="2021-12-31"):
         "Dotations aux amortissements",
         [
             JournalEntryLine("6302", Decimal(amount), Decimal("0")),
-            JournalEntryLine("2219", Decimal("0"), Decimal(amount)),
+            JournalEntryLine(accumulated, Decimal("0"), Decimal(amount)),
         ],
     )
     conn.commit()
@@ -476,7 +475,7 @@ def test_pnl_overbooked_od_injects_nothing_and_audit_warns(fa_db):
 
 
 def test_derived_atoms_balance_and_match_shortfall(fa_db):
-    """AMO atoms: expense debits == accum credits; amounts match shortfall maps."""
+    """AMO atoms: expense debits == accum credits; the P&L's and the B/S's own amounts."""
     _add_sample_building(fa_db, year="2020")
     _book_dotation(fa_db, "3000")
 
@@ -487,11 +486,12 @@ def test_derived_atoms_balance_and_match_shortfall(fa_db):
     assert sum(a.debit for a in atoms) == sum(a.credit for a in atoms) == Decimal("2000.00")
 
     exp = depreciation_shortfall_by_account(fa_db, "2021-01-01", "2021-12-31")
-    acc = accumulated_charge_shortfall_by_account(fa_db, "2021-01-01", "2021-12-31")
+    opening = accumulated_by_account(fa_db, "2020-12-31")["2219"]
+    closing = accumulated_by_account(fa_db, "2021-12-31")["2219"]
     by_code_debit = {a.account_code: a.debit for a in atoms if a.debit}
     by_code_credit = {a.account_code: a.credit for a in atoms if a.credit}
     assert by_code_debit == exp
-    assert by_code_credit == acc
+    assert by_code_credit == {"2219": closing - opening}
 
 
 def test_account_ledger_includes_amo_and_foots_to_pnl(fa_db, tmp_path):
@@ -592,6 +592,28 @@ def test_accumulated_netting_ignores_prior_year_od(fa_db):
     # 2022: derived 20000 (2021+2022), booked in window 10000 → 10000 remains.
     # (Counting the 2020 OD too would wrongly leave 0.)
     assert accumulated_by_account(fa_db, "2022-12-31") == {"2219": Decimal("10000.00")}
+
+
+def test_a_prior_system_od_does_not_move_depreciation_to_another_asset(fa_db):
+    """The prior system's 2020 charge on 2409, re-created in the journal, is not 2021's."""
+    add_asset(
+        fa_db,
+        label="Carry-over",
+        asset_account="240",
+        depreciation_account="6302",
+        accumulated_account="2409",
+        acquisition_date="2019-01-01",
+        acquisition_cost=Decimal("5000"),
+        useful_life_years=5,
+        prior_accumulated_depreciation=Decimal("2000"),
+        prior_accumulated_through_year=2020,
+    )
+    _add_sample_building(fa_db, year="2021")
+    _book_dotation(fa_db, "1000", entry_date="2020-12-31", accumulated="2409")
+    assert accumulated_by_account(fa_db, "2021-12-31") == {
+        "2219": Decimal("2739.73"),
+        "2409": Decimal("1000.00"),
+    }
 
 
 def test_bs_pnl_consistent_with_booked_od(fa_db):
@@ -1737,9 +1759,10 @@ def test_set_deduction_category_is_audited_with_its_reason(fa_db):
 
 # --- Disposal: the register must stop at the disposal date ---
 #
-# A disposal entry credits the gross asset and debits the 2x9 contra
-# account, so BOTH sides leave the ledger; the register-derived synthetic
-# contra row has to leave with them, or the balance sheet goes out of balance.
+# A disposal entry credits the gross asset and debits the 2x9 contra account for
+# all of its depreciation, booked or left to the register. What the income
+# statements added for it stays on the derived contra row: that debit takes it off.
+# The sale itself is in ``test_asset_sale.py``.
 
 
 def _book_disposal(conn, *, gross, accumulated, proceeds, entry_date):
@@ -1795,10 +1818,9 @@ def test_january_first_disposal_charges_nothing_in_transfer_year(fa_db):
     assert depreciation_for_year(asset, 2023) == Decimal("0")
     assert accumulated_depreciation(asset, 2022) == Decimal("12732.24")
     assert accumulated_depreciation(asset, 2023) == Decimal("12732.24")
-    # The register drops the synthetic contra row from the disposal year on,
-    # but the prior year-end still carries the full accumulated.
+    # Nothing is booked: the derived contra row stands still from there on.
     assert accumulated_by_account(fa_db, "2022-12-31") == {"2219": Decimal("12732.24")}
-    assert accumulated_by_account(fa_db, "2023-12-31") == {}
+    assert accumulated_by_account(fa_db, "2023-12-31") == {"2219": Decimal("12732.24")}
 
 
 def test_accumulated_and_charge_agree_after_disposal(fa_db):
@@ -1814,27 +1836,40 @@ def test_accumulated_and_charge_agree_after_disposal(fa_db):
         assert delta == Decimal("0"), f"{year}: accumulated moved without a charge"
 
 
-def test_accumulated_by_account_drops_disposed_asset(fa_db):
-    """Once disposed, the asset contributes no synthetic contra-asset row."""
+def test_accumulated_by_account_freezes_with_a_disposed_asset(fa_db):
+    """What the income statements added stays, for the entry of the sale to take off."""
     asset_id = _add_sample_building(fa_db, year="2020")
     update_asset(fa_db, asset_id, disposal_date="2022-10-31")
 
-    # Before the disposal date the row is still there...
     assert accumulated_by_account(fa_db, "2021-12-31") == {"2219": Decimal("7732.24")}
-    # ...and from the disposal onwards it is gone.
-    assert accumulated_by_account(fa_db, "2022-12-31") == {}
-    assert accumulated_by_account(fa_db, "2023-12-31") == {}
+    # The disposal year's own share is the last one.
+    assert accumulated_by_account(fa_db, "2022-12-31") == {"2219": Decimal("11882.92")}
+    assert accumulated_by_account(fa_db, "2030-12-31") == {"2219": Decimal("11882.92")}
 
 
 def test_disposed_asset_keeps_other_assets_row_intact(fa_db):
-    """Disposing of one asset must not disturb an asset still held on the same 2x9."""
+    """After the sale, 2219 holds the depreciation of the asset still held, and no other."""
+    add_account(fa_db, "416", "Créances diverses", "asset")
+    add_account(fa_db, "661", "Moins-values sur réalisations", "expense")
     keep = _add_sample_building(fa_db, label="Keep", year="2020")
     sell = _add_sample_building(fa_db, label="Sell", year="2020")
     update_asset(fa_db, sell, disposal_date="2022-10-31")
     assert get_asset(fa_db, keep).disposal_date is None
+    _book_disposal(
+        fa_db,
+        gross="100000",
+        accumulated="11882.92",
+        proceeds="80000",
+        entry_date="2022-10-31",
+    )
 
     # Only the surviving building's accumulated remains (2732.24 + 5000 + 5000).
-    assert accumulated_by_account(fa_db, "2022-12-31") == {"2219": Decimal("12732.24")}
+    (row,) = [
+        r
+        for r in trial_balance(fa_db, from_date="2022-01-01", to_date="2022-12-31")
+        if r.account_code == "2219"
+    ]
+    assert row.closing_credit - row.closing_debit == Decimal("12732.24")
 
 
 def test_balance_sheet_balances_after_booked_disposal(fa_db):

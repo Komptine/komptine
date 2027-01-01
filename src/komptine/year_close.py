@@ -246,6 +246,7 @@ def close_year(
                     "closed_at_utc": now,
                     "bs_presentation": BS_PRESENTATION_FILED,
                     "mixed_credit_notes": True,
+                    "depreciation_as_charged": True,
                 }
             ),
         ),
@@ -289,6 +290,7 @@ def integrity_check(conn: Connection, year: int, snapshot_id: int | None = None)
 
     Returns a dict with is_clean, diffs, and summary.
     """
+    from komptine.fixed_assets import list_assets
     from komptine.reports import (
         balance_sheet,
         filed_balance_sheet,
@@ -401,6 +403,11 @@ def integrity_check(conn: Connection, year: int, snapshot_id: int | None = None)
     from komptine.positions import position_pnl_breakdown
 
     non_eur_accounts |= set(position_pnl_breakdown(conn, start, end))
+    # A snapshot without this flag may hold, on the 2x9 account of an asset sold that
+    # year, a derived credit its income statement never charged. Its balance sheet does
+    # not, and that section compares the account.
+    if "depreciation_as_charged" not in json.loads(row["metadata_json"] or "{}"):
+        non_eur_accounts |= {a.accumulated_account for a in list_assets(conn)}
     _diff_tb(diffs, snap_tb, tb, tolerance, non_eur_accounts)
 
     # --- VAT diffs ---

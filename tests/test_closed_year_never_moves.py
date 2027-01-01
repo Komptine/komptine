@@ -77,6 +77,7 @@ WHO = "agent"
 BASIS = "decision of the general meeting"
 IBAN = fake_iban(1)
 CLOSED = "would change closed year 2024"
+CLOSED_2024 = "Fiscal year 2024 is closed"
 
 
 # --- the books ---------------------------------------------------------------------------
@@ -792,7 +793,7 @@ def test_an_asset_registered_later_cannot_bring_depreciation_into_the_closed_yea
             "2400",
             "6302",
             "2409",
-            "2025-01-10",
+            "2023-01-10",
             "5000.00",
             5,
             prior_accumulated_depreciation="1000",
@@ -801,6 +802,49 @@ def test_an_asset_registered_later_cannot_bring_depreciation_into_the_closed_yea
         says="Registering this asset " + CLOSED,
     )
     assert conn.execute("SELECT COUNT(*) FROM fixed_assets").fetchone()[0] == 1
+
+
+def sell(client, asset, day, **fields):
+    """The sale date (None: not sold after all), set the only way there is."""
+    return client.patch(f"/fixed-assets/{asset}", json={"disposal_date": day, **fields})
+
+
+def test_an_asset_of_the_closed_year_is_sold_in_an_open_one(world):
+    """Issue #62: a sale moves its own year and the later ones, never the year of purchase."""
+    conn, client, _ = world
+    asset = asset_of_2024(conn)
+
+    for day in ("2026-01-01", "2025-06-30", None):
+        response = sell(client, asset, day)
+        assert response.status_code == 200, response.text
+        assert integrity_check(conn, 2024)["is_clean"]
+        assert fixed_assets.get_asset(conn, asset).disposal_date == day
+
+
+def test_a_sale_date_neither_enters_nor_leaves_a_closed_year(world):
+    conn, client, _ = world
+    asset = asset_of_2024(conn)
+    response = sell(client, asset, "2024-12-31")
+    assert (response.status_code, CLOSED_2024 in response.text) == (400, True)
+
+    assert sell(client, asset, "2025-06-30").status_code == 200
+    close(conn, 2025)
+    for day in ("2025-09-30", "2026-01-01", None):
+        response = sell(client, asset, day)
+        assert (response.status_code, "Fiscal year 2025 is closed" in response.text) == (400, True)
+    assert fixed_assets.get_asset(conn, asset).disposal_date == "2025-06-30"
+    assert integrity_check(conn, 2025)["is_clean"]
+
+
+def test_a_sale_date_does_not_carry_another_field_into_the_closed_year(world):
+    conn, client, _ = world
+    asset = asset_of_2024(conn)
+    response = sell(client, asset, "2026-01-01", useful_life_years=3)
+    assert (response.status_code, CLOSED_2024 in response.text) == (400, True)
+    assert fixed_assets.get_asset(conn, asset).disposal_date is None
+    # A note moves no figure: it goes with the date.
+    assert sell(client, asset, "2026-01-01", notes="sold to Beta SRL").status_code == 200
+    assert integrity_check(conn, 2024)["is_clean"]
 
 
 # --- what a year carries into the next ----------------------------------------------------
