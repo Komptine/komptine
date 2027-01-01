@@ -102,8 +102,8 @@
     </thead>
     <tbody>
       {% for acc in accruals %}
-      {% set source_year = acc.source_date[:4]|int %}
-      {% set target_year = acc.target_date[:4]|int %}
+      {% set source_year = exercise_of(acc.source_date) %}
+      {% set target_year = exercise_of(acc.target_date) %}
       <tr id="accrual-row-{{ acc.id }}">
         <td style="white-space:nowrap;font-size:12px">{{ acc.tx_date }}</td>
         <td><a href="/dashboard/bank/{{ acc.bank_transaction_id }}" class="cell-ident">#{{ acc.bank_transaction_id }}</a></td>

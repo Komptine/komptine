@@ -243,6 +243,8 @@ def _base_context(
         # MM-DD when the company closes on another date than 31 December, else None.
         "other_closing": None if closing.is_calendar else closing.month_day,
         "last_day": last_day,
+        # The exercise an ISO date falls in.
+        "exercise_of": closing.year_of,
         "company": _company_name(conn),
         "sole_proprietor": is_sole_proprietor(conn),
         "year": year,

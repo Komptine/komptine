@@ -8,6 +8,7 @@ from decimal import Decimal
 
 import pytest
 
+import komptine.dashboard
 from komptine.accounts import add_account
 from komptine.company import load_company, set_company
 from komptine.db import shipped_path
@@ -863,3 +864,42 @@ def test_the_first_annuity_is_limited_in_the_exercise_the_activity_starts():
     assert limited("2025-03-01", "2025-09-01", CALENDAR)
     assert not limited("2025-01-20", "2025-09-01", CALENDAR)
     assert not limited(None, "2025-09-01", CALENDAR)
+
+
+# --- the deferrals and the advance payments of an exercise ----------------------------------
+
+
+def test_a_deferral_names_the_exercises_it_links(tmp_path, monkeypatch):
+    """A premium paid in May 2026, half of it for the exercise starting on 1 July 2026."""
+    from komptine.year_close import create_accrual
+
+    client = _web(tmp_path, monkeypatch, "06-30")
+    conn = komptine.dashboard.get_connection()
+    conn.execute(
+        "INSERT INTO bank_accounts (iban, currency, account_code) VALUES ('BE-TEST', 'EUR', '550')"
+    )
+    tx = conn.execute(
+        "INSERT INTO bank_transactions (bank_account, tx_date, booking_date, amount, "
+        "counterparty_name, bank_ref, import_batch, account_code) VALUES "
+        "('BE-TEST', '2026-05-10', '2026-05-10', '-600.00', 'Alpha NV', 'R1', 'b', '550')"
+    ).lastrowid
+    create_journal_entry(
+        conn,
+        "2026-05-10",
+        "FIN",
+        "Alpha NV",
+        [
+            JournalEntryLine(account_code="6100", debit=D("600"), credit=D("0")),
+            JournalEntryLine(account_code="550", debit=D("0"), credit=D("600")),
+        ],
+        bank_transaction_id=tx,
+    )
+    create_accrual(conn, tx, "forward", D("50"), username="test", reason="half is for next year")
+    conn.commit()
+    conn.close()
+
+    # Both entries are dated 2026: 30 June and 1 July.
+    paid = client.get("/dashboard/year-end", params={"year": 2026}).text
+    assert "Deferred to 2027" in paid and "Received from" not in paid
+    borne = client.get("/dashboard/year-end", params={"year": 2027}).text
+    assert "Received from 2026" in borne and "Deferred to" not in borne
