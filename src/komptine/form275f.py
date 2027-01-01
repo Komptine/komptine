@@ -24,7 +24,7 @@ This module mirrors the ``fiches.py`` / ``biztax.py`` compute pattern:
 
 * :func:`compute_275f` — pure read-only compute over komptine's own ledger. Per
   beneficiary that is resident in a **listed** tax-haven jurisdiction, the sum
-  of the calendar year's **outgoing** bank payments (``amount < 0``), converted
+  of the exercise's **outgoing** bank payments (``amount < 0``), converted
   to EUR at **payment-date FX** (the ``fiches`` ``_RateBook`` approach: exact
   tx-date rate → ≤7-day nearest-prior → year-end fallback; ``fx_method`` per
   line). When the beneficiaries' total is **≥ €100,000**, all of them are
@@ -60,7 +60,7 @@ from xml.sax.saxutils import escape as esc
 from komptine.company import require_corporate
 from komptine.db import Connection, OperationalError
 from komptine.exceptions import KomptineError, ValidationError
-from komptine.exercise import require_calendar_year
+from komptine.exercise import load_closing
 from komptine.fiches import _RateBook  # payment-date FX: exact → nearest-prior → year-end
 from komptine.i18n import M_
 from komptine.utils import decimal_or_zero as _d
@@ -252,6 +252,9 @@ class Form275FResult:
     """Output of :func:`compute_275f`."""
 
     year: int
+    assessment_year: int
+    period_from: str
+    period_to: str
     threshold: Decimal
     declarable: list[Line275F] = field(default_factory=list)
     below_threshold: list[Line275F] = field(default_factory=list)
@@ -299,13 +302,6 @@ def load_form275f_beneficiaries(conn: Connection) -> dict[int, Beneficiary275F]:
 _FILED_SECTION = "filed"
 
 
-def _require_275f(conn: Connection) -> None:
-    """Refuse what komptine makes no 275F for: a sole proprietor, and a financial year that
-    does not close on 31 December. Computing and recording ask the same."""
-    require_corporate(conn)
-    require_calendar_year(conn, "the 275F form")
-
-
 def load_275f_filing_data(conn: Connection, year: int, section: str) -> dict | None:
     """Load one section of 275F filing data (or None)."""
     row = conn.execute(
@@ -350,7 +346,7 @@ def is_275f_filed(conn: Connection, year: int) -> bool:
 
 def check_275f_not_filed(conn: Connection, year: int) -> None:
     """Raise if the 275F for *year* is marked filed (data locked), or not made here."""
-    _require_275f(conn)
+    require_corporate(conn)
     if is_275f_filed(conn, year):
         raise KomptineError(
             f"Year {year} form 275F is marked filed — withdraw the filing "
@@ -360,7 +356,7 @@ def check_275f_not_filed(conn: Connection, year: int) -> None:
 
 def mark_275f_filed(conn: Connection, year: int, reference: str | None = None) -> None:
     """Record the 275F filing for *year*. Caller commits."""
-    _require_275f(conn)
+    require_corporate(conn)
     data = {"filed_at": _dt.date.today().isoformat(), "reference": reference}
     conn.execute(
         "INSERT INTO form_275f_data (year, section_key, data, updated_at) "
@@ -432,7 +428,7 @@ def resolve_payment_nature(
 _OUTGOING_QUERY = """
 SELECT bt.id AS tx_id, bt.tx_date, bt.amount, bt.currency, bt.entity_id
 FROM bank_transactions bt
-WHERE substr(bt.tx_date, 1, 4) = ? AND bt.entity_id IS NOT NULL
+WHERE {exercise} = ? AND bt.entity_id IS NOT NULL
   AND CAST(bt.amount AS REAL) < 0
 ORDER BY bt.tx_date, bt.id
 """
@@ -444,7 +440,7 @@ def compute_275f(
 ) -> Form275FResult:
     """Compute the form 275F candidate set for *year* from komptine's own ledger.
 
-    Pure read-only. For the calendar *year*, sums **outgoing** payments
+    Pure read-only. For the exercise closing in *year*, sums **outgoing** payments
     (``bank_transactions.amount < 0``) per beneficiary entity whose CONFIRMED
     jurisdiction (``form_275f_beneficiaries.jurisdiction_code``) is in
     :data:`LISTED_JURISDICTIONS`, converted to EUR at payment-date FX (the
@@ -454,8 +450,15 @@ def compute_275f(
     otherwise every one is *below_threshold*. See the module docstring for the
     legal basis and the annual-list caveat.
     """
-    _require_275f(conn)
-    result = Form275FResult(year=year, threshold=DEFAULT_THRESHOLD)
+    require_corporate(conn)
+    closing = load_closing(conn)
+    result = Form275FResult(
+        year=year,
+        assessment_year=closing.assessment_year(year),
+        period_from=closing.start(year),
+        period_to=closing.end(year),
+        threshold=DEFAULT_THRESHOLD,
+    )
     result.jurisdictions = [
         JurisdictionBasis(code=code, description=desc)
         for code, desc in sorted(LISTED_JURISDICTIONS.items())
@@ -489,7 +492,8 @@ def compute_275f(
     }
 
     # --- outgoing payments per in-scope beneficiary -------------------------
-    rows = conn.execute(_OUTGOING_QUERY, (str(year),)).fetchall()
+    query = _OUTGOING_QUERY.format(exercise=closing.sql_year("bt.tx_date"))
+    rows = conn.execute(query, (year,)).fetchall()
     per_entity: dict[int, list[tuple[int, str, str, Decimal]]] = {}
     currencies: set[str] = set()
     for r in rows:
@@ -501,7 +505,7 @@ def compute_275f(
         per_entity.setdefault(eid, []).append((r["tx_id"], r["tx_date"], currency, paid))
         currencies.add(currency)
 
-    rate_book = _RateBook(conn, currencies, year)
+    rate_book = _RateBook(conn, currencies, result.period_to)
 
     lines: list[Line275F] = []
     for eid, benef in sorted(in_scope.items()):
@@ -646,12 +650,11 @@ def write_form275f_pdf(
     each payment declared separately), sorted by beneficiary then date, and a
     TOTAL row.
 
-    Belgian conventions: exercice d'imposition = income *year* + 1; accounting
-    period 01/01–31/12; amounts French-formatted; dates
-    DD/MM/YYYY; État uses the short official FR country name
-    (:func:`official_jurisdiction_name_fr`). Per-payment nature is resolved from
-    the ``payment_natures`` section of *filing_data* (override → beneficiary
-    nature → "").
+    The exercice d'imposition and the accounting period are *result*'s. Belgian
+    conventions: amounts French-formatted; dates DD/MM/YYYY; État uses the short
+    official FR country name (:func:`official_jurisdiction_name_fr`). Per-payment
+    nature is resolved from the ``payment_natures`` section of *filing_data*
+    (override → beneficiary nature → "").
 
     Refuses (raises :class:`ValidationError`) — mirroring the fiches "never emit
     incomplete" posture — when the declaration is **empty** or when any
@@ -679,9 +682,6 @@ def write_form275f_pdf(
             + " — set form_275f_beneficiaries.address before emitting the PDF."
         )
 
-    ex_imp = year + 1
-    period_from = f"01/01/{year}"
-    period_to = f"31/12/{year}"
     payment_natures = filing_data.get(_PAYMENT_NATURES_SECTION, {})
     if not isinstance(payment_natures, dict):
         payment_natures = {}
@@ -726,8 +726,8 @@ def write_form275f_pdf(
     story.append(Paragraph(f"Numéro d'entreprise : <b>{esc(enterprise_number)}</b>", small))
     story.append(
         Paragraph(
-            f"EXERCICE D'IMPOSITION <b>{ex_imp}</b> (Exercice comptable du "
-            f"{period_from} au {period_to})",
+            f"EXERCICE D'IMPOSITION <b>{result.assessment_year}</b> (Exercice comptable du "
+            f"{_fr_date(result.period_from)} au {_fr_date(result.period_to)})",
             small,
         )
     )

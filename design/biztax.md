@@ -1006,10 +1006,13 @@ why the relevé has *previous-period* buckets at all. The art. 72
 article, before deciding a clock. `column` is the
 **declaration** axis; `regime` + acquisition date carry the clock.
 
-**The 275U splits at the acquisition date 01.01.2025 from EI 2026.** The EI
+**The 275U splits at the acquisition date 01.01.2025.** The EI
 2026 relevé declares the reformed acquisitions on their own codes — 8315
 (deduction of the period), 8333 (spread), 8350 = 8351 navires + 8352 autres
 (carried in), 8381 / 8382 (carried out) — and does not print 8325 / 8364.
+The EI 2025 relevé, that of an exercise closing before 31 December 2025, already
+has 8315, 8381 and 8382; no stock of them can be carried in yet, and it prints
+8325 but no longer 8364 (« 121-275-u-2025-fr », SPF Finances).
 `StockLot.reformed` carries the side so a straddling exercise stays correct;
 `form275u.recap_lines(assessment_year)` picks the layout, and an older layout
 meeting a reformed acquisition raises rather than guessing a code.

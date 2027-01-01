@@ -60,6 +60,12 @@ closed-year locks, accruals, write-downs, the audit checks, the doctor and the d
   exercise and the 20th of its last month (art. 218 §1 → art. 157 CIR92). Closing on 30 June:
   10 October, 10 January, 10 April and 20 June, shown with their year because the exercise runs
   over two.
+- **The tax forms**: the computation as a PDF, the 275 U and the 275 F cover the exercise and
+  carry its assessment year. The €100,000 of the 275 F is counted over the payments of the
+  taxable period (art. 307 §1/2 CIR92), so over the exercise; a payment without a rate near its
+  day falls back on the closing date's. An exercise closing before 31 December 2025 files the
+  275 U of EI 2025, which has codes of its own for the purchases from 1 January 2025
+  (`design/biztax.md`).
 - **VAT quarters in a snapshot**: the four quarters that end inside the exercise.
 - **The annual accounts for the BNB**: figures, comparatives and notes of the exercise; every fact
   is stated at the closing date, and the taxonomy version goes by it (NBB technical guide 26.0.15,
@@ -81,13 +87,13 @@ is in exercise 2026. The handover (`design/doctor.md`) watches the pools of its 
 
 A part that was not converted calls `require_calendar_year(conn, what)` and raises. A refusal is
 better than a figure over the wrong twelve months. **What records data tied to those twelve
-months refuses too**, not only what computes them: the 275 F's filing data, `pnl_year_groups`.
+months refuses too**, not only what computes them: `pnl_year_groups`.
 Refused today:
 
 | Part | Why it is not a change of dates only |
 |---|---|
 | A long first exercise (`pnl_year_groups`) | it merges calendar years |
-| BizTax fill sheet and PDF, 275 U, 275 F, the tax-advice facts | per-year rates and the tests on size follow the exercise |
+| BizTax fill sheet, the tax-advice facts | per-year rates and the tests on size follow the exercise |
 | Vehicle register | rates are set by calendar year of use |
 | Foreign-currency positions | revalued at 31 December rates |
 | SAF-T | periods are numbered from January |

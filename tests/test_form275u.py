@@ -165,10 +165,35 @@ def test_a_lot_out_of_periods_is_not_declared_as_reportable():
     assert codes["8370"] == ZERO
 
 
-def test_an_old_layout_refuses_a_reformed_acquisition():
-    stock = _Stock()
+def test_the_relevé_of_ei_2025_has_its_own_codes_for_acquisitions_from_2025():
+    """An exercise closing on 30 June 2025 (EI 2025) with purchases on both sides of 1 January.
+
+    Its form has 8315, 8381 and 8382, still 8325, no longer 8364, and no stock of the
+    reformed acquisitions carried in."""
+    stock = _Stock(
+        lots_in=(_Lot(2024, "digital", "digital20", "50"),),
+        lots_out=(
+            _Lot(2025, "ordinaire", "ordinary", "300"),
+            _Lot(2025, "ordinaire", "ordinary", "900", reformed=True),
+            _Lot(2025, "digital", "digital20", "20"),
+        ),
+    )
+    vi = _CadreVI("1220", "50", stock)
+    vi.assets = [_VIAsset("320", "2024-11-04"), _VIAsset("900", "2025-03-01")]
+    codes = investment_codes(vi, 2025, 2025)
+
+    assert (codes["8310"], codes["8315"]) == (Decimal("320.00"), Decimal("900.00"))
+    assert codes["8325"] == codes["8330"] == Decimal("50.00")
+    assert codes["8340"] == Decimal("1270.00")
+    assert (codes["8363"], codes["8362"]) == (Decimal("300.00"), Decimal("20.00"))
+    assert codes["8382"] == Decimal("900.00")
+    assert codes["8370"] == Decimal("1220.00")
+    assert not {"8333", "8350", "8351", "8352", "8364"} & set(codes)
+
+
+def test_an_older_relevé_refuses_a_reformed_acquisition():
     with pytest.raises(ValidationError, match="predates their codes"):
-        investment_codes(_CadreVI("100", "0", stock, acquired="2025-03-01"), 2025, 2025)
+        investment_codes(_CadreVI("100", "0", _Stock(), acquired="2025-03-01"), 2024, 2024)
 
 
 def test_enhanced_column_is_not_a_previous_period_bucket():
@@ -349,7 +374,7 @@ def test_recap_rows_cover_every_code_the_form_computes():
     from komptine.form275u import recap_lines
 
     stock = _Stock(lots_in=(_Lot(2024, "ordinaire", "ordinary", "1000"),))
-    for year, ay in ((2024, 2025), (2025, 2026)):
+    for year, ay in ((2023, 2024), (2024, 2025), (2025, 2026)):
         codes = investment_codes(_CadreVI("0", "0", stock), year, ay)
         assert {line.code for line in recap_lines(ay)} == set(codes)
 

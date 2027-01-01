@@ -164,18 +164,6 @@ def test_what_is_not_converted_refuses(june_db):
         add_vehicle(june_db, description="Car", fuel_type="diesel", acquisition_date="2025-08-01")
 
 
-def test_a_part_not_converted_records_nothing_either(june_db):
-    from komptine.form275f import mark_275f_filed, save_275f_filing_data, set_payment_nature
-
-    for record in (
-        lambda: save_275f_filing_data(june_db, 2026, "note", {}),
-        lambda: set_payment_nature(june_db, 2026, 1, "services"),
-        lambda: mark_275f_filed(june_db, 2026),
-    ):
-        with pytest.raises(ValidationError, match="not supported yet"):
-            record()
-
-
 def test_a_calendar_company_is_never_refused(db_conn):
     require_calendar_year(db_conn, "anything")
 
@@ -524,16 +512,7 @@ def _pages():
 
 
 #: What is not computed yet for another closing date: refused, with the reason.
-_REFUSED = {
-    "/dashboard/biztax.pdf",
-    "/dashboard/biztax/fill-sheet",
-    "/dashboard/form-275f",
-    "/dashboard/form-275f.pdf",
-    "/dashboard/form-275f.xlsx",
-    "/dashboard/form-275u",
-    "/dashboard/form-275u.pdf",
-    "/dashboard/form-275u.xlsx",
-}
+_REFUSED = {"/dashboard/biztax/fill-sheet"}
 
 
 def test_every_other_page_works_for_a_june_closing_as_for_a_december_one(tmp_path, monkeypatch):
@@ -1117,3 +1096,133 @@ def test_a_deposit_closing_on_30_june_gives_the_comparatives_and_the_opening(
     ):
         with pytest.raises(ValidationError, match="closes on 2025-12-31.* closes on 2025-06-30"):
             record()
+
+
+# --- the tax return's forms -----------------------------------------------------------------
+
+
+def _pdf(path):
+    from tests.test_biztax_pdf import _pdf_text
+
+    return " ".join(_pdf_text(path).split())
+
+
+def _recorded_rate(conn):
+    """The art. 218 rate of exercise 2026, which the computation's PDF cannot do without."""
+    from komptine.biztax import save_biztax_filing_data, save_va_majoration
+
+    save_va_majoration(conn, 2026, rate_pct="9", basis="published for the year")
+    save_biztax_filing_data(conn, 2026, "X", {"va1": "10.00", "va4": "40.00"})
+
+
+def test_the_tax_computation_as_a_pdf_is_dated_by_the_exercise(twins, tmp_path):
+    from komptine.biztax import save_constitution_date
+    from komptine.biztax_pdf import write_biztax_pdf_file
+
+    texts = []
+    for name, conn in zip(("june", "december"), twins, strict=True):
+        _recorded_rate(conn)
+        write_biztax_pdf_file(conn, tmp_path / f"{name}.pdf", 2026)
+        texts.append(_pdf(tmp_path / f"{name}.pdf"))
+    june, december = texts
+    # A closing before 31 December: the assessment year is the year it closes in.
+    assert "Exercice d'imposition 2026 - exercice comptable du 01/07/2025 au 30/06/2026" in june
+    assert "Exercice d'imposition 2027 - exercice comptable du 01/01/2026 au 31/12/2026" in december
+    paid = ("10 octobre 2025", "10 janvier 2026", "10 avril 2026", "20 juin 2026")
+    assert all(f"VA{q} - {date}" in june for q, date in enumerate(paid, start=1))
+    paid = ("10 avril 2026", "10 juillet 2026", "10 octobre 2026", "20 décembre 2026")
+    assert all(f"VA{q} - {date}" in december for q, date in enumerate(paid, start=1))
+    # The figures are the same: the year's advance payments give the same majoration.
+    assert _amounts(june) == _amounts(december)
+
+    save_constitution_date(twins[0], "2025-11-03", username="test", basis="the deed")
+    write_biztax_pdf_file(twins[0], tmp_path / "first.pdf", 2026)
+    assert "exercice comptable du 03/11/2025 au 30/06/2026" in _pdf(tmp_path / "first.pdf")
+
+
+def _amounts(text):
+    return re.findall(r"-?[\d.]+,\d\d\b", text)
+
+
+def test_the_investment_deduction_form_is_that_of_the_exercise(twins):
+    from komptine.biztax import save_small_company
+    from komptine.fixed_assets import set_deduction_category
+    from komptine.form275u import compute_275u
+
+    for conn in twins:
+        (asset,) = list_assets(conn)
+        set_deduction_category(conn, asset.id, "standard", username="test", reason="a machine")
+        save_small_company(conn, 2026, applies=True, basis="no threshold exceeded")
+    june, december = (compute_275u(conn, 2026) for conn in twins)
+    assert (june.assessment_year, june.period_from, june.period_to) == (
+        2026,
+        "2025-07-01",
+        "2026-06-30",
+    )
+    assert june.codes["8315"] == D("200.00") and june.emittable
+    assert june.codes == december.codes
+
+
+def test_an_exercise_closed_on_30_june_2025_declares_both_regimes(june_db):
+    """Purchases of November 2024 (8 %) and March 2025 (the 10 % of the new regime)."""
+    from komptine.form275u import compute_275u, recap_rows
+
+    _two_exercises(june_db)
+    for day in ("2024-11-04", "2025-03-01"):
+        _asset(june_db, day, deduction_category="standard")
+    form = compute_275u(june_db, 2025)
+    assert form.assessment_year == 2025
+    assert (form.codes["8310"], form.codes["8315"]) == (D("292.00"), D("365.00"))
+    assert [(c.reformed, c.rate) for c in form.columns] == [(False, D("8")), (True, D("10"))]
+    assert {line.code for line, _amount in recap_rows(form)} == set(form.codes)
+
+
+def test_the_275f_declares_the_payments_of_the_exercise(twins, tmp_path):
+    """EUR 100,000 to one beneficiary within twelve months, over two calendar years."""
+    from komptine.form275f import compute_275f, mark_275f_filed, write_form275f_pdf_file
+
+    conn, _december = twins
+    conn.execute(
+        "INSERT INTO bank_accounts (iban, currency, account_code) VALUES ('BE-TEST', 'EUR', '550')"
+    )
+    entity = conn.execute(
+        "INSERT INTO entities (name, entity_type) VALUES ('Alpha Ltd', 'supplier')"
+    ).lastrowid
+    conn.execute(
+        "INSERT INTO form_275f_beneficiaries (entity_id, jurisdiction_code, address)"
+        " VALUES (?, 'KY', '1 Example Street')",
+        (entity,),
+    )
+    for ref, (day, amount, currency) in enumerate(
+        (
+            ("2025-06-30", "-99000.00", "EUR"),  # the exercise before
+            ("2025-07-01", "-50000.00", "EUR"),
+            ("2026-01-15", "-10000.00", "USD"),
+            ("2026-06-30", "-41000.00", "EUR"),
+            ("2026-07-01", "-99000.00", "EUR"),  # the exercise after
+        )
+    ):
+        conn.execute(
+            "INSERT INTO bank_transactions (bank_account, tx_date, booking_date, amount, currency,"
+            " counterparty_name, bank_ref, import_batch, account_code, entity_id)"
+            " VALUES ('BE-TEST', ?, ?, ?, ?, 'Alpha Ltd', ?, 'b', '550', ?)",
+            (day, day, amount, currency, f"R{ref}", entity),
+        )
+    # No rate near the payment day: the closing date's is the fallback, not 31 December's.
+    for day, rate in (("2026-06-30", "0.90"), ("2026-12-31", "0.10")):
+        conn.execute(
+            "INSERT INTO exchange_rates (from_currency, to_currency, rate_date, rate, source)"
+            " VALUES ('USD', 'EUR', ?, ?, 'test')",
+            (day, rate),
+        )
+    form = compute_275f(conn, 2026)
+    (line,) = form.declarable
+    assert [p.tx_date for p in line.payments] == ["2025-07-01", "2026-01-15", "2026-06-30"]
+    assert [p.fx_method for p in line.payments] == ["eur", "year_end", "eur"]
+    assert form.total_declarable_eur == D("100000.00")
+    out = tmp_path / "275f.pdf"
+    write_form275f_pdf_file(conn, out, 2026)
+    assert "EXERCICE D'IMPOSITION 2026 (Exercice comptable du 01/07/2025 au 30/06/2026)" in _pdf(
+        out
+    )
+    mark_275f_filed(conn, 2026)
