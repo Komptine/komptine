@@ -56,6 +56,10 @@ closed-year locks, accruals, write-downs, the audit checks, the doctor and the d
 
 - **Assessment year**: the closing year for a closing before 31 December, the year after it for a
   31 December closing (`Closing.assessment_year`).
+- **Advance payments** (`biztax.va_deadlines`): the 10th day of the 4th, 7th and 10th month of the
+  exercise and the 20th of its last month (art. 218 §1 → art. 157 CIR92). Closing on 30 June:
+  10 October, 10 January, 10 April and 20 June, shown with their year because the exercise runs
+  over two.
 - **VAT quarters in a snapshot**: the four quarters that end inside the exercise.
 
 ## What stays on the calendar year
@@ -79,7 +83,7 @@ reassessed debts, the filing marks): it stays right once the part is converted. 
 |---|---|
 | BNB annual accounts (XBRL/iXBRL), import of a filed XBRL (CLI and the export page's upload) | contexts and comparatives name calendar periods |
 | A long first exercise (`pnl_year_groups`) | it merges calendar years |
-| BizTax fill sheet and PDF, 275 U, 275 F, the tax-advice facts | advance-payment dates and per-year rates follow the exercise |
+| BizTax fill sheet and PDF, 275 U, 275 F, the tax-advice facts | per-year rates and the tests on size follow the exercise |
 | Vehicle register | rates are set by calendar year of use |
 | Foreign-currency positions | revalued at 31 December rates |
 | SAF-T | periods are numbered from January |

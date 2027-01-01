@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import re
 import sqlite3
 from decimal import Decimal
 
@@ -869,6 +870,11 @@ def test_the_first_annuity_is_limited_in_the_exercise_the_activity_starts():
 # --- the deferrals and the advance payments of an exercise ----------------------------------
 
 
+def _form_labels(page):
+    """The labels of the four advance payments in the tax page's form."""
+    return re.findall(r"<label>(VA[1-4] — [^<]+?)\s*<input", page)
+
+
 def test_a_deferral_names_the_exercises_it_links(tmp_path, monkeypatch):
     """A premium paid in May 2026, half of it for the exercise starting on 1 July 2026."""
     from komptine.year_close import create_accrual
@@ -903,3 +909,59 @@ def test_a_deferral_names_the_exercises_it_links(tmp_path, monkeypatch):
     assert "Deferred to 2027" in paid and "Received from" not in paid
     borne = client.get("/dashboard/year-end", params={"year": 2027}).text
     assert "Received from 2026" in borne and "Deferred to" not in borne
+
+
+def test_the_advance_payments_follow_the_months_of_the_exercise():
+    from komptine.biztax import va_deadline_labels, va_deadlines
+
+    assert va_deadlines(CALENDAR, 2026) == ("2026-04-10", "2026-07-10", "2026-10-10", "2026-12-20")
+    assert va_deadlines(JUNE, 2026) == ("2025-10-10", "2026-01-10", "2026-04-10", "2026-06-20")
+    # One calendar year needs no year beside the date; an exercise over two says which.
+    assert va_deadline_labels(CALENDAR, 2026) == (
+        "10 avril",
+        "10 juillet",
+        "10 octobre",
+        "20 décembre",
+    )
+    assert [label.render("en") for label in va_deadline_labels(JUNE, 2026)] == [
+        "10 October 2025",
+        "10 January 2026",
+        "10 April 2026",
+        "20 June 2026",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("closing_date", "labels"),
+    [
+        (
+            "12-31",
+            ["VA1 — 10 April", "VA2 — 10 July", "VA3 — 10 October", "VA4 — 20 December"],
+        ),
+        (
+            "06-30",
+            [
+                "VA1 — 10 October 2025",
+                "VA2 — 10 January 2026",
+                "VA3 — 10 April 2026",
+                "VA4 — 20 June 2026",
+            ],
+        ),
+    ],
+)
+def test_the_tax_page_asks_the_advance_payments_by_their_dates(
+    tmp_path, monkeypatch, closing_date, labels
+):
+    from komptine.biztax import save_biztax_filing_data, save_va_majoration
+
+    client = _web(tmp_path, monkeypatch, closing_date)
+    conn = komptine.dashboard.get_connection()
+    save_va_majoration(conn, 2026, rate_pct="9", basis="published for the year")
+    save_biztax_filing_data(conn, 2026, "X", {"va2": "150.00"})
+    conn.commit()
+    conn.close()
+    page = client.get("/dashboard/biztax", params={"year": 2026}).text
+    assert _form_labels(page) == labels
+    assert 'name="va2" value="150.00"' in page
+    # The same dates in the computation above the form.
+    assert all(f"{label.replace(' — ', ' (')})" in page for label in labels)

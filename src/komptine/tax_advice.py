@@ -137,13 +137,13 @@ def tax_facts(conn: Connection, year: int, *, linked_conn: Connection | None) ->
 
     require_calendar_year(conn, "the facts for the tax advice")
     from komptine.biztax import (
-        VA_QUARTER_DEADLINES,
         check_sme_remuneration,
         compute_tax_return,
         load_car_benefit,
         load_constitution_date,
         load_small_company,
         load_sme_rate,
+        va_deadline_labels,
     )
     from komptine.biztax_fillsheet import compute_fill_sheet
     from komptine.company import is_partnership, load_company
@@ -299,7 +299,7 @@ def tax_facts(conn: Connection, year: int, *, linked_conn: Connection | None) ->
         "advance_payments": None
         if va is None
         else {
-            "deadlines": list(VA_QUARTER_DEADLINES),
+            "deadlines": list(va_deadline_labels(va.closing, year)),
             "paid": [_money(q) for q in va.quarters_paid],
             "undated": _money(va.advance_payments.unallocated),
             "majoration_rate_pct": None if va.rate_pct is None else str(va.rate_pct),

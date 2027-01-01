@@ -1775,6 +1775,7 @@ def dashboard_biztax(request: Request):
         exercise_for_year,
         load_all_biztax_filing_data,
         nothing_to_compute,
+        va_deadline_labels,
     )
 
     conn = _conn(request)
@@ -1803,6 +1804,7 @@ def dashboard_biztax(request: Request):
                 return RedirectResponse(f"/dashboard/biztax?year={exercise[-1]}", status_code=303)
             ctx["exercise_years"] = exercise
             ctx["tax_return"] = compute_tax_return(conn, year)
+            ctx["va_deadlines"] = va_deadline_labels(load_closing(conn), year)
             ctx["fd"] = load_all_biztax_filing_data(conn, year)
             # The same check the 275U writer refuses on, so the
             # page and the form cannot tell the user different things: the
