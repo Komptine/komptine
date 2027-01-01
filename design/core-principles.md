@@ -108,15 +108,30 @@ Cross-cutting design decisions about data integrity, error handling, deployment,
 
 **Rule:** Year-end wage redistribution always goes through `POST /wage-redistribution`, which creates an OD entry. The `/year-end` dashboard exposes the form; the user enters sub-account amounts from the payroll provider's annual synthesis (the social secretariat's "Rapport coûts salariaux").
 
-## Accruals defer the VAT-expanded NET P&L amount, and freeze it (with a drift audit)
+## An accrual leaves the payment's year its share of the net amount, and freezes what it moves
 
-**Context:** A bank entry is stored 2-line gross (bank ↔ expense), and its expense line is split into net base + 411/451 VAT only at read time by `expand_entry_vat()`. Accruals/deferrals (`create_accrual()`), by contrast, post *real* OD journal entries — they must, because they cross year boundaries and are captured in year-close snapshots. Accrual OD entries carry no document link, so they are never VAT-expanded. Deferring the **gross** bank amount would therefore strand the recoverable VAT: a 60,500 gross / 50,000 net + 10,500 VAT invoice deferred 100% to the prior year would leave −10,500 on the P&L account in the bank-TX year and overstate the target year by the same 10,500.
+**Context:** A bank entry is stored 2-line gross (bank ↔ expense), dated on the payment. Its expense line is split into net base + 411/451 VAT only at read time, and the VAT comes off at the date of the document (`design/vat.md`, "Accrual-basis VAT recognition"). Accruals/deferrals (`create_accrual()`), by contrast, post *real* OD journal entries — they must, because they cross year boundaries and are captured in year-close snapshots. Accrual OD entries carry no document link, so they are never VAT-expanded: their amount has to be right as posted.
 
-**Decision:** The deferred base is the **VAT-expanded net** amount the bank entry books to the P&L account, computed via `_net_pnl_base_for_tx()` (which reuses `expand_entry_vat()`, so partial allocations, DNA-restricted deductibility, autoliquidation, and payroll exclusions are all handled identically). The VAT is a 411/451 receivable/payable belonging to its own VAT-return period and must not ride along in a P&L accrual. For undocumented txs (no recoverable VAT) the expansion returns the entry as it is, so net == gross.
+**Decision:** a cost or an income belongs to its exercise whatever the date of payment (art. 3:11 of the royal decree of 29 April 2019). So the payment's exercise keeps its own share of the **net** amount and everything else moves. `_accrual_amounts()` reads both parts from the atoms the reports use (`vat_expansion_atoms`), so partial allocations, DNA-restricted deductibility, autoliquidation, and payroll exclusions are all handled identically:
 
-**Why net is frozen, not re-derived:** Accruals can't be read-time-derived like VAT expansion — they are posted entries feeding closed-year snapshots and the audit trail. So the net base is snapshotted at creation. The consequence is a *drift* risk: if a document is matched or unmatched on an accrued transaction afterward, the bank entry's net (read-time) moves but the accrual (frozen) does not, which brings the same gross/net mismatch in later.
+- **the share**: the percentage of the net amount the bank entry leaves on the P&L account. Without recoverable VAT (an undocumented tx, say) net == gross.
+- **the VAT already taken off in the other year**, in full whatever the percentage. An invoice dated in the year of its payment has none: its VAT came off there, and deferring the gross amount would strand it. An invoice of December paid in January has: January carries the gross amount and December the VAT, as a negative cost. So has an invoice of January paid in December.
 
-**Rule:** Do not auto-recompute accrual entries. Instead, `accrual_drift_audit()` (`GET /accruals/audit?year=YYYY`, surfaced as a panel on `/year-end`) flags any accrual whose stored amount ≠ current `net_base × percentage`. The fix is always to delete and recreate the accrual, which re-snapshots the net base.
+An invoice of 1,000 + 210 VAT, dated 17 December and paid on 10 January, accrued backward at 100 %:
+
+| On the cost account | December's year | January's year |
+|---|---|---|
+| before the accrual | −210 | 1,210 |
+| the share alone, 1,000 | 790 | 210 |
+| the share and the VAT, 1,210 | 1,000 | 0 |
+
+The sides follow what the payment puts on the account, not the sign of the bank movement: the fee held back on a payout is a cost, though money comes in.
+
+**Why the amount is frozen, not re-derived:** Accruals can't be read-time-derived like VAT expansion — they are posted entries feeding closed-year snapshots and the audit trail. So the amount is snapshotted at creation. The consequence is a *drift* risk: if a document is matched or unmatched on an accrued transaction afterward, the bank entry's net (read-time) moves but the accrual (frozen) does not.
+
+**Rule:** Do not auto-recompute accrual entries. Instead, `accrual_drift_audit()` (`GET /accruals/audit?year=YYYY`, surfaced as a panel on `/year-end`) flags any accrual whose stored amount is not the one it would get now. The fix is always to delete and recreate the accrual, which takes the amount again.
+
+**In a filed year an accrual keeps its amount.** One made before the VAT moved along holds the share alone. Once one of its years is BNB-filed it can't be made again, so the drift audit lets that amount pass, and the other year bears the difference. A year that is closed but not filed still reports it: reopen it, and make the accrual again before the deposit.
 
 ## Report pages cache reads per-render, and share one P&L cache across cadres
 
@@ -227,7 +242,7 @@ so **zero is correct**, and `_check_derived_component_symmetry` fails loudly nam
 
 ## Re-accounting an entry keeps `accruals.pnl_account` in step
 
-`accruals` stores the P&L account its deferral relates to, and `accrual_drift_audit` resolves the *current* net base through it (`_net_pnl_base_for_tx(bank_transaction_id, pnl_account)`). `update_journal_entry` replaces an entry's lines wholesale, so re-accounting an accrual's bank entry — or either OD leg — could leave that column pointing at an account the entry does not carry, which would surface much later as phantom drift (or an outright resolution error).
+`accruals` stores the P&L account its deferral relates to, and `accrual_drift_audit` resolves the *current* amount through it (`_accrual_amounts`). `update_journal_entry` replaces an entry's lines wholesale, so re-accounting an accrual's bank entry — or either OD leg — could leave that column pointing at an account the entry does not carry, which would surface much later as phantom drift (or an outright resolution error).
 
 **Decision:** `update_journal_entry` ends by calling `_resync_accrual_pnl_account`, which updates any `accruals` row referencing the entry (as `entry_id_source`, `entry_id_target`, or via the entry's `bank_transaction_id`) to the entry's new P&L account. It syncs only when that account is **unambiguous** — exactly one line that is neither the 49x accrual account nor a 55x bank account. An ambiguous multi-line edit is left untouched and logged at WARNING: guessing which of two expense lines the deferral tracks would be worse than letting `accrual_drift_audit` flag it. It tolerates the table being absent (hand-built test schemas), as `vat.load_vat_deductibility_overrides` does.
 

@@ -2349,7 +2349,8 @@ def _check_wage_redistribution(
 def _check_accrual_drift(conn: Connection, year: int | None = None) -> AuditCheck:
     """Surface accruals whose frozen amount no longer matches the underlying tx."""
     desc = M_(
-        "An accrual OD entry freezes net_base x percentage at creation time, while the "
+        "An accrual OD entry freezes its amount at creation time (net_base x percentage, plus "
+        "the VAT already taken off in the other year), while the "
         "bank entry's own P&L line is VAT-expanded at read time. Matching or unmatching a "
         "document on an accrued transaction — or rebooking it to another account — leaves "
         "the frozen amount stale, so the deferred cost no longer equals the cost it defers. "

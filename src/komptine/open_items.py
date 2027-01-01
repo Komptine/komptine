@@ -354,6 +354,18 @@ def _booked_account(conn: Connection, bank_tx_id: int) -> str | None:
     return codes[0] if len(codes) == 1 else ", ".join(codes)
 
 
+def _accrual_hold(conn: Connection, bank_tx_id: int) -> str | None:
+    """What to undo before the entry of ``bank_tx_id`` leaves the result, if it carries an accrual.
+
+    The accrual takes its amount off that entry: moved to a trade account, the
+    entry would leave the accrual to count the cost or the income a second time.
+    """
+    row = conn.execute(
+        "SELECT id FROM accruals WHERE bank_transaction_id = ? ORDER BY id", (bank_tx_id,)
+    ).fetchone()
+    return None if row is None else f"carries accrual {row['id']}: delete that accrual first"
+
+
 def _payment_blocker(
     conn: Connection,
     bank_tx_id: int,
@@ -378,6 +390,9 @@ def _payment_blocker(
     protected = _entry_protected_reason(conn, bank_tx_id)
     if protected:
         return f"the entry of its payment (movement {bank_tx_id}) is {protected}"
+    accrual = _accrual_hold(conn, bank_tx_id)
+    if accrual:
+        return f"its payment (movement {bank_tx_id}) {accrual}"
     if conn.execute(
         "SELECT 1 FROM fixed_assets WHERE bank_transaction_id = ? AND is_void = 0", (bank_tx_id,)
     ).fetchone():
@@ -447,7 +462,9 @@ def unpaid_at_closing(
     An invoice or credit note dated in the exercise counts for what no payment made
     by the closing date and no entry covers. A payment made after the closing date
     does not pay it at that date, even when it is already matched: those are listed
-    in ``later_payments`` and :func:`book_unpaid` turns them into settlements.
+    in ``later_payments`` and :func:`book_unpaid` turns them into settlements. Except
+    a payment whose accrual brings its cost or income into this exercise: the entry
+    of the accrual, on the closing date, covers what it pays.
     ``accounts`` maps a document id to the account its closing entry takes, where
     komptine finds none itself or the caller knows better.
     """
@@ -476,6 +493,14 @@ def unpaid_at_closing(
     )
     paid: dict[str, Decimal] = defaultdict(Decimal)
     later: dict[str, list[LaterPayment]] = defaultdict(list)
+    accrued = {
+        r["id"]
+        for r in conn.execute(
+            "SELECT a.bank_transaction_id AS id FROM accruals a "
+            "JOIN journal_entries je ON je.id = a.entry_id_target WHERE je.entry_date = ?",
+            (closing,),
+        ).fetchall()
+    }
     for a in conn.execute(
         "SELECT a.id, a.document_id, a.bank_transaction_id, a.allocated_amount, bt.tx_date "
         "FROM allocations a JOIN bank_transactions bt ON bt.id = a.bank_transaction_id "
@@ -483,7 +508,7 @@ def unpaid_at_closing(
         (start, closing),
     ).fetchall():
         amount = _money(a["allocated_amount"])
-        if a["tx_date"] <= closing:
+        if a["tx_date"] <= closing or a["bank_transaction_id"] in accrued:
             paid[a["document_id"]] += amount
         else:
             later[a["document_id"]].append(
@@ -1038,6 +1063,9 @@ def settle(
                 f"Bank transaction {bank_tx_id}: its entry is {protected}; it cannot move to"
                 f" {item.account_code}"
             )
+        accrual = _accrual_hold(conn, bank_tx_id)
+        if accrual:
+            raise ValidationError(f"Bank transaction {bank_tx_id} {accrual}")
         if conn.execute(
             "SELECT 1 FROM fixed_assets WHERE bank_transaction_id = ? AND is_void = 0",
             (bank_tx_id,),

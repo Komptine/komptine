@@ -1337,19 +1337,19 @@ class TestSplitEntryExpansion:
     def test_accrual_net_base_uses_the_line_share(self, vat_db):
         """year_close sizes accruals from the expanded line — the one money path.
 
-        ``_net_pnl_base_for_tx`` sums the expanded lines for one P&L account; on a
-        split entry that must be the line's own net, not the whole transaction's
-        documented base.
+        On a split entry the net base of an account must be its line's own net, not
+        the whole transaction's documented base.
         """
-        from komptine.year_close import _net_pnl_base_for_tx
+        from komptine.year_close import preview_accrual
 
         tx_id, _entry_id = _book_split_purchase(
             vat_db,
             [("sp_accr", D("300"), D("63"))],
             [("6110", D("242")), ("6120", D("121"))],
         )
-        assert _net_pnl_base_for_tx(vat_db, tx_id, "6110") == D("200")
-        assert _net_pnl_base_for_tx(vat_db, tx_id, "6120") == D("100")
+        for account, net in (("6110", "200.00"), ("6120", "100.00")):
+            preview = preview_accrual(vat_db, tx_id, "forward", D("100"), account)
+            assert (preview["net_base"], preview["deferred_amount"]) == (net, net)
 
 
 class TestSubsetBinding:

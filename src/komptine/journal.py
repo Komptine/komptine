@@ -645,8 +645,8 @@ def _resync_accrual_pnl_account(
     """Keep ``accruals.pnl_account`` in step with a re-accounted entry.
 
     ``accruals`` stores the P&L account the deferral relates to, and
-    ``accrual_drift_audit`` resolves the current net base *through* it
-    (``_net_pnl_base_for_tx(bank_transaction_id, pnl_account)``). Re-accounting
+    ``accrual_drift_audit`` resolves the current amount *through* it
+    (``year_close._accrual_amounts``). Re-accounting
     an accrual's bank entry — or either of its two OD legs — would otherwise
     leave that column pointing at the old account, which surfaces later as
     phantom drift rather than at the moment of the edit.

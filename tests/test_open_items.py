@@ -32,7 +32,9 @@ from komptine.matching import (
     find_match_candidates,
     manual_match,
 )
+from komptine.reports import profit_and_loss
 from komptine.vat import compute_vat_return
+from komptine.year_close import create_accrual, delete_accrual
 
 YEAR = 2025
 WHO = "agent"
@@ -484,6 +486,100 @@ def test_a_later_payment_that_pays_other_documents_too_is_left_to_the_human(book
 
 
 # ---------------------------------------------------------------------------
+# A later payment that carries an accrual
+# ---------------------------------------------------------------------------
+
+ACCRUED = {"username": WHO, "reason": "the period the invoice covers"}
+
+
+def _accrual(conn, tx, direction, percentage="100"):
+    for code, kind in (("490", "asset"), ("491", "asset"), ("492", "liability")):
+        if conn.execute("SELECT 1 FROM accounts WHERE code = ?", (code,)).fetchone() is None:
+            add_account(conn, code, code, kind)
+    return create_accrual(conn, tx, direction, Decimal(percentage), **ACCRUED)["id"]
+
+
+def _costs(conn, *years):
+    """What each year's result holds, net of VAT: a cost positive, an income negative."""
+    return [-profit_and_loss(conn, f"{y}-01-01", f"{y}-12-31").result_before_tax for y in years]
+
+
+def _paid_later(conn, *amounts, kind="purchase_invoice"):
+    """An invoice of 1,210.00 of December, and its payments of next year, booked and matched."""
+    sale = kind == "sale_invoice"
+    entity, sign, account = (CUSTOMER, 1, "703") if sale else (SUPPLIER, -1, "6120")
+    _doc(conn, "d1", kind, entity, "2025-12-17", "1210.00")
+    movements = []
+    for month, amount in enumerate(amounts, 1):
+        tx = _tx(conn, f"2026-{month:02}-10", str(sign * Decimal(amount)), entity)
+        book_bank_transaction(conn, tx, account)
+        manual_match(conn, tx, "d1", username=WHO)
+        movements.append(tx)
+    conn.commit()
+    return movements
+
+
+@pytest.mark.parametrize("kind", ["purchase_invoice", "sale_invoice"])
+def test_an_accrual_into_the_year_is_not_booked_a_second_time(books, kind):
+    (tx,) = _paid_later(books, "1210.00", kind=kind)
+    _accrual(books, tx, "backward")
+    of_the_year = [Decimal("1000"), Decimal("0")]
+    if kind == "sale_invoice":
+        of_the_year[0] = -of_the_year[0]
+    assert _costs(books, 2025, 2026) == of_the_year
+
+    assert open_items.unpaid_at_closing(books, YEAR) == []
+    result = open_items.book_unpaid(books, YEAR, username=WHO)
+
+    assert result.booked == result.settled == result.left == []
+    assert _costs(books, 2025, 2026) == of_the_year
+
+
+def test_what_the_accrued_payment_leaves_unpaid_is_booked(books):
+    accrued, other = _paid_later(books, "605.00", "605.00")
+    _accrual(books, accrued, "backward")
+
+    result = open_items.book_unpaid(books, YEAR, username=WHO)
+
+    assert [(doc.document_id, doc.unpaid) for doc, _ in result.booked] == [("d1", Decimal("605"))]
+    assert result.settled == [(other, "d1", Decimal("605.00"))]
+    assert _costs(books, 2025, 2026) == [Decimal("1000"), Decimal("0")]
+
+
+def test_an_accrual_to_another_year_is_deleted_before_the_invoice_is_booked(books):
+    """Moved to the trade account, the payment would leave the accrual to take a cost away
+    from 2026 that is no longer there."""
+    (tx,) = _paid_later(books, "1210.00")
+    accrual = _accrual(books, tx, "forward", "40")
+
+    result = open_items.book_unpaid(books, YEAR, username=WHO)
+
+    assert result.booked == []
+    assert f"movement {tx}) carries accrual {accrual}" in result.left[0].blocker
+    assert _lines(books, tx_id=tx)[0][1] == "6120"
+
+    delete_accrual(books, accrual, **ACCRUED)
+    open_items.book_unpaid(books, YEAR, username=WHO)
+    assert _costs(books, 2025, 2026, 2027) == [Decimal("1000"), Decimal("0"), Decimal("0")]
+
+
+def test_a_payment_with_an_accrual_does_not_settle(books):
+    _doc(books, "p1", "purchase_invoice", SUPPLIER, "2025-12-17", "1210.00")
+    open_items.book_unpaid(books, YEAR, username=WHO)
+    tx = _tx(books, "2026-01-10", "-1210.00", SUPPLIER)
+    book_bank_transaction(books, tx, "6120")
+    accrual = _accrual(books, tx, "forward", "40")
+
+    with pytest.raises(ValidationError, match=f"carries accrual {accrual}: delete that accrual"):
+        open_items.settle(books, tx, "p1", username=WHO)
+    assert _lines(books, tx_id=tx)[0][1] == "6120"
+
+    delete_accrual(books, accrual, **ACCRUED)
+    open_items.settle(books, tx, "p1", username=WHO)
+    assert _costs(books, 2025, 2026) == [Decimal("1000"), Decimal("0")]
+
+
+# ---------------------------------------------------------------------------
 # Settling by hand, and undoing it
 # ---------------------------------------------------------------------------
 
@@ -837,6 +933,13 @@ def test_a_later_payment_that_lends_its_vat_to_another_movement_is_left_to_the_h
 
     assert _vat(books, 2024, 2) == before
     assert books.execute("SELECT COUNT(*) FROM allocations").fetchone()[0] == 1
+
+    # An accrual brings the cost into the year instead, and the match stays.
+    book_bank_transaction(books, later, "6120")
+    _accrual(books, later, "backward")
+    assert open_items.unpaid_at_closing(books, YEAR) == []
+    assert _costs(books, 2025, 2026) == [Decimal("100"), Decimal("0")]
+    assert _vat(books, 2024, 2) == before
 
 
 def test_a_movement_that_takes_its_vat_from_another_does_not_settle(books):

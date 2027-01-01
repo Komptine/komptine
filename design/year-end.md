@@ -39,6 +39,17 @@ in an open year too, and before anything is unmatched: a settlement never carrie
 the link would be left reading nothing. The match stays, and the cost or income is moved to the
 year with an accrual.
 
+**A payment whose accrual brings it into the exercise is not converted.** The accrual's entry on
+the closing date already holds the exercise's share of what that payment pays
+(`design/core-principles.md`), and a closing entry on top would count it twice. So
+`unpaid_at_closing` takes what the payment pays as covered, also when only a part of it is accrued:
+`book_unpaid` books the rest of the invoice, if any, and the doctor asks nothing more. The balance
+sheet then shows what the accrual moved, on 492 (491 for a sale), and nothing on the trade account.
+
+An accrual that leads to another exercise covers nothing here, and it takes its amount off the
+payment's entry on the result. Until it is deleted, `book_unpaid` leaves the invoice with that
+reason, and `settle` refuses the movement.
+
 A payment that pays two invoices unpaid at the closing date is converted for both or for
 neither: a settled movement carries no match, so it cannot stay matched to the one and settle
 the other. When only one of them is booked in the run (the other not named, or blocked), both

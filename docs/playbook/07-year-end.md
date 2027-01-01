@@ -50,7 +50,10 @@ the calculation.
     `POST /journal/entries/{id}/link-document`) and settle both, or split the movement's entry
     by hand (`PUT /journal/entries/{id}`): `settle` then keeps it;
   - a later payment whose implied VAT another movement reads: keep the match, and move the cost
-    or income to the year with an accrual (`POST /accruals`).
+    or income to the year with an accrual (`POST /accruals`). The invoice then counts as booked
+    in the year;
+  - a later payment with an accrual to another year: delete that accrual first
+    (`DELETE /accruals/{id}`).
 
   The entry of a year-end answer, and a closing entry that a settlement or a write-down rests
   on, are never deleted or rewritten by hand: withdraw or record the answer again, and its
@@ -60,6 +63,10 @@ the calculation.
 - **Costs of the year paid next year** — social contributions for the last quarter, withholding
   tax, utilities, the accountant's fee: accrue them (`POST /journal/entries`, `45x`/`444`).
 - **Prepaid or accrued items** spanning two years: `POST /accruals` (deferral accounts 490–493).
+  `percentage` is the share of the cost or income, excluding VAT, that belongs to the other year.
+  komptine adds the VAT when the invoice is dated in that other year: each year then holds its
+  share and nothing else. An invoice of the year paid next year needs no accrual when its whole
+  cost belongs to the year: `book-unpaid` above brings it in.
 - **Stock at 31 December** (goods, materials, work in progress). Nothing in the payments shows
   a stock: the human gives the count, valued at acquisition cost, or at the market value at the
   closing date where that is lower (art. 3:47 of the royal decree of 29 April 2019 implementing

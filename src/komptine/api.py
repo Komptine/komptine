@@ -3982,10 +3982,12 @@ def create_app() -> FastAPI:
                     "Body: {bank_transaction_id, direction ('forward'/'backward'), "
                     "percentage, reason (mandatory: why that share belongs to the "
                     "other year)}. Creates two OD journal entries to move a % of "
-                    "the NET (VAT-expanded) P&L impact to the adjacent year. "
+                    "the NET (VAT-expanded) P&L impact to the adjacent year, with the "
+                    "VAT that year already took off when the invoice is dated there. "
+                    "?dry_run=true previews net_base, vat_other_year and deferred_amount. "
                     "GET /accruals?year=YYYY — list accruals for a year. "
                     "GET /accruals/audit?year=YYYY — flag accruals whose frozen "
-                    "deferred amount drifted from the bank TX's current net base "
+                    "deferred amount is no longer the one the bank TX calls for "
                     "(e.g. a document was matched/unmatched after creation); "
                     "recreate the flagged accrual to fix. "
                     "DELETE /accruals/{id} — delete an accrual and its journal entries. "
@@ -4730,7 +4732,9 @@ def create_app() -> FastAPI:
         without actually creating it.
 
         Creates two OD journal entries moving a percentage of the VAT-expanded
-        NET P&L impact to the adjacent year.
+        NET P&L impact to the adjacent year, with the VAT that year already took
+        off when the invoice is dated there (``vat_other_year`` in the preview):
+        the payment's year keeps exactly its own share.
         """
         from komptine.year_close import create_accrual, preview_accrual
 
@@ -4797,9 +4801,9 @@ def create_app() -> FastAPI:
 
     @app.get("/accruals/audit", tags=["fiscal-periods"])
     def api_accrual_drift_audit(year: int = Query(...)):
-        """Flag accruals whose deferred amount drifted from the current net base.
+        """Flag accruals whose deferred amount is no longer the one they would get now.
 
-        Accruals freeze the VAT-expanded net P&L amount at creation time; if a
+        Accruals freeze the amount they move at creation time; if a
         document is later matched/unmatched on the underlying bank transaction,
         the frozen amount no longer matches. Recreate the flagged accrual to fix.
         """

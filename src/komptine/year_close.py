@@ -5,13 +5,13 @@ from __future__ import annotations
 import datetime
 import json
 import logging
-from dataclasses import fields
+from dataclasses import dataclass, fields
 from decimal import Decimal
 
 from komptine.company import require_corporate
 from komptine.db import Connection, sql_money_sum
 from komptine.exceptions import KomptineError, ValidationError, YearClosedError
-from komptine.exercise import exercise_of, load_closing
+from komptine.exercise import Closing, exercise_of, load_closing
 from komptine.i18n import M_, Message
 
 logger = logging.getLogger("komptine.year_close")
@@ -1159,23 +1159,49 @@ def _resolve_pnl_account(conn: Connection, bank_tx_id: int) -> tuple[str, str]:
     return lines[0]["account_code"], bank_account
 
 
-def _net_pnl_base_for_tx(conn: Connection, bank_transaction_id: int, pnl_account: str) -> Decimal:
-    """Return the VAT-expanded net amount the bank entry books to *pnl_account*.
+@dataclass(frozen=True)
+class _AccrualAmounts:
+    """What an accrual moves, signed as on the account: a cost positive, an income negative."""
 
-    The stored bank entry is 2-line gross (bank ↔ expense/income), but after
-    VAT expansion the P&L line carries the *net* base — gross minus recoverable
-    VAT, which is split to 411/451. Accruals must defer this net P&L amount, not
-    the gross bank amount: the VAT is a 411/451 receivable/payable that belongs
-    to its own VAT-return period and must not ride along in a P&L accrual.
+    #: What the payment leaves on the account once the VAT of its documents is off.
+    net: Decimal
+    #: The percentage of it that belongs to the other exercise.
+    share: Decimal
+    #: The VAT taken off on the other side of the year end.
+    vat: Decimal
 
-    Falls back to the gross line amount when there is no recoverable VAT
-    (undocumented txs, autoliquidation, fully non-deductible VAT) — in those
-    cases ``expand_entry_vat`` returns the entry unchanged, so net == gross.
+    @property
+    def moved(self) -> Decimal:
+        return self.share + self.vat
+
+
+def _accrual_amounts(
+    conn: Connection,
+    closing: Closing,
+    bank_transaction_id: int,
+    pnl_account: str,
+    direction: str,
+    percentage: Decimal,
+) -> _AccrualAmounts:
+    """What moves so that the payment's exercise keeps its own share of the net amount.
+
+    The stored bank entry is gross and dated on the payment. The recoverable VAT of
+    its documents comes off the account at read time, each on its own date
+    (``journal.vat_expansion_atoms``). Paid on the same side of the year end, an
+    invoice leaves its net amount there, and its share is all that moves. An invoice
+    of December paid in January leaves the gross amount in January, and its VAT as a
+    negative cost in December: that VAT moves along, whatever the percentage. So
+    does the VAT of an invoice of January paid in December.
+
+    Without recoverable VAT (no document, a reverse charge, VAT not deductible) the
+    net amount is the gross one.
     """
-    from komptine.journal import expand_entry_vat, get_journal_entry
+    from komptine.journal import get_journal_entry, vat_expansion_atoms
 
     row = conn.execute(
-        "SELECT id FROM journal_entries WHERE bank_transaction_id = ?",
+        "SELECT je.id, bt.tx_date FROM journal_entries je "
+        "JOIN bank_transactions bt ON bt.id = je.bank_transaction_id "
+        "WHERE je.bank_transaction_id = ?",
         (bank_transaction_id,),
     ).fetchone()
     if row is None:
@@ -1186,13 +1212,40 @@ def _net_pnl_base_for_tx(conn: Connection, bank_transaction_id: int, pnl_account
                 id=bank_transaction_id,
             )
         )
-    entry = get_journal_entry(conn, row["id"])
-    expanded = expand_entry_vat(conn, entry)
-    net = sum(
-        (line.debit - line.credit for line in expanded.lines if line.account_code == pnl_account),
-        Decimal("0"),
+    start, end = closing.bounds(closing.year_of(row["tx_date"]))
+    net = vat = Decimal("0.00")
+    for line in get_journal_entry(conn, row["id"]).lines:
+        if line.account_code == pnl_account:
+            net += line.debit - line.credit
+    for atom in vat_expansion_atoms(conn, entry_id=row["id"]):
+        if atom.account_code != pnl_account:
+            continue
+        taken = atom.deductible_vat if atom.is_debit else -atom.deductible_vat
+        net -= taken
+        date = atom.recognition_date
+        if date < start if direction == "backward" else date > end:
+            vat += taken
+    share = (net * percentage / Decimal("100")).quantize(Decimal("0.01"))
+    return _AccrualAmounts(net, share, vat)
+
+
+def _accrual_to_make(
+    conn: Connection,
+    closing: Closing,
+    bank_transaction_id: int,
+    pnl_account: str,
+    direction: str,
+    percentage: Decimal,
+) -> tuple[_AccrualAmounts, str]:
+    """The amounts of a new accrual, and the 490-493 account for the side they are on."""
+    amounts = _accrual_amounts(
+        conn, closing, bank_transaction_id, pnl_account, direction, percentage
     )
-    return abs(net)
+    if not amounts.moved:
+        raise KomptineError(
+            f"Bank transaction {bank_transaction_id} leaves nothing on {pnl_account} to move"
+        )
+    return amounts, _ACCRUAL_ACCOUNT[(amounts.moved > 0, direction)]
 
 
 def preview_accrual(
@@ -1227,17 +1280,15 @@ def preview_accrual(
             f"with direction '{direction}' (accrual id={existing['id']})"
         )
 
-    tx_amount = Decimal(tx["amount"])
     closing = load_closing(conn)
     tx_year = closing.year_of(tx["tx_date"])
-    is_expense = tx_amount < 0
 
     if pnl_account is None:
         pnl_account, _ = _resolve_pnl_account(conn, bank_transaction_id)
 
-    accrual_account = _ACCRUAL_ACCOUNT[(is_expense, direction)]
-    net_base = _net_pnl_base_for_tx(conn, bank_transaction_id, pnl_account)
-    deferred_amount = (net_base * percentage / Decimal("100")).quantize(Decimal("0.01"))
+    amounts, accrual_account = _accrual_to_make(
+        conn, closing, bank_transaction_id, pnl_account, direction, percentage
+    )
     target_year = tx_year + 1 if direction == "forward" else tx_year - 1
 
     if direction == "forward":
@@ -1254,11 +1305,12 @@ def preview_accrual(
         "bank_transaction_id": bank_transaction_id,
         "entity": entity_label,
         "tx_date": tx["tx_date"],
-        "tx_amount": str(tx_amount),
+        "tx_amount": str(Decimal(tx["amount"])),
         "direction": direction,
         "percentage": str(percentage),
-        "net_base": str(net_base),
-        "deferred_amount": str(deferred_amount),
+        "net_base": str(abs(amounts.net)),
+        "vat_other_year": str(-amounts.vat if amounts.net < 0 else amounts.vat),
+        "deferred_amount": str(abs(amounts.moved)),
         "pnl_account": pnl_account,
         "accrual_account": accrual_account,
         "source_date": source_date,
@@ -1325,9 +1377,6 @@ def create_accrual(
             f"with direction '{direction}' (accrual id={existing['id']})"
         )
 
-    tx_amount = Decimal(tx["amount"])
-    is_expense = tx_amount < 0
-
     if pnl_account is None:
         pnl_account, _ = _resolve_pnl_account(conn, bank_transaction_id)
 
@@ -1338,7 +1387,11 @@ def create_accrual(
     if acct is None:
         raise KomptineError(f"P&L account {pnl_account!r} not found or inactive")
 
-    accrual_account = _ACCRUAL_ACCOUNT[(is_expense, direction)]
+    amounts, accrual_account = _accrual_to_make(
+        conn, closing, bank_transaction_id, pnl_account, direction, percentage
+    )
+    is_expense = amounts.moved > 0
+    deferred_amount = abs(amounts.moved)
 
     acct49 = conn.execute("SELECT code FROM accounts WHERE code = ?", (accrual_account,)).fetchone()
     if acct49 is None:
@@ -1346,9 +1399,6 @@ def create_accrual(
             f"Accrual account {accrual_account} does not exist in the chart of accounts. "
             f"Create it before using accruals."
         )
-
-    net_base = _net_pnl_base_for_tx(conn, bank_transaction_id, pnl_account)
-    deferred_amount = (net_base * percentage / Decimal("100")).quantize(Decimal("0.01"))
 
     if direction == "forward":
         source_date = closing.end(tx_year)
@@ -1505,19 +1555,24 @@ def list_accruals(conn: Connection, year: int) -> list[dict]:
 def accrual_drift_audit(conn: Connection, year: int) -> list[dict]:
     """Flag accruals whose deferred amount no longer matches the underlying tx.
 
-    Accrual OD entries freeze ``net_base × percentage`` at creation time (see
-    ``_net_pnl_base_for_tx``). The bank entry's own P&L line, by contrast, is
+    Accrual OD entries freeze their amount at creation time (see
+    ``_accrual_amounts``). The bank entry's own P&L line, by contrast, is
     VAT-expanded at read time, so it tracks documentation changes live. When a
     document is matched or unmatched on an accrued transaction *after* the
-    accrual was created, the frozen amount drifts from the current net base —
+    accrual was created, the frozen amount drifts from the current one —
     re-stranding recoverable VAT (undocumented → documented) or under-deferring
     (documented → undocumented). Recreating the accrual clears the drift.
+
+    An accrual made when only the share of the net amount moved lacks the VAT of the
+    other exercise. Once one of its years is BNB-filed it cannot be made again: it
+    keeps that amount, and passes.
 
     Returns one entry per drifted accrual (empty list when all are consistent),
     scoped to accruals whose source or target year matches *year*. An accrual
     whose bank entry has gone missing is reported with ``error`` set.
     """
     drifted: list[dict] = []
+    closing = load_closing(conn)
     for a in list_accruals(conn, year):
         base = {
             "id": a["id"],
@@ -1530,7 +1585,14 @@ def accrual_drift_audit(conn: Connection, year: int) -> list[dict]:
             "stored_amount": a["amount"],
         }
         try:
-            net = _net_pnl_base_for_tx(conn, a["bank_transaction_id"], a["pnl_account"])
+            amounts = _accrual_amounts(
+                conn,
+                closing,
+                a["bank_transaction_id"],
+                a["pnl_account"],
+                a["direction"],
+                Decimal(a["percentage"]),
+            )
         except KomptineError as exc:
             drifted.append(
                 {
@@ -1542,19 +1604,23 @@ def accrual_drift_audit(conn: Connection, year: int) -> list[dict]:
                 }
             )
             continue
-        pct = Decimal(a["percentage"])
-        expected = (net * pct / Decimal("100")).quantize(Decimal("0.01"))
         stored = Decimal(a["amount"])
-        if expected != stored:
-            drifted.append(
-                {
-                    **base,
-                    "current_net_base": str(net),
-                    "expected_amount": str(expected),
-                    "delta": str((stored - expected).quantize(Decimal("0.01"))),
-                    "error": None,
-                }
-            )
+        posted_as_cost = a["accrual_account"] == _ACCRUAL_ACCOUNT[(True, a["direction"])]
+        expected = amounts.moved if posted_as_cost else -amounts.moved
+        if stored == expected:
+            continue
+        years = {closing.year_of(a["source_date"]), closing.year_of(a["target_date"])}
+        if stored == abs(amounts.share) and years & bnb_filed_calendar_years(conn):
+            continue
+        drifted.append(
+            {
+                **base,
+                "current_net_base": str(abs(amounts.net)),
+                "expected_amount": str(expected),
+                "delta": str(stored - expected),
+                "error": None,
+            }
+        )
     return drifted
 
 
