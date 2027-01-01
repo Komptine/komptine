@@ -61,6 +61,12 @@ closed-year locks, accruals, write-downs, the audit checks, the doctor and the d
   10 October, 10 January, 10 April and 20 June, shown with their year because the exercise runs
   over two.
 - **VAT quarters in a snapshot**: the four quarters that end inside the exercise.
+- **The annual accounts for the BNB**: figures, comparatives and notes of the exercise; every fact
+  is stated at the closing date, and the taxonomy version goes by it (NBB technical guide 26.0.15,
+  2.4.1 and 3.1.4). Checked with the NBB's package 26.0.15 in Arelle: a synthetic 30 June deposit
+  gives the same messages as the same books closed on 31 December. A filed deposit is imported only
+  when it closes on the company's date: the comparatives of other months are not the year before,
+  and the opening it drafts is dated the day after the closing.
 
 ## What stays on the calendar year
 
@@ -75,13 +81,11 @@ is in exercise 2026. The handover (`design/doctor.md`) watches the pools of its 
 
 A part that was not converted calls `require_calendar_year(conn, what)` and raises. A refusal is
 better than a figure over the wrong twelve months. **What records data tied to those twelve
-months refuses too**, not only what computes them: the comparatives of a filed XBRL, the 275 F's
-filing data, `pnl_year_groups`. What only names the exercise is accepted (the BNB identity, the
-reassessed debts, the filing marks): it stays right once the part is converted. Refused today:
+months refuses too**, not only what computes them: the 275 F's filing data, `pnl_year_groups`.
+Refused today:
 
 | Part | Why it is not a change of dates only |
 |---|---|
-| BNB annual accounts (XBRL/iXBRL), import of a filed XBRL (CLI and the export page's upload) | contexts and comparatives name calendar periods |
 | A long first exercise (`pnl_year_groups`) | it merges calendar years |
 | BizTax fill sheet and PDF, 275 U, 275 F, the tax-advice facts | per-year rates and the tests on size follow the exercise |
 | Vehicle register | rates are set by calendar year of use |

@@ -1250,6 +1250,7 @@ def parse_filed_xbrl(xbrl_path: Path | str) -> dict:
     BNB rubric codes to string values (e.g. "1234567.89").  The old pfs: format
     is read here; the current CBSO (dimensional) format by
     :func:`komptine.bnb_import.parse_cbso_xbrl` (its whole ``prior_override`` row).
+    The old format also gives its closing date, ``period_end``, which the import checks.
     A reader only: the writers that record comparatives, with their checks, are
     :func:`komptine.bnb_import.import_prior_xbrl` and ``import_prior_comparatives``.
     """
@@ -1317,10 +1318,11 @@ def parse_filed_xbrl(xbrl_path: Path | str) -> dict:
         if xbrl_name in duration_facts:
             pnl[rubric] = _round(duration_facts[xbrl_name])
 
-    source_year = instant_ctxs[current_instant][1][:4]
+    closing_date = instant_ctxs[current_instant][1]
 
     return {
-        "source_year": int(source_year),
+        "source_year": int(closing_date[:4]),
+        "period_end": closing_date,
         "assets": assets,
         "passiva": passiva,
         "pnl": pnl,
@@ -1676,7 +1678,7 @@ def debt_rubrics_from_rows(rows) -> dict[str, Decimal]:
 
 
 def passiva_rows_at_year_end(conn: Connection, year: int) -> list[tuple[str, Decimal]]:
-    """``(account_code, balance)`` passiva rows of the balance sheet at ``year``-12-31.
+    """``(account_code, balance)`` passiva rows of the balance sheet closing ``year``.
 
     A closed year reads its CURRENT snapshot (the frozen figures the accounts
     were filed on); an open year computes the balance sheet live.
@@ -1695,7 +1697,7 @@ def passiva_rows_at_year_end(conn: Connection, year: int) -> list[tuple[str, Dec
 
 
 def debt_rubrics_at_year_end(conn: Connection, year: int) -> dict[str, Decimal]:
-    """Rubrics 17 / 42 / 42/48 at ``year``-12-31 (snapshot when closed, else live)."""
+    """Rubrics 17 / 42 / 42/48 at the closing of ``year`` (snapshot when closed, else live)."""
     return debt_rubrics_from_rows(passiva_rows_at_year_end(conn, year))
 
 
@@ -1719,8 +1721,8 @@ def legacy_capital_apport(rows) -> dict[str, Decimal]:
     return found
 
 
-def legacy_apport_missing(year: int, legacy: dict) -> list[str]:
-    """The export-gate entry for an SRL apport still on 10x at ``year``-12-31."""
+def legacy_apport_missing(closing_date: str, legacy: dict) -> list[str]:
+    """The export-gate entry for an SRL apport still on 10x at ``closing_date`` (ISO)."""
     if not legacy:
         return []
     accounts = ", ".join(f"{code} = {Decimal(str(b)):.2f}" for code, b in sorted(legacy.items()))
@@ -1737,7 +1739,7 @@ def legacy_apport_missing(year: int, legacy: dict) -> list[str]:
             "droit depuis le 1er janvier 2020 (art. 39 § 2 loi du 23 mars 2019, CNC 2019/14), "
             "sauf modification des statuts",
             accounts=accounts,
-            date=f"{year}-12-31",
+            date=closing_date,
         )
     ]
 
@@ -2040,7 +2042,7 @@ def save_debt_maturity(
     ``username`` are mandatory; ``current_accounts_reassessed`` must be True —
     the row IS the confirmation.  The split is checked against the books before
     it is stored: ``one_to_five_years + over_five_years`` must equal rubric 17
-    and ``within_one_year`` must equal rubric 42 at ``year``-12-31 (``rubrics``
+    and ``within_one_year`` must equal rubric 42 at the closing of ``year`` (``rubrics``
     lets a caller that already computed them skip the balance sheet).  A
     decision that says a debt falls due within the year while it still sits in
     17x is refused: book the 17x → 42x reclassification first, then record.
@@ -2544,9 +2546,9 @@ def default_fy_start(conn: Connection, year: int) -> str | None:
     """The filing-period start for ``year`` when the caller gave no ``fy_start``.
 
     A merged long first exercise (``company_info.pnl_year_groups``) is ONE
-    filing on its END year, and the window opens on the exercise's **first
-    January** — the rule the P&L dashboard and the BizTax
-    XBRL already apply.  Never the constitution date: komptine's read-time
+    filing on its END year, and the window opens on the first day of its first
+    member year (1 January, or the day after the closing date) — the rule the P&L
+    dashboard and the BizTax page already apply.  Never the constitution date: komptine's read-time
     layers (positions, accrual VAT) are **year-granular**, so a window
     opening mid-year silently drops part of the first year's derived P&L
     (the invariant behind ``_validate_export_window``) and the
@@ -2554,7 +2556,7 @@ def default_fy_start(conn: Connection, year: int) -> str | None:
     exercise, a constitution-date window would lose part of the first year's
     position layer, overstating the result and understating the 450 tax
     provision by the same.  A plain single-year exercise returns None (the caller's
-    ``{year}-01-01`` default).  Raises ``ValueError`` for a stub year: its
+    default, the exercise's first day).  Raises ``ValueError`` for a stub year: its
     annual accounts are filed on the exercise's end year, never on their own.
     """
     from komptine.biztax import exercise_for_year
@@ -2571,7 +2573,7 @@ def default_fy_start(conn: Connection, year: int) -> str | None:
 
 
 def _is_first_exercise(conn: Connection, year: int, fy_start: str) -> bool:
-    """Whether the exercise ``fy_start`` → ``year``-12-31 is the company's first.
+    """Whether the exercise that opens on ``fy_start`` and closes in ``year`` is the first.
 
     A merged long first exercise opens in an earlier calendar year; a first exercise
     of one calendar year or less holds the company's constitution date
@@ -2587,7 +2589,7 @@ def _is_first_exercise(conn: Connection, year: int, fy_start: str) -> bool:
 
 
 def _declared_exercise_start(conn: Connection, start: str, end_year: int) -> str:
-    """The DECLARED start date of the exercise ``start`` → ``end_year``-12-31.
+    """The DECLARED start date of the exercise that opens on ``start`` and closes in ``end_year``.
 
     The declared dates are the legal ones: a first exercise starts at the
     **constitution date**, not on a January 1st predating the company's
@@ -2726,7 +2728,7 @@ def bnb_identification_status(
         if legal_form == "app" and not _is_partnership(conn):
             if legacy_apport is None:
                 legacy_apport = legacy_capital_apport(apport_rows)
-            missing.extend(legacy_apport_missing(year, legacy_apport))
+            missing.extend(legacy_apport_missing(exercise_end(conn, year), legacy_apport))
         warnings.extend(class_11_off_leaf_warnings(apport_rows, legal_form))
         warnings.extend(stale_prior_override_warnings(conn, year, prior_override, legal_form))
 
@@ -3529,7 +3531,7 @@ def fa_note_movements(
     sheet" audit check re-derives the SAME quantity the emitter uses
     (never a private re-implementation).  ``fy_start`` defaults exactly
     like the emitter: the year-group model via :func:`default_fy_start`
-    (raises ``ValueError`` for a stub year), else ``{year}-01-01``.
+    (raises ``ValueError`` for a stub year), else the exercise's first day.
     """
     if fy_start is None:
         fy_start = default_fy_start(conn, year)
@@ -3574,7 +3576,7 @@ def fa_note_movements(
         """Cumulative credit balance of 2x9 accounts at a fiscal boundary.
 
         opening=True → OUV + non-OUV entries dated before ``fy_start``;
-        opening=False → OUV + non-OUV entries dated up to 31/12 of ``year``.
+        opening=False → OUV + non-OUV entries dated up to the closing of ``year``.
         Returns None when the accounts carry no journal lines at all, so the
         caller keeps the register-derived movement (register-only books).
         """
@@ -3659,14 +3661,12 @@ def compute_annual_accounts(
         When None, derived from the year-group model (``default_fy_start``):
         a merged long first exercise opens on its first January (the
         DECLARED dates stay the legal ones — constitution date → exercise
-        end), a plain year at "{year}-01-01".  Raises ``ValueError`` for a
-        stub year.
+        end), a plain year on its first day (``exercise.exercise_start``).
+        Raises ``ValueError`` for a stub year.
     """
-    from komptine.exercise import require_calendar_year
     from komptine.reports import balance_sheet, journal_trial_balance, profit_and_loss
 
     require_corporate(conn)
-    require_calendar_year(conn, "the annual accounts for the BNB")
     if fy_start is None:
         fy_start = default_fy_start(conn, year)
     if fy_start is None:
@@ -4729,9 +4729,10 @@ _TAXONOMY_VERSIONS = ("23.0", "25.0", "26.0")
 
 
 def _taxonomy_version_for_year(year: int) -> str:
-    """BNB model version by fiscal-year closing date: v23.0 before 2024-01-01,
-    v25.0 for FY 2024, v26.0 for FY 2025 and later. (The BNB deposit validator
-    rejects 26.0 for a 2024 exercise — it requires 25.0.x.)"""
+    """BNB model version of the exercise closing in ``year``, whatever its closing date:
+    v23.0 before 2024-01-01, v25.0 for 2024, v26.0 from 2025. (The NBB picks the version by
+    closing date: technical guide 2.4.1, infomail 56. Its deposit validator rejects 26.0 for
+    a 2024 exercise — it requires 25.0.x.)"""
     if year < 2024:
         return "23.0"
     if year == 2024:
@@ -5191,8 +5192,7 @@ def _validate_identification_for_xbrl(data: dict) -> None:
 
     # Same posture for an SRL's apport still on 10x (``legacy_capital_apport``).
     if data.get("legacy_apport") and not data.get("bnb_filed"):
-        year = int(data["financial_year"]["to"][:4])
-        missing.extend(legacy_apport_missing(year, data["legacy_apport"]))
+        missing.extend(legacy_apport_missing(data["financial_year"]["to"], data["legacy_apport"]))
 
     if missing:
         raise ValidationError(
@@ -5257,8 +5257,8 @@ def write_xbrl(
     schema_ref.set(f"{{{_XLINK_NS}}}type", "simple")
     schema_ref.set(f"{{{_XLINK_NS}}}href", schema_href)
 
-    year = int(data["financial_year"]["to"][:4])
-    instant = f"{year}-12-31"
+    # One instant for every fact, the closing date (NBB technical guide, 3.1.4).
+    instant = data["financial_year"]["to"]
 
     # Build contexts and facts
     ctx_counter = [0]
@@ -6865,7 +6865,7 @@ def write_ixbrl(
     schema_href = _schema_ref(
         schema, legal_form, taxonomy_version, full=_needs_full_entry_point(data)
     )
-    instant = f"{year}-12-31"
+    instant = data["financial_year"]["to"]
     lang = language
     esc = _html_escape
     has_prior = not data.get("first_fiscal_year", False)

@@ -156,26 +156,18 @@ def test_setting_is_refused_once_a_year_is_closed(june_db):
 
 def test_what_is_not_converted_refuses(june_db):
     from komptine.biztax_fillsheet import compute_fill_sheet
-    from komptine.bnb import compute_annual_accounts
     from komptine.vehicles import add_vehicle
 
-    with pytest.raises(ValidationError, match="not supported yet"):
-        compute_annual_accounts(june_db, 2026)
     with pytest.raises(ValidationError, match="not supported yet"):
         compute_fill_sheet(june_db, 2026, linked_conn=None)
     with pytest.raises(ValidationError, match="not supported yet"):
         add_vehicle(june_db, description="Car", fuel_type="diesel", acquisition_date="2025-08-01")
 
 
-def test_a_part_not_converted_records_nothing_either(june_db, tmp_path):
-    from komptine.bnb_import import import_prior_comparatives
+def test_a_part_not_converted_records_nothing_either(june_db):
     from komptine.form275f import mark_275f_filed, save_275f_filing_data, set_payment_nature
 
-    filed = tmp_path / "filed.xbrl"  # refused before the file is read
     for record in (
-        lambda: import_prior_comparatives(
-            june_db, filed, year=2026, source_name=filed.name, username="test"
-        ),
         lambda: save_275f_filing_data(june_db, 2026, "note", {}),
         lambda: set_payment_nature(june_db, 2026, 1, "services"),
         lambda: mark_275f_filed(june_db, 2026),
@@ -535,8 +527,6 @@ def _pages():
 _REFUSED = {
     "/dashboard/biztax.pdf",
     "/dashboard/biztax/fill-sheet",
-    "/dashboard/export/annual-accounts.html",
-    "/dashboard/export/annual-accounts.xbrl",
     "/dashboard/form-275f",
     "/dashboard/form-275f.pdf",
     "/dashboard/form-275f.xlsx",
@@ -566,7 +556,7 @@ def test_pages_and_exports_carry_the_exercise_dates(tmp_path, monkeypatch):
     page = client.get("/dashboard/pnl", params={"year": 2026}).text
     assert "from=2025-07-01&to=2026-06-30" in page.replace("&amp;", "&")
     page = client.get("/dashboard/export", params={"year": 2026}).text
-    assert "only available for a year closing on 31 December" in page
+    assert "/dashboard/export/annual-accounts.xbrl?year=2026" in page.replace("&amp;", "&")
     good = client.get("/export/pnl.xlsx", params={"from": "2025-07-01", "to": "2026-06-30"})
     assert good.status_code == 200
     calendar = client.get("/export/pnl.xlsx", params={"from": "2025-01-01", "to": "2025-12-31"})
@@ -965,3 +955,165 @@ def test_the_tax_page_asks_the_advance_payments_by_their_dates(
     assert 'name="va2" value="150.00"' in page
     # The same dates in the computation above the form.
     assert all(f"{label.replace(' — ', ' (')})" in page for label in labels)
+
+
+# --- the annual accounts of an exercise -----------------------------------------------------
+
+#: The dates of exercise 2026 and the one before it: closing on 30 June, and on 31 December.
+_JUNE_DATES = ("2024-07-01", "2025-06-30", "2025-07-01", "2026-06-30")
+_DECEMBER_DATES = ("2025-01-01", "2025-12-31", "2026-01-01", "2026-12-31")
+
+
+def _srl(conn, closing_date):
+    """« Exemple SRL » with the shipped chart, two exercises of books and a machine.
+
+    The books of a 31 December company are those of a 30 June one, each date moved to the
+    same place in its exercise: whatever the closing date, the same figures must come out.
+    """
+    from komptine.accounts import seed_accounts
+
+    june = closing_date == "06-30"
+    seed_accounts(conn, shipped_path("data", "pcmn_accounts.csv"))
+    held = {r["code"] for r in conn.execute("SELECT code FROM accounts")}
+    for code, label, kind in (
+        ("1119", "Apport indisponible", "equity"),
+        ("231000", "Machines", "asset"),
+        ("231900", "Amortissements sur machines", "asset"),
+        ("550", "Banque", "asset"),
+        ("6100", "Loyer", "expense"),
+        ("6302", "Dotations", "expense"),
+        ("700", "Ventes", "income"),
+    ):
+        if code not in held:
+            add_account(conn, code, label, kind)
+    settings = {"name": "Exemple SRL", "legal_form": "app", "vat_number": "BE0123456749"}
+    set_company(conn, settings, username="test")
+    if june:
+        set_company(conn, {"financial_year_end": closing_date}, username="test", basis="art. 10")
+    opening, last, first, _closing = _JUNE_DATES if june else _DECEMBER_DATES
+    sale, next_sale = ("2024-09-10", "2026-02-15") if june else ("2025-03-10", "2026-08-15")
+    _book(conn, opening, "550", "1119", "10000", journal="OUV")
+    _book(conn, sale, "550", "700", "5000")
+    _book(conn, last, "6100", "550", "1000")
+    _book(conn, first, "6100", "550", "300")
+    _book(conn, first, "231000", "550", "2000")
+    _book(conn, next_sale, "550", "700", "4000")
+    add_asset(conn, "Machine", "231000", "6302", "231900", first, "2000", useful_life_years=5)
+    conn.commit()
+    return conn
+
+
+@pytest.fixture
+def twins():
+    """The same books in two companies, one closing on 30 June and one on 31 December."""
+    from komptine.db import get_memory_connection, init_db
+
+    conns = {}
+    for closing_date in ("06-30", "12-31"):
+        conns[closing_date] = get_memory_connection()
+        init_db(conns[closing_date])
+        _srl(conns[closing_date], closing_date)
+    yield conns["06-30"], conns["12-31"]
+    for conn in conns.values():
+        conn.close()
+
+
+def _as_december(text):
+    """A document of the 30 June company, with the dates of the 31 December one."""
+    for june, december in zip(_JUNE_DATES, _DECEMBER_DATES, strict=True):
+        text = text.replace(june, december)
+    return text
+
+
+@pytest.mark.parametrize("schema", ["micro", "abridged"])
+def test_the_annual_accounts_are_those_of_the_exercise(twins, tmp_path, schema):
+    from komptine.bnb import compute_annual_accounts, write_ixbrl, write_xbrl
+
+    june, december = (
+        compute_annual_accounts(conn, 2026, schema=schema, legal_form="app") for conn in twins
+    )
+    assert june["financial_year"] == {"from": "2025-07-01", "to": "2026-06-30"}
+    assert june["prior_year"] == {"from": "2024-07-01", "to": "2025-06-30"}
+    assert june["sections"]["4"]["70"] == "4000.00"
+    assert june["sections"]["3.1_prior"]["20/58"] == "14000.00"
+    assert june["sections"] == december["sections"]
+
+    # The files differ by those four dates only: the facts, their contexts, the taxonomy.
+    for suffix, write in (("xbrl", write_xbrl), ("html", write_ixbrl)):
+        texts = []
+        for name, data in (("june", june), ("december", december)):
+            out = tmp_path / f"{name}.{suffix}"
+            write(data, out, schema=schema, legal_form="app", allow_incomplete=True)
+            texts.append(out.read_text(encoding="utf-8"))
+        assert set(re.findall(r"\d{4}-\d\d-\d\d", texts[0])) >= set(_JUNE_DATES)
+        assert _as_december(texts[0]) == texts[1]
+
+
+def test_the_first_exercise_has_no_comparatives(twins):
+    """Founded in November 2025: exercise 2026 is the first, and is declared from that day."""
+    from komptine.biztax import save_constitution_date
+    from komptine.bnb import compute_annual_accounts
+
+    june, _december = twins
+    june.execute("DELETE FROM journal_entry_lines")
+    june.execute("DELETE FROM journal_entries")
+    june.execute("DELETE FROM fixed_assets")
+    save_constitution_date(june, "2025-11-03", username="test", basis="the deed")
+    _book(june, "2025-11-03", "550", "1119", "10000")
+    accounts = compute_annual_accounts(june, 2026, schema="micro", legal_form="app")
+    assert accounts["first_fiscal_year"] is True and accounts["prior_year"] is None
+    assert accounts["financial_year"] == {"from": "2025-11-03", "to": "2026-06-30"}
+
+
+def test_an_apport_on_a_capital_account_is_told_at_the_closing_date(june_db):
+    from komptine.bnb import bnb_identification_status
+
+    _two_exercises(june_db)
+    missing = bnb_identification_status(june_db, 2026, schema="micro", legal_form="app").missing
+    assert [str(m) for m in missing if "100 = 10000.00" in str(m) and "2026-06-30" in str(m)]
+
+
+def _deposit_of_2025(conn, folder, name):
+    """Exercise 2025 as filed: the XBRL komptine writes of it."""
+    from komptine.bnb import compute_annual_accounts, write_xbrl
+
+    path = folder / f"{name}.xbrl"
+    accounts = compute_annual_accounts(conn, 2025, schema="micro", legal_form="app")
+    write_xbrl(accounts, path, schema="micro", legal_form="app", allow_incomplete=True)
+    return path
+
+
+def test_a_deposit_closing_on_30_june_gives_the_comparatives_and_the_opening(
+    twins, db_conn, tmp_path
+):
+    """A company that starts with komptine on 1 July 2025, from its accountant's last deposit."""
+    from komptine.bnb import compute_annual_accounts
+    from komptine.bnb_import import (
+        import_prior_comparatives,
+        import_prior_xbrl,
+        opening_draft,
+        parse_cbso_xbrl,
+    )
+
+    june, december = twins
+    filed = _deposit_of_2025(june, tmp_path, "june")
+    settings = {"name": "Exemple SRL", "legal_form": "app", "vat_number": "BE0123456749"}
+    set_company(db_conn, settings, username="test")
+    set_company(db_conn, {"financial_year_end": "06-30"}, username="test", basis="art. 10")
+    result = import_prior_xbrl(db_conn, filed, username="test")
+    assert (result.filed.year, result.comparatives_year) == (2025, 2026)
+    assert opening_draft(parse_cbso_xbrl(filed)).opening_date == "2025-07-01"
+    accounts = compute_annual_accounts(db_conn, 2026, schema="micro", legal_form="app")
+    assert accounts["prior_year"] == {"from": "2024-07-01", "to": "2025-06-30"}
+    assert accounts["sections"]["3.1_prior"]["20/58"] == "14000.00"
+
+    # The same figures closed on 31 December are of other months: both imports refuse them.
+    other = _deposit_of_2025(december, tmp_path, "december")
+    for record in (
+        lambda: import_prior_xbrl(db_conn, other, username="test", replace=True),
+        lambda: import_prior_comparatives(
+            db_conn, other, year=2026, source_name=other.name, username="test"
+        ),
+    ):
+        with pytest.raises(ValidationError, match="closes on 2025-12-31.* closes on 2025-06-30"):
+            record()

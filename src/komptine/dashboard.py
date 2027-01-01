@@ -6888,9 +6888,7 @@ def dashboard_export(request: Request):
         ctx["schema"] = schema
         ctx["legal_form"] = legal_form
         ctx["display_map"] = {k: d for k, d, _, _, _ in _get_sections_for_schema(schema)}
-        # The annual accounts are not computed for another closing date yet: the tab says
-        # so, and the page keeps its other exports.
-        if isinstance(year, int) and ctx["other_closing"] is None:
+        if isinstance(year, int):
             from komptine.biztax import exercise_for_year
 
             fy_start_r = _parse_fy_start(conn, request, year)
