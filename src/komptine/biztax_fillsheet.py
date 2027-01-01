@@ -30,6 +30,7 @@ from decimal import Decimal
 
 from komptine.branding import display_name
 from komptine.db import Connection
+from komptine.exercise import load_closing
 from komptine.i18n import M_, join_messages
 from komptine.vat import VAT_WRITE_OFF_DNA_ACCOUNT
 
@@ -583,9 +584,11 @@ def _write_off_dna_by_code(conn, exercise, vehicle_accounts, row, notes) -> dict
     """
     from komptine.vat import load_vat_write_offs
 
+    closing = load_closing(conn)
     by_code: dict[str, Decimal] = {}
     for write_off in load_vat_write_offs(conn).values():
-        if write_off.expiry_year not in exercise:
+        # Booked on 31 December of its expiry year (``vat.post_vat_write_off``).
+        if closing.year_of(f"{write_off.expiry_year}-12-31") not in exercise:
             continue
         for item in write_off.breakdown:
             dna = Decimal(str(item["dna"]))
@@ -1345,8 +1348,9 @@ def size_turnover(conn, exercise: tuple[int, ...]) -> tuple[Decimal, str]:
 
     turnover = products = ZERO
     cache: dict = {}
+    closing = load_closing(conn)
     for y in exercise:
-        for row in profit_and_loss(conn, f"{y}-01-01", f"{y}-12-31", _cache=cache).rows:
+        for row in profit_and_loss(conn, *closing.bounds(y), _cache=cache).rows:
             if row.account_code.startswith("70"):
                 turnover += row.amount
             if row.account_code.startswith(_NORMAL_ACTIVITY_PRODUCTS):
@@ -1375,6 +1379,8 @@ class CompanySize:
     turnover: Decimal
     turnover_source: str
     total_assets: Decimal
+    #: The date of that balance sheet: this company's own closing date.
+    closing_date: str
 
 
 def company_size(conn, year: int) -> CompanySize:
@@ -1397,8 +1403,8 @@ def company_size(conn, year: int) -> CompanySize:
     # credit is a debt, grossed up to the liabilities). The raw balance_sheet()
     # nets it inside the assets and totals less (e.g. by a receivable account in
     # credit).
-    closing = f"{year}-12-31"
-    total_assets = filed_balance_sheet(conn, closing).total_assets
+    closing_date = load_closing(conn).end(year)
+    total_assets = filed_balance_sheet(conn, closing_date).total_assets
     fte = None
     row = conn.execute(
         "SELECT data FROM bnb_filing_data WHERE year = ? AND section_key = 'social'", (year,)
@@ -1417,6 +1423,7 @@ def company_size(conn, year: int) -> CompanySize:
         turnover=turnover,
         turnover_source=turnover_source,
         total_assets=total_assets.quantize(_Q),
+        closing_date=closing_date,
     )
 
 
@@ -1462,7 +1469,11 @@ def linked_company_connection(conn, year: int):
 
 
 def _linked_size(conn, year: int, decision, linked_conn, blockers: list[str]):
-    """The linked company's size, or None with the reason appended to ``blockers``."""
+    """The linked company's size, or None with the reason appended to ``blockers``.
+
+    Its figures are those of its last exercise closed by this company's closing date: the
+    same year, unless the two close on other dates.
+    """
     from komptine.biztax import normalize_enterprise_number
 
     named = ", ".join(decision.enterprise_numbers)
@@ -1508,8 +1519,12 @@ def _linked_size(conn, year: int, decision, linked_conn, blockers: list[str]):
             )
         )
         return None
+    own_end, linked_closing = load_closing(conn).end(year), load_closing(linked_conn)
+    linked_year = linked_closing.year_of(own_end)
+    if linked_closing.end(linked_year) > own_end:
+        linked_year -= 1
     try:
-        return company_size(linked_conn, year)
+        return company_size(linked_conn, linked_year)
     except ValueError as exc:
         blockers.append(
             M_(
@@ -1518,7 +1533,7 @@ def _linked_size(conn, year: int, decision, linked_conn, blockers: list[str]):
                 fr="1871 = Oui : la société liée {named} n'a pas d'exercice clôturé en {year} "
                 "({error}) — 1872 à 1874 à consolider à la main.",
                 named=named,
-                year=year,
+                year=linked_year,
                 error=str(exc),
             )
         )
@@ -1600,6 +1615,20 @@ def _size_section(
                 linked_turnover=biztax_amount(linked.turnover),
             )
             total = own.total_assets + linked.total_assets
+            if linked.closing_date != own.closing_date:
+                notes.append(
+                    M_(
+                        "1872 to 1874: {linked_name} closes its financial year on another date."
+                        " Its figures are those of its exercise closed on {linked_date}, the"
+                        " last one closed by {own_date}.",
+                        fr="1872 à 1874 : {linked_name} clôture son exercice à une autre date. Ses"
+                        " chiffres sont ceux de son exercice clôturé le {linked_date}, le dernier"
+                        " clôturé au {own_date}.",
+                        linked_name=linked_name,
+                        linked_date=linked.closing_date,
+                        own_date=own.closing_date,
+                    )
+                )
             total_source = M_(
                 "{simple}: balance sheets at {date} as filed, {own_name} {own_total} +"
                 " {linked_name} {linked_total}",
@@ -1607,7 +1636,7 @@ def _size_section(
                 "{own_total} + {linked_name} "
                 "{linked_total}",
                 simple=simple,
-                date=f"{year}-12-31",
+                date=own.closing_date,
                 own_name=own_name,
                 own_total=biztax_amount(own.total_assets),
                 linked_name=linked_name,
@@ -1631,7 +1660,7 @@ def _size_section(
         total_source = M_(
             "balance sheet at {date} as filed with the NBB (without offsetting)",
             fr="bilan au {date} tel que déposé à la BNB (sans compensation)",
-            date=f"{year}-12-31",
+            date=own.closing_date,
         )
     if fte is None:
         notes.append(
@@ -1915,8 +1944,9 @@ def _fx_components(
         from komptine.write_downs import share_position_ids
 
         share_ids = share_position_ids(conn)
+    closing = load_closing(conn)
     for y in exercise:
-        for d in position_pnl_details(conn, f"{y}-01-01", f"{y}-12-31"):
+        for d in position_pnl_details(conn, *closing.bounds(y)):
             effect = d.natural_amount if d.account_code.startswith("7") else -d.natural_amount
             if d.source == "anchor":
                 key = "anchor"
@@ -2059,7 +2089,7 @@ def _fx_components(
     # A monetary item carried at historical cost at year-end escapes the
     # closing-rate conversion Belgian GAAP requires (at least for a loss).
     non_monetary = non_monetary_currencies(conn)
-    to_date = f"{year}-12-31"
+    to_date = closing.end(year)
     for row in conn.execute(
         "SELECT account_code, currency, revaluation_rule FROM positions "
         "WHERE currency != 'EUR' AND open_date <= ? "
@@ -2240,9 +2270,6 @@ def compute_fill_sheet(
     :func:`linked_company_connection`): read only when ``year``'s recorded
     1871 decision is « linked », to sum the size codes 1872–1874.
     """
-    from komptine.exercise import require_calendar_year
-
-    require_calendar_year(conn, "the BizTax fill sheet")
     from komptine.biztax import (
         compute_tax_return,
         fiscal_exercises_through,
@@ -2255,9 +2282,9 @@ def compute_fill_sheet(
     if fiscal is None:
         raise ValueError(f"no fiscal computation for {year}")
     exercise = fiscal.exercise_years
-    period_from = f"{exercise[0]}-01-01"
-    period_to = f"{year}-12-31"
-    prior_end = f"{exercise[0] - 1}-12-31"
+    closing = load_closing(conn)
+    period_from, period_to = closing.start(exercise[0]), closing.end(year)
+    prior_end = closing.end(exercise[0] - 1)
     filing = load_all_biztax_filing_data(conn, year)
     # The write-down rules (``design/biztax.md`` « Write-downs and losses by
     # asset »): a return filed before them keeps the sheet it was filed from.
@@ -2332,7 +2359,7 @@ def compute_fill_sheet(
     tabs = _tab_statuses(conn, year, exercise, form275u_needed, form275u_result)
     return FillSheet(
         year=year,
-        assessment_year=year + 1,
+        assessment_year=tax_return.assessment_year,
         period_from=period_from,
         period_to=period_to,
         sections=tuple(sections),

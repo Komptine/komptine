@@ -18,7 +18,7 @@ from komptine.branding import display_name
 from komptine.company import require_corporate
 from komptine.db import Connection
 from komptine.exceptions import KomptineError, ValidationError
-from komptine.exercise import exercise_end, exercise_start
+from komptine.exercise import exercise_end, exercise_start, load_closing
 
 TAX_FACTS_FORMAT = "komptine-tax-facts/1"
 MAX_ADVICE_CHARS = 100_000
@@ -133,9 +133,6 @@ def tax_facts(conn: Connection, year: int, *, linked_conn: Connection | None) ->
     A year whose exercise holds no journal entry raises :class:`NoBooksError`; a year
     inside a long first exercise raises ``ValueError`` naming the exercise's end year.
     """
-    from komptine.exercise import require_calendar_year
-
-    require_calendar_year(conn, "the facts for the tax advice")
     from komptine.biztax import (
         check_sme_remuneration,
         compute_tax_return,
@@ -204,6 +201,9 @@ def tax_facts(conn: Connection, year: int, *, linked_conn: Connection | None) ->
                 }
             )
 
+    # VAT stays on the calendar quarter: those that end inside the exercise.
+    closing = load_closing(conn)
+    quarters = {q for member in exercise for q in closing.quarters_ending_in(member)}
     vat_returns = [
         {
             "period": f"{r.year}-Q{r.period}",  # reconciliation_summary is by quarter
@@ -211,8 +211,8 @@ def tax_facts(conn: Connection, year: int, *, linked_conn: Connection | None) ->
             "computed": _money(r.computed_net),
             "difference": _money(r.period_delta),
         }
-        for r in reconciliation_summary(conn, year_from=exercise[0], year_to=year)
-        if r.year in exercise
+        for r in reconciliation_summary(conn, year_from=int(start[:4]), year_to=year)
+        if (r.year, r.period) in quarters
     ]
 
     return {

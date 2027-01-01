@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import json
 import re
 import sqlite3
 from decimal import Decimal
@@ -155,10 +156,10 @@ def test_setting_is_refused_once_a_year_is_closed(june_db):
 
 
 def test_what_is_not_converted_refuses(june_db):
-    from komptine.biztax_fillsheet import compute_fill_sheet
+    from komptine.saft import write_saft_xml
 
     with pytest.raises(ValidationError, match="not supported yet"):
-        compute_fill_sheet(june_db, 2026, linked_conn=None)
+        write_saft_xml(june_db, "unwritten.xml", 2026)
 
 
 def test_a_calendar_company_is_never_refused(db_conn):
@@ -508,21 +509,14 @@ def _pages():
     return pages
 
 
-#: What is not computed yet for another closing date: refused, with the reason.
-_REFUSED = {"/dashboard/biztax/fill-sheet"}
-
-
-def test_every_other_page_works_for_a_june_closing_as_for_a_december_one(tmp_path, monkeypatch):
+def test_every_page_works_for_a_june_closing_as_for_a_december_one(tmp_path, monkeypatch):
     def statuses(closing_date):
         client = _web(tmp_path, monkeypatch, closing_date)
         return {p: client.get(p, params={"year": 2026}, follow_redirects=False) for p in _pages()}
 
     june, december = statuses("06-30"), statuses("12-31")
-    differ = {p for p in june if june[p].status_code != december[p].status_code}
-    assert differ <= _REFUSED
-    for path in _REFUSED:
-        assert june[path].status_code in (400, 409), path
-        assert "not supported yet for a financial year closing on 06-30" in june[path].text, path
+    assert not {p for p in june if june[p].status_code != december[p].status_code}
+    assert not {p for p, page in june.items() if "not supported yet" in page.text}
 
 
 def test_pages_and_exports_carry_the_exercise_dates(tmp_path, monkeypatch):
@@ -1325,3 +1319,58 @@ def test_the_register_and_its_page_show_the_rate_of_the_exercise(tmp_path, monke
     assert one["deductibility_pct"] == "0.75"
     page = client.get("/dashboard/vehicles", params={"year": 2026}).text
     assert re.search(r"75(\.0+)?\s*%", page) and not re.search(r"50(\.0+)?\s*%", page)
+
+
+# --- the return: the fill sheet and the facts for the tax advice ----------------------------
+
+
+def test_the_fill_sheet_is_that_of_the_exercise(twins):
+    from komptine.biztax_fillsheet import compute_fill_sheet
+
+    june, december = (compute_fill_sheet(conn, 2026).as_dict() for conn in twins)
+    assert (june["assessment_year"], december["assessment_year"]) == (2026, 2027)
+    assert (june["period_from"], june["period_to"]) == ("2025-07-01", "2026-06-30")
+    del june["assessment_year"], december["assessment_year"]
+    assert json.loads(_as_december(json.dumps(june))) == december
+    amounts = {line["code"]: line["amount"] for s in june["sections"] for line in s["lines"]}
+    # The bank (15 700) and the machine after a first annuity (1 600).
+    assert amounts["1874"] == "17300,00" and amounts["1873"] == "4000,00"
+
+
+def test_the_lost_vat_is_declared_in_the_exercise_of_31_december(june_db):
+    """The pool of 2025 is booked on 31 December 2025, in the exercise that closes in 2026."""
+    from komptine.biztax_fillsheet import compute_fill_sheet
+
+    _two_exercises(june_db)
+    add_account(june_db, "6404", "TVA forclose (DNA)", "expense")
+    entry = _book(june_db, "2025-12-31", "6404", "550", "21")
+    june_db.execute(
+        "INSERT INTO vat_write_offs (expiry_year, amount, deductible_amount, dna_amount,"
+        " document_count, breakdown_json, entry_id, basis, created_by)"
+        " VALUES (2025, '21', '0', '21', 1, ?, ?, 'b', 'test')",
+        ('[{"document_id": "restaurant", "dna": "21.00", "accounts": ["6130"]}]', entry),
+    )
+    assert compute_fill_sheet(june_db, 2026).line("1208").amount == D("21.00")
+
+
+def test_the_tax_advice_reads_the_quarters_of_the_exercise(june_db):
+    from komptine.tax_advice import tax_facts
+
+    _two_exercises(june_db)
+    for year, quarter in ((2025, 2), (2025, 3), (2025, 4), (2026, 1), (2026, 2), (2026, 3)):
+        june_db.execute(
+            "INSERT INTO vat_submissions (year, period, period_type, submission_date, grid_data)"
+            " VALUES (?, ?, 'quarter', '2026-10-20', '{}')",
+            (year, quarter),
+        )
+    facts = tax_facts(june_db, 2026, linked_conn=None)
+    assert facts["exercise"]["from"] == "2025-07-01" and facts["exercise"]["to"] == "2026-06-30"
+    assert facts["exercise"]["assessment_year"] == 2026
+    assert facts["accounts"]["result_before_tax"] == "1700.00"
+    assert [r["period"] for r in facts["vat_returns"]] == [
+        "2025-Q3",
+        "2025-Q4",
+        "2026-Q1",
+        "2026-Q2",
+    ]
+    assert not [b for b in facts["blockers"] if "cannot be computed" in b]

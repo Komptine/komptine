@@ -139,6 +139,18 @@ def test_linked_sums_the_size_codes_with_the_linked_company(alpha, beta):
     assert not sheet.blockers
 
 
+def test_a_linked_company_closing_on_another_date_gives_its_last_closed_exercise(alpha, beta):
+    """Beta closes on 30 June: on 31 December 2025 its last accounts are those of 30 June."""
+    beta.execute("INSERT INTO company_info (key, value) VALUES ('financial_year_end', '06-30')")
+    _je(beta, "2025-09-01", [_line("550", debit="1000"), _line("700", credit="1000")])
+    _link(alpha, BETA)
+    sheet = compute_fill_sheet(alpha, 2025, linked_conn=beta)
+    assert sheet.line("1873").amount == Decimal("380.00")
+    assert sheet.line("1874").amount == Decimal("2780.00")
+    (note,) = [n for n in sheet.notes if "1872 à 1874" in n]
+    assert "2025-06-30" in note and "2025-12-31" in note
+
+
 def test_social_sans_objet_is_zero_fte_in_the_consolidated_sum(alpha, beta):
     """A bilan social filed « sans objet » (no staff) counts as 0 FTE, not unknown."""
     alpha.execute(

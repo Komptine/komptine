@@ -70,6 +70,11 @@ closed-year locks, accruals, write-downs, the audit checks, the doctor and the d
   exercise, at the rate of the calendar year the exercise starts in — the one each step of the
   law of 25 November 2021 names. The benefit in kind (1206) is recorded for the months of the
   exercise.
+- **The BizTax fill sheet and the facts for the tax advice**: the same figures as a 31 December
+  company with the same books, for the assessment year of the exercise. The lost VAT of an expiry
+  year is declared in the exercise that holds its 31 December. A linked company that closes on
+  another date gives, for codes 1872 to 1874, its last exercise closed by this company's closing
+  date; the sheet says so.
 - **VAT quarters in a snapshot**: the four quarters that end inside the exercise.
 - **The annual accounts for the BNB**: figures, comparatives and notes of the exercise; every fact
   is stated at the closing date, and the taxonomy version goes by it (NBB technical guide 26.0.15,
@@ -97,7 +102,6 @@ Refused today:
 | Part | Why it is not a change of dates only |
 |---|---|
 | A long first exercise (`pnl_year_groups`) | it merges calendar years |
-| BizTax fill sheet, the tax-advice facts | per-year rates and the tests on size follow the exercise |
 | Foreign-currency positions | revalued at 31 December rates |
 | SAF-T | periods are numbered from January |
 
@@ -111,5 +115,8 @@ company changes its closing date.
 ## Tests
 
 `tests/test_exercise.py`: a synthetic company closing on 30 June, on both sides of the date, in
-Python, in SQL and under the raw triggers; its year end (unpaid invoices, stock, write-downs); every dashboard page answers for it as for a
-31 December company, except the refused ones.
+Python, in SQL and under the raw triggers; its year end (unpaid invoices, stock, write-downs);
+every dashboard page answers for it as for a 31 December company. The documents of a year end are
+checked on « twins »: the same books in two companies, one closing on 30 June and one on
+31 December, each date moved to the same place in its exercise. Every figure must be the same, and
+the files must differ by those dates only.
