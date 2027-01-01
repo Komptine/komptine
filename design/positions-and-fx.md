@@ -331,7 +331,8 @@ Two audit checks close the loop by reaching for the one source komptine does not
 
 - **Bank booking matches statement** (annual, error): every booked bank transaction's line on
   its own bank GL account (`bank_transactions.account_code`) must equal `bt.amount` in the
-  transaction's own currency. It isolates exactly the defective entries, with no noise on the
+  transaction's own currency. An entry without that line counts as 0: the movement is booked,
+  the account did not move. It isolates exactly the defective entries, with no noise on the
   correct ones.
 - **FX bank position coverage** (global, error): for every non-EUR `bank_accounts` row, Σ bank
   lines must equal Σ `remaining_quantity` of the open positions on that GL account. Catches

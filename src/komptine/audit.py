@@ -437,12 +437,15 @@ def _check_bank_entry_amount_consistency(conn: Connection, year: int | None = No
     derives, so this is the invariant that catches a mis-keyed booking at
     source — including the unit error a foreign-currency account invites,
     where the EUR translation is written onto a line the ledger tags as USD
-    (such an entry leaves a phantom balance on the bank account).
+    (such an entry leaves a phantom balance on the bank account). An entry
+    without a line on that account books 0 there: the movement counts as
+    booked, and the account does not move.
     """
     desc = M_(
         "Compares every booked bank transaction's amount against the journal "
         "line on its own bank GL account (bank_transactions.account_code), in "
-        "the transaction's own currency. A divergence means the booking does "
+        "the transaction's own currency; a booking without that line counts as 0. "
+        "A divergence means the booking does "
         "not reproduce the statement — most often an amount keyed in EUR on a "
         "foreign-currency account, which no balance check can catch because "
         "cross-currency entries are legitimately unbalanced."
@@ -454,10 +457,10 @@ def _check_bank_entry_amount_consistency(conn: Connection, year: int | None = No
     rows = conn.execute(
         "SELECT je.id AS entry_id, bt.id AS tx_id, bt.tx_date, bt.currency, "
         "  CAST(bt.amount AS REAL) AS amount, bt.account_code, "
-        f"  {sql_money_sum('jel.debit', minus='jel.credit')} AS leg "
+        f"  COALESCE({sql_money_sum('jel.debit', minus='jel.credit')}, 0) AS leg "
         "FROM journal_entries je "
         "JOIN bank_transactions bt ON bt.id = je.bank_transaction_id "
-        "JOIN journal_entry_lines jel ON jel.entry_id = je.id "
+        "LEFT JOIN journal_entry_lines jel ON jel.entry_id = je.id "
         "  AND jel.account_code = bt.account_code "
         f"WHERE bt.account_code IS NOT NULL{yc} "
         "GROUP BY je.id "
