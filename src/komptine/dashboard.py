@@ -2954,7 +2954,7 @@ def dashboard_vat_reclamation(
         # row linking its OD entry — the page must never keep advertising a
         # lost pool that has already been written off.
         booked_write_offs = load_vat_write_offs(conn)
-        pools = lost_vat_breakdown(conn, today=today)
+        pools = lost_vat_breakdown(conn, today=today, report=timebar)
         ctx["vat_write_off_rows"] = [
             {
                 "expiry_year": y,

@@ -444,8 +444,8 @@ def _check_vat_decision_dependencies(
     if not year and not written_off:
         return
     overrides = load_vat_deductibility_overrides(conn)
-    # The first dated decision on a capped account also changes how much
-    # of an expired claim is left to write off, even at the same percentage.
+    # The first dated decision on a capped account also brings the undeducted
+    # VAT of a reverse charge into the cost, even at the same percentage.
     if resolve_vat_deductibility(code, overrides, on_date=start) == rate and (
         rate == 1 or has_dated_vat_decision(code, overrides, start)
     ):

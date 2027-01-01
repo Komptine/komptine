@@ -223,6 +223,7 @@
     {{ _("States A to E correspond to documents linked to the purchase journal.") }}
     {{ _("State C cross-checks the journal figures, which also include the entries with no document found.") }}
     {{ _("In state UNKNOWN, only documents linked to a payment or an entry are counted.") }}
+    {{ _("Once an invoice is booked, VAT that no return claimed counts for the part on 411: nothing for a restaurant, for example.") }}
     {{ _("Undated documents stay in the left-hand column until checked.") }}
   </div>
   <table class="report-table">
@@ -339,8 +340,9 @@
     {{ _("<strong>Time bar {year} — booked</strong>: {amount} € ({n} documents · deductible {deductible} € · DNA {dna} €) — <a href=\"/dashboard/journal/{entry_id}\">entry #{entry_id}</a>", year=r.expiry_year, amount=r.booked.amount | euros, n=r.booked.document_count, deductible=r.booked.deductible_amount | euros, dna=r.booked.dna_amount | euros, entry_id=r.booked.entry_id) }}
     <div class="et-writeoff-detail">
       {{ _("basis: {basis} · by {user} · {date}", basis=r.booked.basis, user=r.booked.created_by, date=r.booked.created_at) }}
-      {% if r.pool and r.pool.total != r.booked.amount %}
-      <br><strong style="color:var(--warn,#92400e)">⚠️ {{ _("the pool recomputed today ({amount} €) differs from the booked amount — journals imported since have moved documents; cancel and rebook to resize.", amount=r.pool.total | euros) }}</strong>
+      {% set due = r.pool.total if r.pool else 0 %}
+      {% if due != r.booked.amount %}
+      <br><strong style="color:var(--warn,#92400e)">⚠️ {{ _("the pool recomputed today ({amount} €) differs from the booked amount — documents have moved since, or VAT that was not on 411 was written off; cancel the entry and book again what is left.", amount=due | euros) }}</strong>
       {% endif %}
     </div>
     <form method="post" action="/dashboard/vat/write-off/delete"

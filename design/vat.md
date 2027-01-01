@@ -423,10 +423,8 @@ has grouped the payment's VAT by rate, retaining the original rounding when
 the rate is constant. The DNA report displays the rate at the end of its window.
 
 A dated decision on a reverse charge leaves the tax due unchanged. Its unrecovered
-part increases the expense and the net VAT liability. For a booked purchase covered
-by a dated decision, the unclaimed VAT report and any subsequent write-off use
-only the recoverable amount on 411. A future decision cannot confirm an earlier
-inherited prefix cap in the annual audit.
+part increases the expense and the net VAT liability. A future decision cannot
+confirm an earlier inherited prefix cap in the annual audit.
 
 **Worked example (a car at €48,400 incl. 21% VAT, depreciated over 5 years):** full VAT €8,400 → recoverable €2,940 (35%); capitalised cost €45,460 (not €40,000); annual depreciation €9,092 (not €8,000).
 
@@ -511,19 +509,36 @@ the entry it creates, `post_vat_write_off` recomputes the pool live from the
 timebar and refuses everything unsafe, and the réclamation page shows a
 due/booked answer that cannot advertise a pool already posted.
 
-The non-obvious choice is the **split**. Non-recovered VAT is not a
+**The amount is what the document's entries put on 411**, not the VAT printed on
+the invoice. The part its account does not let the company deduct (art. 45 CTVA; by
+default 65 % of a car's VAT and all of a restaurant's) is in the cost since the
+booking (art. 3:14 AR/CSA). Written off as well, it would be charged twice and leave
+411 in credit. On 210.00 of VAT, a car's invoice loses 73.50, a restaurant's nothing,
+and an ordinary one paid for half 105.00. While the window is open, the same amount is
+what can still be claimed. The whole VAT stays:
+
+- where a return claimed it (A, B, TIMING_UNKNOWN, GRID_59_UNCONFIRMED), so that a
+  deduction made out of time stays in sight even where 411 holds nothing;
+- where no entry says what is on 411: a document not booked, or an OD outside
+  class 6/7 (an asset booked without its payment).
+
+The other non-obvious choice is the **split**. Non-recovered VAT is not a
 standalone charge for ISoc: it is an *accessory* of the expense it sits on
 and follows that expense's income-deduction regime — lost VAT on a
 fully-deductible cost is deductible, lost VAT on a 50 %-capped car cost is
 50 % deductible. Rather than special-casing the DNA report, the split is
 resolved **at posting time** and encoded in the entry itself:
 
-- `lost_vat_breakdown` resolves each document's booked expense account(s)
-  through its allocations and entry_document_links, weighted by
-  `split_entry_document_weights` so a split entry binds the document to ITS
-  lines, and rates each account — vehicle CO2 override for the
-  document's own year, else the `DNA_INCOME_DEDUCTIBILITY` prefix, else
-  fully deductible;
+- `lost_vat_breakdown` splits each document's VAT on 411 over the accounts it
+  was booked on. Where no entry says, it takes the accounts of its allocations
+  and entry_document_links, weighted by `split_entry_document_weights` so a
+  split entry binds the document to ITS lines. It rates each account — vehicle
+  CO2 override for the document's own year, else the `DNA_INCOME_DEDUCTIBILITY`
+  prefix, else fully deductible;
+- only class 2 and 6 accounts say what was bought, as for the VAT return
+  (`vat_filing._states_the_purchase`). A supplier (440), a deposit (406) or the
+  director's current account (489) says how the document was paid. Weighed as a
+  cost deductible in full, it would move part of a car's lost VAT from 6404 to 6403;
 - the deductible slice debits **6403** (absent from the DNA table →
   deductible, surfaces nowhere in Cadre III), the capped slice debits
   **6404** (listed at 0 % → the add-back is exact *by construction*, no
@@ -538,8 +553,10 @@ resolved **at posting time** and encoded in the entry itself:
 The per-document breakdown that produced the split is frozen into
 `breakdown_json`, so the entry stays explainable years later even if the
 matching state has moved on; the page warns when the recomputed pool
-diverges from the booked amount (journals imported since can move documents
-into or out of state D).
+diverges from the booked amount, also when nothing is left to lose. Journals
+imported since can move documents into or out of state D, and a write-off
+booked before the rule above may hold VAT that was never on 411. Its entry is
+never changed by itself: cancel it and book again what is left.
 
 ### The pool is two-tier: certainty is automatic, judgment is recorded
 

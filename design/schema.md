@@ -142,6 +142,7 @@ Five strategies via `find_match_candidates()`:
 - **Non-VAT grids**: TAX (taxes/levies), OTHER (fines/fees), WRITEOFF (rounding, negative `base_amount` at 0%). Excluded from VAT return (`NON_VAT_GRIDS`). NULL = unclassified.
 - **Foreign VAT**: only Belgian rates (6/12/21%) reclaimable. Foreign rates zeroed, folded into base.
 - **Three-way reconciliation**: computed (vat_lines) vs filed (vat_submissions) vs paid (451 entries).
+- **Unclaimed VAT counts for what is on 411**: in the time-bar (`vat.vat_timebar_states`) and the lost-VAT write-off, a booked document that no return claimed counts for the VAT its own entries put on 411, per account booked (`vat._vat_on_411`, read from the expansion atoms). What an account does not let the company deduct is in the cost already: it can be neither claimed nor lost. A document a return claimed keeps its whole VAT, and so does one that no entry takes VAT from. The write-off's split reads the accounts of class 2 and 6 only. See `design/vat.md`.
 
 ### Entity & Rule Resolution
 - **Entity**: alias case-insensitive substring match against `counterparty_name`/`free_comm`; first match wins.

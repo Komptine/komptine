@@ -3628,6 +3628,24 @@ class TestVatWriteOffDashboard:
         page = vwo_client.get("/dashboard/vat/reclamation").text
         assert "Time bar 2024 — to book" in page
 
+    def test_a_booked_write_off_says_what_it_would_be_today(self, vwo_client, tmp_path):
+        """Also when nothing is left to lose: the page is the only place that says it."""
+        vwo_client.post(
+            "/dashboard/vat/write-off",
+            data={"expiry_year": "2024", "basis": "expired"},
+            follow_redirects=False,
+        )
+        assert "recomputed today" not in vwo_client.get("/dashboard/vat/reclamation").text
+        conn = _make_local_get_connection(tmp_path / "vat_write_off.db")()
+        try:
+            for voided, left in (("wodoc2", "100.00"), ("wodoc1", "0.00")):
+                conn.execute("UPDATE documents SET is_void = 1 WHERE id = ?", (voided,))
+                conn.commit()
+                page = vwo_client.get("/dashboard/vat/reclamation").text
+                assert f"the pool recomputed today ({left} €) differs" in page
+        finally:
+            conn.close()
+
 
 class TestFyStartValidation:
     """``fy_start`` accepts a YEAR and nothing else.
