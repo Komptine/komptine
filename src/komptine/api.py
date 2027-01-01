@@ -3075,7 +3075,7 @@ def create_app() -> FastAPI:
                 "saft_export": (
                     "GET /export/saft.xml?year=... — OECD SAF-T 2.00 audit file (XML): "
                     "GL accounts with EUR balances, suppliers, tax table, and all journal "
-                    "entries for the year. GET /export/workbook.zip?year=... bundles the "
+                    "entries of the exercise. GET /export/workbook.zip?year=... bundles the "
                     "15-sheet workbook with the SAF-T XML in one download."
                 ),
                 "fiches_export": (

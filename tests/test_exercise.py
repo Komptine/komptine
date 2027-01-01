@@ -112,6 +112,11 @@ def test_exercises_follow_each_other_without_a_gap(month):
             )
 
 
+def test_the_months_are_numbered_from_the_first_of_the_exercise():
+    assert [JUNE.month_of(f"2026-{m:02d}-01") for m in (7, 12, 1, 6)] == [1, 6, 7, 12]
+    assert [CALENDAR.month_of(f"2026-{m:02d}-01") for m in (1, 7, 12)] == [1, 7, 12]
+
+
 def test_february_closing_takes_the_leap_day():
     assert Closing(2).end(2024) == "2024-02-29"
     assert Closing(2).year_of("2024-02-29") == 2024
@@ -156,10 +161,10 @@ def test_setting_is_refused_once_a_year_is_closed(june_db):
 
 
 def test_what_is_not_converted_refuses(june_db):
-    from komptine.saft import write_saft_xml
+    from komptine.positions import create_position
 
     with pytest.raises(ValidationError, match="not supported yet"):
-        write_saft_xml(june_db, "unwritten.xml", 2026)
+        create_position(june_db, "550", "USD", "2025-08-01", D("10"), D("0.9"), "mark_to_market")
 
 
 def test_a_calendar_company_is_never_refused(db_conn):
@@ -932,6 +937,9 @@ def test_the_tax_page_asks_the_advance_payments_by_their_dates(
 #: The dates of exercise 2026 and the one before it: closing on 30 June, and on 31 December.
 _JUNE_DATES = ("2024-07-01", "2025-06-30", "2025-07-01", "2026-06-30")
 _DECEMBER_DATES = ("2025-01-01", "2025-12-31", "2026-01-01", "2026-12-31")
+#: The day of each exercise's sale.
+_JUNE_SALES = ("2024-09-10", "2026-02-15")
+_DECEMBER_SALES = ("2025-03-10", "2026-08-15")
 
 
 def _srl(conn, closing_date):
@@ -961,7 +969,7 @@ def _srl(conn, closing_date):
     if june:
         set_company(conn, {"financial_year_end": closing_date}, username="test", basis="art. 10")
     opening, last, first, _closing = _JUNE_DATES if june else _DECEMBER_DATES
-    sale, next_sale = ("2024-09-10", "2026-02-15") if june else ("2025-03-10", "2026-08-15")
+    sale, next_sale = _JUNE_SALES if june else _DECEMBER_SALES
     _book(conn, opening, "550", "1119", "10000", journal="OUV")
     _book(conn, sale, "550", "700", "5000")
     _book(conn, last, "6100", "550", "1000")
@@ -990,7 +998,8 @@ def twins():
 
 def _as_december(text):
     """A document of the 30 June company, with the dates of the 31 December one."""
-    for june, december in zip(_JUNE_DATES, _DECEMBER_DATES, strict=True):
+    dates = zip(_JUNE_DATES + _JUNE_SALES, _DECEMBER_DATES + _DECEMBER_SALES, strict=True)
+    for june, december in dates:
         text = text.replace(june, december)
     return text
 
@@ -1374,3 +1383,21 @@ def test_the_tax_advice_reads_the_quarters_of_the_exercise(june_db):
         "2026-Q2",
     ]
     assert not [b for b in facts["blockers"] if "cannot be computed" in b]
+
+
+# --- the SAF-T file -------------------------------------------------------------------------
+
+
+def test_the_saft_file_covers_the_exercise(twins, tmp_path):
+    from komptine.saft import write_saft_xml
+
+    texts = []
+    for name, conn in zip(("june", "december"), twins, strict=True):
+        write_saft_xml(conn, tmp_path / f"{name}.xml", 2026)
+        texts.append((tmp_path / f"{name}.xml").read_text(encoding="utf-8"))
+    june, december = texts
+    assert "<SelectionStartDate>2025-07-01</SelectionStartDate>" in june
+    assert "<SelectionEndDate>2026-06-30</SelectionEndDate>" in june
+    assert "<Period>1</Period>" in june and "<Period>8</Period>" in june
+    assert set(re.findall(r"<PeriodYear>(\d+)</PeriodYear>", june)) == {"2026"}
+    assert _as_december(june) == december

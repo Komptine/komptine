@@ -75,6 +75,9 @@ closed-year locks, accruals, write-downs, the audit checks, the doctor and the d
   year is declared in the exercise that holds its 31 December. A linked company that closes on
   another date gives, for codes 1872 to 1874, its last exercise closed by this company's closing
   date; the sheet says so.
+- **The SAF-T file**: the entries, the balances and the selection dates of the exercise.
+  `Period` is the month of the exercise (`Closing.month_of`: July is 1 when closing on 30 June)
+  and `PeriodYear` the year it closes in.
 - **VAT quarters in a snapshot**: the four quarters that end inside the exercise.
 - **The annual accounts for the BNB**: figures, comparatives and notes of the exercise; every fact
   is stated at the closing date, and the taxonomy version goes by it (NBB technical guide 26.0.15,
@@ -103,7 +106,6 @@ Refused today:
 |---|---|
 | A long first exercise (`pnl_year_groups`) | it merges calendar years |
 | Foreign-currency positions | revalued at 31 December rates |
-| SAF-T | periods are numbered from January |
 
 Two foreign-currency helpers keep the 31 December rate of the calendar year, and feed no booked
 figure: the size check that suggests a match between two currencies, and the EUR reference column

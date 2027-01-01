@@ -27,6 +27,9 @@ This exporter therefore makes these choices:
 
 The opening journal (``OUV``) is not emitted as transactions; its effect is carried in
 the accounts' opening balances, matching how other SAF-T producers present openings.
+
+A file covers one exercise. ``Period`` is the month of the exercise, 1 to 12, and
+``PeriodYear`` the year it closes in: closing on 30 June 2026, July 2025 is period 1 of 2026.
 """
 
 from __future__ import annotations
@@ -40,6 +43,7 @@ from pathlib import Path
 from komptine.branding import display_name
 from komptine.db import Connection
 from komptine.exceptions import ValidationError
+from komptine.exercise import exercise_end, load_closing
 from komptine.reports import trial_balance
 from komptine.utils import decimal_or_zero as _d
 
@@ -95,7 +99,9 @@ def _registration_number(value: str) -> str:
     return (value or "").replace(".", "").replace(" ", "")
 
 
-def _build_header(root: ET.Element, ci: dict[str, str], year: int, warnings: list[str]) -> None:
+def _build_header(
+    root: ET.Element, ci: dict[str, str], period: tuple[str, str], warnings: list[str]
+) -> None:
     h = _sub(root, "Header")
     _sub(h, "AuditFileVersion", "2.00")
     _sub(h, "AuditFileCountry", "BE")
@@ -135,8 +141,8 @@ def _build_header(root: ET.Element, ci: dict[str, str], year: int, warnings: lis
 
     _sub(h, "DefaultCurrencyCode", "EUR")
     sel = _sub(h, "SelectionCriteria")
-    _sub(sel, "SelectionStartDate", f"{year}-01-01")
-    _sub(sel, "SelectionEndDate", f"{year}-12-31")
+    _sub(sel, "SelectionStartDate", period[0])
+    _sub(sel, "SelectionEndDate", period[1])
     _sub(
         h,
         "HeaderComment",
@@ -174,7 +180,7 @@ def _rate_map(conn: Connection, year: int) -> dict[str, Decimal]:
         "      GROUP BY from_currency) latest "
         "ON e.from_currency = latest.c AND e.rate_date = latest.d "
         "AND e.to_currency = 'EUR'",
-        (f"{year}-12-31",),
+        (exercise_end(conn, year),),
     ).fetchall():
         rates[r["f"]] = _number(r["rate"], f"exchange_rates {r['f']}/EUR of {r['d']}, rate")
     rates["EUR"] = Decimal(1)
@@ -192,7 +198,8 @@ def _build_gl_accounts(
     count = 0
     # The trial balance already values position-carried accounts at their
     # signed EUR carrying, and raises when it cannot.
-    for r in trial_balance(conn, from_date=f"{year}-01-01", to_date=f"{year}-12-31"):
+    from_date, to_date = load_closing(conn).bounds(year)
+    for r in trial_balance(conn, from_date=from_date, to_date=to_date):
         code = r.account_code
         opening = r.opening_debit - r.opening_credit
         closing = r.closing_debit - r.closing_credit
@@ -340,13 +347,14 @@ def _build_gl_entries(
     rates: dict[str, Decimal],
     result: SaftResult,
 ) -> None:
+    closing = load_closing(conn)
     entries = conn.execute(
         "SELECT j.id, j.entry_date, j.journal_code, j.description, j.created_at, bt.entity_id, "
         "bt.amount AS bt_amount "
         "FROM journal_entries j LEFT JOIN bank_transactions bt ON bt.id = j.bank_transaction_id "
-        "WHERE substr(j.entry_date, 1, 4) = ? AND j.journal_code <> 'OUV' "
+        f"WHERE {closing.sql_year('j.entry_date')} = ? AND j.journal_code <> 'OUV' "
         "ORDER BY j.journal_code, j.entry_date, j.id",
-        (str(year),),
+        (year,),
     ).fetchall()
 
     by_journal: dict[str, list] = {}
@@ -370,7 +378,7 @@ def _build_gl_entries(
             sysdate = (e["created_at"] or e["entry_date"])[:10]
             tx = _sub(jnl, "Transaction")
             _sub(tx, "TransactionID", f"{code}-{eid}")
-            _sub(tx, "Period", int(edate[5:7]))
+            _sub(tx, "Period", closing.month_of(edate))
             _sub(tx, "PeriodYear", year)
             _sub(tx, "TransactionDate", edate)
             _sub(tx, "Description", e["description"] or jdesc)
@@ -446,13 +454,10 @@ def _build_gl_entries(
 
 
 def write_saft_xml(conn: Connection, output_path: str | Path, year: int) -> SaftResult:
-    """Write an OECD SAF-T 2.00 audit file for *year* to *output_path*.
+    """Write an OECD SAF-T 2.00 audit file for the exercise *year* to *output_path*.
 
     Returns a :class:`SaftResult` summarising counts/totals and any warnings.
     """
-    from komptine.exercise import require_calendar_year
-
-    require_calendar_year(conn, "the SAF-T export")
     output_path = Path(output_path)
     result = SaftResult()
     ci = _company_info(conn)
@@ -461,7 +466,7 @@ def write_saft_xml(conn: Connection, output_path: str | Path, year: int) -> Saft
     ET.register_namespace("xsi", XSI_NS)
     root = ET.Element(f"{{{SAFT_NS}}}AuditFile")
 
-    _build_header(root, ci, year, result.warnings)
+    _build_header(root, ci, load_closing(conn).bounds(year), result.warnings)
     master = _sub(root, "MasterFiles")
     result.accounts = _build_gl_accounts(master, conn, year, result.warnings)
     # The OECD schema's order: Customers, then Suppliers, then the TaxTable.

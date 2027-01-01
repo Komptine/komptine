@@ -137,8 +137,8 @@ prevent a change. If the owner incorporates, create a **new workspace** for the 
   by exercise.
   `uv run compta <slug> company set --year-end 06-30 --basis "<the article of the statutes>"
   --username agent`. An exercise is then named after the year it closes in. The books, the result,
-  the balance sheet, the year-close, the annual accounts for the BNB and the tax return follow it;
-  SAF-T and foreign-currency positions are **refused** for such a company
+  the balance sheet, the year-close, the annual accounts for the BNB, the tax return and SAF-T
+  follow it; foreign-currency positions are **refused** for such a company
   (`design/financial-year.md`): tell the human before going on. A long first financial year is
   supported for a 31 December closing (`pnl_year_groups`, see `design/biztax.md`); a shortened or
   extended year after a change of closing date is not — stop and tell the human.
