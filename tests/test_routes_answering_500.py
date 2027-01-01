@@ -14,11 +14,14 @@ Later, the same kind:
   (``KeyError``, ``IllegalMonthError``); an unknown ``period_type`` was read as a month.
 - ``/dashboard/biztax`` and its fill sheet let ``biztax``'s « nothing to compute yet »
   ``ValueError`` through on a new company's books, before its first journal entry.
+- ``/dashboard/year-end`` computed the year after and the year before « All years », which
+  Bank, Documents and By contact hand to every page of the menu (``TypeError``).
 """
 
 from __future__ import annotations
 
 import html
+import re
 import sqlite3
 from decimal import Decimal
 
@@ -215,3 +218,51 @@ def test_the_fill_sheet_of_empty_books_sends_to_the_biztax_page(client):
     )
     assert response.status_code == 303, response.text
     assert response.headers["location"] == "/dashboard/biztax?year=2025"
+
+
+@pytest.fixture
+def two_years_of_books(connect):
+    """A bank cost in 2024 and another in 2025."""
+    from komptine.journal import JournalEntryLine, create_journal_entry
+
+    conn = connect()
+    conn.execute(
+        "INSERT INTO accounts (code, label, account_type) VALUES "
+        "('5500', 'Bank', 'asset'), ('6130', 'Fees', 'expense')"
+    )
+    for day in ("2024-05-02", "2025-03-03"):
+        create_journal_entry(
+            conn,
+            day,
+            "FIN",
+            "Bank: fees",
+            [
+                JournalEntryLine("6130", Decimal("10.00"), Decimal("0")),
+                JournalEntryLine("5500", Decimal("0"), Decimal("10.00")),
+            ],
+        )
+    conn.commit()
+    conn.close()
+
+
+def test_the_year_end_page_with_all_years_opens_on_the_latest(client, two_years_of_books):
+    response = client.get("/dashboard/year-end?year=all", auth=BOSS)
+    assert response.status_code == 200, response.text
+    assert response.context["year"] == 2025
+    # The page's script posts the year it shows: a number, never « all ».
+    assert "{year: 2025," in response.text
+    assert "year: all" not in response.text
+
+
+@pytest.mark.parametrize("page", ["bank", "documents", "entities"])
+def test_every_page_of_the_menu_opens_with_all_years(client, two_years_of_books, page):
+    shown = client.get(f"/dashboard/{page}?year=all", auth=BOSS)
+    assert shown.status_code == 200, shown.text
+    links = {
+        html.unescape(link)
+        for link in re.findall(r'href="(/dashboard/[^"#]*)"', shown.text)
+        if "year=all" in link
+    }
+    assert "/dashboard/year-end?year=all" in links
+    answers = {link: client.get(link, auth=BOSS).status_code for link in sorted(links)}
+    assert {link for link, status in answers.items() if status != 200} == set()

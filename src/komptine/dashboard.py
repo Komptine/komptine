@@ -1667,6 +1667,8 @@ def dashboard_year_end_readiness(request: Request, year: int):
 def dashboard_year_end(request: Request):
     """Render the year-end page with accruals, wage redistribution, and snapshot status."""
     from komptine.accounts import list_accounts
+    from komptine.biztax import exercise_for_year
+    from komptine.exceptions import KomptineError
     from komptine.year_close import (
         _class62_balance,
         accrual_drift_audit,
@@ -1678,62 +1680,52 @@ def dashboard_year_end(request: Request):
         list_snapshots,
         load_no_payroll_declaration,
         no_deposit_approval,
+        wage_reconciliation,
     )
 
     conn = _conn(request)
     try:
         ctx = _base_context(conn, request, "year-end")
-        year = ctx["year"]
-        ctx["snapshot"] = get_snapshot_info(conn, year) if isinstance(year, int) else None
-        ctx["snapshot_history"] = list_snapshots(conn, year) if isinstance(year, int) else []
+        # A year is adjusted, closed and filed one at a time: « All years » opens the latest.
+        year = ctx["year"] if ctx["year"] != "all" else ctx["years"][0]
+        ctx["year"] = year
+        ctx["snapshot"] = get_snapshot_info(conn, year)
+        ctx["snapshot_history"] = list_snapshots(conn, year)
         if not ctx["sole_proprietor"]:
-            ctx["filing"] = get_filing_info(conn, year) if isinstance(year, int) else None
-            ctx["no_deposit"] = no_deposit_approval(conn, year) if isinstance(year, int) else None
-        ctx["accruals"] = list_accruals(conn, year) if isinstance(year, int) else []
-        ctx["accrual_drift"] = accrual_drift_audit(conn, year) if isinstance(year, int) else []
+            ctx["filing"] = get_filing_info(conn, year)
+            ctx["no_deposit"] = no_deposit_approval(conn, year)
+        ctx["accruals"] = list_accruals(conn, year)
+        ctx["accrual_drift"] = accrual_drift_audit(conn, year)
         ctx["accounts"] = list_accounts(conn, active_only=True)
-        ctx["wage_redist"] = get_wage_redistribution(conn, year) if isinstance(year, int) else None
+        ctx["wage_redist"] = get_wage_redistribution(conn, year)
         # "Did this company pay wages this year?" — a fact the books cannot show
         # (a company without staff still pays the social secretariat on 62), so
         # the year-end page is where it gets answered.
-        ctx["no_payroll_declaration"] = (
-            load_no_payroll_declaration(conn, year) if isinstance(year, int) else None
-        )
-        ctx["class62_activity"] = (
-            class62_activity(conn, year).get(year) if isinstance(year, int) else None
-        )
+        ctx["no_payroll_declaration"] = load_no_payroll_declaration(conn, year)
+        ctx["class62_activity"] = class62_activity(conn, year).get(year)
         ctx["accounts_62x"] = [
             a for a in ctx["accounts"] if a.code.startswith("62") and a.code != "62"
         ]
         ctx["accounts_45x"] = [
             a for a in ctx["accounts"] if a.code.startswith("45") and a.code != "45"
         ]
-        if isinstance(year, int):
-            from komptine.biztax import exercise_for_year
-            from komptine.exceptions import KomptineError
-            from komptine.year_close import wage_reconciliation
-
-            ctx["wage_debug"] = _compute_wage_debug(conn, year, ctx["wage_redist"])
-            # The ventilation is one year-end entry covering the whole fiscal
-            # exercise, so the 62 balance only nets to zero over that window —
-            # a member year of a merged long first exercise read on its own
-            # shows the other half's residual as a gap.
-            exercise = exercise_for_year(conn, year)
-            ctx["balance_62"] = str(
-                _class62_balance(
-                    conn, exercise_start(conn, exercise[0]), exercise_end(conn, exercise[-1])
-                )
+        ctx["wage_debug"] = _compute_wage_debug(conn, year, ctx["wage_redist"])
+        # The ventilation is one year-end entry covering the whole fiscal
+        # exercise, so the 62 balance only nets to zero over that window —
+        # a member year of a merged long first exercise read on its own
+        # shows the other half's residual as a gap.
+        exercise = exercise_for_year(conn, year)
+        ctx["balance_62"] = str(
+            _class62_balance(
+                conn, exercise_start(conn, exercise[0]), exercise_end(conn, exercise[-1])
             )
-            try:
-                # No from_date: wage_reconciliation resolves the same exercise
-                # window itself, and keys waivers to the exercise's end year.
-                ctx["wage_recon"] = wage_reconciliation(conn, year)
-            except KomptineError:
-                ctx["wage_recon"] = None  # no payroll entity configured
-        else:
-            ctx["wage_debug"] = None
-            ctx["balance_62"] = "0"
-            ctx["wage_recon"] = None
+        )
+        try:
+            # No from_date: wage_reconciliation resolves the same exercise
+            # window itself, and keys waivers to the exercise's end year.
+            ctx["wage_recon"] = wage_reconciliation(conn, year)
+        except KomptineError:
+            ctx["wage_recon"] = None  # no payroll entity configured
         return templates.TemplateResponse(request, "year_end.html", context=ctx)
     finally:
         conn.close()
