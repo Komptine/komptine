@@ -199,6 +199,85 @@ def test_an_original_moved_to_another_quarter_releases_its_copy_or_blocks(books,
     assert result.grids["54"] == Decimal("210.00")
 
 
+def _exclude(client, file_id):
+    response = client.patch(
+        f"/documents/{file_id}",
+        json={"not_invoice_or_assimilated": True, "not_invoice_reason": "a quote"},
+    )
+    assert response.status_code == 200, response.text
+
+
+def test_a_quote_excluded_after_the_scan_blocks_its_copy_until_decided(books, connect, client):
+    """A quote and its invoice, one day, one customer, one amount, neither numbered: the
+    invoice is marked the quote's copy. Once the quote is marked as not an invoice, the 210.00
+    of VAT on the invoice left the return (54 at 0.00, even after a new scan). The copy now
+    blocks until a human decides: the scan cannot tell a second scan of the quote from the
+    invoice it announced, and keeps the mark."""
+    from komptine.documents import clear_duplicate_mark
+
+    _post(books, connect, client, FIRST, None)
+    _post(books, connect, client, SECOND, None)
+    assert get_document(books, SECOND).duplicate_of == FIRST
+    _exclude(client, FIRST)
+
+    for _ in range(2):
+        result = prepare_return(books, 2026, 3)
+        (blocker,) = [b for b in result.blockers if b.code == "stale_duplicate"]
+        assert blocker.document_id == SECOND and FIRST in str(blocker.message)
+        with pytest.raises(ValidationError, match="has blockers"):
+            export_return(
+                books,
+                2026,
+                3,
+                username="agent",
+                refund=None,
+                client_listing_nihil=None,
+                today=datetime.date(2026, 10, 1),
+            )
+        detect_duplicates(books)
+        books.commit()
+        assert get_document(books, SECOND).duplicate_of == FIRST
+
+    clear_duplicate_mark(books, SECOND, username="agent", reason="the invoice the quote announced")
+    books.commit()
+    detect_duplicates(books)  # an excluded quote is no original: the invoice stays live
+    books.commit()
+    assert get_document(books, SECOND).duplicate_of is None
+    result = prepare_return(books, 2026, 3)
+    assert not result.blockers
+    assert result.grids["54"] == Decimal("210.00")
+
+
+def test_a_second_scan_of_an_excluded_quote_is_excluded_too(books, connect, client):
+    """The quote excluded before its second scan arrives: the scan is marked its copy and
+    blocks; the same paper, it is excluded too, and the return has nothing to declare."""
+    _post(books, connect, client, FIRST, None)
+    _exclude(client, FIRST)
+    _post(books, connect, client, SECOND, None)
+    assert get_document(books, SECOND).duplicate_of == FIRST
+    assert "stale_duplicate" in {b.code for b in prepare_return(books, 2026, 3).blockers}
+
+    _exclude(client, SECOND)
+    result = prepare_return(books, 2026, 3)
+    assert not result.blockers
+    assert result.grids.get("54", Decimal("0")) == Decimal("0")
+
+
+def test_a_deliberate_mark_on_an_excluded_quote_stands(books, connect, client):
+    """An audited mark is a decision: a second scan of the quote marked by hand blocks
+    nothing."""
+    from komptine.documents import clear_duplicate_mark, mark_duplicate
+
+    _post(books, connect, client, FIRST, None)
+    _post(books, connect, client, SECOND, None)
+    _exclude(client, FIRST)
+    clear_duplicate_mark(books, SECOND, username="agent", reason="to decide")
+    mark_duplicate(books, SECOND, FIRST, username="agent", reason="a second scan of the quote")
+    books.commit()
+
+    assert "stale_duplicate" not in {b.code for b in prepare_return(books, 2026, 3).blockers}
+
+
 def test_a_deliberate_mark_across_dates_stands(books, connect, client):
     """An audited mark is a decision: the return reads it as the human left it."""
     from komptine.documents import mark_duplicate

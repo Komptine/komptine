@@ -126,6 +126,107 @@ def test_a_stale_duplicate_mark_on_a_purchase_warns(books):
     assert [w.document_id for w in result.warnings if w.code == "stale_duplicate"] == [copy]
 
 
+def _scan(conn):
+    from komptine.documents import detect_duplicates
+
+    detect_duplicates(conn)
+    conn.commit()
+
+
+def test_a_purchase_credit_note_whose_original_moved_blocks(books):
+    """A purchase credit note left out is VAT due undeclared (63): its automatic mark, no
+    longer held once the original moved to October, blocks until the scan runs again."""
+    books.doc("purchase_invoice", [("0.21", "400.00", "84.00", "82")], entity=books.supplier)
+    lines = [("0.21", "100.00", "21.00", "82")]
+    original = books.doc("credit_note_purchase_reversal", lines, entity=books.supplier)
+    copy = books.doc("credit_note_purchase_reversal", lines, entity=books.supplier)
+    _scan(books.conn)
+    assert prepare_return(books.conn, *Q3).grids["63"] == Decimal("21.00")
+    books.conn.execute(
+        "UPDATE documents SET document_date = '2026-10-02' WHERE id = ?", (original,)
+    )
+    books.conn.commit()
+
+    result = prepare_return(books.conn, *Q3)
+    assert [b.document_id for b in result.blockers if b.code == "stale_duplicate"] == [copy]
+    assert result.grids["63"] == Decimal("0")
+
+    _scan(books.conn)
+    result = prepare_return(books.conn, *Q3)
+    assert "stale_duplicate" not in {b.code for b in result.blockers}
+    assert result.grids["63"] == Decimal("21.00")
+
+
+def test_a_reverse_charged_purchase_whose_original_moved_blocks(books):
+    """A reverse-charged purchase declares VAT due (55) which 59 may not deduct in full:
+    left out for nothing, it blocks like a sale."""
+    lines = [("0", "1000.00", "0", "88")]
+    original = books.doc("purchase_invoice", lines, entity=books.eu_supplier)
+    copy = books.doc("purchase_invoice", lines, entity=books.eu_supplier)
+    _scan(books.conn)
+    books.conn.execute(
+        "UPDATE documents SET document_date = '2026-10-02' WHERE id = ?", (original,)
+    )
+    books.conn.commit()
+
+    result = prepare_return(books.conn, *Q3)
+    assert [b.document_id for b in result.blockers if b.code == "stale_duplicate"] == [copy]
+
+
+def test_a_purchase_credit_note_whose_original_is_excluded_blocks_until_decided(books):
+    """The original marked as not an invoice since: the copy is a second scan of it, or a
+    credit note of its own. The scan cannot tell and keeps the mark; the return blocks until
+    a human clears it (or excludes the copy too)."""
+    from komptine.documents import (
+        clear_duplicate_mark,
+        get_document,
+        set_not_invoice_or_assimilated,
+    )
+
+    books.doc("purchase_invoice", [("0.21", "400.00", "84.00", "82")], entity=books.supplier)
+    lines = [("0.21", "100.00", "21.00", "82")]
+    original = books.doc("credit_note_purchase_reversal", lines, entity=books.supplier)
+    copy = books.doc("credit_note_purchase_reversal", lines, entity=books.supplier)
+    _scan(books.conn)
+    assert get_document(books.conn, copy).duplicate_of == original
+    set_not_invoice_or_assimilated(
+        books.conn, original, value=True, username="tester", reason="a statement of account"
+    )
+    books.conn.commit()
+
+    for _ in range(2):  # the scan keeps the mark: nothing in it tells which paper it is
+        result = prepare_return(books.conn, *Q3)
+        assert [b.document_id for b in result.blockers if b.code == "stale_duplicate"] == [copy]
+        assert result.grids["63"] == Decimal("0")
+        _scan(books.conn)
+
+    clear_duplicate_mark(books.conn, copy, username="tester", reason="a credit note of its own")
+    books.conn.commit()
+    _scan(books.conn)
+    assert get_document(books.conn, copy).duplicate_of is None
+    result = prepare_return(books.conn, *Q3)
+    assert not result.blockers
+    assert result.grids["63"] == Decimal("21.00")
+
+
+def test_a_purchase_whose_original_is_excluded_warns(books):
+    """Left out, a purchase invoice is a deduction not taken: a warning, no blocker."""
+    from komptine.documents import set_not_invoice_or_assimilated
+
+    lines = [("0.21", "100.00", "21.00", "82")]
+    original = books.doc("purchase_invoice", lines, entity=books.supplier)
+    copy = books.doc("purchase_invoice", lines, entity=books.supplier)
+    _scan(books.conn)
+    set_not_invoice_or_assimilated(
+        books.conn, original, value=True, username="tester", reason="a quote"
+    )
+    books.conn.commit()
+
+    result = prepare_return(books.conn, *Q3)
+    assert "stale_duplicate" not in {b.code for b in result.blockers}
+    assert [w.document_id for w in result.warnings if w.code == "stale_duplicate"] == [copy]
+
+
 @pytest.mark.parametrize("closed, effective", [(False, "2026-01-01"), (True, None)])
 def test_exemption_keeps_prior_invoice_quarters_without_a_filing(db_conn, closed, effective):
     from komptine.company import set_company

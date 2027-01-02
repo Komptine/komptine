@@ -2677,6 +2677,7 @@
     "by {user}": "par {user}",
     "categories needing no invoice": "catégories ne nécessitant pas de facture",
     "check the invoice numbers and duplicate status of this sale and {other} before filing. Rescan duplicates after correcting a number.": "vérifiez les numéros de facture et le statut de doublon de cette vente et de {other} avant le dépôt. Relancez la détection des doublons après avoir corrigé un numéro.",
+    "marked a duplicate of {original}, which is marked as not an invoice since: mark this one as not an invoice too if it is the same paper, or clear its mark (`komptine doc clear-duplicate`) if it is an invoice of its own": "marqué doublon de {original}, marqué depuis comme n'étant pas une facture : marquez celui-ci aussi comme n'étant pas une facture si c'est le même papier, ou levez sa marque (`komptine doc clear-duplicate`) si c'est une facture à part entière",
     "marked a duplicate of {original}, which no longer has its date, amount, party or kind: run `komptine doc detect-dupes` again, or mark it by hand if it is the same pièce": "marqué doublon de {original}, qui n'a plus sa date, son montant, sa partie ou sa nature : relancez `komptine doc detect-dupes`, ou marquez-le à la main si c'est la même pièce",
     "closed {date}": "clôturé {date}",
     "closing\u0004Close": "Clôture",
