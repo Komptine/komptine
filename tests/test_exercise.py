@@ -421,6 +421,49 @@ def test_a_reused_entry_id_linked_in_the_same_second_is_not_a_closing_link(db_co
     assert load_company(db_conn)["financial_year_end"] == "06-30"
 
 
+@pytest.mark.parametrize("by_hand", [True, False], ids=["audited", "unaudited"])
+def test_a_closing_entry_booked_again_in_the_same_second_keeps_its_origin(db_conn, by_hand):
+    """Booked unpaid, the closing entry deleted, booked unpaid again on the same id, all in one
+    second: the deletion came before the second booking, which keeps its protection."""
+    from komptine import open_items
+    from komptine.journal import delete_entry_by_hand, delete_journal_entry
+
+    _calendar_trade(db_conn)
+    ((_doc, first),) = open_items.book_unpaid(db_conn, 2025, username="test").booked
+    if by_hand:
+        delete_entry_by_hand(db_conn, first, username="test", reason="booked again")
+    else:
+        delete_journal_entry(db_conn, first, "rebooked", deleted_by="test")
+    db_conn.commit()
+    ((_doc, again),) = open_items.book_unpaid(db_conn, 2025, username="test").booked
+    assert again == first  # the id is given again
+
+    assert _migrate_origins(db_conn) == {"s1": "book_unpaid"}
+    assert open_items.closing_link_hold(db_conn, again, "s1") is not None
+    assert open_items.book_unpaid(db_conn, 2025, username="test").booked == []
+
+
+def test_a_closing_entry_booked_twice_then_deleted_in_the_same_second_leaves_nothing(db_conn):
+    """Each closing entry on that id was deleted, the last one too: the link on the entry that
+    holds the id now was written by hand."""
+    from komptine import open_items
+    from komptine.journal import delete_journal_entry
+
+    _calendar_trade(db_conn)
+    for _ in range(2):
+        ((_doc, closing),) = open_items.book_unpaid(db_conn, 2025, username="test").booked
+        delete_journal_entry(db_conn, closing, "rebooked", deleted_by="test")
+        db_conn.commit()
+    manual = _book(db_conn, "2025-06-10", "400", "703", "1210.00")
+    assert manual == closing
+    db_conn.execute(
+        "INSERT INTO entry_document_links (entry_id, document_id, allocated_amount, vat_date) "
+        "VALUES (?, 's1', '1210.00', '2025-06-10')",
+        (manual,),
+    )
+    assert _migrate_origins(db_conn) == {"s1": None}
+
+
 def test_a_closing_link_unlinked_and_linked_again_in_the_same_second_is_an_ordinary_one(db_conn):
     """The link the human wrote again is theirs: a fresh database records no origin for it."""
     from komptine import open_items

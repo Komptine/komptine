@@ -9,10 +9,13 @@ ALTER TABLE entry_document_links ADD COLUMN origin TEXT;
 -- the invoice, in the transaction that wrote the link. The link is still that one unless
 -- something removed it since, and the audit's own order (its ids, never its one-second
 -- clock) says what came after: the entry deleted by hand, the link unlinked, the invoice
--- voided. A deletion the audit does not hold leaves its entry_deletions row: later by the
--- clock, or in the same second and of that closing entry (its date and its description).
--- A link written by hand again, on the same entry or on an entry id given again, stays NULL,
--- as a new database records it.
+-- voided. A deletion by hand is in the audit, so its order alone places it: one before the
+-- latest booking never undoes that booking, whatever the clock says. A deletion the audit does
+-- not hold leaves only its entry_deletions row: later by the clock, it came after; in the same
+-- second, the clock cannot tell, and the count does: each closing entry on an id is deleted
+-- before the next takes it, so the entry holding the id now is a closing one while the closing
+-- entries deleted from it are fewer than those booked on it. A link written by hand again, on
+-- the same entry or on an entry id given again, stays NULL, as a new database records it.
 UPDATE entry_document_links SET origin = 'book_unpaid'
 WHERE origin IS NULL AND EXISTS (
     SELECT 1 FROM audit_log a
@@ -36,9 +39,23 @@ WHERE origin IS NULL AND EXISTS (
       AND NOT EXISTS (
           SELECT 1 FROM entry_deletions x
           WHERE x.original_entry_id = entry_document_links.entry_id
+            -- a deletion by hand: its audit row placed it above
+            AND NOT EXISTS (
+                SELECT 1 FROM audit_log h
+                WHERE h.entity_type = 'journal_entry' AND h.action = 'delete'
+                  AND h.entity_id = x.original_entry_id
+                  AND h.username IS x.deleted_by
+                  AND json_extract(h.changes, '$.reason.new') = x.reason
+            )
             AND (x.deleted_at > a.created_at
                  OR (x.deleted_at = a.created_at
-                     AND x.entry_date = json_extract(a.changes, '$.closing.new')
-                     AND x.description LIKE 'Unpaid on %'))
+                     AND x.description LIKE 'Unpaid on %'
+                     AND (SELECT COUNT(*) FROM entry_deletions y
+                          WHERE y.original_entry_id = x.original_entry_id
+                            AND y.description LIKE 'Unpaid on %')
+                         >= (SELECT COUNT(*) FROM audit_log c
+                             WHERE c.action = 'book_unpaid' AND c.entity_type = 'document'
+                               AND json_extract(c.changes, '$.entry_id.new')
+                                   = x.original_entry_id)))
       )
 );
