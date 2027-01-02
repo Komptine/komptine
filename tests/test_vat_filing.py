@@ -757,6 +757,29 @@ def connect(tmp_path, monkeypatch):
     return _connect
 
 
+@pytest.mark.parametrize("quarter", ["0000-Q1", "1900-Q4", "9999-Q2"])
+def test_a_quarter_outside_the_vat_years_is_refused(db_conn, quarter):
+    """Well formed but no VAT year: refused as such, never a crash (HTTP 500)."""
+    from komptine.vat_filing import end_vat_filing
+
+    with pytest.raises(ValidationError, match="a VAT year from"):
+        enable_vat_filing(db_conn, start=quarter, basis="test", username="t")
+    enable_vat_filing(db_conn, start="2026-Q1", basis="test", username="t")
+    with pytest.raises(ValidationError, match="a VAT year from"):
+        end_vat_filing(db_conn, from_quarter=quarter, basis="test", username="t")
+
+
+def test_the_api_answers_400_for_such_a_quarter(connect):
+    from fastapi.testclient import TestClient
+
+    from komptine.api import create_app
+
+    with TestClient(create_app()) as client:
+        answer = client.post("/vat/filing-mode", json={"start": "0000-Q1", "basis": "new"})
+    assert answer.status_code == 400, answer.text
+    assert "a VAT year from" in answer.json()["detail"]
+
+
 def test_cli(connect):
     runner = CliRunner()
     assert "filed outside Komptine" in runner.invoke(main, ["vat", "filing-mode"]).output
