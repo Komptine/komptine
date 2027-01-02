@@ -216,16 +216,29 @@ def vat_reverse_charge_rounding(snapshot: CurrentSnapshot) -> str:
     Recorded from this release on: ``"day"``. Before it, the release tells. #110
     recorded the payment's date and rounded the line instalment by instalment:
     ``"instalment"``. #106 recorded nothing, counted that VAT on the payment's date and
-    rounded each year's instalments on their own: ``"year"``. Only the payment's date
-    puts such a line's instalments on different days: under another form every
-    instalment has one day, and the roundings read alike.
+    rounded each year's instalments on their own: ``"year"``, which settling records
+    with the payment's date (:func:`settle_vat_before_books_form`); until then such a
+    snapshot reads as the document's date. Only the payment's date puts such a line's
+    instalments on different days: under another form every instalment has one day,
+    and the roundings read alike.
     """
     recorded = snapshot.metadata.get(VAT_REVERSE_CHARGE_ROUNDING_KEY)
     if recorded is not None:
         return str(recorded)
-    if snapshot.metadata.get(VAT_BEFORE_BOOKS_KEY) == "payment":
-        return "instalment"
-    return "year" if vat_before_books_form(snapshot) == "payment" else "day"
+    return "instalment" if snapshot.metadata.get(VAT_BEFORE_BOOKS_KEY) == "payment" else "day"
+
+
+#: The rounding a snapshot that records nothing was frozen with on the payment's date: #106's.
+_UNRECORDED_PAYMENT_ROUNDING = "year"
+
+
+def _unrecorded_sql() -> str:
+    """A snapshot's metadata records neither the form nor the rounding."""
+    meta = "COALESCE(metadata_json, '{}')"
+    return (
+        f"json_extract({meta}, '$.{VAT_BEFORE_BOOKS_KEY}') IS NULL "
+        f"AND json_extract({meta}, '$.{VAT_REVERSE_CHARGE_ROUNDING_KEY}') IS NULL"
+    )
 
 
 def _closed_iso(snapshot: CurrentSnapshot) -> str | None:
@@ -357,6 +370,13 @@ def _differences_in(conn: Connection, year: int, form: str) -> frozenset:
     nothing kept (:func:`_current_differences`)."""
     conn.execute("SAVEPOINT vat_before_books_form")
     try:
+        if form == "payment":  # one that records nothing was #106's, with its rounding
+            conn.execute(
+                "UPDATE year_snapshots SET metadata_json = "
+                "json_set(COALESCE(metadata_json, '{}'), '$.' || ?, ?) "
+                f"WHERE superseded_at IS NULL AND {_unrecorded_sql()}",
+                (VAT_REVERSE_CHARGE_ROUNDING_KEY, _UNRECORDED_PAYMENT_ROUNDING),
+            )
         conn.execute(
             "UPDATE year_snapshots SET metadata_json = "
             "json_set(COALESCE(metadata_json, '{}'), '$.' || ?, ?) WHERE superseded_at IS NULL",
@@ -400,20 +420,32 @@ def _record_vat_before_books_form(
 ) -> None:
     from komptine.audit import log_audit
 
+    changes: dict = {VAT_BEFORE_BOOKS_KEY: {"old": old, "new": form}, "basis": {"new": basis}}
+    if form == "payment":
+        # #106 recorded nothing: its payment's date came with its rounding, kept with it.
+        unrecorded = conn.execute(
+            "SELECT 1 FROM year_snapshots WHERE year = ? AND superseded_at IS NULL "
+            f"AND {_unrecorded_sql()}",
+            (year,),
+        ).fetchone()
+        if unrecorded:
+            conn.execute(
+                "UPDATE year_snapshots SET metadata_json = "
+                "json_set(COALESCE(metadata_json, '{}'), '$.' || ?, ?) "
+                "WHERE year = ? AND superseded_at IS NULL",
+                (VAT_REVERSE_CHARGE_ROUNDING_KEY, _UNRECORDED_PAYMENT_ROUNDING, year),
+            )
+            changes[VAT_REVERSE_CHARGE_ROUNDING_KEY] = {
+                "old": None,
+                "new": _UNRECORDED_PAYMENT_ROUNDING,
+            }
     conn.execute(
         "UPDATE year_snapshots SET metadata_json = "
         "json_set(COALESCE(metadata_json, '{}'), '$.' || ?, ?) "
         "WHERE year = ? AND superseded_at IS NULL",
         (VAT_BEFORE_BOOKS_KEY, form, year),
     )
-    log_audit(
-        conn,
-        username,
-        "set_vat_before_books_form",
-        "year_snapshot",
-        year,
-        {VAT_BEFORE_BOOKS_KEY: {"old": old, "new": form}, "basis": {"new": basis}},
-    )
+    log_audit(conn, username, "set_vat_before_books_form", "year_snapshot", year, changes)
 
 
 def _told_by_figures(conn: Connection, year: int) -> str | None:

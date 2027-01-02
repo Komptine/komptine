@@ -470,6 +470,10 @@ def test_a_year_closed_by_106_keeps_its_own_rounding(db_conn, monkeypatch):
     _payment(db_conn, "rc", "2025-03-05", "-20.03")
     db_conn.commit()
     _close_as(db_conn, monkeypatch, 2024, CLOSED_BY_106, "payment", rounding="year")
+    assert vat_before_books_unsettled(db_conn) == [2024]  # #106 recorded nothing
+    assert settle_vat_before_books_form(db_conn, 2024, username="test") == "payment"
+    db_conn.commit()
+    assert _form_of(db_conn, 2024) == "payment"
 
     forms = vat_before_books_forms(current_snapshots(db_conn))
     assert [(f["year"], f["rounding"]) for f in forms] == [(2024, "year")]
@@ -497,8 +501,21 @@ def test_a_later_year_takes_the_cent_a_year_closed_by_106_left(db_conn, monkeypa
     _payment(db_conn, "rc", "2024-03-05", "-32.50")
     _payment(db_conn, "rc", "2025-03-05", "-32.50")
     db_conn.commit()
-    _close_as(db_conn, monkeypatch, 2024, CLOSED_BY_106, "payment", rounding="year")
+    _close_as(db_conn, monkeypatch, 2024, CLOSED_BY_106, "payment", recorded="payment")
     _close_as(db_conn, monkeypatch, 2025, CLOSED_BY_106, "payment", rounding="year")
+    db_conn.execute(  # #106 recorded nothing, and closed 2025 with 2024 as it was
+        "UPDATE year_snapshots SET metadata_json = json_remove(metadata_json, '$.' || ?)",
+        (VAT_BEFORE_BOOKS_KEY,),
+    )
+    db_conn.commit()
+    assert settle_vat_before_books_form(db_conn, 2025, username="test") == "payment"
+    db_conn.commit()
+    assert [
+        (f["year"], f["rounding"]) for f in vat_before_books_forms(current_snapshots(db_conn))
+    ] == [
+        (2024, "year"),
+        (2025, "year"),
+    ]
     assert sum(_by_account(db_conn, "2025-01-01", "2025-12-31").values()) == Decimal("-6.82")
     assert integrity_check(db_conn, 2025)["is_clean"]
 
