@@ -3544,6 +3544,7 @@ def dna_report(
             get_vehicle,
             inactive_car_rule_applies,
             is_fuel_account,
+            period_start_year,
             vehicle_account_mappings,
             year_account_vehicles,
         )
@@ -3574,7 +3575,7 @@ def dna_report(
                             other_costs += share
             red = benefit_base_reduction(
                 get_vehicle(conn, vid),
-                year,
+                period_start_year(conn, year),
                 benefit.atn_amount,
                 fuel_costs=fuel_costs,
                 other_costs=other_costs,

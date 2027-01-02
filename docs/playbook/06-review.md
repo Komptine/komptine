@@ -58,10 +58,13 @@ rates below are those in force in 2025: check each for the year you keep.
 
 - **Look for:** vehicle purchase, leasing, fuel cards, insurance, car washes.
 - **Rule:** a passenger car's VAT is deductible at most 50 % (art. 45 §2 CTVA); its costs are
-  deductible according to its CO2 emissions and order date (art. 66 CIR92); private use is a benefit
-  in kind (art. 36 §2 CIR92). A light commercial vehicle (N1 registration) used only for work avoids
-  these limits. Its actual use decides, not its registration: record the facts that show it (its
-  fittings, a logbook, the director's own private vehicle).
+  deductible according to its CO2 emissions and order date (art. 66 CIR92), at one rate for the whole
+  taxable period, set by the year the period begins in; private use is a benefit in kind (art. 36 §2
+  CIR92). A car with CO2 emissions ordered from 1 January 2026 in a period that began before is
+  deducted at 0 %, a reading the law leaves open: the fill sheet lists it as a blocker, for the human
+  to confirm in the handover (step 09). A light commercial vehicle (N1 registration) used only for
+  work avoids these limits. Its actual use decides, not its registration: record the facts that show
+  it (its fittings, a logbook, the director's own private vehicle).
 - **Do:** register the vehicle in komptine (`/vehicles`, `fa set-vehicle`), record its category and
   use; keep the registration certificate.
 
