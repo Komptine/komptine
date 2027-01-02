@@ -443,6 +443,76 @@ def test_a_closing_entry_booked_again_in_the_same_second_keeps_its_origin(db_con
     assert open_items.book_unpaid(db_conn, 2025, username="test").booked == []
 
 
+def test_a_bank_entry_named_like_a_closing_one_is_no_closing_entry(db_conn):
+    """A bank entry whose description reads « Unpaid on … », unbooked, its id then taken by the
+    closing entry, in one second: its deletion is no deleted closing entry."""
+    from komptine import open_items
+    from komptine.journal import delete_journal_entry
+
+    _calendar_trade(db_conn)
+    tx = db_conn.execute(
+        "INSERT INTO bank_transactions (bank_account, tx_date, booking_date, amount, "
+        "counterparty_name, bank_ref, import_batch, account_code, entity_id) "
+        "VALUES ('BE-TEST', '2025-11-03', '2025-11-03', '-50.00', 'Beta', 'R9', 'b', '550', 1)"
+    ).lastrowid
+    bank_entry = create_journal_entry(
+        db_conn,
+        date="2025-11-03",
+        journal_code="FIN",
+        description="Unpaid on 2025-12-31: reminder fee",
+        lines=[
+            JournalEntryLine("400", D("50.00"), D("0")),
+            JournalEntryLine("550", D("0"), D("50.00")),
+        ],
+        bank_transaction_id=tx,
+    )
+    delete_journal_entry(db_conn, bank_entry, "Unbook: attribution removed")
+    db_conn.commit()
+    ((_doc, closing),) = open_items.book_unpaid(db_conn, 2025, username="test").booked
+    assert closing == bank_entry  # the id is given again
+
+    assert _migrate_origins(db_conn) == {"s1": "book_unpaid"}
+    assert open_items.closing_link_hold(db_conn, closing, "s1") is not None
+    assert open_items.book_unpaid(db_conn, 2025, username="test").booked == []
+
+
+@pytest.mark.parametrize("link_by_hand", [True, False], ids=["link-audited", "link-unaudited"])
+def test_one_audited_deletion_accounts_for_one_deletion_only(db_conn, link_by_hand):
+    """An entry deleted by hand, the closing entry booked on its id and deleted by a writer
+    that leaves no audit row, with the same name and reason, then a manual booking linked
+    there, in one second: the audit row answers for the first deletion alone."""
+    from komptine import open_items
+    from komptine.audit import log_audit
+    from komptine.journal import delete_entry_by_hand, delete_journal_entry
+
+    _calendar_trade(db_conn)
+    earlier = _book(db_conn, "2025-05-02", "604", "440", "10.00")
+    delete_entry_by_hand(db_conn, earlier, username="test", reason="wrong entry")
+    db_conn.commit()
+    ((_doc, closing),) = open_items.book_unpaid(db_conn, 2025, username="test").booked
+    assert closing == earlier
+    delete_journal_entry(db_conn, closing, "wrong entry", deleted_by="test")
+    manual = _book(db_conn, "2025-06-10", "400", "703", "1210.00")
+    assert manual == closing
+    db_conn.execute(
+        "INSERT INTO entry_document_links (entry_id, document_id, allocated_amount, vat_date) "
+        "VALUES (?, 's1', '1210.00', '2025-06-10')",
+        (manual,),
+    )
+    if link_by_hand:
+        log_audit(
+            db_conn,
+            "test",
+            "create",
+            "entry_document_link",
+            manual,
+            {"entry_id": {"old": None, "new": manual}, "document_id": {"old": None, "new": "s1"}},
+        )
+
+    assert _migrate_origins(db_conn) == {"s1": None}
+    assert open_items.closing_link_hold(db_conn, manual, "s1") is None
+
+
 def test_a_closing_entry_booked_twice_then_deleted_in_the_same_second_leaves_nothing(db_conn):
     """Each closing entry on that id was deleted, the last one too: the link on the entry that
     holds the id now was written by hand."""
