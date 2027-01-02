@@ -976,12 +976,42 @@ def _vehicle_disposal_blockers(conn, exercise: tuple[int, ...], blockers: list[s
     recorded price or an undefined ratio, and a gain — its untaxed share has
     no code komptine knows how to place, so it is stated rather than guessed.
     """
-    from komptine.vehicles import vehicle_disposals
+    from komptine.vehicles import period_start_year, vehicle_disposals
 
     for y in exercise:
         disposals = vehicle_disposals(conn, y)
         blockers.extend(disposals.unresolved)
         for d in disposals.computed:
+            # The ratio reads a 0 % the law leaves open, of a period before this exercise
+            # (one of this exercise is already flagged, _vehicle_rate_blockers).
+            earlier = [open_year for open_year in d.open_rate_years if open_year not in exercise]
+            if earlier:
+                blockers.append(
+                    M_(
+                        "Vehicle {asset} (asset #{asset_id}), disposed of on {date}: its"
+                        " depreciation of {years}, in the taxable period that began in {start},"
+                        " was accepted at the 0 % of a car with CO2 emissions ordered from 1"
+                        " January 2026 (ordered on {ordered}; loi du 25.11.2021, art. 3, 5°),"
+                        " which art. 12 of that law applies to the periods that begin on or"
+                        " after 1 January 2026. The result of the disposal is limited by that"
+                        " ratio (art. 66 §1 CIR92): have the rate confirmed before filing, or"
+                        " correct code 1205 by hand.",
+                        fr="Véhicule {asset} (actif #{asset_id}), cédé le {date} : ses"
+                        " amortissements de {years}, dans la période imposable commencée en"
+                        " {start}, ont été admis aux 0 % d'une voiture émettant du CO2"
+                        " commandée à partir du 1er janvier 2026 (commandée le {ordered} ; loi"
+                        " du 25.11.2021, art. 3, 5°), que l'art. 12 de cette loi applique aux"
+                        " périodes qui débutent au plus tôt le 1er janvier 2026. Le résultat de"
+                        " la cession est limité par ce rapport (art. 66 §1 CIR92) : faire"
+                        " confirmer le taux avant le dépôt, ou corriger le code 1205 à la main.",
+                        asset=d.asset_label,
+                        asset_id=d.asset_id,
+                        date=d.disposal_date,
+                        years=", ".join(str(open_year) for open_year in earlier),
+                        start=period_start_year(conn, earlier[0]),
+                        ordered=d.vehicle.regime_date,
+                    )
+                )
             if d.untaxed_gain > ZERO:
                 blockers.append(
                     M_(
@@ -1047,6 +1077,48 @@ def _vehicle_rate_blockers(conn, exercise: tuple[int, ...], blockers: list[str])
                 product=display_name(),
             )
         )
+
+
+def _deposited_provision_blocker(conn, year: int, fiscal, blockers: list[str]) -> None:
+    """Deposited accounts whose provision komptine now computes otherwise, unrecorded.
+
+    The 670/450 is computed on every read: a rule reaching an exercise whose accounts are
+    deposited, and whose return is still open, moves the provision the deposit carried,
+    and without a record of it (``filed_provision``) the deposited accounts move with it and
+    no later exercise takes the difference. The year-close snapshot holds what was frozen
+    (``year_close.snapshot_tax_provision``): named here, it is recorded by hand, on the
+    deposit's reference — a snapshot is komptine's own figure, not the deposit itself.
+    """
+    from komptine.biztax import load_filed_provision
+    from komptine.year_close import is_bnb_filed, snapshot_tax_provision
+
+    if not is_bnb_filed(conn, year) or load_filed_provision(conn, year) is not None:
+        return
+    deposited = snapshot_tax_provision(conn, year)
+    computed = fiscal.total_with_majoration.quantize(_Q)
+    if deposited is None or deposited == computed:
+        return
+    blockers.append(
+        M_(
+            "The annual accounts of {year} are deposited with a tax provision of {deposited}"
+            " (their year-close snapshot), and {product} now computes {computed} for the"
+            " exercise. Record the deposited provision before filing, on the deposit's"
+            " reference (komptine biztax set-filed-provision --year {year} --amount"
+            " {amount}): the deposited accounts keep it, and the first exercise not deposited"
+            " takes the difference.",
+            fr="Les comptes annuels de {year} sont déposés avec une provision pour impôt de"
+            " {deposited} (leur clôture d'exercice), et {product} calcule désormais {computed}"
+            " pour l'exercice. Enregistrer la provision déposée avant de déposer la"
+            " déclaration, sur la référence du dépôt (komptine biztax set-filed-provision"
+            " --year {year} --amount {amount}) : les comptes déposés la gardent, et le premier"
+            " exercice non déposé prend la différence.",
+            year=year,
+            deposited=biztax_amount(deposited),
+            computed=biztax_amount(computed),
+            amount=deposited,
+            product=display_name(),
+        )
+    )
 
 
 def _profit_sections(fiscal, profit_plus_dna: Decimal, blockers: list[str]):
@@ -2334,6 +2406,7 @@ def compute_fill_sheet(
     _manual_cadre_blockers(filing, blockers)
     _vehicle_disposal_blockers(conn, exercise, blockers)
     _vehicle_rate_blockers(conn, exercise, blockers)
+    _deposited_provision_blocker(conn, year, fiscal, blockers)
 
     # 1410: the whole result, the 1206 car-benefit share included (it is part
     # of 1240); the engine keeps that share out of ``non_tax_dna``. The change

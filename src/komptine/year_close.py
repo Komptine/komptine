@@ -723,6 +723,72 @@ def old_form_years(conn: Connection, rule: str) -> frozenset[int]:
     return frozenset(old)
 
 
+#: The ISoc computation rules an ISoc return records when it is marked filed
+#: (:func:`mark_biztax_filed`, ``annual_filings.biztax_rules``), and what each one changes.
+#: A filed return lacking one keeps the form it was filed with — every return recorded
+#: before this record, whatever its date (:func:`biztax_old_form_years`): a date says when
+#: a return was marked filed, not which computation it was filed from. Withdrawn and filed
+#: again, a return records the rules in force then.
+BIZTAX_RULES: dict[str, str] = {
+    # one art. 66 rate for every year of a taxable period (``vehicles.period_start_year``)
+    "car_rate_by_period": "a car's rate goes by the year its taxable period begins in",
+    # a shared vehicle account: each car's share at its own rate (``vehicles.car_cost_shares``)
+    "car_costs_shared_by_car": "a shared car account adds back what each car's share does",
+}
+
+
+def biztax_old_form_years(conn: Connection, rule: str) -> frozenset[int]:
+    """Calendar years of the exercises whose ISoc return is filed without ``rule``.
+
+    Such a return keeps the form it was filed with: its record (``biztax_rules``) lacks the
+    rule, or it has none — recorded before the record existed. Exercise-aware like
+    :func:`biztax_filed_calendar_years`: the member years of a long first exercise are
+    filed with its end year. A return not filed gets every rule.
+    """
+    if rule not in BIZTAX_RULES:
+        raise ValueError(f"unknown ISoc rule {rule!r}")
+    try:
+        rows = conn.execute(
+            "SELECT year, biztax_rules FROM annual_filings WHERE biztax_filed_at IS NOT NULL"
+        ).fetchall()
+    except Exception:
+        # A database the migration has not reached records no rules: every filed return
+        # lacks them (and a hand-built schema without the table has none filed).
+        return biztax_filed_calendar_years(conn, filed_before=None)
+    lacking = [
+        int(r["year"])
+        for r in rows
+        if r["biztax_rules"] is None or rule not in json.loads(r["biztax_rules"])
+    ]
+    if not lacking:
+        return frozenset()
+    from komptine.biztax import _pnl_year_group_map
+
+    groups = _pnl_year_group_map(conn)
+    return frozenset(y for year in lacking for y in groups.get(year, (year,)))
+
+
+def snapshot_tax_provision(conn: Connection, year: int) -> Decimal | None:
+    """The 670/450 provision the current snapshot of ``year`` froze for its own exercise.
+
+    The snapshot's whole tax charge less the prior-period catch-up it carried (a snapshot
+    frozen before the catch-up existed carries none). None without a snapshot, or one that
+    holds no provision. Read-time only: what a deposited exercise carried, for the fill
+    sheet to name when the provision komptine computes for it now differs and nothing
+    records the deposited one (``biztax.filed_provision``).
+    """
+    row = conn.execute(
+        "SELECT pnl_json FROM year_snapshots WHERE year = ? AND superseded_at IS NULL", (year,)
+    ).fetchone()
+    if row is None:
+        return None
+    pnl = json.loads(row["pnl_json"] or "{}")
+    if "tax_provision" not in pnl:
+        return None
+    catchup = Decimal(str(pnl["tax_catchup"])) if "tax_catchup" in pnl else Decimal("0")
+    return (Decimal(str(pnl["tax_provision"])) - catchup).quantize(Decimal("0.01"))
+
+
 def biztax_filed_calendar_years(conn: Connection, *, filed_before: str | None) -> frozenset[int]:
     """Every calendar year that belongs to an exercise whose ISoc return is filed.
 
@@ -779,16 +845,13 @@ def get_filing_info(conn: Connection, year: int) -> dict | None:
 
     Returns a dict with two nested stages, each ``None`` until that stage is
     filed: ``bnb`` ({filed_at, filed_by, reference, no_deposit}) and ``biztax``
-    ({filed_at, filed_by, reference}), plus a shared ``notes`` field.
+    ({filed_at, filed_by, reference, rules}), plus a shared ``notes`` field.
     ``bnb.no_deposit`` is None for a deposit and :func:`no_deposit_approval`'s
-    dict for a partnership's year approved without one.
+    dict for a partnership's year approved without one. ``biztax.rules`` lists the
+    ISoc rules the return was filed with (:data:`BIZTAX_RULES`), ``[]`` for a return
+    recorded before they were.
     """
-    row = conn.execute(
-        "SELECT year, bnb_filed_at, bnb_filed_by, bnb_reference, "
-        "biztax_filed_at, biztax_filed_by, biztax_reference, notes "
-        "FROM annual_filings WHERE year = ?",
-        (year,),
-    ).fetchone()
+    row = conn.execute("SELECT * FROM annual_filings WHERE year = ?", (year,)).fetchone()
     if row is None:
         return None
     return {
@@ -805,6 +868,10 @@ def get_filing_info(conn: Connection, year: int) -> dict | None:
             "filed_at": row["biztax_filed_at"],
             "filed_by": row["biztax_filed_by"],
             "reference": row["biztax_reference"],
+            # A database the migration has not reached records none.
+            "rules": json.loads(row["biztax_rules"] or "[]")
+            if "biztax_rules" in row.keys()  # noqa: SIM118 - a Row's `in` reads its values
+            else [],
         }
         if row["biztax_filed_at"]
         else None,
@@ -955,17 +1022,19 @@ def mark_biztax_filed(
             )
 
     now = datetime.datetime.now(datetime.UTC).isoformat()
+    # The rules the return was computed with: it keeps them once filed (BIZTAX_RULES).
+    rules = json.dumps(sorted(BIZTAX_RULES))
     if notes is not None:
         conn.execute(
             "UPDATE annual_filings SET biztax_filed_at = ?, biztax_filed_by = ?, "
-            "biztax_reference = ?, notes = ? WHERE year = ?",
-            (now, filed_by, reference, notes, year),
+            "biztax_reference = ?, biztax_rules = ?, notes = ? WHERE year = ?",
+            (now, filed_by, reference, rules, notes, year),
         )
     else:
         conn.execute(
             "UPDATE annual_filings SET biztax_filed_at = ?, biztax_filed_by = ?, "
-            "biztax_reference = ? WHERE year = ?",
-            (now, filed_by, reference, year),
+            "biztax_reference = ?, biztax_rules = ? WHERE year = ?",
+            (now, filed_by, reference, rules, year),
         )
     conn.commit()
     logger.info("mark_biztax_filed: year=%d by=%s", year, filed_by)
@@ -1012,7 +1081,7 @@ def withdraw_biztax_filing(conn: Connection, year: int, withdrawn_by: str) -> di
 
     conn.execute(
         "UPDATE annual_filings SET biztax_filed_at = NULL, biztax_filed_by = NULL, "
-        "biztax_reference = NULL WHERE year = ?",
+        "biztax_reference = NULL, biztax_rules = NULL WHERE year = ?",
         (year,),
     )
     conn.commit()

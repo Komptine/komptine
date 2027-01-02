@@ -792,7 +792,8 @@ CREATE TABLE IF NOT EXISTS annual_filings (
     biztax_filed_at TEXT,
     biztax_filed_by TEXT,
     biztax_reference TEXT,
-    notes TEXT
+    notes TEXT,
+    biztax_rules TEXT  -- JSON list of the ISoc rules the return was filed with (year_close.BIZTAX_RULES); NULL: none
 );
 
 CREATE TABLE IF NOT EXISTS wage_redistributions (

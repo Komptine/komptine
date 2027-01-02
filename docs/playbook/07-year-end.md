@@ -184,7 +184,7 @@ provisional until the human's yes: mark it in `decisions.md` and list it in the 
 | Fiscal losses carried into the first exercise komptine keeps | `uv run compta <slug> biztax set-opening-losses --year <year> --amount <code 1730> --basis "<the last return filed elsewhere>" --username agent` |
 | Prior-loss deduction barred (art. 206/3 §1 CIR92) | `uv run compta <slug> biztax set-loss-deduction --year <year> --blocked --basis "<the accroissement applied>" --reference <assessment> --username agent` |
 | Enrolled assessment (avertissement-extrait de rôle) | `uv run compta <slug> biztax set-enrolled-tax --year <year> --amount <amount> --reference <reference> --dispatch-date YYYY-MM-DD --username agent` |
-| Provision of an exercise already deposited | `uv run compta <slug> biztax set-filed-provision --year <year> --amount <amount> --basis "<the deposit's reference>" --username agent` |
+| Provision of an exercise already deposited (the fill sheet names it when komptine now computes another) | `uv run compta <slug> biztax set-filed-provision --year <year> --amount <amount> --basis "<the deposit's reference>" --username agent` |
 | An acquisition without a 275U category | `uv run compta <slug> fa set-category <asset_id> <category> --reason "<invoice evidence>" --username agent`. Choose `standard`, `digital`, `energy`, `patent` or `none` (excluded). |
 | An asset's art. 75, 3° verdict (use ceded to another) | `uv run compta <slug> fa set-art75 <asset_id> <verdict> --basis "<the pieces>" --username agent` |
 

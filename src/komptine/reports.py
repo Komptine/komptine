@@ -3356,7 +3356,13 @@ def dna_report(
         resolve_income_deductibility,
         resolve_vat_deductibility,
     )
-    from komptine.vehicles import vehicle_income_deductibility_overrides
+    from komptine.vehicles import (
+        car_cost_shares,
+        car_costs_by_car_apply,
+        period_start_year,
+        vehicle_income_deductibility_overrides,
+        year_account_vehicles,
+    )
 
     from_date, year_end = load_closing(conn).bounds(year)
     to_date = year_end if to_date is None or to_date > year_end else to_date
@@ -3368,6 +3374,14 @@ def dna_report(
         return _cache[cache_key]
 
     vehicle_overrides = vehicle_income_deductibility_overrides(conn, year)
+    # A vehicle-mapped account adds back what each car's share adds back, at the car's own
+    # rate (``vehicles.car_cost_shares``): the one allocation the benefit reduction below
+    # and the vehicle detail read too. A return filed without that rule keeps the account's
+    # average rate, rounded to the cent as it was then.
+    by_car = bool(vehicle_overrides) and car_costs_by_car_apply(conn, year)
+    car_takers = year_account_vehicles(conn, year) if by_car else {}
+    car_start_year = period_start_year(conn, year) if by_car else None
+    car_shares: list = []
     company_deductible = company_input_vat_deductible(conn, on_date=to_date)
     vat_overrides = load_vat_deductibility_overrides(conn)
     income_overrides = load_income_deductibility_overrides(conn)
@@ -3483,8 +3497,14 @@ def dna_report(
         vat_pct = resolve_vat_deductibility(
             acct, vat_overrides, on_date=to_date, company_deductible=company_deductible
         )
-        deductible = (expense * income_pct).quantize(Decimal("0.01"))
-        non_deductible = expense - deductible
+        if by_car and acct in vehicle_overrides:
+            shares = car_cost_shares(car_takers[acct], acct, expense, car_start_year)
+            car_shares.extend(shares)
+            non_deductible = sum((s.non_deductible_amount for s in shares), Decimal("0"))
+            deductible = expense - non_deductible
+        else:
+            deductible = (expense * income_pct).quantize(Decimal("0.01"))
+            non_deductible = expense - deductible
 
         rows.append(
             DnaReportRow(
@@ -3541,38 +3561,44 @@ def dna_report(
         from komptine.vehicles import (
             BENEFIT_REDUCTION_LABEL,
             benefit_base_reduction,
+            car_costs_of,
             get_vehicle,
             inactive_car_rule_applies,
             is_fuel_account,
-            period_start_year,
             vehicle_account_mappings,
-            year_account_vehicles,
         )
 
         benefit = load_car_benefit(conn, year)
         if benefit is not None and benefit.vehicle_id:
             vid = benefit.vehicle_id
-            if inactive_car_rule_applies(conn, year):
-                # A shared account is split among the cars taking its costs that
-                # year, the cars whose rates the override averages.
-                mappings = {
-                    acct: [v.id for v in cars]
-                    for acct, cars in year_account_vehicles(conn, year).items()
-                }
-            else:  # filed before the rule: every active car mapped to the account
-                mappings = vehicle_account_mappings(conn)
-            fuel_costs = other_costs = Decimal("0")
-            for r in rows:
-                if r.vehicle_id == vid:
-                    other_costs += r.expense_amount
-                elif r.vehicle_id is None and r.account_code in vehicle_overrides:
-                    vids = mappings.get(r.account_code, [])
-                    if vid in vids:
-                        share = r.expense_amount / len(vids)
-                        if is_fuel_account(r.account_code):
-                            fuel_costs += share
-                        else:
-                            other_costs += share
+            if by_car:
+                # The car's own shares and its depreciation, as the vehicle detail reads them.
+                depreciation = sum(
+                    (r.expense_amount for r in rows if r.vehicle_id == vid), Decimal("0")
+                )
+                fuel_costs, other_costs = car_costs_of(vid, car_shares, depreciation)
+            else:  # a return filed before the shares: the account's cost divided, unrounded
+                if inactive_car_rule_applies(conn, year):
+                    # A shared account is split among the cars taking its costs that
+                    # year, the cars whose rates the override averages.
+                    mappings = {
+                        acct: [v.id for v in cars]
+                        for acct, cars in year_account_vehicles(conn, year).items()
+                    }
+                else:  # filed before the rule: every active car mapped to the account
+                    mappings = vehicle_account_mappings(conn)
+                fuel_costs = other_costs = Decimal("0")
+                for r in rows:
+                    if r.vehicle_id == vid:
+                        other_costs += r.expense_amount
+                    elif r.vehicle_id is None and r.account_code in vehicle_overrides:
+                        vids = mappings.get(r.account_code, [])
+                        if vid in vids:
+                            share = r.expense_amount / len(vids)
+                            if is_fuel_account(r.account_code):
+                                fuel_costs += share
+                            else:
+                                other_costs += share
             red = benefit_base_reduction(
                 get_vehicle(conn, vid),
                 period_start_year(conn, year),
