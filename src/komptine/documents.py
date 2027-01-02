@@ -196,13 +196,14 @@ def create_internal_document(
 
     excl, vat, incl = derive_headline_from_vat_lines(vat_lines)
     composite_hash = compute_composite_hash(supplier_or_customer, document_number, document_date)
+    # A purchase from that party with the same number and date is another document.
     dup = conn.execute(
-        "SELECT id FROM documents WHERE composite_hash = ? AND is_void = 0",
-        (composite_hash,),
+        "SELECT id FROM documents WHERE composite_hash = ? AND document_type = ? AND is_void = 0",
+        (composite_hash, document_type),
     ).fetchone()
     if dup:
         raise ValidationError(
-            f"A live document with the same supplier/number/date already exists "
+            f"A live {document_type} with the same supplier/number/date already exists "
             f"({dup['id'][:12]}…): {supplier_or_customer} / {document_number} / {document_date}"
         )
 

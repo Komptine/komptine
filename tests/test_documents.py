@@ -2241,6 +2241,32 @@ def test_create_internal_document_is_deterministic_and_dedups(db_conn):
         create_internal_document(db_conn, **kwargs)
 
 
+def test_an_internal_sale_is_no_duplicate_of_a_purchase_with_the_same_key(db_conn):
+    """A supplier's invoice may carry the number and date of the company's own sale."""
+    from komptine.documents import create_internal_document
+    from komptine.utils import compute_composite_hash
+
+    db_conn.execute(
+        "INSERT INTO documents (id, composite_hash, document_type, supplier_or_customer, "
+        "document_number, document_date, amount_excl_vat, vat_amount, amount_incl_vat, "
+        "source_file) VALUES ('p1', ?, 'purchase_invoice', 'Participant', 'TICKET-1', "
+        "'2019-05-18', '100.00', '21.00', '121.00', 'f.pdf')",
+        (compute_composite_hash("Participant", "TICKET-1", "2019-05-18"),),
+    )
+    doc_id = create_internal_document(
+        db_conn,
+        document_type="sale_invoice",
+        supplier_or_customer="Participant",
+        document_number="TICKET-1",
+        document_date="2019-05-18",
+        vat_lines=_ticket_lines(),
+        description="Event ticket",
+        source_tag="event-ticket",
+    )
+    kinds = {r[0] for r in db_conn.execute("SELECT document_type FROM documents")}
+    assert doc_id and kinds == {"purchase_invoice", "sale_invoice"}
+
+
 def test_create_internal_document_requires_description(db_conn):
     from komptine.documents import create_internal_document
 
