@@ -3163,7 +3163,10 @@ def detach_voided_predecessor(conn: Connection, doc_id: str) -> list[tuple]:
 
     Raises ``ValidationError`` if journal entry lines still reference the
     document — a voided document must never be referenced by a posted entry,
-    so that state needs manual investigation, not silent unlinking.
+    so that state needs manual investigation, not silent unlinking — and if the
+    closing entry of an invoice booked unpaid still links it (``origin`` =
+    ``book_unpaid``): unlinked, the entry would keep its revenue or its charge, and
+    the document created again would be booked unpaid a second time.
     """
     import sqlite3 as _sqlite3
 
@@ -3181,6 +3184,21 @@ def detach_voided_predecessor(conn: Connection, doc_id: str) -> list[tuple]:
         raise ValidationError(
             f"Cannot replace voided document {doc_id}: {jel_count} journal "
             "entry line(s) still reference it — investigate before re-creating"
+        )
+    closing = [
+        str(r["entry_id"])
+        for r in conn.execute(
+            "SELECT entry_id FROM entry_document_links "
+            "WHERE document_id = ? AND origin = 'book_unpaid' ORDER BY entry_id",
+            (doc_id,),
+        ).fetchall()
+    ]
+    if closing:
+        raise ValidationError(
+            f"Cannot replace voided document {doc_id}: its closing entry "
+            f"{', '.join(closing)} books it unpaid at a closing date. Delete that entry first "
+            "(komptine journal delete <entry>): unlinked, it would keep its amount with no "
+            "invoice, and the document would be booked unpaid a second time"
         )
     notes = [
         (r["username"], r["comment"], r["created_at"])

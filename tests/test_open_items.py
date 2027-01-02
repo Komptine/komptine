@@ -817,6 +817,88 @@ def test_a_closing_entry_reclassified_keeps_its_invoice(served_books):
     assert open_items.book_unpaid(conn, YEAR, username=WHO).booked == []
 
 
+def _reclassify(conn, entry_id, old="400", new="290"):
+    """Move the entry's line on ``old`` to ``new``, by hand, as the journal writer does."""
+    lines = _lines(conn, entry_id=entry_id)
+    update_journal_entry(
+        conn,
+        entry_id,
+        lines[0][0],
+        "VEN",
+        "receivable due after one year",
+        [JournalEntryLine(new if a == old else a, d, c) for _day, a, d, c in lines],
+    )
+    conn.commit()
+
+
+def test_a_reclassified_closing_entry_holds_its_invoice_against_a_void(books):
+    """Moved from 400 to 290, the entry book_unpaid wrote still holds the invoice's revenue.
+    Voided, the invoice lost its link and the entry kept the 121.00; restored, it was booked
+    unpaid a second time (242.00 on 703). The entry goes first, then the invoice."""
+    from komptine.documents import unvoid_document
+
+    add_account(books, "290", "Receivables after one year", "asset")
+    _doc(books, "s1", "sale_invoice", CUSTOMER, "2025-06-10", "121.00")
+    ((_booked, entry_id),) = open_items.book_unpaid(books, YEAR, username=WHO).booked
+    _reclassify(books, entry_id)
+
+    with pytest.raises(ValidationError, match=f"delete its closing entry {entry_id}"):
+        void_document(books, "s1", reason="wrong file", username=WHO)
+    books.rollback()
+    with pytest.raises(ValidationError, match=f"delete its closing entry {entry_id}"):
+        set_not_invoice_or_assimilated(books, "s1", value=True, username=WHO, reason="a quote")
+    books.rollback()
+    assert (
+        books.execute(
+            "SELECT COUNT(*) FROM entry_document_links WHERE entry_id = ?", (entry_id,)
+        ).fetchone()[0]
+        == 1
+    )
+    assert open_items.book_unpaid(books, YEAR, username=WHO).booked == []
+    assert _balance(books, "703") == Decimal("-121.00")
+
+    delete_entry_by_hand(books, entry_id, username=WHO, reason="booked on the wrong account")
+    books.commit()
+    void_document(books, "s1", reason="wrong file", username=WHO)
+    unvoid_document(books, "s1", reason="the right file after all", username=WHO)
+    assert len(open_items.book_unpaid(books, YEAR, username=WHO).booked) == 1
+    assert _balance(books, "703") == Decimal("-121.00")
+
+
+def test_a_reclassified_invoice_is_not_voided_as_a_copy(books):
+    """dedup_void reads the same hold: the purchase the reclassified closing entry books is
+    not voided as the copy of a second file of it."""
+    from komptine.documents import mark_duplicate
+
+    add_account(books, "489", "Other debts", "liability")
+    _doc(books, "p0", "purchase_invoice", SUPPLIER, "2025-06-10", "121.00")
+    _doc(books, "p1", "purchase_invoice", SUPPLIER, "2025-06-10", "121.00")
+    mark_duplicate(books, "p0", "p1", username=WHO, reason="the same bill, scanned twice")
+    books.commit()
+    ((_booked, entry_id),) = open_items.book_unpaid(books, YEAR, username=WHO).booked
+    _reclassify(books, entry_id, old="440", new="489")
+
+    result = dedup_void(books, username=WHO)
+    assert result.voided == 0
+    assert [s["id"] for s in result.skipped] == ["p1"]
+    assert books.execute("SELECT is_void FROM documents WHERE id = 'p1'").fetchone()[0] == 0
+
+
+def test_a_voided_invoice_still_on_its_closing_entry_is_not_created_again(books):
+    """Voided by another hand, the invoice keeps its closing link: creating it again under
+    the same file would drop the link and book it unpaid a second time."""
+    from komptine.documents import detach_voided_predecessor
+
+    _doc(books, "s1", "sale_invoice", CUSTOMER, "2025-06-10", "121.00")
+    ((_booked, entry_id),) = open_items.book_unpaid(books, YEAR, username=WHO).booked
+    books.execute("UPDATE documents SET is_void = 1 WHERE id = 's1'")
+    books.commit()
+
+    with pytest.raises(ValidationError, match=f"closing entry {entry_id}"):
+        detach_voided_predecessor(books, "s1")
+    assert books.execute("SELECT COUNT(*) FROM documents WHERE id = 's1'").fetchone()[0] == 1
+
+
 def test_a_voided_or_excluded_invoice_is_no_open_item(books):
     _doc(books, "s1", "sale_invoice", CUSTOMER, "2025-12-10", "1000.00")
     _doc(books, "s2", "sale_invoice", CUSTOMER, "2025-12-11", "700.00")

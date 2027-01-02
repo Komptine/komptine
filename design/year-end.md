@@ -104,7 +104,11 @@ hang on the document. `documents.void_document`, `set_not_invoice_or_assimilated
 and say what to undo first, in order: the write-down decision, the settlements, the closing
 entry (`open_items.booked_unpaid_hold`). An open item is derived, so this holds as well for an
 invoice someone booked on `400` / `440` by hand and linked: before, a void dropped the link and
-left the entry in the books, a receivable and its income without their invoice. The open items
+left the entry in the books, a receivable and its income without their invoice. The closing entry
+`book_unpaid` wrote holds its invoice whatever accounts it carries since (its link's `origin`):
+reclassified from 400 to 290, a 121.00 invoice was voided, kept its revenue on the entry, and once
+restored was booked unpaid a second time (242.00 on 703). Re-creating a voided document under the
+same file (`documents.detach_voided_predecessor`) is refused while such a link is left. The open items
 are read from live documents only, so books where a document was voided another way show it as
 no open item, and the audit reports what was left behind.
 

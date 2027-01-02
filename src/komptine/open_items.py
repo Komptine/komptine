@@ -177,12 +177,25 @@ def booked_unpaid_hold(conn: Connection, document_id: str) -> str | None:
     A closing entry holds it on a trade account, payments settle it, a write-down
     rests on it: taking the document away would leave each of them without its
     invoice. The message lists what to undo first, in order.
+
+    The closing entry :func:`book_unpaid` wrote holds it whatever accounts the entry
+    carries since (its link's ``origin``): reclassified from 400 to 290, it still holds
+    the invoice's revenue. Voided, the invoice would lose the link and keep that revenue
+    on the entry, and once restored it would be booked unpaid a second time.
     """
     entries = sorted(
         {
             r["entry_id"]
             for r in conn.execute(
                 _ACCRUAL_FROM + " WHERE edl.document_id = ?", (document_id,)
+            ).fetchall()
+        }
+        | {
+            r["entry_id"]
+            for r in conn.execute(
+                "SELECT entry_id FROM entry_document_links "
+                "WHERE document_id = ? AND origin = 'book_unpaid'",
+                (document_id,),
             ).fetchall()
         }
     )
