@@ -1022,6 +1022,68 @@ def test_a_netted_year_keeps_its_form_beside_a_later_gross_one(world):
         assert integrity_check(conn, year)["diffs"] == [], year
 
 
+@pytest.mark.parametrize(
+    "lines, netted, totals",
+    [
+        # 90 credited on 652, a loss reversed: netted, a gain of 90 on 752.
+        ([("550", "90.00", "0"), ("652", "0", "90.00")], {"752": "90.00"}, ("1090.00", "0.00")),
+        # 90 debited on 752, a gain reversed: netted, a loss of 90 on 652.
+        ([("752", "90.00", "0"), ("550", "0", "90.00")], {"652": "90.00"}, ("1000.00", "90.00")),
+    ],
+    ids=["652-reversed", "752-reversed"],
+)
+def test_a_reversal_netted_onto_the_other_account_keeps_its_form(world, lines, netted, totals):
+    """2023 and 2024 are one exercise. One reversal of 90 on one account, which the older
+    2023 snapshot showed netted on the other; 2024 recorded the gross form. Its frozen trial
+    balance gives each account's amount, which its P&L shows moved: 2023 is read as netted,
+    never from 2024, and stays as frozen."""
+    from komptine.year_close import old_form_years
+
+    conn, _, _ = world
+    conn.execute(
+        "INSERT INTO company_info (key, value) VALUES ('pnl_year_groups', '[[2023, 2024]]')"
+    )
+    for code, label, kind in (
+        ("752", "Gains on current assets", "income"),
+        ("652", "Losses on current assets", "expense"),
+    ):
+        add_account(conn, code, label, kind)
+    conn.commit()
+    entry(conn, "2023-03-01", [("550", "1000.00", "0"), ("7000", "0", "1000.00")])
+    entry(conn, "2023-06-01", lines)
+    entry(conn, "2024-03-01", [("550", "500.00", "0"), ("7000", "0", "500.00")])
+    close(conn, 2023)
+    pnl = json.loads(
+        conn.execute("SELECT pnl_json FROM year_snapshots WHERE year = 2023").fetchone()[0]
+    )
+    pnl["rows"] = [r for r in pnl["rows"] if r["account_code"] not in ("752", "652")]
+    pnl["rows"] += [
+        {"account_code": code, "account_label": "net", "amount": amount}
+        for code, amount in netted.items()
+    ]
+    pnl["total_income"], pnl["total_expenses"] = totals
+    conn.execute(
+        "UPDATE year_snapshots SET closed_at = ?, metadata_json = ?, pnl_json = ?"
+        " WHERE year = 2023",
+        (
+            "2026-10-01T09:00:00+00:00",
+            json.dumps({"bs_presentation": "filed", "mixed_credit_notes": True}),
+            json.dumps(pnl),
+        ),
+    )
+    conn.commit()
+    close(conn, 2024)
+
+    mark_bnb_filed(conn, 2024, WHO)
+    assert 2023 in old_form_years(conn, "realised_gains_gross")
+    realised = profit_and_loss(conn, "2023-01-01", "2023-12-31").rows
+    assert {r.account_code: r.amount for r in realised if r.account_code in ("752", "652")} == {
+        code: Decimal(amount) for code, amount in netted.items()
+    }
+    for year in (2023, 2024):
+        assert integrity_check(conn, year)["diffs"] == [], year
+
+
 def test_a_snapshot_without_its_rules_is_read_by_the_second_a_rule_took_effect(world):
     """#12 reached master at 17:40:22 UTC on 24 December 2026: a close at noon was without it."""
     from komptine.year_close import old_form_years

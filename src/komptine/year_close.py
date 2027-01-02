@@ -760,28 +760,48 @@ SNAPSHOT_RULES: dict[str, str] = {
 def _realised_gross(pnl: dict, trial_balance: list) -> bool | None:
     """Whether a snapshot's P&L shows 752/652 in the gross form; None when it cannot tell.
 
-    752 and 652 side by side are the gross form. So is a line below zero: the net form
-    puts the net on the side of its sign and never leaves one (a reversal of 90 on 652
-    reads -90 on 652 gross, +90 on 752 net). The frozen trial balance is always gross:
-    where both accounts moved in the year and the P&L shows one line or none, it was
-    netted (300.00 on 752 and 100.00 on 652 read 200.00 on 752). One of them alone is the
-    net line or a year that had only one of them: both forms read that year the same, but
-    not a long exercise whose window nets its years together (:func:`old_form_years`).
+    The frozen trial balance is always gross, and gives each account's signed amount for the
+    year: the gross form shows each of them on its own account (652 at -90 for a reversal of
+    90 credited there), the net form their difference on the side of its sign (+90 on 752).
+    The frozen P&L is matched against both: 300.00 on 752 and 100.00 on 652 read 200.00 on
+    752 netted, a reversal of 90 on 652 reads 90 on 752 netted. Where both forms give the
+    same lines (one account with a positive amount, or none), the year alone does not tell:
+    both forms read it the same, but not a long exercise whose window nets its years
+    together (:func:`old_form_years`). A P&L that matches neither is read by its own lines:
+    752 and 652 side by side, or a line below zero, are the gross form.
     """
+    cent = Decimal("0.01")
+
+    def period(code: str) -> Decimal:
+        return sum(
+            (
+                Decimal(str(r.get("period_credit") or "0"))
+                - Decimal(str(r.get("period_debit") or "0"))
+                for r in trial_balance
+                if str(r.get("account_code")) == code
+            ),
+            Decimal("0"),
+        )
+
+    gain, loss = period("752"), -period("652")
+    gross = {code: v.quantize(cent) for code, v in (("752", gain), ("652", loss)) if v}
+    total = (gain - loss).quantize(cent)
+    net = {"752": total} if total > 0 else ({"652": -total} if total < 0 else {})
     rows = [r for r in pnl.get("rows") or () if str(r.get("account_code")) in ("752", "652")]
+    shown = {
+        str(r["account_code"]): Decimal(str(r.get("amount") or "0")).quantize(cent)
+        for r in rows
+        if Decimal(str(r.get("amount") or "0"))
+    }
+    if gross != net:
+        if shown == gross:
+            return True
+        if shown == net:
+            return False
     if {"752", "652"} <= {str(r["account_code"]) for r in rows}:
         return True
     if any(Decimal(str(r.get("amount") or "0")) < 0 for r in rows):
         return True
-    moved = {
-        str(r.get("account_code"))
-        for r in trial_balance
-        if str(r.get("account_code")) in ("752", "652")
-        and Decimal(str(r.get("period_debit") or "0"))
-        != Decimal(str(r.get("period_credit") or "0"))
-    }
-    if moved == {"752", "652"}:
-        return False
     return None
 
 
