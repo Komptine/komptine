@@ -221,7 +221,12 @@ def refuse_unless_as_frozen(conn: Connection, action: str) -> None:
     figures cannot be computed before it: refusing every write for it would refuse the one
     that repairs it. Such a repair is judged here instead, once written, against the
     snapshot itself: every closed or deposited year with a snapshot must be clean, its
-    waived differences apart (``year_close.integrity_check``). The caller undoes its write.
+    waived differences apart (``year_close.integrity_check``). A locked year with no snapshot
+    of its own (a year of a long exercise deposited with its last, a deposit recorded for a
+    year never closed here) has nothing that shows what it was filed with: one that holds any
+    books refuses, since the repair could move it unseen (a 2023 sale of a 2023–2024
+    exercise left its quarter, 54 from 21.00 to 0, with 2024's snapshot clean). The caller
+    undoes its write.
     """
     from komptine.year_close import integrity_check, locked_years
 
@@ -231,8 +236,25 @@ def refuse_unless_as_frozen(conn: Connection, action: str) -> None:
             "SELECT year FROM year_snapshots WHERE superseded_at IS NULL"
         ).fetchall()
     }
+    closing = load_closing(conn)
     for year, lock in sorted(locked_years(conn).items()):
         if year not in snapshots:
+            start, end = closing.bounds(year)
+            books = conn.execute(
+                "SELECT 1 FROM journal_entries WHERE entry_date BETWEEN ? AND ?"
+                " UNION ALL SELECT 1 FROM documents WHERE is_void = 0"
+                " AND document_date BETWEEN ? AND ?"
+                " UNION ALL SELECT 1 FROM bank_transactions WHERE tx_date BETWEEN ? AND ?"
+                " LIMIT 1",
+                (start, end, start, end, start, end),
+            ).fetchone()
+            if books is not None:
+                raise ValidationError(
+                    f"{action}: {lock} year {year} has no snapshot of its own, so nothing shows"
+                    " the figures it was filed with, and this change could move them unseen."
+                    f" {_way_out(lock, year, None)} Then repair, close {year} and file again,"
+                    " checking its figures against the deposit."
+                )
             continue
         try:
             diffs = integrity_check(conn, year)["diffs"]

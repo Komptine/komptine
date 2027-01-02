@@ -1860,6 +1860,38 @@ def _stored_as_written(conn: Connection, key: str) -> str | None:
     return str(row["v"]).strip()
 
 
+def _refuse_over_an_unreadable_filed_return(conn: Connection) -> None:
+    """Refuse a start date while a stored one does not read and an ISoc return is filed.
+
+    The hold judges a filed return by its codes before and after the write, and leaves out
+    one it cannot compute before: with « 2000 » stored as the bound, no return reads, and
+    repairing it turned a filed code 1496 « Non » into nothing, unseen. Nothing records the
+    answers a return was filed with, so such a repair waits for the return's withdrawal.
+    """
+    from komptine.exceptions import KomptineError, ValidationError
+    from komptine.locked_years import RETURN_WAY_OUT, _filed_returns, _return_figures
+
+    unreadable = []
+    for key in ("constitution_date", CONSTITUTED_BEFORE_KEY):
+        value = _stored_as_written(conn, key)
+        try:
+            if value is not None:
+                datetime.date.fromisoformat(value)
+        except ValueError:
+            unreadable.append(f"{key} « {value} »")
+    if not unreadable:
+        return
+    for year in sorted(_filed_returns(conn)):
+        try:
+            _return_figures(conn, year)
+        except (ValueError, KomptineError) as exc:
+            raise ValidationError(
+                f"company_info.{', '.join(unreadable)} does not read, so the filed ISoc return"
+                f" of {year} cannot be read either ({exc}): nothing shows the answers it was"
+                f" filed with, and this change could move them unseen. {RETURN_WAY_OUT}"
+            ) from exc
+
+
 @holds("Recording this tax decision", filed_way_out=FILED_PROVISION_WAY_OUT)
 def save_constituted_before(conn: Connection, before: str, *, basis: str, username: str) -> None:
     """Record that the company was constituted strictly before ``before``, audited.
@@ -1874,6 +1906,7 @@ def save_constituted_before(conn: Connection, before: str, *, basis: str, userna
     if not who or not ground:
         raise ValueError("constituted_before requires a username and a basis")
     datetime.date.fromisoformat(before)
+    _refuse_over_an_unreadable_filed_return(conn)
     previous = _stored_as_written(conn, CONSTITUTED_BEFORE_KEY)
     conn.execute(
         "INSERT OR REPLACE INTO company_info (key, value) VALUES (?, ?)",
@@ -1905,6 +1938,7 @@ def save_constitution_date(conn: Connection, date: str, *, basis: str, username:
     if not who or not ground:
         raise ValueError("constitution_date requires a username and a basis")
     datetime.date.fromisoformat(date)
+    _refuse_over_an_unreadable_filed_return(conn)
     previous = _stored_as_written(conn, "constitution_date")
     bound = _stored_as_written(conn, CONSTITUTED_BEFORE_KEY)
     try:

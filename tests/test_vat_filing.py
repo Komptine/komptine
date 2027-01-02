@@ -874,6 +874,78 @@ def test_the_repair_never_moves_a_year_closed_under_the_value_it_replaces(db_con
     assert integrity_check(db_conn, 2024)["is_clean"]
 
 
+def test_the_repair_never_moves_a_deposited_year_that_has_no_snapshot(db_conn):
+    """2023 and 2024 are one exercise, deposited with 2024's snapshot alone. Repaired to
+    2024-Q1, the May 2023 sale left its quarter (54 from 21.00 to 0) with 2024 clean: 2023
+    has nothing that shows what it was filed with, so the repair is refused. The way out:
+    the deposit withdrawn, the repair made, 2023 closed and the exercise filed again."""
+    from komptine.vat_filing import repair_vat_filing
+    from komptine.year_close import (
+        close_year,
+        integrity_check,
+        mark_bnb_filed,
+        withdraw_bnb_filing,
+    )
+
+    books = Books(db_conn)
+    db_conn.execute(
+        "INSERT INTO company_info (key, value) VALUES ('pnl_year_groups', '[[2023, 2024]]')"
+    )
+    enable_vat_filing(db_conn, start="2023-Q1", basis="test company", username="t")
+    books.doc("sale_invoice", [("0.21", "100.00", "21.00", "03")], on="2023-05-10")
+    db_conn.commit()
+    close_year(db_conn, 2024, closed_by="t", force_warnings=True)
+    mark_bnb_filed(db_conn, 2024, "t")
+    _stored(db_conn, vat_filing_start="Q1 2023")
+
+    with pytest.raises(ValidationError, match="BNB-filed year 2023 has no snapshot"):
+        repair_vat_filing(db_conn, start="2024-Q1", end=None, basis="fix", username="t")
+    db_conn.rollback()
+    stored = db_conn.execute(
+        "SELECT value FROM company_info WHERE key = 'vat_filing_start'"
+    ).fetchone()["value"]
+    assert stored == "Q1 2023"
+
+    withdraw_bnb_filing(db_conn, 2024, "t")
+    db_conn.commit()
+    repair_vat_filing(db_conn, start="2023-Q1", end=None, basis="fix", username="t")
+    db_conn.commit()
+    close_year(db_conn, 2023, closed_by="t", force_warnings=True)
+    mark_bnb_filed(db_conn, 2024, "t")
+    db_conn.commit()
+    assert compute_vat_return(db_conn, 2023, 2).grids["54"] == Decimal("21.00")
+    assert integrity_check(db_conn, 2023)["is_clean"] and integrity_check(db_conn, 2024)["is_clean"]
+
+
+def test_a_repair_whose_audit_fails_leaves_nothing_behind(connect, monkeypatch):
+    """The setting, its check against the closed years and its audit row are one write: an
+    audit row that cannot be written leaves the stored value as it was, even through the
+    CLI, whose connection is closed without a commit."""
+    import komptine.vat_filing as vat_filing
+
+    conn = connect()
+    _stored(conn, vat_filing_start="1900-Q4")
+    conn.close()
+
+    def failing(*args, **kwargs):
+        raise RuntimeError("the audit log is full")
+
+    monkeypatch.setattr(vat_filing, "log_audit", failing)
+    result = CliRunner().invoke(
+        main,
+        ["vat", "repair-filing", "--start", "2026-Q1", "--basis", "fix", "--username", "t"],
+    )
+    assert result.exit_code != 0
+
+    conn = connect()
+    stored = conn.execute(
+        "SELECT value FROM company_info WHERE key = 'vat_filing_start'"
+    ).fetchone()["value"]
+    repairs = conn.execute("SELECT COUNT(*) FROM audit_log WHERE action = 'repair'").fetchone()[0]
+    conn.close()
+    assert (stored, repairs) == ("1900-Q4", 0)
+
+
 def test_the_cli_repairs_the_filing(connect):
     conn = connect()
     _stored(conn, vat_filing_start="1900-Q4")

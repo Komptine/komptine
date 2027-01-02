@@ -168,3 +168,32 @@ def test_a_constitution_bound_that_moves_a_filed_return_is_refused(db_conn):
     db_conn.rollback()
     assert load_constituted_before(db_conn) == "2000-01-01"
     assert _codes(db_conn, 2025) == codes
+
+
+def test_a_bound_that_does_not_read_is_repaired_only_once_its_return_is_withdrawn(db_conn):
+    """« 2000 » stored over a return filed with 1496 « Non »: no return reads, so the hold
+    could not compare it, and the repair left 1496 blank. It is refused; withdrawn, the
+    return is repaired and filed again, and reads as it was filed."""
+    from komptine.biztax import load_constituted_before, save_constituted_before
+    from tests.test_car_rate_long_first_year import _long_first_year
+
+    _long_first_year(db_conn, 2024, 2025)
+    save_constituted_before(db_conn, "2000-01-01", basis="KBO extract", username="t")
+    db_conn.commit()
+    _file(db_conn, 2025, bnb="2026-06-30", biztax="2026-09-30T09:00:00+00:00")
+    filed = _codes(db_conn, 2025)
+    db_conn.execute("UPDATE company_info SET value = '2000' WHERE key = 'constituted_before'")
+    db_conn.commit()
+
+    for value in ("2025-06-01", "2000-01-01"):
+        with pytest.raises(ValidationError, match="filed ISoc return of 2025 cannot be read"):
+            save_constituted_before(db_conn, value, basis="KBO extract", username="t")
+        db_conn.rollback()
+
+    withdraw_biztax_filing(db_conn, 2025, "t")
+    db_conn.commit()
+    save_constituted_before(db_conn, "2000-01-01", basis="KBO extract", username="t")
+    mark_biztax_filed(db_conn, 2025, "t", reference="BIZTAX 2025 again")
+    db_conn.commit()
+    assert load_constituted_before(db_conn) == "2000-01-01"
+    assert _codes(db_conn, 2025)[("275.1.A", "1496")] == filed[("275.1.A", "1496")]
