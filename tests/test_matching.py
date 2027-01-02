@@ -5360,6 +5360,27 @@ def test_a_deposited_long_exercise_s_first_year_is_filed_for_the_candidates(matc
     assert {2024, 2025} <= _build_match_context(matching_db).filed_years
 
 
+def test_a_payment_in_a_deposited_long_exercise_s_first_year_is_not_proposed(matching_db):
+    """2024 has no snapshot of its own, but it was deposited with 2025: nothing is proposed."""
+    tx_id = _insert_filed_year_pair(matching_db, doc_date="2024-11-15")
+    matching_db.execute(
+        "UPDATE bank_transactions SET tx_date = '2024-12-05', booking_date = '2024-12-05' "
+        "WHERE id = ?",
+        (tx_id,),
+    )
+    matching_db.commit()
+    candidates, *_ = find_match_candidates(matching_db)
+    assert any(c.document_id == "doc_iota_2024" for c in candidates)  # before the deposit
+
+    matching_db.execute(
+        "INSERT INTO company_info (key, value) VALUES ('pnl_year_groups', '[[2024, 2025]]')"
+    )
+    _mark_bnb_filed(matching_db, 2025)
+
+    candidates, *_ = find_match_candidates(matching_db)
+    assert not any(c.document_id == "doc_iota_2024" for c in candidates)
+
+
 def test_auto_match_proposes_cross_year_when_not_filed(matching_db):
     """Sanity: without the BNB filing the same in-window cross-year pair IS proposed."""
     _insert_filed_year_pair(matching_db, doc_date="2025-11-15")

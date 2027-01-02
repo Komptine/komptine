@@ -156,6 +156,37 @@ def _differences(conn: Connection, year: int) -> dict:
     }
 
 
+def _deposited_exercises(conn: Connection) -> dict[int, tuple[int, ...]]:
+    """Each BNB-filed exercise, by the year its deposit is recorded under: its years."""
+    from komptine.biztax import _pnl_year_group_map
+
+    groups = _pnl_year_group_map(conn)
+    return {
+        int(r["year"]): groups.get(int(r["year"]), (int(r["year"]),))
+        for r in conn.execute("SELECT year FROM annual_filings WHERE bnb_filed_at IS NOT NULL")
+    }
+
+
+def _judge_deposits(conn: Connection, before: dict[int, tuple[int, ...]], action: str) -> None:
+    """A deposit that still stands keeps the years it was deposited with.
+
+    A long first exercise is read through ``pnl_year_groups``: taking a year out of it,
+    or adding one, changes the deposited accounts while no year's own snapshot moves,
+    and a year taken out is no longer locked, so it reads as if the write had reopened
+    it (after depositing 2023-2024, removing the grouping took 2023's sales out of the
+    deposited turnover, the integrity check clean).
+    """
+    now = _deposited_exercises(conn)
+    for year, members in sorted(before.items()):
+        if year in now and now[year] != members:
+            was = "-".join(str(y) for y in (members[0], members[-1])) if members else str(year)
+            raise ValidationError(
+                f"{action} would change the years of the exercise deposited under {year} "
+                f"({was}): a deposit keeps the years it was filed with. Withdraw the BNB "
+                "filing first."
+            )
+
+
 class _Unfrozen(dict):
     """A locked year with no snapshot of its own, read before the write."""
 
@@ -429,6 +460,7 @@ def hold(
     if not before and not returns_before:
         yield conn
         return
+    deposited = _deposited_exercises(conn)
 
     savepoint = f"locked_years_{next(_SAVEPOINTS)}"
     conn.execute(f"SAVEPOINT {savepoint}")
@@ -441,6 +473,7 @@ def hold(
                 f"{action}: the write rolled its transaction back and went on, so "
                 f"{display_name()} cannot tell what it left in a closed year. Nothing was kept."
             )
+        _judge_deposits(conn, deposited, action)
         _judge(conn, before, action, filed_way_out)
         _judge_returns(conn, returns_before, action)
     except BaseException:
