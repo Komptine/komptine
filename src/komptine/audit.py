@@ -1504,7 +1504,8 @@ def _check_fixed_asset_register_vs_balance_sheet(
         "still held and their accumulated depreciation. A sold asset holds nothing: its "
         "entry takes its cost and all of its depreciation off, booked or left to the "
         "register. A difference means a sale without its entry, an entry with another "
-        "amount, or depreciation booked on another asset's account.",
+        "amount, depreciation booked on another asset's account, or an asset on the account "
+        "that the register does not hold (one of the opening balance, say): register it.",
         contras="2x9",
     )
     check = functools.partial(AuditCheck, name, severity="error", description=desc)
