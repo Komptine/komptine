@@ -202,6 +202,17 @@ def test_an_override_rounds_each_vat_atom_before_grouping_by_rate(books):
 
 
 def test_scoped_atoms_match_the_full_ledger_and_keep_cross_year_vat(books):
+    # 2024 is a year of the books: an invoice dated before them is counted with its payment.
+    create_journal_entry(
+        books,
+        "2024-01-02",
+        "OD",
+        "2024",
+        [
+            JournalEntryLine("6110", Decimal("1"), Decimal("0")),
+            JournalEntryLine("550", Decimal("0"), Decimal("1")),
+        ],
+    )
     _document(books, "other", base="100", vat="21")
     _, other_id = _paid(books, "6110", "other", "121")
     _document(books, "asset", base="1000", vat="210", date="2024-12-20", grid="83")

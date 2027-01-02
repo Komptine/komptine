@@ -1962,12 +1962,16 @@ def _vat_expansion_rows(
             p.append(to_date)
         return clause, p
 
+    # Before the books = in an exercise before the first entry's, the test
+    # vat_books_start states as a date; computed in this query, not read apart.
+    closing = load_closing(conn)
+    books_sql = f"SELECT {closing.sql_year('MIN(entry_date)')} AS first_year FROM journal_entries"
     direct_day = (
-        "CASE WHEN d.document_date < (SELECT start FROM books) "
+        f"CASE WHEN {closing.sql_year('d.document_date')} < (SELECT first_year FROM books) "
         "THEN je.entry_date ELSE d.document_date END"
     )
     edl_day = (
-        "CASE WHEN edl.vat_date < (SELECT start FROM books) "
+        f"CASE WHEN {closing.sql_year('edl.vat_date')} < (SELECT first_year FROM books) "
         "THEN je.entry_date ELSE edl.vat_date END"
     )
     direct_clause, direct_params = _date_clause(direct_day)
@@ -2010,7 +2014,7 @@ def _vat_expansion_rows(
     bank_owner_clause = _bank_owner_filter_sql(owner, doc_alias="d")
     od_account_clause = _od_expandable_account_sql(conn, owner, doc_alias="d")
     return conn.execute(
-        "WITH books(start) AS (SELECT ?) "
+        f"WITH books AS ({books_sql}) "
         "SELECT line_id, entry_id, entry_date, recognition_date, rule_date, implied_entry, "
         "document_id, dvl_id, account_code, base_amount, vat_amount, vat_grid_code, debit, credit, "
         "document_type, "
@@ -2066,8 +2070,7 @@ def _vat_expansion_rows(
         f"{base_where}{edl_clause} "
         f"AND {od_account_clause}"
         ")",
-        [vat_books_start(conn)]
-        + base_params
+        base_params
         + direct_params
         + direct_payroll_params
         + base_params
