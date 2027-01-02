@@ -871,11 +871,19 @@ def _unparsed_xml_files(conn) -> list[tuple[str, str]]:
     return [(r["id"], r["filename"]) for r in rows]
 
 
-def _existing_composites(conn) -> set[str]:
+def _existing_composites(conn) -> set[tuple[str, str]]:
+    """The live documents' keys: counterparty | number | date, and the document type.
+
+    The type belongs to the key: a purchase from a supplier and the company's own sale to
+    that same party may carry one number on one day, and a credit note the number of the
+    invoice it reverses. Neither is the other's duplicate (``documents.detect_duplicates``
+    reads the polarity the same way).
+    """
     return {
-        r["composite_hash"]
+        (r["composite_hash"], r["document_type"])
         for r in conn.execute(
-            "SELECT composite_hash FROM documents WHERE is_void = 0 AND composite_hash IS NOT NULL"
+            "SELECT composite_hash, document_type FROM documents "
+            "WHERE is_void = 0 AND composite_hash IS NOT NULL"
         ).fetchall()
     }
 
@@ -1011,7 +1019,7 @@ def import_ubl_batch(
     if limit is not None:
         files = files[:limit]
 
-    seen_composites: set[str] = set()
+    seen_composites: set[tuple[str, str]] = set()
     outcomes: list[UblFileOutcome] = []
 
     for file_id, filename in files:
@@ -1040,10 +1048,13 @@ def import_ubl_batch(
             continue
 
         parsed = res.parsed
-        composite = compute_composite_hash(
-            parsed["supplier_or_customer"],
-            parsed["document_number"] or file_id,
-            parsed["document_date"],
+        composite = (
+            compute_composite_hash(
+                parsed["supplier_or_customer"],
+                parsed["document_number"] or file_id,
+                parsed["document_date"],
+            ),
+            parsed["document_type"],
         )
         if composite in existing or composite in seen_composites:
             base.status = "duplicate"
