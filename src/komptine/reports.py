@@ -823,20 +823,21 @@ def _appropriation_split(
     debit-positive, 79x credit-positive — which the balance sheet adds to the
     year's carried-forward result and section 5 reads from the trial balance.
 
-    A line dated in a BNB-filed exercise (``year_close.bnb_filed_calendar_years``)
-    stays in the result: those accounts were deposited, and a filed year keeps
-    its figures. A database without 69/79 postings never reaches the query below.
+    A line dated in a BNB-filed exercise frozen before this rule
+    (``year_close.old_form_years``) stays in the result: those accounts were
+    deposited that way, and a filed year keeps its figures. A database without
+    69/79 postings never reaches the query below.
     """
     from komptine.accounts import is_appropriation_account
 
     codes = [c for c in acct_by_code if is_appropriation_account(c)]
     if not codes:
         return []
-    key = ("bnb_filed_years",)
+    key = ("old_form_years", "appropriation_outside_result")
     if key not in _cache:
-        from komptine.year_close import bnb_filed_calendar_years
+        from komptine.year_close import old_form_years
 
-        _cache[key] = bnb_filed_calendar_years(conn)
+        _cache[key] = old_form_years(conn, "appropriation_outside_result")
     filed: frozenset[int] = _cache[key]
     closing = load_closing(conn)
     window_years = set(closing.exercises_touched(from_date, to_date))
@@ -1116,11 +1117,11 @@ def _pretax_pnl(
             non_realized.append(r)
     net_as_deposited = False
     if realized_gain_gross or realized_loss_gross:
-        filed_key = ("bnb_filed_years",)
+        filed_key = ("old_form_years", "realised_gains_gross")
         if filed_key not in _cache:
-            from komptine.year_close import bnb_filed_calendar_years
+            from komptine.year_close import old_form_years
 
-            _cache[filed_key] = bnb_filed_calendar_years(conn)
+            _cache[filed_key] = old_form_years(conn, "realised_gains_gross")
         window_years = set(closing.exercises_touched(from_date, to_date))
         net_as_deposited = window_years <= _cache[filed_key]
     if net_as_deposited:
@@ -1532,9 +1533,9 @@ def pnl_by_entity(
 
     filed_years: frozenset[int] = frozenset()
     if any(row["appropriation"] for row in gross_rows):
-        from komptine.year_close import bnb_filed_calendar_years
+        from komptine.year_close import old_form_years
 
-        filed_years = bnb_filed_calendar_years(conn)
+        filed_years = old_form_years(conn, "appropriation_outside_result")
     closing = load_closing(conn)
     entry_year = {row["entry_id"]: closing.year_of(row["entry_date"]) for row in gross_rows}
 
@@ -2149,16 +2150,17 @@ def filed_wrong_side_rule(conn: Connection, as_of_date: str | None) -> bool:
     """Whether a balance sheet at ``as_of_date`` keeps the wrong-side rule it was filed under.
 
     The rule follows ``accounts.is_contra_account``. A date inside a BNB-filed
-    exercise keeps the form it was deposited in, which left every class-2 row in
-    place (unless purely derived) and moved every other negative asset: a
-    credit on 2810 stayed netted in rubric 28 and a 409 write-down was
-    presented as a debt. The deposit stands as filed.
+    exercise frozen before the rule (``year_close.old_form_years``) keeps the form
+    it was deposited in, which left every class-2 row in place (unless purely
+    derived) and moved every other negative asset: a credit on 2810 stayed netted
+    in rubric 28 and a 409 write-down was presented as a debt. The deposit stands
+    as filed.
     """
     if as_of_date is None:
         return False
-    from komptine.year_close import bnb_filed_calendar_years
+    from komptine.year_close import old_form_years
 
-    return exercise_of(conn, as_of_date) in bnb_filed_calendar_years(conn)
+    return exercise_of(conn, as_of_date) in old_form_years(conn, "wrong_side_contra")
 
 
 def present_balance_sheet(

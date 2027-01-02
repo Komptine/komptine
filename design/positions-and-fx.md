@@ -174,8 +174,8 @@ are the same either way.
 **An exercise already deposited keeps its net line.** Until this rule the two were collapsed
 onto whichever side the net fell on (`net_realized_current_asset_result()`: a net gain on 752,
 a net loss on 652, an exact wash on neither), and the deposits of those years carry that one
-line. A window that lies wholly in exercises already at the BNB
-(`year_close.bnb_filed_calendar_years`) is still computed that way, by the rule for a
+line. A window that lies wholly in exercises already at the BNB, frozen before this rule
+(`year_close.old_form_years`), is still computed that way, by the rule for a
 computation changed after a deposit (`design/core-principles.md`).
 
 Écarts de conversion (**655/755**) stay netted per the CNC's opinion 152/1, which nets the

@@ -3917,10 +3917,10 @@ def compute_annual_accounts(
     _reclass_wrong_side(assets_prior, passiva_prior, bs_prior, exercise_end(conn, year - 1))
 
     # Aggregate P&L into BNB rubrics
-    # An exercise already deposited keeps the 66/76 split it was deposited with.
-    from komptine.year_close import bnb_filed_calendar_years
+    # An exercise deposited before the legal chart keeps the 66/76 split it was deposited with.
+    from komptine.year_close import old_form_years
 
-    deposited = bnb_filed_calendar_years(conn)
+    deposited = old_form_years(conn, "non_recurring_legal_chart")
     pnl_rubrics_current = _aggregate_pnl_rows(
         pnl_current.rows,
         pnl_current.net_result,
@@ -4028,10 +4028,10 @@ def compute_annual_accounts(
     # write-downs are the 28x9 contras (2809, 2829, 2849 …: réductions de
     # valeur actées), the acquisition value is rubric 28 gross of them.  Read
     # into the cost column, a write-down showed as a disposal (8375).  A
-    # BNB-filed year keeps the note it was deposited with, which had no
-    # write-down column.
+    # BNB-filed year frozen before this note keeps the note it was deposited with,
+    # which had no write-down column.
     from komptine.accounts import is_contra_account
-    from komptine.year_close import bnb_filed_calendar_years
+    from komptine.year_close import old_form_years
 
     def _fva_write_downs(bs) -> Decimal:
         return -sum(
@@ -4047,7 +4047,7 @@ def compute_annual_accounts(
 
     _fva_close = assets_current.get("28", ZERO)
     _fva_open = assets_prior.get("28", ZERO)
-    if year in bnb_filed_calendar_years(conn):
+    if year in old_form_years(conn, "note_613_write_downs"):
         _wd_close = _wd_open = ZERO
     else:
         _wd_close = _fva_write_downs(bs_current)
@@ -4406,9 +4406,9 @@ def compute_annual_accounts(
     # BNB-filed year keeps the form it was deposited with, and so does an N-1 column
     # computed from a filed year's books (an imported or stored prior_override is kept
     # as it is).
-    from komptine.year_close import bnb_filed_calendar_years
+    from komptine.year_close import old_form_years
 
-    deposited = bnb_filed_calendar_years(conn)
+    deposited = old_form_years(conn, "rubric_19_in_equity")
     if year in deposited:
         _advances_as_deposited(passiva_current)
     if not prior_override and year - 1 in deposited:

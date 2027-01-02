@@ -62,6 +62,7 @@ from komptine.matching import (
     update_rule,
 )
 from komptine.positions import create_position, void_position
+from komptine.reports import profit_and_loss
 from komptine.vat_filing import add_regularisation, delete_regularisation, enable_vat_filing
 from komptine.year_close import (
     close_year,
@@ -801,6 +802,75 @@ def test_an_asset_registered_later_cannot_bring_depreciation_into_the_closed_yea
         says="Registering this asset " + CLOSED,
     )
     assert conn.execute("SELECT COUNT(*) FROM fixed_assets").fetchone()[0] == 1
+
+
+# --- recording the deposit -------------------------------------------------------------------
+
+
+def ruled_2024(conn):
+    """2024 with sales, realised gains and losses (752/652) and an appropriation (133/792)."""
+    for code, label, kind in (
+        ("133", "Available reserves", "equity"),
+        ("792", "Withdrawal from reserves", "income"),
+        ("752", "Gains on current assets", "income"),
+        ("652", "Losses on current assets", "expense"),
+    ):
+        if conn.execute("SELECT 1 FROM accounts WHERE code = ?", (code,)).fetchone() is None:
+            add_account(conn, code, label, kind)
+    conn.commit()
+    entry(conn, "2024-03-01", [("550", "1720.00", "0"), ("7000", "0", "1720.00")])
+    entry(conn, "2024-05-01", [("550", "300.00", "0"), ("752", "0", "300.00")])
+    entry(conn, "2024-06-01", [("652", "100.00", "0"), ("550", "0", "100.00")])
+    entry(conn, "2024-12-31", [("133", "140.00", "0"), ("792", "0", "140.00")])
+
+
+def result_2024(conn):
+    pnl = profit_and_loss(conn, "2024-01-01", "2024-12-31")
+    return pnl.result_before_tax, pnl.total_income
+
+
+def test_recording_the_deposit_moves_no_figure_of_the_year_deposited(world):
+    """Closed with today's rules, deposited with them: the filing changes nothing."""
+    conn, _, _ = world
+    ruled_2024(conn)
+    before = result_2024(conn)
+    close(conn)
+
+    mark_bnb_filed(conn, 2024, WHO)
+    assert integrity_check(conn, 2024)["is_clean"]
+    assert result_2024(conn) == before == (Decimal("1920.00"), Decimal("2020.00"))
+
+
+def frozen_before_the_rules(conn, closed_at):
+    """The snapshot as a version that did not record its rules would have left it."""
+    conn.execute(
+        "UPDATE year_snapshots SET closed_at = ?, metadata_json = ? WHERE year = 2024",
+        (closed_at, json.dumps({"bs_presentation": "filed", "mixed_credit_notes": True})),
+    )
+    conn.commit()
+
+
+def test_a_year_frozen_before_the_rules_keeps_their_old_form_once_deposited(world):
+    """792 stays in the result and 752/652 are netted, as such a year was deposited."""
+    conn, _, _ = world
+    ruled_2024(conn)
+    close(conn)
+    frozen_before_the_rules(conn, "2026-10-01T09:00:00+00:00")
+
+    mark_bnb_filed(conn, 2024, WHO)
+    # 1,720 + 300 - 100 + 140: the withdrawal in the result; income 1,720 + 200 net + 140.
+    assert result_2024(conn) == (Decimal("2060.00"), Decimal("2060.00"))
+
+
+def test_a_snapshot_without_its_rules_is_read_by_its_closing_day(world):
+    """Closed on 2026-11-15: 69/79 out of the result already, 752/652 not gross yet."""
+    conn, _, _ = world
+    ruled_2024(conn)
+    close(conn)
+    frozen_before_the_rules(conn, "2026-11-15T09:00:00+00:00")
+
+    mark_bnb_filed(conn, 2024, WHO)
+    assert result_2024(conn) == (Decimal("1920.00"), Decimal("1920.00"))
 
 
 # --- what a year carries into the next ----------------------------------------------------
