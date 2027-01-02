@@ -14,6 +14,7 @@ from __future__ import annotations
 import datetime
 import json
 import logging
+import re
 from dataclasses import dataclass, field, replace
 from decimal import ROUND_HALF_UP, ROUND_UP, Decimal, InvalidOperation
 from typing import TYPE_CHECKING
@@ -1860,6 +1861,25 @@ def _stored_as_written(conn: Connection, key: str) -> str | None:
     return str(row["v"]).strip()
 
 
+def _a_day(value: str, key: str) -> datetime.date:
+    """``value`` as a date, written 2025-08-19 and nothing else.
+
+    ``date.fromisoformat`` also reads « 20240101 » (Python 3.11): stored as given and compared
+    as text, « 20240101 » >= « 2024-12-31 » held, and a bound was taken as contradicted.
+    """
+    text = str(value).strip()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        raise ValueError(f"{key} {value!r} is not a date written like 2025-08-19")
+    return datetime.date.fromisoformat(text)
+
+
+def _reads_as_a_day(value: str | None) -> bool:
+    try:
+        return value is not None and bool(_a_day(value, "date"))
+    except ValueError:
+        return False
+
+
 def _refuse_over_an_unreadable_filed_return(conn: Connection) -> None:
     """Refuse a start date while a stored one does not read and an ISoc return is filed.
 
@@ -1874,10 +1894,7 @@ def _refuse_over_an_unreadable_filed_return(conn: Connection) -> None:
     unreadable = []
     for key in ("constitution_date", CONSTITUTED_BEFORE_KEY):
         value = _stored_as_written(conn, key)
-        try:
-            if value is not None:
-                datetime.date.fromisoformat(value)
-        except ValueError:
+        if value is not None and not _reads_as_a_day(value):
             unreadable.append(f"{key} « {value} »")
     if not unreadable:
         return
@@ -1898,27 +1915,40 @@ def save_constituted_before(conn: Connection, before: str, *, basis: str, userna
 
     ``basis`` (where the bound comes from — KBO, statutes) and ``username``
     are mandatory; the basis lives in the audit log, the key holds the date.
-    It replaces a stored value its loader refuses (:func:`_stored_as_written`).
+    It replaces a stored value its loader refuses (:func:`_stored_as_written`). A bound is
+    the answer when the exact date is not to hand: refused beside an exact date that reads
+    (the company would carry two answers), and it removes one that does not read
+    (« 19/08/2025 », which no loader reads) in the same audited write.
     """
     from komptine.audit import log_audit
 
     who, ground = str(username).strip(), str(basis).strip()
     if not who or not ground:
         raise ValueError("constituted_before requires a username and a basis")
-    datetime.date.fromisoformat(before)
+    day = _a_day(before, CONSTITUTED_BEFORE_KEY).isoformat()
     _refuse_over_an_unreadable_filed_return(conn)
+    exact = _stored_as_written(conn, "constitution_date")
+    if _reads_as_a_day(exact):
+        raise ValueError(
+            f"the exact constitution date {exact} is recorded: it answers what a bound would."
+            " Correct the date itself (komptine biztax set-constitution-date) instead"
+        )
     previous = _stored_as_written(conn, CONSTITUTED_BEFORE_KEY)
     conn.execute(
         "INSERT OR REPLACE INTO company_info (key, value) VALUES (?, ?)",
-        (CONSTITUTED_BEFORE_KEY, before),
+        (CONSTITUTED_BEFORE_KEY, day),
     )
+    changes = {"value": {"old": previous, "new": day}, "basis": {"old": None, "new": ground}}
+    if exact is not None:
+        conn.execute("DELETE FROM company_info WHERE key = 'constitution_date'")
+        changes["constitution_date"] = {"old": exact, "new": None}
     log_audit(
         conn,
         who,
         "update" if previous else "create",
         "company_info",
         CONSTITUTED_BEFORE_KEY,
-        {"value": {"old": previous, "new": before}, "basis": {"old": None, "new": ground}},
+        changes,
     )
 
 
@@ -1937,15 +1967,12 @@ def save_constitution_date(conn: Connection, date: str, *, basis: str, username:
     who, ground = str(username).strip(), str(basis).strip()
     if not who or not ground:
         raise ValueError("constitution_date requires a username and a basis")
-    datetime.date.fromisoformat(date)
+    day = _a_day(date, "constitution_date")
+    date = day.isoformat()  # stored as written like 2025-08-19, whatever the caller wrote
     _refuse_over_an_unreadable_filed_return(conn)
     previous = _stored_as_written(conn, "constitution_date")
     bound = _stored_as_written(conn, CONSTITUTED_BEFORE_KEY)
-    try:
-        readable = bound is not None and bool(datetime.date.fromisoformat(bound))
-    except ValueError:
-        readable = False
-    if readable and date >= bound:
+    if _reads_as_a_day(bound) and day >= _a_day(bound, CONSTITUTED_BEFORE_KEY):
         raise ValueError(
             f"constitution date {date} contradicts the recorded bound « before {bound} »"
         )

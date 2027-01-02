@@ -34,6 +34,7 @@ export is declared by the next return (:func:`prepare_return`).
 
 from __future__ import annotations
 
+import contextvars
 import datetime
 import hashlib
 import json
@@ -138,8 +139,16 @@ def parse_quarter(text: str) -> tuple[int, int]:
 #: What to do about a stored quarter that no longer reads (:func:`repair_vat_filing`).
 _REPAIR = (
     "record the quarters {product} prepares the returns for with `komptine vat repair-filing"
-    " --start <year>-Q<n> [--end <year>-Q<n>] --basis … --username …`"
+    " --start <year>-Q<n> [--end <year>-Q<n>] --basis … --username …`, or remove the mode"
+    " under which nothing was recorded with `komptine vat repair-filing --disable --basis …"
+    " --username …`"
 )
+
+#: Set by :func:`repair_vat_filing` alone, to read the closed years as they were before it
+#: writes: a stored quarter written like one is then taken as it is written (1900-Q4 covers
+#: every quarter from 1900 on, an end before its start covers none), as the writers that
+#: stored it read it.
+_AS_STORED = contextvars.ContextVar("komptine_vat_filing_as_stored", default=False)
 
 
 def filing_mode(conn: Connection) -> FilingMode | None:
@@ -171,12 +180,23 @@ def filing_mode(conn: Connection) -> FilingMode | None:
         try:
             quarters[key] = parse_quarter(str(value))
         except ValidationError as exc:
-            # Stored before its writers checked the year (1900-Q4), or as given by
-            # PUT /company-info before it refused these keys.
-            raise ValidationError(
-                f"company_info.{key} is {value!r}: {exc}; " + _REPAIR.format(product=display_name())
-            ) from exc
-    return FilingMode(start=quarters["vat_filing_start"], end=quarters["vat_filing_end"])
+            as_stored = _well_formed_quarter(value) if _AS_STORED.get() else None
+            if as_stored is None:
+                # Stored before its writers checked the year (1900-Q4), or as given by
+                # PUT /company-info before it refused these keys.
+                raise ValidationError(
+                    f"company_info.{key} is {value!r}: {exc}; "
+                    + _REPAIR.format(product=display_name())
+                ) from exc
+            quarters[key] = as_stored
+    start, end = quarters["vat_filing_start"], quarters["vat_filing_end"]
+    if end is not None and end <= start and not _AS_STORED.get():
+        # Stored as given by PUT /company-info: a filing that ends before it starts.
+        raise ValidationError(
+            f"company_info.vat_filing_end is {_quarter_label(end)}, which does not come after"
+            f" vat_filing_start {_quarter_label(start)}; " + _REPAIR.format(product=display_name())
+        )
+    return FilingMode(start=start, end=end)
 
 
 def _quarter_label(quarter: tuple[int, int]) -> str:
@@ -575,23 +595,36 @@ def disable_vat_filing(conn: Connection, *, basis: str, username: str) -> Filing
 
 
 def repair_vat_filing(
-    conn: Connection, *, start: str, end: str | None, basis: str, username: str
-) -> FilingMode:
+    conn: Connection,
+    *,
+    start: str | None,
+    end: str | None,
+    basis: str,
+    username: str,
+    disable: bool = False,
+) -> FilingMode | None:
     """Replace the stored quarters of komptine's VAT filing that no longer read; audited.
 
     A quarter the writers accepted before they checked its year (1900-Q4, 9999-Q2), or a
-    value ``PUT /company-info`` stored as given before it refused these keys, leaves
-    :func:`filing_mode` unreadable, and every writer reads the current mode first: none of
-    them could correct it. This one is refused while the mode reads (:func:`enable_vat_filing`,
-    :func:`end_vat_filing` and :func:`disable_vat_filing` change it then), and checks the
-    replacement on its own: each quarter well formed and a VAT year, the end after the start,
-    the company quarterly; every quarter komptine exported, filed or regularised still its
-    own; no return filed outside komptine among the quarters it will prepare. What the stored
-    value meant cannot be read, and it may have replaced the one a closed year was computed
-    with (2024 filed from 2024-Q1, its start overwritten since): once the repair is written,
-    every closed or deposited exercise is read against its snapshot
-    (:func:`komptine.locked_years.refuse_unless_as_frozen`), and a repair that moves one is
-    undone. The caller commits.
+    value ``PUT /company-info`` stored as given before it refused these keys (« Q1 2026 »,
+    an end before its start), leaves :func:`filing_mode` unreadable, and every writer reads
+    the current mode first: none of them could correct it. This one is refused while the
+    mode reads (:func:`enable_vat_filing`, :func:`end_vat_filing` and
+    :func:`disable_vat_filing` change it then), and checks the replacement on its own: each
+    quarter well formed and a VAT year, the end after the start, the company quarterly;
+    every quarter komptine exported, filed or regularised still its own; no return filed
+    outside komptine among the quarters it will prepare. ``disable`` removes the mode
+    instead, for a company under which nothing was recorded (a monthly, exempt or franchise
+    company whose setting was stored as given): refused once komptine exported, filed or
+    regularised a quarter.
+
+    The stored value may have replaced the one a closed year was computed with (2024 filed
+    from 2024-Q1, its start overwritten since), so every closed or deposited exercise is
+    judged once the repair is written (:func:`komptine.locked_years.refuse_unless_as_frozen`):
+    against its figures before the repair where they can be read (a stored quarter written
+    like one is read as written), so a difference already there holds nothing up; against
+    its snapshot otherwise. A repair that moves one is undone. The setting, that judgment
+    and the audit row are one write. The caller commits.
     """
     if not username.strip():
         raise ValidationError("repairing VAT filing needs a username (audited)")
@@ -606,60 +639,92 @@ def repair_vat_filing(
             f"{display_name()}'s VAT filing reads as stored: nothing to repair. Change it with"
             " `komptine vat enable-filing`, `vat end-filing` or `vat disable-filing`"
         )
-    new_start = parse_quarter(start)
-    new_end = None if end is None else parse_quarter(end)
-    if new_end is not None and new_end <= new_start:
-        raise ValidationError(
-            f"the end {_quarter_label(new_end)} must come after the start"
-            f" {_quarter_label(new_start)}"
+    recorded = [
+        (what, (row["year"], row["period"]))
+        for table, what in (
+            ("vat_filings", "filed"),
+            ("vat_exports", "exported"),
+            ("vat_regularisations", "regularised"),
         )
-    _refuse_other_regime(conn)
-    last = None if new_end is None else _previous_quarter(new_end)
-    for table, what in (
-        ("vat_filings", "filed"),
-        ("vat_exports", "exported"),
-        ("vat_regularisations", "regularised"),
-    ):
         for row in conn.execute(
             f"SELECT DISTINCT year, period FROM {table} WHERE period_type = 'quarter'"
             " ORDER BY year, period"
-        ).fetchall():
-            quarter = (row["year"], row["period"])
+        ).fetchall()
+    ]
+    new_start = new_end = None
+    if disable:
+        if start is not None or end is not None:
+            raise ValidationError("removing the VAT filing mode takes no quarter")
+        if recorded:
+            what, quarter = recorded[0]
+            raise ValidationError(
+                f"{display_name()} {what} {_quarter_label(quarter)}: those returns stay its own,"
+                " so the mode is repaired, not removed (`komptine vat repair-filing --start"
+                " <year>-Q<n> …`)"
+            )
+    else:
+        if start is None:
+            raise ValidationError(
+                "repairing VAT filing needs its first quarter (--start), or --disable"
+            )
+        new_start = parse_quarter(start)
+        new_end = None if end is None else parse_quarter(end)
+        if new_end is not None and new_end <= new_start:
+            raise ValidationError(
+                f"the end {_quarter_label(new_end)} must come after the start"
+                f" {_quarter_label(new_start)}"
+            )
+        _refuse_other_regime(conn)
+        last = None if new_end is None else _previous_quarter(new_end)
+        for what, quarter in recorded:
             if quarter < new_start or (last is not None and quarter > last):
                 raise ValidationError(
                     f"{display_name()} {what} {_quarter_label(quarter)}: the quarters it prepares"
                     " must include it"
                 )
-    elsewhere = _filed_elsewhere_from(conn, new_start, last)
-    if elsewhere is not None:
-        raise ValidationError(
-            f"the return of {elsewhere} was filed outside {display_name()}: its quarters cannot"
-            f" include it"
-        )
+        elsewhere = _filed_elsewhere_from(conn, new_start, last)
+        if elsewhere is not None:
+            raise ValidationError(
+                f"the return of {elsewhere} was filed outside {display_name()}: its quarters"
+                " cannot include it"
+            )
     stored = {
         r["key"]: r["value"]
         for r in conn.execute(
             "SELECT key, value FROM company_info"
-            " WHERE key IN ('vat_filing_start', 'vat_filing_end')"
+            " WHERE key IN ('vat_filing', 'vat_filing_start', 'vat_filing_end')"
         ).fetchall()
     }
-    from komptine.locked_years import refuse_unless_as_frozen
+    from komptine.locked_years import frozen_differences, refuse_unless_as_frozen
 
-    label = _quarter_label(new_start)
+    as_stored = _AS_STORED.set(True)
+    try:
+        before = frozen_differences(conn)
+    finally:
+        _AS_STORED.reset(as_stored)
+
+    label = None if new_start is None else _quarter_label(new_start)
+    action = "Removing the VAT filing mode" if disable else "Repairing the VAT filing mode"
     conn.execute("SAVEPOINT repair_vat_filing")
     try:
-        for key, value in (("vat_filing", "quarter"), ("vat_filing_start", label)):
+        if disable:
             conn.execute(
-                "INSERT OR REPLACE INTO company_info (key, value) VALUES (?, ?)", (key, value)
+                "DELETE FROM company_info"
+                " WHERE key IN ('vat_filing', 'vat_filing_start', 'vat_filing_end')"
             )
-        if new_end is None:
-            conn.execute("DELETE FROM company_info WHERE key = 'vat_filing_end'")
         else:
-            conn.execute(
-                "INSERT OR REPLACE INTO company_info (key, value) VALUES ('vat_filing_end', ?)",
-                (_quarter_label(new_end),),
-            )
-        refuse_unless_as_frozen(conn, "Repairing the VAT filing mode")
+            for key, value in (("vat_filing", "quarter"), ("vat_filing_start", label)):
+                conn.execute(
+                    "INSERT OR REPLACE INTO company_info (key, value) VALUES (?, ?)", (key, value)
+                )
+            if new_end is None:
+                conn.execute("DELETE FROM company_info WHERE key = 'vat_filing_end'")
+            else:
+                conn.execute(
+                    "INSERT OR REPLACE INTO company_info (key, value) VALUES ('vat_filing_end', ?)",
+                    (_quarter_label(new_end),),
+                )
+        refuse_unless_as_frozen(conn, action, before=before)
         log_audit(
             conn,
             username,
@@ -667,6 +732,10 @@ def repair_vat_filing(
             "company_info",
             "vat_filing",
             {
+                "vat_filing": {
+                    "old": stored.get("vat_filing"),
+                    "new": None if disable else "quarter",
+                },
                 "vat_filing_start": {"old": stored.get("vat_filing_start"), "new": label},
                 "vat_filing_end": {
                     "old": stored.get("vat_filing_end"),
@@ -682,7 +751,7 @@ def repair_vat_filing(
         raise
     # Not released here: a savepoint that opened the transaction commits when released, and
     # committing is the caller's. Its commit (or rollback) ends it with the rest.
-    return FilingMode(start=new_start, end=new_end)
+    return None if disable else FilingMode(start=new_start, end=new_end)
 
 
 # ---------------------------------------------------------------------------

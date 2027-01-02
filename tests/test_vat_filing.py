@@ -946,6 +946,115 @@ def test_a_repair_whose_audit_fails_leaves_nothing_behind(connect, monkeypatch):
     assert (stored, repairs) == ("1900-Q4", 0)
 
 
+def test_a_monthly_company_removes_a_mode_that_does_not_read(db_conn):
+    """A monthly company with « vat_filing = quarter » stored as given: disabling read the
+    mode first and failed, the repair asks for quarterly returns. The mode under which
+    nothing was recorded is removed, audited; once a quarter is recorded it is repaired."""
+    from komptine.vat_filing import disable_vat_filing, repair_vat_filing
+
+    db_conn.execute("INSERT INTO company_info (key, value) VALUES ('vat_regime', 'monthly')")
+    _stored(db_conn, vat_filing_start="Q1 2026")
+    with pytest.raises(ValidationError, match="repair-filing --disable"):
+        disable_vat_filing(db_conn, basis="fix", username="t")
+    with pytest.raises(ValidationError, match="takes no quarter"):
+        repair_vat_filing(
+            db_conn, start="2026-Q1", end=None, basis="fix", username="t", disable=True
+        )
+
+    assert (
+        repair_vat_filing(
+            db_conn, start=None, end=None, basis="monthly returns", username="t", disable=True
+        )
+        is None
+    )
+    db_conn.commit()
+    assert filing_mode(db_conn) is None
+    changes = json.loads(
+        db_conn.execute("SELECT changes FROM audit_log WHERE action = 'repair'").fetchone()[0]
+    )
+    assert changes["vat_filing"] == {"old": "quarter", "new": None}
+    assert changes["vat_filing_start"] == {"old": "Q1 2026", "new": None}
+
+
+def test_a_recorded_quarter_keeps_the_mode_it_was_recorded_under(db_conn):
+    from komptine.vat_filing import repair_vat_filing
+
+    enable_vat_filing(db_conn, start="2025-Q1", basis="test company", username="t")
+    add_regularisation(
+        db_conn, 2025, 3, grid="61", amount=Decimal("10.00"), basis="a correction", username="t"
+    )
+    db_conn.commit()
+    _stored(db_conn, vat_filing_start="Q1 2025")
+    with pytest.raises(ValidationError, match="regularised 2025-Q3: those returns stay"):
+        repair_vat_filing(db_conn, start=None, end=None, basis="fix", username="t", disable=True)
+
+
+def test_a_filing_that_ends_before_it_starts_is_repaired(db_conn):
+    """Start 2026-Q3 and end 2026-Q1, both stored as given: each reads, the mode did, and no
+    writer could correct it. The mode now says it does not read, and the repair takes it."""
+    from komptine.vat_filing import repair_vat_filing
+
+    _stored(db_conn, vat_filing_start="2026-Q3", vat_filing_end="2026-Q1")
+    with pytest.raises(ValidationError, match="does not come after vat_filing_start 2026-Q3"):
+        filing_mode(db_conn)
+    repair_vat_filing(db_conn, start="2026-Q1", end="2026-Q3", basis="fix", username="t")
+    db_conn.commit()
+    assert filing_mode(db_conn).end == (2026, 3)
+
+
+@pytest.mark.parametrize(
+    "stored, accepted",
+    [("1900-Q4", True), ("Q1 2024", False)],
+    ids=["read-as-stored", "unreadable"],
+)
+def test_a_difference_already_there_holds_no_repair_up(db_conn, stored, accepted):
+    """A deposited 2024 differs from its snapshot already (50.00 on the balance sheet). A
+    start written like a quarter is read as stored before the repair: the difference was
+    there, the repair passes, and one that moves 2024 is still refused. A start that does
+    not read at all gives nothing to compare: the snapshot itself is the judge."""
+    from komptine.vat_filing import repair_vat_filing
+    from komptine.year_close import close_year, mark_bnb_filed
+
+    books = Books(db_conn)
+    enable_vat_filing(db_conn, start="2024-Q1", basis="test company", username="t")
+    books.doc("sale_invoice", [("0.21", "100.00", "21.00", "03")], on="2024-05-10")
+    db_conn.commit()
+    close_year(db_conn, 2024, closed_by="t", force_warnings=True)
+    mark_bnb_filed(db_conn, 2024, "t")
+    sheet = json.loads(
+        db_conn.execute(
+            "SELECT balance_sheet_json FROM year_snapshots WHERE year = 2024"
+        ).fetchone()[0]
+    )
+    sheet["total_assets"] = str(Decimal(str(sheet["total_assets"])) + Decimal("50.00"))
+    db_conn.execute(
+        "UPDATE year_snapshots SET balance_sheet_json = ? WHERE year = 2024", (json.dumps(sheet),)
+    )
+    _stored(db_conn, vat_filing_start=stored)
+
+    with pytest.raises(ValidationError, match="would change BNB-filed year 2024"):
+        repair_vat_filing(db_conn, start="2025-Q1", end=None, basis="fix", username="t")
+    db_conn.rollback()
+    if accepted:
+        repair_vat_filing(db_conn, start="2024-Q1", end=None, basis="fix", username="t")
+        db_conn.commit()
+        assert filing_mode(db_conn).start == (2024, 1)
+    else:
+        with pytest.raises(ValidationError, match="balance sheet total_assets"):
+            repair_vat_filing(db_conn, start="2024-Q1", end=None, basis="fix", username="t")
+
+
+def test_the_cli_removes_a_mode_that_does_not_read(connect):
+    conn = connect()
+    _stored(conn, vat_filing_start="Q1 2026")
+    conn.close()
+    result = CliRunner().invoke(
+        main, ["vat", "repair-filing", "--disable", "--basis", "monthly", "--username", "t"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "is removed" in result.output
+
+
 def test_the_cli_repairs_the_filing(connect):
     conn = connect()
     _stored(conn, vat_filing_start="1900-Q4")

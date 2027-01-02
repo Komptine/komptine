@@ -74,9 +74,13 @@ waived differences apart (`locked_years.refuse_unless_as_frozen`: `locked_years.
 year it cannot compute before a write, as this one), and a repair that moves one is undone. A locked
 year with no snapshot of its own (the earlier year of a long exercise deposited with its last)
 shows nothing it was filed with: while it holds any books the repair is refused, and the way out is
-the deposit withdrawn, the repair made, the year closed and the exercise filed again. The setting,
-that check and the audit row, which keeps the values replaced, are one write: any failure undoes
-all of it.
+the deposit withdrawn, the repair made, the year closed and the exercise filed again. A year whose
+figures can be read before the repair (the stored quarter read as written, 1900-Q4 covering every
+quarter from 1900 on) may keep a difference it already had: only what the repair moves refuses it.
+An end before its start reads no more (both quarters stored as given), and points to the repair.
+`--disable` removes a mode under which nothing was recorded (a monthly or exempt company whose
+setting was stored as given), under the same judgment. The setting, that check and the audit row,
+which keeps the values replaced, are one write: any failure undoes all of it.
 
 **Which year a quarter belongs to.** A snapshot names an exercise, a quarter a calendar year.
 The closed-year refusals of the start, the end and their removal (`vat_filing._closed_year_among`)

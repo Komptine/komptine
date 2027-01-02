@@ -263,3 +263,29 @@ def test_a_bound_stored_as_given_is_replaced_by_its_writer_or_the_exact_date(cli
     assert done.status_code == 200, done.text
     assert _value(connect, "constituted_before") is None
     assert _value(connect, "constitution_date") == "2025-08-19"
+
+
+def test_a_start_date_is_written_one_way_and_carries_one_answer(connect):
+    """« 20240101 » read as a date on Python 3.11 and was compared as text with a bound; a
+    bound beside an exact date gave the company two answers, and left one that did not
+    read in place."""
+    from komptine.biztax import (
+        load_constituted_before,
+        load_constitution_date,
+        save_constituted_before,
+        save_constitution_date,
+    )
+
+    conn = connect()
+    with pytest.raises(ValueError, match="written like 2025-08-19"):
+        save_constitution_date(conn, "20240101", basis="KBO extract", username="t")
+    save_constitution_date(conn, " 2024-01-01 ", basis="KBO extract", username="t")
+    assert load_constitution_date(conn) == "2024-01-01"
+    with pytest.raises(ValueError, match="exact constitution date 2024-01-01 is recorded"):
+        save_constituted_before(conn, "2025-01-01", basis="KBO extract", username="t")
+
+    conn.execute("UPDATE company_info SET value = '19/08/2025' WHERE key = 'constitution_date'")
+    save_constituted_before(conn, "2024-01-01", basis="KBO extract", username="t")
+    assert load_constitution_date(conn) is None
+    assert load_constituted_before(conn) == "2024-01-01"
+    conn.close()
