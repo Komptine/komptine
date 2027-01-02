@@ -272,6 +272,70 @@ def test_instalments_in_two_years_share_one_rounding(db_conn):
     _balanced(db_conn, "2025-12-31")
 
 
+def test_a_later_payment_leaves_each_account_of_an_earlier_one(db_conn):
+    """The first payment on two accounts: their cents stay where they were."""
+    _chart(db_conn)
+    add_account(db_conn, "614", "Other fees", "expense")
+    set_vat_deductibility(
+        db_conn,
+        "613",
+        Decimal("0.35"),
+        effective_from="2023-01-01",
+        basis="A third of these services is deductible",
+        username="test",
+    )
+    set_vat_deductibility(
+        db_conn,
+        "614",
+        Decimal("0.35"),
+        effective_from="2023-01-01",
+        basis="A third of these services is deductible",
+        username="test",
+    )
+    _entry(db_conn, "2024-01-01", "550", "1109", "1000")
+    _document(db_conn, "rc", "2023-12-05", "40.06", "0", grid="87", rate="0")
+    db_conn.execute(
+        "INSERT INTO bank_transactions (bank_account, tx_date, booking_date, amount, "
+        "counterparty_name, bank_ref, import_batch, account_code) "
+        "VALUES ('BE', '2024-03-05', '2024-03-05', '-20.03', 'Alpha NV', 'split', 'b', '550')"
+    )
+    tx = db_conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+    create_journal_entry(
+        db_conn,
+        "2024-03-05",
+        "FIN",
+        "Alpha NV rc",
+        [
+            JournalEntryLine("613", Decimal("10.01"), Decimal("0")),
+            JournalEntryLine("614", Decimal("10.02"), Decimal("0")),
+            JournalEntryLine("550", Decimal("0"), Decimal("20.03")),
+        ],
+        bank_transaction_id=tx,
+    )
+    db_conn.execute(
+        "INSERT INTO allocations (bank_transaction_id, document_id, allocated_amount) "
+        "VALUES (?, 'rc', '20.03')",
+        (tx,),
+    )
+    db_conn.commit()
+
+    def by_account(*window):
+        out: dict[str, Decimal] = {}
+        for atom in vat_expansion_atoms(db_conn, *window):
+            out[atom.account_code] = out.get(atom.account_code, Decimal(0)) + atom.deductible_vat
+        return out
+
+    first = by_account("2024-01-01", "2024-12-31")
+    assert first == {"613": Decimal("-1.37"), "614": Decimal("-1.37")}
+    _payment(db_conn, "rc", "2025-03-05", "-20.03")
+    db_conn.commit()
+    assert by_account("2024-01-01", "2024-12-31") == first
+    whole = sum(by_account().values(), Decimal(0))
+    assert whole == sum(first.values(), Decimal(0)) + sum(
+        by_account("2025-01-01", "2025-12-31").values(), Decimal(0)
+    )
+
+
 def test_an_earlier_entry_gives_the_invoice_its_own_date_back(db_conn):
     _books_with_a_december_invoice(db_conn)
     _entry(db_conn, "2024-12-01", "550", "1109", "500")
