@@ -2114,21 +2114,13 @@ def _atom_row_key(row) -> tuple:
     )
 
 
-def _shared_reverse_charge(items: list, rate: Decimal) -> list[Decimal]:
-    """The unrecovered self-assessed VAT of instalments counted on one day, in ``items`` order.
-
-    One rounding decision for the VAT line: the total is rounded once and its cents go
-    to the instalments the rounding shorted most. Sorts ``items`` in place: the input
-    order can differ between a full scan and a selected entry.
-    """
-    items.sort(key=lambda item: (item[0]["entry_id"], item[0]["line_id"]))
+def _spread_reverse_charge(items: list, rate: Decimal, total: Decimal) -> list[Decimal]:
+    """``total`` over ``items``, in their order: each its own rounding, the cents the
+    rounding left over to those it shorted most."""
     cent = Decimal("0.01")
-    total_base = sum((b.quantize(cent) for _r, b in items), _ZERO)
-    due = (total_base * Decimal("0.21")).quantize(cent)
-    target_vat = due - (due * rate).quantize(cent)
     exact_vats = [b * Decimal("0.21") * (_ONE - rate) for _r, b in items]
     rounded_vats = [v.quantize(cent) for v in exact_vats]
-    diff_cents = int((target_vat - sum(rounded_vats, _ZERO)) * 100)
+    diff_cents = int((total - sum(rounded_vats, _ZERO)) * 100)
     if diff_cents != 0:
         step = cent if diff_cents > 0 else -cent
         order = sorted(
@@ -2145,13 +2137,18 @@ def _shared_reverse_charge(items: list, rate: Decimal) -> list[Decimal]:
     return rounded_vats
 
 
-def _cumulative_reverse_charge(items: list, rate: Decimal) -> list[Decimal]:
-    """The same for instalments counted on different days, in ``items`` order.
+def _reverse_charge_shares(items: list, rate: Decimal) -> list[Decimal]:
+    """The unrecovered self-assessed VAT of a VAT line's instalments, in ``items`` order.
 
-    Each instalment, in the order of its day, takes what it adds to the rounded total
-    of the instalments up to it. Every report window then reads the same shares, they
-    add up to the line's single rounding, and a later instalment never changes an
-    earlier one, which a closed year may hold. Sorts ``items`` in place.
+    One rounding decision for the line, taken day by day: each day, in order, takes
+    what it adds to the rounded total of the days up to it, and spreads that over its
+    own instalments (:func:`_spread_reverse_charge`). A line paid on one day is rounded
+    once, as it always was. Instalments paid on different days, a reverse charge dated
+    before the books counted on each payment's date, then read the same shares in
+    every report window, they add up to the line's single rounding, and a later day
+    never changes an earlier one, down to each instalment's account, which a closed
+    year may hold. Sorts ``items`` in place: the input order can differ between a full
+    scan and a selected entry.
     """
     items.sort(
         key=lambda item: (item[0]["recognition_date"], item[0]["entry_id"], item[0]["line_id"])
@@ -2159,12 +2156,18 @@ def _cumulative_reverse_charge(items: list, rate: Decimal) -> list[Decimal]:
     cent = Decimal("0.01")
     shares: list[Decimal] = []
     running = done = _ZERO
-    for _row, base in items:
-        running += base.quantize(cent)
+    start = 0
+    while start < len(items):
+        day = items[start][0]["recognition_date"]
+        end = start
+        while end < len(items) and items[end][0]["recognition_date"] == day:
+            end += 1
+        running += sum((b.quantize(cent) for _r, b in items[start:end]), _ZERO)
         due = (running * Decimal("0.21")).quantize(cent)
         target = due - (due * rate).quantize(cent)
-        shares.append(target - done)
+        shares.extend(_spread_reverse_charge(items[start:end], rate, target - done))
         done = target
+        start = end
     return shares
 
 
@@ -2400,10 +2403,7 @@ def _vat_expansion_atoms(
         )
 
     for (_line, _day, _implied, rate), items in rc_groups.items():
-        if len({row["recognition_date"] for row, _b in items}) > 1:
-            rounded_vats = _cumulative_reverse_charge(items, rate)
-        else:
-            rounded_vats = _shared_reverse_charge(items, rate)
+        rounded_vats = _reverse_charge_shares(items, rate)
         for (row, _raw_base), rc_vat_due in zip(items, rounded_vats, strict=True):
             if rc_vat_due == _ZERO or (selected and row["entry_id"] not in selected):
                 continue
