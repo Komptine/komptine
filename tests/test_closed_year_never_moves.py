@@ -70,7 +70,6 @@ from komptine.year_close import (
     integrity_check,
     locked_years,
     mark_bnb_filed,
-    old_form_years,
     year_lock,
 )
 from tests.synthetic import fake_iban
@@ -900,6 +899,8 @@ def test_a_snapshot_without_its_rules_is_read_by_what_it_holds(world):
 
 def test_a_snapshot_without_its_rules_is_read_by_the_second_a_rule_took_effect(world):
     """#12 reached master at 17:40:22 UTC on 24 December 2026: a close at noon was without it."""
+    from komptine.year_close import old_form_years
+
     conn, _, _ = world
     ruled_2024(conn)
     close(conn)
