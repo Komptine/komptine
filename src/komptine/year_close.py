@@ -86,6 +86,8 @@ _READINESS_GLOBAL_ERROR_CHECKS = {
     "orphaned_allocations",
     "valid_accounts",
     "balance_sheet_equation",
+    # A close records the form in force, read from the snapshots: not while one is unknown.
+    "vat_before_books_form",
 }
 
 READINESS_CHECKS = (
@@ -143,14 +145,20 @@ def snapshot_bs_presentation(row) -> str:
 #: before the books (issue #64): ``"document"``, at the document's own date, outside every
 #: year of the books; ``"payment"``, on the date of the entry that pays or links it
 #: (``journal.vat_books_start``); ``"first_day"``, on the books' first day, the form #109
-#: merged with, which recorded ``true`` for it and ``false`` for the document's date.
+#: merged with, which recorded ``true`` for it and ``false`` for the document's date;
+#: ``"any"``, a snapshot whose figures read the same in every form
+#: (:func:`settle_vat_before_books_form`), which decides nothing.
 VAT_BEFORE_BOOKS_KEY = "vat_before_books"
 
 #: When the payment's date reached ``master`` (#106), in UTC. A snapshot that records no
-#: form is read by its ``closed_at`` against it, to the second: one closed in a later
-#: second counted that VAT on the payment's date; one closed earlier, or within that very
-#: second, where the order cannot be told, at the document's date, the form before.
+#: form was frozen by a release before #109, and reads as the document's date, the form
+#: every release had before #106. One closed after this moment may have been frozen by
+#: #106 with the payment's date, or by an older release still running: its time cannot
+#: tell, so its form is settled from its own figures (:func:`settle_vat_before_books_form`)
+#: wherever documents dated before the books make the forms differ.
 VAT_BEFORE_BOOKS_PAYMENT_SINCE = "2027-01-02T14:30:51+00:00"
+
+VAT_BEFORE_BOOKS_FORMS = ("document", "payment")
 
 _RECORDED_FORMS = {True: "first_day", False: "document"}
 
@@ -199,9 +207,6 @@ def vat_before_books_form(snapshot: CurrentSnapshot) -> str:
         return _RECORDED_FORMS[recorded]
     if recorded is not None:
         return str(recorded)
-    closed = _closed_moment(snapshot)
-    if closed is not None and closed > _utc(VAT_BEFORE_BOOKS_PAYMENT_SINCE):
-        return "payment"
     return "document"
 
 
@@ -228,6 +233,11 @@ def _closed_iso(snapshot: CurrentSnapshot) -> str | None:
     return closed.isoformat() if closed else None
 
 
+def _closed_after_the_payment_date(snapshot: CurrentSnapshot) -> bool:
+    closed = _closed_moment(snapshot)
+    return closed is not None and closed > _utc(VAT_BEFORE_BOOKS_PAYMENT_SINCE)
+
+
 def vat_before_books_forms(snapshots: list[CurrentSnapshot]) -> list[dict]:
     """Each current snapshot's year and form, oldest close first (``rank``).
 
@@ -236,15 +246,17 @@ def vat_before_books_forms(snapshots: list[CurrentSnapshot]) -> list[dict]:
     """
     floor = datetime.datetime.min.replace(tzinfo=datetime.UTC)
     ordered = sorted(snapshots, key=lambda s: (_closed_moment(s) or floor, s.year))
+    forms = [(s, vat_before_books_form(s)) for s in ordered]
     return [
         {
             "year": s.year,
-            "form": vat_before_books_form(s),
+            "form": form,
             "rounding": vat_reverse_charge_rounding(s),
             "closed_at": _closed_iso(s),
             "rank": rank,
         }
-        for rank, s in enumerate(ordered)
+        for rank, (s, form) in enumerate(forms)
+        if form != "any"
     ]
 
 
@@ -271,6 +283,138 @@ def vat_before_books_in_force(
     first_year = exercise_of(conn, first)
     forms = [f for f in vat_before_books_forms(snapshots) if f["year"] >= first_year]
     return forms[-1]["form"] if forms else "payment"
+
+
+def _dated_before_the_books(conn: Connection) -> bool:
+    """Whether a document dated before the books' first exercise is read through an entry.
+
+    Only then do the forms of :data:`VAT_BEFORE_BOOKS_KEY` give different figures.
+    """
+    closing = load_closing(conn)
+    first = f"(SELECT {closing.sql_year('MIN(entry_date)')} FROM journal_entries)"
+    row = conn.execute(
+        "SELECT EXISTS (SELECT 1 FROM allocations a "
+        "JOIN documents d ON d.id = a.document_id AND d.is_void = 0 "
+        "JOIN journal_entries je ON je.bank_transaction_id = a.bank_transaction_id "
+        f"WHERE {closing.sql_year('d.document_date')} < {first}) "
+        "OR EXISTS (SELECT 1 FROM entry_document_links edl "
+        f"WHERE {closing.sql_year('edl.vat_date')} < {first}) AS found"
+    ).fetchone()
+    return bool(row["found"])
+
+
+def vat_before_books_unsettled(
+    conn: Connection, *, snapshots: list[CurrentSnapshot] | None = None
+) -> list[int]:
+    """The years whose snapshot's form of that VAT is not known, and matters.
+
+    A snapshot that records no form and was closed after #106 reached ``master``
+    (:data:`VAT_BEFORE_BOOKS_PAYMENT_SINCE`), of a year of the books, while a document
+    dated before the books is read through an entry. It reads as the document's date
+    until :func:`settle_vat_before_books_form` records what it holds.
+    """
+    snapshots = current_snapshots(conn) if snapshots is None else snapshots
+    doubtful = [
+        s
+        for s in snapshots
+        if VAT_BEFORE_BOOKS_KEY not in s.metadata and _closed_after_the_payment_date(s)
+    ]
+    if not doubtful or not _dated_before_the_books(conn):
+        return []
+    first = conn.execute("SELECT MIN(entry_date) AS d FROM journal_entries").fetchone()["d"]
+    first_year = exercise_of(conn, first)
+    return sorted(s.year for s in doubtful if s.year >= first_year)
+
+
+def _differences_in(conn: Connection, year: int, form: str) -> frozenset:
+    """What ``year`` differs by from its snapshot, computed in ``form``, nothing kept."""
+    conn.execute("SAVEPOINT vat_before_books_form")
+    try:
+        conn.execute(
+            "UPDATE year_snapshots SET metadata_json = "
+            "json_set(COALESCE(metadata_json, '{}'), '$.' || ?, ?) WHERE superseded_at IS NULL",
+            (VAT_BEFORE_BOOKS_KEY, form),
+        )
+        diffs = integrity_check(conn, year)["diffs"]
+        return frozenset(
+            (d["section"], d["account_or_grid"], str(d["computed_value"])) for d in diffs
+        )
+    finally:
+        conn.execute("ROLLBACK TO vat_before_books_form")
+        conn.execute("RELEASE vat_before_books_form")
+
+
+def settle_vat_before_books_form(
+    conn: Connection,
+    year: int,
+    *,
+    username: str,
+    form: str | None = None,
+    basis: str | None = None,
+) -> str:
+    """Record the form year ``year``'s snapshot counted the VAT of a document dated before
+    the books in (:data:`VAT_BEFORE_BOOKS_KEY`); audited; the caller commits.
+
+    Without ``form`` the snapshot's own figures decide: the year is computed in each
+    form, every current snapshot read in it, inside a savepoint undone after, and
+    compared with its snapshot. The form that adds no difference is recorded;
+    ``"any"`` when both read alike, as the year holds none of that VAT. When neither
+    can be told apart that way, nothing is recorded and the refusal asks for ``form``
+    with a ``basis``: the human states what the year was closed with. Only a snapshot
+    that records no form is settled; its figures do not change.
+    """
+    from komptine.audit import log_audit, require_audit_identity
+
+    row = conn.execute(
+        "SELECT metadata_json FROM year_snapshots WHERE year = ? AND superseded_at IS NULL",
+        (year,),
+    ).fetchone()
+    if row is None:
+        raise ValidationError(f"Year {year} has no current snapshot")
+    if VAT_BEFORE_BOOKS_KEY in json.loads(row["metadata_json"] or "{}"):
+        raise ValidationError(
+            f"The snapshot of {year} already records how it counted the VAT of a document"
+            " dated before the books"
+        )
+    if form is not None:
+        if form not in VAT_BEFORE_BOOKS_FORMS:
+            raise ValidationError(f"form must be one of {', '.join(VAT_BEFORE_BOOKS_FORMS)}")
+        username, basis = require_audit_identity(
+            "settle_vat_before_books_form", username=username, reason=basis
+        )
+    else:
+        if not (username or "").strip():
+            raise ValidationError("settle_vat_before_books_form requires a username")
+        document = _differences_in(conn, year, "document")
+        payment = _differences_in(conn, year, "payment")
+        if document == payment:
+            form = "any"
+        elif document < payment:
+            form = "document"
+        elif payment < document:
+            form = "payment"
+        else:
+            raise ValidationError(
+                f"The snapshot of {year} reads like neither form of the VAT of a document"
+                " dated before the books: state the form it was closed with (--form) and"
+                " why (--basis)"
+            )
+        basis = "read from the snapshot's figures"
+    conn.execute(
+        "UPDATE year_snapshots SET metadata_json = "
+        "json_set(COALESCE(metadata_json, '{}'), '$.' || ?, ?) "
+        "WHERE year = ? AND superseded_at IS NULL",
+        (VAT_BEFORE_BOOKS_KEY, form, year),
+    )
+    log_audit(
+        conn,
+        username.strip(),
+        "set_vat_before_books_form",
+        "year_snapshot",
+        year,
+        {VAT_BEFORE_BOOKS_KEY: {"old": None, "new": form}, "basis": {"new": basis}},
+    )
+    return form
 
 
 def legacy_credit_note_years(
