@@ -582,6 +582,62 @@ def test_a_refund_linked_to_nothing_is_not_netted_for_a_payee_without_the_exempt
     assert not any("NOT taken off" in w for w in result.warnings)
 
 
+def test_a_refund_nets_only_the_amount_it_is_paired_for(fdb):
+    """100.00 and 600.00 paid; 500.00 back, paired with the 100.00 payment, which takes
+    100.00 of it. Netted whole, the refund left 200.00, under the threshold, and no slip: the
+    400.00 it is not paired for stays out of the amounts, and is named."""
+    from komptine.matching import create_offset
+
+    _entity(fdb, 1, "Far Away Ltd")
+    small = _tx(fdb, f"{YEAR}-03-01", "-100", 1, "613910")
+    _tx(fdb, f"{YEAR}-04-01", "-600", 1, "613910")
+    back = _tx(fdb, f"{YEAR}-05-01", "500", 1, "613910")
+    fdb.commit()
+    assert create_offset(fdb, back, small, username="tester")["amount"] == "100"
+    fdb.commit()
+
+    result = compute_fiches(fdb, YEAR)
+    assert [f.amount_eur for f in result.unresolved] == [Decimal("600.00")]
+    (warning,) = [w for w in result.warnings if "NOT taken off" in w]
+    assert f"400.00 EUR of the 500.00 EUR refunded on {YEAR}-05-01 (tx {back})" in warning
+
+
+def test_a_refund_nets_only_the_amount_its_credit_note_is_allocated(fdb):
+    """600.00 paid; 500.00 back, matched to a credit note of 100.00, which takes 100.00 of
+    it: 500.00 reportable, and the 400.00 the credit note does not cover is named."""
+    _entity(fdb, 1, "Far Away Ltd")
+    _tx(fdb, f"{YEAR}-03-01", "-600", 1, "613910")
+    _credit_note(fdb, 1, f"{YEAR}-04-01", "cn1", excl="100", vat="0")
+    back = _tx(fdb, f"{YEAR}-04-05", "500", 1, "613910")
+    _match(fdb, back, "cn1")
+
+    result = compute_fiches(fdb, YEAR)
+    assert [f.amount_eur for f in result.unresolved] == [Decimal("500.00")]
+    (warning,) = [w for w in result.warnings if "NOT taken off" in w]
+    assert f"400.00 EUR of the 500.00 EUR refunded on {YEAR}-04-05 (tx {back})" in warning
+
+
+def test_a_refund_paired_with_an_earlier_year_s_payment_is_that_year_s(fdb):
+    """500.00 paid in 2024, returned in 2025 and paired with it; 600.00 paid in 2025. The
+    refund is 2024's: the 600.00 is reportable, and the warning names 2024's slip."""
+    from komptine.matching import create_offset
+
+    _entity(fdb, 1, "Far Away Ltd")
+    old = _tx(fdb, f"{YEAR - 1}-10-01", "-500", 1, "613910")
+    _tx(fdb, f"{YEAR}-04-01", "-600", 1, "613910")
+    back = _tx(fdb, f"{YEAR}-05-01", "500", 1, "613910")
+    fdb.commit()
+    create_offset(fdb, back, old, username="tester")
+    fdb.commit()
+
+    result = compute_fiches(fdb, YEAR)
+    assert [f.amount_eur for f in result.unresolved] == [Decimal("600.00")]
+    (warning,) = [w for w in result.warnings if "returns a payment" in w]
+    assert f"500.00 EUR refunded on {YEAR}-05-01 (tx {back})" in warning
+    assert f"check the slip of {YEAR - 1}" in warning
+    assert not [w for w in result.warnings if "NOT taken off the fees, as" in w]
+
+
 def test_a_refund_of_an_earlier_year_leaves_this_year_s_other_payments_reportable(fdb):
     """2024 invoiced and paid, and credited for 500.00; in 2025, the 500.00 back, matched to
     that credit note, and 600.00 paid without an invoice: the 600.00 is reportable, and the

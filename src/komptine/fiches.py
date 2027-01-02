@@ -962,15 +962,18 @@ def compute_fiches(
     # payments per beneficiary group root (and per anonymous counterparty)
     accounts = fee_accounts(conn)
     coverage = _invoice_coverage(conn, year)
-    # The movements paired as a wash (``matching.create_offset``): a refund that returns a
-    # payment it is paired with says what it reverses.
-    offset_txs = {
-        tx_id
-        for r in conn.execute(
-            "SELECT bank_transaction_id, offset_transaction_id FROM bank_transaction_offsets"
-        ).fetchall()
-        for tx_id in (r["bank_transaction_id"], r["offset_transaction_id"])
-    }
+    # The movements paired as a wash (``matching.create_offset``): a refund says what it
+    # reverses for the amount it is paired for, and the date of the payment it returns.
+    offsets: dict[int, list[tuple[Decimal, str]]] = {}
+    for r in conn.execute(
+        "SELECT o.bank_transaction_id AS a, o.offset_transaction_id AS b, o.amount,"
+        " ta.tx_date AS a_date, tb.tx_date AS b_date FROM bank_transaction_offsets o"
+        " JOIN bank_transactions ta ON ta.id = o.bank_transaction_id"
+        " JOIN bank_transactions tb ON tb.id = o.offset_transaction_id"
+    ).fetchall():
+        amount = abs(_d(r["amount"]))
+        offsets.setdefault(r["a"], []).append((amount, r["b_date"]))
+        offsets.setdefault(r["b"], []).append((amount, r["a_date"]))
     paid: dict[object, dict] = {}
     for tx_id, tx in sorted(txs.items()):
         fee_legs = [(code, net) for code, net in tx["legs"] if is_fee_account(code, accounts)]
@@ -1000,7 +1003,7 @@ def compute_fiches(
                 "no_entity": [],
                 "invoices": set(),
                 "refunds": [],
-                "unlinked_refunds": [],
+                "untied_refunds": [],
             },
         )
         if entity_id is not None:
@@ -1011,19 +1014,32 @@ def compute_fiches(
         # from the credit note or the invoice it is linked to: the VAT it returns is no
         # fee, and the supply it reverses was invoiced.
         covered, vat, invoices = coverage.get(tx_id, (Decimal(0), Decimal(0), {}))
-        if contribution < 0 and not invoices and tx_id not in offset_txs:
-            # Money back linked to no credit note or invoice, and paired with no payment:
-            # nothing says which supply it reverses, nor of which year. Taken off the year's
-            # fees, a refund of a supply of an earlier year (which the matcher cannot link
-            # to its invoice, paid in full) cancelled an unrelated fee of this year: 600.00
-            # paid without an invoice, less 500.00 back, left 100.00 and no slip. It is
-            # named in a warning instead.
-            bucket["unlinked_refunds"].append((tx_id, tx["tx_date"], tx["currency"], contribution))
-            continue
-        net = contribution * (1 - vat)
+        tied = Decimal(1)
+        if contribution < 0:
+            # Money back nets only for what says which supply it reverses: the part its
+            # credit notes or invoices are allocated, and the part paired with a payment of
+            # the year. The rest, taken off the year's fees, cancelled unrelated fees: a
+            # refund of an earlier year's supply (which the matcher cannot link to its
+            # invoice, paid in full) took 500.00 off 600.00 paid without an invoice, and so
+            # did 500.00 paired with a payment of 100.00 only. It is named in a warning.
+            bank = abs(tx["amount"])
+            pairs = offsets.get(tx_id, ())
+            this_year = sum((a for a, day in pairs if day[:4] == str(year)), Decimal(0))
+            earlier = sum((a for a, day in pairs if day[:4] < str(year)), Decimal(0))
+            tied = min(Decimal(1), covered + this_year / bank) if bank else Decimal(1)
+            if tied < 1:
+                untied = -contribution * (1 - tied)
+                before = min(-contribution * earlier / bank, untied)
+                years = sorted({day[:4] for _a, day in pairs if day[:4] < str(year)})
+                bucket["untied_refunds"].append(
+                    (tx_id, tx["tx_date"], tx["currency"], -contribution, untied, before, years)
+                )
+            if tied <= 0:
+                continue
+        net = contribution * (tied - vat)
         covered_net = contribution * (covered - vat)
         bucket["payments"].append(
-            (tx_id, tx["tx_date"], tx["currency"], contribution, net, covered_net)
+            (tx_id, tx["tx_date"], tx["currency"], contribution * tied, net, covered_net)
         )
         bucket["invoices"].update(invoices)
         if contribution < 0 and invoices:
@@ -1051,7 +1067,7 @@ def compute_fiches(
                 "no_entity": [],
                 "invoices": set(),
                 "refunds": [],
-                "unlinked_refunds": [],
+                "untied_refunds": [],
             },
         )
         contribution = fee["contribution"]
@@ -1181,15 +1197,26 @@ def compute_fiches(
         on_file_ids = set().union(*(year_invoices.get(eid, set()) for eid in group))
         on_file = len(on_file_ids)
 
-        for tx_id, tx_date, ccy, contribution in bucket["unlinked_refunds"]:
-            result.warnings.append(
-                f"{name}: {(-contribution).quantize(Decimal('0.01'))} {ccy} refunded on"
-                f" {tx_date} (tx {tx_id}) on fee accounts is linked to no credit note or"
-                " invoice and offsets no payment: it is NOT taken off the fees, as nothing says"
-                " which supply it reverses, nor of which year. Match it to the credit note it"
-                f" refunds (komptine match manual {tx_id} <document>), or pair it with the"
-                f" payment it returns (komptine bank offset {tx_id} <payment>)"
-            )
+        cent = Decimal("0.01")
+        for tx_id, tx_date, ccy, total, untied, before, years in bucket["untied_refunds"]:
+            total, untied, before = (x.quantize(cent) for x in (total, untied, before))
+            rest = untied - before
+            if before >= cent:
+                result.warnings.append(
+                    f"{name}: {before} {ccy} refunded on {tx_date} (tx {tx_id}) returns a"
+                    f" payment of {', '.join(years)} it is paired with: it is NOT taken off the"
+                    f" fees of {year}; check the slip of {', '.join(years)}"
+                )
+            if rest >= cent:
+                part = f"{rest} {ccy}" if rest == total else f"{rest} {ccy} of the {total} {ccy}"
+                result.warnings.append(
+                    f"{name}: {part} refunded on {tx_date} (tx {tx_id}) on fee accounts is"
+                    f" linked to no credit note or invoice and offsets no payment of {year}: it"
+                    " is NOT taken off the fees, as nothing says which supply it reverses, nor"
+                    " of which year. Match it to the credit note it refunds (komptine match"
+                    f" manual {tx_id} <document>), or pair it with the payment it returns"
+                    f" (komptine bank offset {tx_id} <payment>)"
+                )
 
         # A refund of a supply of an earlier year: that year's slip is the one to check,
         # for the part of the refund allocated to its invoices.
