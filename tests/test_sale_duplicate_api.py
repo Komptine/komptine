@@ -178,6 +178,44 @@ def test_two_numbers_on_the_copies_of_a_paid_unnumbered_sale_block_the_return(
     assert {b.document_id for b in result.blockers} == {SECOND, third}
 
 
+def test_an_original_moved_to_another_quarter_releases_its_copy_or_blocks(books, connect, client):
+    """A paid unnumbered August sale and its numbered copy; the original moved to October:
+    the copy's mark no longer holds, and Q3 blocks until the duplicates are scanned again."""
+    _post(books, connect, client, FIRST, None)
+    _pay(books, FIRST)
+    _post(books, connect, client, SECOND, "A")
+    assert get_document(books, SECOND).duplicate_of == FIRST
+    _patch(client, FIRST, document_date="2026-10-15")
+
+    result = prepare_return(books, 2026, 3)
+    (blocker,) = [b for b in result.blockers if b.code == "stale_duplicate"]
+    assert blocker.document_id == SECOND and FIRST in str(blocker.message)
+    assert result.grids.get("54", Decimal("0")) == Decimal("0.00")
+
+    detect_duplicates(books)
+    assert get_document(books, SECOND).duplicate_of is None
+    result = prepare_return(books, 2026, 3)
+    assert "stale_duplicate" not in {b.code for b in result.blockers}
+    assert result.grids["54"] == Decimal("210.00")
+
+
+def test_a_deliberate_mark_across_dates_stands(books, connect, client):
+    """An audited mark is a decision: the return reads it as the human left it."""
+    from komptine.documents import mark_duplicate
+
+    _post(books, connect, client, FIRST, "A")
+    _post(books, connect, client, SECOND, "A")
+    detect_duplicates(books)
+    _patch(client, FIRST, document_date="2026-09-20")
+    detect_duplicates(books)
+    assert get_document(books, SECOND).duplicate_of is None
+    mark_duplicate(books, SECOND, FIRST, username="agent", reason="one sale, scanned twice")
+    books.commit()
+
+    result = prepare_return(books, 2026, 3)
+    assert "stale_duplicate" not in {b.code for b in result.blockers}
+
+
 def test_two_linked_copies_require_review_before_export(books, connect, client):
     _post(books, connect, client, FIRST, None)
     _post(books, connect, client, SECOND, "A")

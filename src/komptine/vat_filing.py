@@ -1228,7 +1228,12 @@ def _documents(
         _linked_document_ids,
         _manual_duplicate_marks,
         normalize_document_number,
+        stale_duplicate_marks,
     )
+
+    # A mark the duplicate rule no longer holds (the original redated, corrected or voided
+    # since the scan): the copy is left out for nothing.
+    stale = stale_duplicate_marks(conn, [d["id"] for d in docs if d["duplicate_of"]])
 
     # Originals without a number, of the numbered sale copies: the scan preserves a
     # payment-linked one (its numbered twin is the same sale), not an unlinked one. The
@@ -1252,6 +1257,21 @@ def _documents(
         if payroll_id is not None and (d["entity_id"] == payroll_id or d["id"] in payroll_docs):
             continue  # payroll VAT comes from the wage redistribution records
         if d["duplicate_of"]:
+            if d["id"] in stale:
+                issue = Issue(
+                    "stale_duplicate",
+                    M_(
+                        "marked a duplicate of {original}, which no longer has its date, amount,"
+                        " party or kind: run `komptine doc detect-dupes` again, or mark it by"
+                        " hand if it is the same pièce",
+                        original=d["duplicate_of"],
+                    ),
+                    d["id"],
+                )
+                # A sale left out is output VAT undeclared; a purchase left out, a deduction
+                # not taken, which the next return can still take.
+                own_sale = d["document_type"] in SALE_TYPES and d["addressee_entity_id"] == own_id
+                (blockers if own_sale else warnings).append(issue)
             norm_doc = normalize_document_number(d["document_number"], d["id"])
             norm_orig = normalize_document_number(d["duplicate_original_number"], d["duplicate_of"])
             # Correcting a number can invalidate a copy's automatic mark: the copy's own

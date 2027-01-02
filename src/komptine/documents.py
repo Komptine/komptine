@@ -1483,6 +1483,91 @@ def _manual_duplicate_marks(conn: Connection) -> dict[str, str | None]:
     return targets
 
 
+def _duplicate_view(r) -> dict:
+    """What the duplicate rule reads of one document row."""
+    doc_type = r["document_type"]
+    return {
+        "id": r["id"],
+        "is_credit": doc_type.startswith("credit_note"),
+        "is_sale": doc_type in _SALE_DOCUMENT_TYPES,
+        "entity_id": r["entity_id"],
+        "supplier_or_customer": r["supplier_or_customer"],
+        "structured_comm": r["structured_comm"] or "",
+        "document_date": r["document_date"],
+        "amount_key": duplicate_amount_key(r["amount_incl_vat"], r["currency"]),
+        "norm_num": normalize_document_number(r["document_number"], r["id"]),
+    }
+
+
+def _duplicate_keys_match(a: dict, b: dict) -> bool:
+    """Same date and amount, and the same entity, supplier spelling or structured comm."""
+    if a["document_date"] != b["document_date"] or a["amount_key"] != b["amount_key"]:
+        return False
+    if a["entity_id"] is not None and a["entity_id"] == b["entity_id"]:
+        return True
+    if a["supplier_or_customer"] == b["supplier_or_customer"]:
+        return True
+    return bool(a["structured_comm"] and a["structured_comm"] == b["structured_comm"])
+
+
+_DUPLICATE_COLUMNS = (
+    "id, document_type, entity_id, supplier_or_customer, structured_comm, document_date, "
+    "amount_incl_vat, currency, document_number, duplicate_of, is_void"
+)
+
+
+def stale_duplicate_marks(conn: Connection, doc_ids) -> dict[str, str]:
+    """The copies among ``doc_ids`` whose automatic mark the duplicate rule no longer holds.
+
+    A mark is written by :func:`detect_duplicates` for a pair the rule matched then; a write
+    since (the original redated, its amount or party corrected, voided, marked itself) can
+    leave it pointing at a document that is no longer the same pièce. The scan clears such a
+    mark when it runs again; until then the copy is out of every figure for nothing. Each
+    stale copy comes with its original. An audited mark (:func:`mark_duplicate`) is a
+    decision and is never stale here.
+    """
+    ids = sorted(set(doc_ids))
+    if not ids:
+        return {}
+    rows: dict[str, object] = {}
+    for start in range(0, len(ids), 400):
+        batch = ids[start : start + 400]
+        marks = ",".join("?" * len(batch))
+        for r in conn.execute(
+            f"SELECT {_DUPLICATE_COLUMNS} FROM documents WHERE id IN ({marks})"
+            " AND duplicate_of IS NOT NULL",
+            batch,
+        ):
+            rows[r["id"]] = r
+    if not rows:
+        return {}
+    originals: dict[str, object] = {}
+    wanted = sorted({r["duplicate_of"] for r in rows.values()})
+    for start in range(0, len(wanted), 400):
+        batch = wanted[start : start + 400]
+        marks = ",".join("?" * len(batch))
+        for r in conn.execute(
+            f"SELECT {_DUPLICATE_COLUMNS} FROM documents WHERE id IN ({marks})", batch
+        ):
+            originals[r["id"]] = r
+    manual = _manual_duplicate_marks(conn)
+    stale: dict[str, str] = {}
+    for doc_id, r in rows.items():
+        if manual.get(doc_id) == r["duplicate_of"]:
+            continue
+        orig = originals.get(r["duplicate_of"])
+        if orig is not None and not orig["is_void"] and orig["duplicate_of"] is None:
+            copy, original = _duplicate_view(r), _duplicate_view(orig)
+            if (
+                copy["is_credit"] == original["is_credit"]
+                and copy["is_sale"] == original["is_sale"]
+                and _duplicate_keys_match(copy, original)
+            ):
+                continue
+        stale[doc_id] = r["duplicate_of"]
+    return stale
+
+
 def detect_duplicates(conn: Connection) -> DuplicateDetectionResult:
     """Scan all documents and mark/clear duplicate flags.
 
@@ -1558,18 +1643,9 @@ def detect_duplicates(conn: Connection) -> DuplicateDetectionResult:
     by_id: dict[str, dict] = {}
     ordered_docs: list[dict] = []
     for r in rows:
-        doc_type = r["document_type"]
         doc = {
+            **_duplicate_view(r),
             "rowid": r["rowid"],
-            "id": r["id"],
-            "is_credit": doc_type.startswith("credit_note"),
-            "is_sale": doc_type in _SALE_DOCUMENT_TYPES,
-            "entity_id": r["entity_id"],
-            "supplier_or_customer": r["supplier_or_customer"],
-            "structured_comm": r["structured_comm"] or "",
-            "document_date": r["document_date"],
-            "amount_key": duplicate_amount_key(r["amount_incl_vat"], r["currency"]),
-            "norm_num": normalize_document_number(r["document_number"], r["id"]),
             "duplicate_of": r["duplicate_of"],
             "orig_duplicate_of": r["duplicate_of"],
             "locked": is_locked(r["document_date"]),
@@ -1577,14 +1653,7 @@ def detect_duplicates(conn: Connection) -> DuplicateDetectionResult:
         by_id[doc["id"]] = doc
         ordered_docs.append(doc)
 
-    def _keys_match(a: dict, b: dict) -> bool:
-        if a["document_date"] != b["document_date"] or a["amount_key"] != b["amount_key"]:
-            return False
-        if a["entity_id"] is not None and a["entity_id"] == b["entity_id"]:
-            return True
-        if a["supplier_or_customer"] == b["supplier_or_customer"]:
-            return True
-        return bool(a["structured_comm"] and a["structured_comm"] == b["structured_comm"])
+    _keys_match = _duplicate_keys_match
 
     # Clear pass: preserve locked-period documents and audited manual marks.
     # Otherwise keep a flag only when its named original is non-void, is itself
