@@ -255,22 +255,85 @@ def test_a_whole_first_annuity_holds_the_closing_date(db_conn):
         _change_closing(db_conn, "06-30")
 
 
+def _calendar_trade(conn):
+    """A company closing on 31 December, a customer with its rule, a sale of June 2025."""
+    from komptine.matching import add_rule
+
+    for code, label, kind in (
+        ("400", "Clients", "asset"),
+        ("290", "Créances à plus d'un an", "asset"),
+        ("440", "Fournisseurs", "liability"),
+        ("550", "Banque", "asset"),
+        ("604", "Achats", "expense"),
+        ("703", "Services", "income"),
+    ):
+        add_account(conn, code, label, kind)
+    set_company(conn, {"name": "Exemple SRL", "legal_form": "app"}, username="test")
+    conn.execute("INSERT INTO entities (name, entity_type) VALUES ('Alpha NV', 'customer')")
+    add_rule(conn, entity_id=1, account_code="703")
+    _sale(conn, "s1", "2025-06-10", "1210.00")
+
+
 def test_an_invoice_booked_unpaid_holds_the_closing_date(db_conn):
     """Booked unpaid on 31 December 2025, a sale of June 2025 would sit in exercise 2026 under
     a 30 June closing, with its revenue, though nothing settles it yet."""
     from komptine import open_items
-    from komptine.matching import add_rule
 
-    for code, label, kind in (("400", "Clients", "asset"), ("703", "Services", "income")):
-        add_account(db_conn, code, label, kind)
-    set_company(db_conn, {"name": "Exemple SRL", "legal_form": "app"}, username="test")
-    db_conn.execute("INSERT INTO entities (name, entity_type) VALUES ('Alpha NV', 'customer')")
-    add_rule(db_conn, entity_id=1, account_code="703")
-    _sale(db_conn, "s1", "2025-06-10", "1210.00")
+    _calendar_trade(db_conn)
     assert open_items.book_unpaid(db_conn, 2025, username="test").booked
 
     with pytest.raises(ValidationError, match="invoices booked unpaid at a closing date"):
         _change_closing(db_conn, "06-30")
+
+
+def test_a_closing_entry_reclassified_still_holds_the_closing_date(db_conn):
+    """Moved from 400 to 290 by hand, it is still the entry book_unpaid wrote for the sale."""
+    from komptine import open_items
+    from komptine.journal import get_journal_entry, update_journal_entry
+
+    _calendar_trade(db_conn)
+    ((_doc, entry_id),) = open_items.book_unpaid(db_conn, 2025, username="test").booked
+    entry = get_journal_entry(db_conn, entry_id)
+    update_journal_entry(
+        db_conn,
+        entry_id,
+        entry.entry_date,
+        entry.journal_code,
+        entry.description,
+        [
+            JournalEntryLine(
+                "290" if line.account_code == "400" else line.account_code,
+                line.debit,
+                line.credit,
+            )
+            for line in entry.lines
+        ],
+    )
+    db_conn.commit()
+
+    with pytest.raises(ValidationError, match="invoices booked unpaid at a closing date"):
+        _change_closing(db_conn, "06-30")
+
+
+def test_an_invoice_booked_by_hand_does_not_hold_the_closing_date(db_conn):
+    """An OD on 604 / 440 linked to its supplier invoice is an ordinary booking, not a year end."""
+    _calendar_trade(db_conn)
+    entry_id = _book(db_conn, "2025-03-10", "604", "440", "605.00")
+    db_conn.execute(
+        "INSERT INTO documents (id, composite_hash, document_type, supplier_or_customer, "
+        "document_number, document_date, amount_excl_vat, vat_amount, amount_incl_vat, "
+        "source_file, entity_id) VALUES ('p1', 'h-p1', 'purchase_invoice', 'Alpha NV', 'P1', "
+        "'2025-03-10', '605.00', '0', '605.00', 'f.pdf', 1)"
+    )
+    db_conn.execute(
+        "INSERT INTO entry_document_links (entry_id, document_id, allocated_amount, vat_date) "
+        "VALUES (?, 'p1', '605.00', '2025-03-10')",
+        (entry_id,),
+    )
+    db_conn.commit()
+
+    _change_closing(db_conn, "06-30")
+    assert load_company(db_conn)["financial_year_end"] == "06-30"
 
 
 # --- the figures ---------------------------------------------------------------------------
