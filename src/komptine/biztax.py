@@ -4357,7 +4357,12 @@ def save_biztax_filing_data(
         # accounts surface for the exercise — refuse it at the
         # write choke point instead.  Raises ValueError on junk.
         _advance_payments_from_data(data)
-    check_biztax_not_filed(conn, year)
+    if section != FILED_PROVISION_SECTION:
+        # The deposited provision is read by the accounts alone, never by the return
+        # (reports.profit_and_loss): recorded while the return is filed, it moves none of
+        # the return's figures, and it is what lets that return be withdrawn without
+        # moving the deposited accounts (year_close.withdraw_biztax_filing).
+        check_biztax_not_filed(conn, year)
     conn.execute(
         "INSERT INTO biztax_filing_data (year, section_key, data, updated_at) "
         "VALUES (?, ?, ?, datetime('now')) "

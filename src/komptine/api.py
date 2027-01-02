@@ -4053,7 +4053,9 @@ def create_app() -> FastAPI:
                     "(filing-status biztax.rules): a return filed without a rule "
                     "keeps that form until withdrawn and filed again. "
                     "POST /fiscal-periods/biztax/mark-unfiled (Body: {year}) "
-                    "withdraws the ISoc filing; "
+                    "withdraws the ISoc filing (refused while that would move the "
+                    "provision of a deposited exercise: record it first, komptine "
+                    "biztax set-filed-provision, allowed while the return is filed); "
                     "POST /fiscal-periods/bnb/mark-unfiled (Body: {year}) "
                     "withdraws the BNB filing (ISoc must be withdrawn first). "
                     "POST /accruals — create an accrual/deferral for a bank TX. "
@@ -10223,16 +10225,16 @@ def create_app() -> FastAPI:
         year the period starts in: each year of a long first exercise has the same one.
         """
         from komptine.vehicles import (
+            car_rate_year,
             compute_vehicle_deductibility,
             list_vehicles,
-            period_start_year,
         )
 
         conn = _conn()
         try:
             vehicles = list_vehicles(conn, include_inactive=include_inactive)
             show_rate = year is not None and not is_sole_proprietor(conn)
-            start_year = period_start_year(conn, year) if show_rate else None
+            start_year = car_rate_year(conn, year, read_by=year) if show_rate else None
             results = []
             for v in vehicles:
                 d = _dataclass_to_dict(v)
@@ -10265,10 +10267,10 @@ def create_app() -> FastAPI:
         The rate is that of the taxable period `year` belongs to (as `GET /vehicles`).
         """
         from komptine.vehicles import (
+            car_rate_year,
             compute_vehicle_deductibility,
             get_vehicle,
             list_expense_accounts,
-            period_start_year,
         )
 
         conn = _conn()
@@ -10279,7 +10281,7 @@ def create_app() -> FastAPI:
             result = _dataclass_to_dict(v)
             result["expense_accounts"] = list_expense_accounts(conn, vehicle_id)
             if year is not None and not is_sole_proprietor(conn):
-                start_year = period_start_year(conn, year)
+                start_year = car_rate_year(conn, year, read_by=year)
                 result["deductibility_pct"] = str(compute_vehicle_deductibility(v, start_year))
             return result
         finally:

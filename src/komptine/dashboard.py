@@ -2386,11 +2386,11 @@ def dashboard_biztax_fill_sheet(request: Request):
 def dashboard_vehicles(request: Request):
     """Render the vehicle register and CO2-based deductibility page."""
     from komptine.vehicles import (
+        car_rate_year,
         compute_vehicle_deductibility,
         compute_vehicle_dna,
         list_expense_accounts,
         list_vehicles,
-        period_start_year,
     )
 
     conn = _conn(request)
@@ -2422,7 +2422,7 @@ def dashboard_vehicles(request: Request):
             }
             if isinstance(year, int) and not ctx["sole_proprietor"]:
                 # The rate of the taxable period the year belongs to: one for all its years.
-                start_year = period_start_year(conn, year)
+                start_year = car_rate_year(conn, year, read_by=year)
                 d["deductibility_pct"] = compute_vehicle_deductibility(v, start_year)
             vehicle_data.append(d)
         ctx["vehicles"] = vehicle_data

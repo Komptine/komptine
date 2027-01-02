@@ -119,3 +119,44 @@ def test_a_return_filed_with_the_rule_keeps_it(db_conn):
 
     assert "car_costs_shared_by_car" in json.loads(row["biztax_rules"])
     assert _added_back(db_conn) == Decimal("500.00")
+
+
+def test_a_benefit_over_the_whole_share_cancels_its_rounded_add_back(db_conn):
+    """In 2024 the diesel is at 90 %: 2,000.15 adds back 200.01 once rounded, where 10 % of
+    the benefit is 200.02. A benefit over the car's whole share cancels the 200.01, not
+    more: no −0.01 on 1205 (review of #107)."""
+    for code, label, kind in (
+        ("100", "Capital", "equity"),
+        ("550", "Banque", "asset"),
+        ("6141", "Entretien voitures", "expense"),
+        ("700", "Ventes", "income"),
+    ):
+        add_account(db_conn, code, label, kind)
+    diesel = add_vehicle(
+        db_conn, description="Diesel", fuel_type="diesel", co2_gkm=60, acquisition_date="2024-03-01"
+    )
+    electric = add_vehicle(
+        db_conn, description="Électrique", fuel_type="electric", acquisition_date="2024-03-01"
+    )
+    add_expense_account(db_conn, diesel, "6141")
+    add_expense_account(db_conn, electric, "6141")
+    _book(db_conn, "2024-01-01", "550", "100", "50000", journal="OUV")
+    _book(db_conn, "2024-05-01", "6141", "550", "4000.30")
+    _book(db_conn, "2024-06-01", "550", "700", "20000")
+    save_car_benefit(
+        db_conn,
+        2024,
+        atn_amount="2000.15",
+        employer_pays_fuel=False,
+        basis="les fiches de paie",
+        username="t",
+        vehicle_id=diesel,
+    )
+    db_conn.commit()
+
+    assert _added_back(db_conn, 2024) == Decimal("200.01")
+    (benefit,) = [r for r in compute_cadre_iii(db_conn, 2024).rows if r.vehicle_id == diesel]
+    assert benefit.non_deductible_amount == Decimal("-200.01")
+    sheet = compute_fill_sheet(db_conn, 2024)
+    assert [line for s in sheet.sections for line in s.lines if line.code == "1205"] == []
+    assert compute_vehicle_dna(db_conn, 2024).total_non_deductible == Decimal("0.00")

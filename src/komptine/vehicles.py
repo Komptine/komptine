@@ -538,7 +538,7 @@ def vehicle_depreciation_charges(conn: Connection, year: int) -> list[VehicleDep
     """Register depreciation of every vehicle-linked asset in calendar ``year``.
 
     Each charge carries the vehicle's non-fuel art. 66 rate of the taxable period
-    ``year`` belongs to (:func:`period_start_year`). The
+    ``year`` belongs to (:func:`car_rate_year`). The
     amount is the register's own figure for the year
     (:func:`komptine.fixed_assets.depreciation_for_year`) — the charge the P&L
     carries for that asset, booked or derived — so a year with no depreciation
@@ -552,7 +552,7 @@ def vehicle_depreciation_charges(conn: Connection, year: int) -> list[VehicleDep
     ).fetchall()
     if not rows:
         return []
-    start_year = period_start_year(conn, year)
+    start_year = car_rate_year(conn, year, read_by=year)
     charges: list[VehicleDepreciationCharge] = []
     for r in rows:
         vehicle = get_vehicle(conn, r["vehicle_id"])
@@ -672,7 +672,10 @@ def vehicle_disposals(conn: Connection, year: int) -> VehicleDisposals:
     prices = load_disposal_proceeds(conn)
     computed: list[VehicleDisposal] = []
     unresolved: list[str] = []
-    start_years: dict[int, int] = {}  # each year's period start, read once for every car
+    # Each year's rate year in THIS return (read_by=year: the disposal's own record decides
+    # how the earlier years are read), and the actual start of its period, read once.
+    rate_years: dict[int, int] = {}
+    start_years: dict[int, int] = {}
     for r in rows:
         vehicle = get_vehicle(conn, r["vehicle_id"])
         if vehicle is None:
@@ -700,10 +703,13 @@ def vehicle_disposals(conn: Connection, year: int) -> VehicleDisposals:
             if charge == ZERO:
                 continue
             booked += charge
-            if y not in start_years:
+            if y not in rate_years:
+                rate_years[y] = car_rate_year(conn, y, read_by=year)
                 start_years[y] = period_start_year(conn, y)
-            rate = compute_vehicle_deductibility(vehicle, start_years[y])
+            rate = compute_vehicle_deductibility(vehicle, rate_years[y])
             accepted += (charge * rate).quantize(_Q)
+            # Whether the law's question is open goes by the actual start of the period,
+            # whatever form this return keeps.
             if zero_rate_is_open(vehicle, start_years[y]):
                 open_years.append(y)
         if booked == ZERO:
@@ -753,15 +759,21 @@ def benefit_base_reduction(
     *,
     fuel_costs: Decimal,
     other_costs: Decimal,
+    added_back: Decimal | None = None,
 ) -> BenefitReduction:
     """How much of ``vehicle``'s art. 66 add-back the user's benefit removes, in the tax
-    period that starts in ``start_year`` (:func:`period_start_year`).
+    period whose rates ``start_year`` reads (:func:`car_rate_year`).
 
     Art. 66 §3 3°: the costs the percentage limits exclude the benefit in kind
     taxed on the user (and the user's own contribution) — so the 1206 share,
     computed on the gross benefit, is not also added back through 1205. Each
     part is capped at the costs it is allocated to: the base cannot go below
     zero.
+
+    ``added_back`` is what those costs add back, each rounded as the return rounds it
+    (:func:`car_costs_of`): a benefit over all of them cancels exactly that, and no benefit
+    removes more, so the car's 1205 never goes below zero by a cent of rounding. None for a
+    return filed before the shares (``car_costs_shared_by_car``), which keeps its form.
     """
     r_fuel = compute_vehicle_deductibility(vehicle, start_year, fuel=True)
     r_other = compute_vehicle_deductibility(vehicle, start_year)
@@ -772,7 +784,12 @@ def benefit_base_reduction(
         # One rate for every cost: the benefit comes off the whole base.
         to_other = min(atn_amount, max(ZERO, fuel_costs + other_costs))
     non_deductible = (to_fuel * (_ONE - r_fuel) + to_other * (_ONE - r_other)).quantize(_Q)
-    return BenefitReduction(base=to_fuel + to_other, non_deductible=non_deductible)
+    base = to_fuel + to_other
+    if added_back is not None and base > ZERO:
+        added = max(ZERO, added_back)
+        covers_all = base >= max(ZERO, fuel_costs) + max(ZERO, other_costs)
+        non_deductible = added if covers_all else min(non_deductible, added)
+    return BenefitReduction(base=base, non_deductible=non_deductible)
 
 
 # ---------------------------------------------------------------------------
@@ -810,20 +827,33 @@ def period_start_year(conn: Connection, year: int) -> int:
     year it begins in for each of its calendar years. ``year`` is a calendar year of the
     exercise, any one of them.
 
-    An exercise whose ISoc return is filed without the rule keeps the form it was filed
-    with: each calendar year its own rate, ``year`` itself. That is every return marked
-    filed before the rule was recorded, whatever its date: the return records the rules it
-    was filed with (``car_rate_by_period`` in :data:`komptine.year_close.BIZTAX_RULES`,
-    :func:`komptine.year_close.biztax_old_form_years`), so one withdrawn and filed again
-    takes the rule. A BNB-filed exercise whose return is open gets it: its deposited
-    provision stays as ``filed_provision`` records it.
+    A fact of the calendar, whatever form a filed return keeps: it is what says whether the
+    law's question on a car ordered from 2026 is open (:func:`zero_rate_is_open`). The rate
+    a return reads goes through :func:`car_rate_year`, which applies that return's form.
     """
     from komptine.biztax import exercise_for_year
+
+    return int(load_closing(conn).start(exercise_for_year(conn, year)[0])[:4])
+
+
+def car_rate_year(conn: Connection, year: int, *, read_by: int) -> int:
+    """The year the art. 66 rate of calendar ``year`` is read by, in the return of ``read_by``.
+
+    :func:`period_start_year`, unless the return being computed was filed without the rule:
+    a return that lacks ``car_rate_by_period`` in its record (every return marked filed
+    before the rules were recorded, whatever its date:
+    :func:`komptine.year_close.biztax_old_form_years`) reads each calendar year's own rate,
+    ``year`` itself, as it was filed. The return computed decides, never the return of the
+    year it reads: ``read_by`` is ``year`` for a year's own costs, and the disposal's year
+    for the earlier years whose depreciation a disposal's ratio reads. So a filed return's
+    figures depend on its own record alone, and withdrawing and filing an earlier year
+    again, or an earlier year whose return is still open, moves none of them.
+    """
     from komptine.year_close import biztax_old_form_years
 
-    if year in biztax_old_form_years(conn, "car_rate_by_period"):
+    if read_by in biztax_old_form_years(conn, "car_rate_by_period"):
         return year
-    return int(load_closing(conn).start(exercise_for_year(conn, year)[0])[:4])
+    return period_start_year(conn, year)
 
 
 def compute_vehicle_deductibility(
@@ -941,7 +971,9 @@ def year_account_vehicles(conn: Connection, year: int) -> dict[str, list[Vehicle
     }
 
 
-def vehicle_income_deductibility_overrides(conn: Connection, year: int) -> dict[str, Decimal]:
+def vehicle_income_deductibility_overrides(
+    conn: Connection, year: int, *, read_by: int | None = None
+) -> dict[str, Decimal]:
     """Return {account_code: effective_deductibility} for the vehicle-mapped accounts.
 
     The rate of the cars taking the account's costs in *year*
@@ -952,13 +984,17 @@ def vehicle_income_deductibility_overrides(conn: Connection, year: int) -> dict[
     account is what each car's share adds back (:func:`car_cost_shares`), and a rate
     rounded first would make it another figure. A return filed without that rule keeps
     the average rounded to the cent it was filed with (:func:`car_costs_by_car_apply`).
+    ``read_by`` is the calendar year whose return reads these rates and decides their form
+    (:func:`car_rate_year`): *year* itself unless given, the write-off's year for the lost
+    VAT of a document of *year*.
     """
     overrides: dict[str, Decimal] = {}
     takers = year_account_vehicles(conn, year)
     if not any(takers.values()):
         return overrides
-    start_year = period_start_year(conn, year)
-    by_car = car_costs_by_car_apply(conn, year)
+    reader = year if read_by is None else read_by
+    start_year = car_rate_year(conn, year, read_by=reader)
+    by_car = car_costs_by_car_apply(conn, reader)
     for acct, cars in takers.items():
         if cars:
             fuel = is_fuel_account(acct)
@@ -1037,18 +1073,35 @@ def car_cost_shares(
     ]
 
 
+@dataclass(frozen=True)
+class CarCosts:
+    """A car's costs in a year, as its user's benefit in kind comes off them."""
+
+    fuel: Decimal
+    other: Decimal
+    #: What those costs add back, each share and depreciation rounded as the return does.
+    added_back: Decimal
+
+
 def car_costs_of(
-    vehicle_id: str, shares: list[CarCostShare], depreciation: Decimal
-) -> tuple[Decimal, Decimal]:
+    vehicle_id: str,
+    shares: list[CarCostShare],
+    *,
+    depreciation: Decimal,
+    depreciation_added_back: Decimal,
+) -> CarCosts:
     """A car's fuel costs and its other costs in a year: its shares and its depreciation.
 
     What its user's benefit in kind comes off (:func:`benefit_base_reduction`), read from the
     same shares in the DNA report and the vehicle detail.
     """
     own = [s for s in shares if s.vehicle.id == vehicle_id]
-    fuel = sum((s.amount for s in own if is_fuel_account(s.account_code)), ZERO)
-    other = sum((s.amount for s in own if not is_fuel_account(s.account_code)), ZERO)
-    return fuel, other + depreciation
+    return CarCosts(
+        fuel=sum((s.amount for s in own if is_fuel_account(s.account_code)), ZERO),
+        other=sum((s.amount for s in own if not is_fuel_account(s.account_code)), ZERO)
+        + depreciation,
+        added_back=sum((s.non_deductible_amount for s in own), ZERO) + depreciation_added_back,
+    )
 
 
 def compute_vehicle_dna(conn: Connection, year: int, *, _cache: dict | None = None) -> VehicleDna:
@@ -1066,7 +1119,7 @@ def compute_vehicle_dna(conn: Connection, year: int, *, _cache: dict | None = No
     from komptine.reports import dna_report
 
     takers = year_account_vehicles(conn, year)
-    start_year = period_start_year(conn, year)
+    start_year = car_rate_year(conn, year, read_by=year)
 
     # Each mapped account's cost as the corporate tax reads it: in euros (a foreign-currency
     # line at its euro value), after the VAT expansion. The same figure, shared by the same
@@ -1139,17 +1192,22 @@ def compute_vehicle_dna(conn: Connection, year: int, *, _cache: dict | None = No
     benefit = load_car_benefit(conn, year)
     if benefit is not None and benefit.vehicle_id:
         vehicle = get_vehicle(conn, benefit.vehicle_id)
-        depreciation = sum(
-            (
-                r.expense_amount
-                for r in rows
-                if r.vehicle_id == vehicle.id and r.asset_id is not None
-            ),
-            ZERO,
+        own_depreciation = [
+            r for r in rows if r.vehicle_id == vehicle.id and r.asset_id is not None
+        ]
+        costs = car_costs_of(
+            vehicle.id,
+            shares,
+            depreciation=sum((r.expense_amount for r in own_depreciation), ZERO),
+            depreciation_added_back=sum((r.non_deductible_amount for r in own_depreciation), ZERO),
         )
-        fuel_costs, other_costs = car_costs_of(vehicle.id, shares, depreciation)
         red = benefit_base_reduction(
-            vehicle, start_year, benefit.atn_amount, fuel_costs=fuel_costs, other_costs=other_costs
+            vehicle,
+            start_year,
+            benefit.atn_amount,
+            fuel_costs=costs.fuel,
+            other_costs=costs.other,
+            added_back=costs.added_back,
         )
         if red.base != ZERO:
             rows.append(
@@ -1220,6 +1278,24 @@ def zero_rate_to_review(conn: Connection, year: int) -> tuple[Vehicle, ...]:
         if row.account_code and row.expense_amount != ZERO
     }
     return tuple(v for v in candidates if v.id in with_costs)
+
+
+def open_rate_accounts(conn: Connection, year: int) -> frozenset[str]:
+    """The vehicle-mapped accounts one of whose cars, in ``year``, reads an open 0 %.
+
+    For what reads a year's car rates later without its costs: the lost VAT of a document
+    of ``year``, split by the accounts it was booked on (``vat.lost_vat_breakdown``), stays
+    unresolved on such an account until a rate is recorded for it.
+    """
+    takers = year_account_vehicles(conn, year)
+    if not any(_zero_by_its_order(car) for cars in takers.values() for car in cars):
+        return frozenset()
+    start_year = period_start_year(conn, year)
+    return frozenset(
+        acct
+        for acct, cars in takers.items()
+        if any(zero_rate_is_open(car, start_year) for car in cars)
+    )
 
 
 def zero_rate_is_open(vehicle: Vehicle, start_year: int) -> bool:

@@ -983,55 +983,75 @@ def _vehicle_disposal_blockers(conn, exercise: tuple[int, ...], blockers: list[s
         blockers.extend(disposals.unresolved)
         for d in disposals.computed:
             # The ratio reads a 0 % the law leaves open, of a period before this exercise
-            # (one of this exercise is already flagged, _vehicle_rate_blockers).
+            # (one of this exercise is already flagged, _vehicle_rate_blockers). Nothing to
+            # limit at book value; a gain has its own review below, a loss is on 1205.
             earlier = [open_year for open_year in d.open_rate_years if open_year not in exercise]
-            if earlier:
+            open_rate = (
+                M_(
+                    "Its depreciation of {years}, in the taxable period that began in {start},"
+                    " was accepted at the 0 % of a car with CO2 emissions ordered from 1 January"
+                    " 2026 (ordered on {ordered}; loi du 25.11.2021, art. 3, 5°), which art. 12"
+                    " of that law applies to the periods that begin on or after 1 January 2026:"
+                    " a rate still to be decided.",
+                    fr="Ses amortissements de {years}, dans la période imposable commencée en"
+                    " {start}, ont été admis aux 0 % d'une voiture émettant du CO2 commandée à"
+                    " partir du 1er janvier 2026 (commandée le {ordered} ; loi du 25.11.2021,"
+                    " art. 3, 5°), que l'art. 12 de cette loi applique aux périodes qui débutent"
+                    " au plus tôt le 1er janvier 2026 : un taux encore à décider.",
+                    years=", ".join(str(open_year) for open_year in earlier),
+                    start=period_start_year(conn, earlier[0]),
+                    ordered=d.vehicle.regime_date,
+                )
+                if earlier
+                else None
+            )
+            if open_rate is not None and d.result < ZERO:
                 blockers.append(
-                    M_(
-                        "Vehicle {asset} (asset #{asset_id}), disposed of on {date}: its"
-                        " depreciation of {years}, in the taxable period that began in {start},"
-                        " was accepted at the 0 % of a car with CO2 emissions ordered from 1"
-                        " January 2026 (ordered on {ordered}; loi du 25.11.2021, art. 3, 5°),"
-                        " which art. 12 of that law applies to the periods that begin on or"
-                        " after 1 January 2026. The result of the disposal is limited by that"
-                        " ratio (art. 66 §1 CIR92): have the rate confirmed before filing, or"
-                        " correct code 1205 by hand.",
-                        fr="Véhicule {asset} (actif #{asset_id}), cédé le {date} : ses"
-                        " amortissements de {years}, dans la période imposable commencée en"
-                        " {start}, ont été admis aux 0 % d'une voiture émettant du CO2"
-                        " commandée à partir du 1er janvier 2026 (commandée le {ordered} ; loi"
-                        " du 25.11.2021, art. 3, 5°), que l'art. 12 de cette loi applique aux"
-                        " périodes qui débutent au plus tôt le 1er janvier 2026. Le résultat de"
-                        " la cession est limité par ce rapport (art. 66 §1 CIR92) : faire"
-                        " confirmer le taux avant le dépôt, ou corriger le code 1205 à la main.",
-                        asset=d.asset_label,
-                        asset_id=d.asset_id,
-                        date=d.disposal_date,
-                        years=", ".join(str(open_year) for open_year in earlier),
-                        start=period_start_year(conn, earlier[0]),
-                        ordered=d.vehicle.regime_date,
+                    join_messages(
+                        " ",
+                        (
+                            M_(
+                                "Vehicle {asset} (asset #{asset_id}), disposed of on {date}"
+                                " at a loss of {loss}.",
+                                fr="Véhicule {asset} (actif #{asset_id}), cédé le {date} avec"
+                                " une moins-value de {loss}.",
+                                asset=d.asset_label,
+                                asset_id=d.asset_id,
+                                date=d.disposal_date,
+                                loss=biztax_amount(-d.result),
+                            ),
+                            open_rate,
+                            M_(
+                                "The loss is limited by that ratio (art. 66 §1 CIR92): have the"
+                                " rate confirmed before filing, or correct code 1205 by hand.",
+                                fr="La moins-value est limitée par ce rapport (art. 66 §1"
+                                " CIR92) : faire confirmer le taux avant le dépôt, ou corriger"
+                                " le code 1205 à la main.",
+                            ),
+                        ),
                     )
                 )
             if d.untaxed_gain > ZERO:
+                gain = M_(
+                    "Capital gain on a vehicle ({asset}, asset #{asset_id}, disposed of on"
+                    " {date}): {result}, of which {untaxed} not taxable according to the"
+                    " ratio between allowed and booked depreciation (art. 66 §1 CIR92) —"
+                    " {product} does not place it on a code: to handle by hand.",
+                    fr="Plus-value sur véhicule ({asset}, actif #{asset_id}, cédé le "
+                    "{date}) : {result}, dont "
+                    "{untaxed} non imposable selon le rapport entre "
+                    "amortissements admis et comptabilisés (art. 66 §1 CIR92) — {product}"
+                    " ne la "
+                    "place pas sur un code : à traiter à la main.",
+                    asset=d.asset_label,
+                    asset_id=d.asset_id,
+                    date=d.disposal_date,
+                    result=biztax_amount(d.result),
+                    untaxed=biztax_amount(d.untaxed_gain),
+                    product=display_name(),
+                )
                 blockers.append(
-                    M_(
-                        "Capital gain on a vehicle ({asset}, asset #{asset_id}, disposed of on"
-                        " {date}): {result}, of which {untaxed} not taxable according to the"
-                        " ratio between allowed and booked depreciation (art. 66 §1 CIR92) —"
-                        " {product} does not place it on a code: to handle by hand.",
-                        fr="Plus-value sur véhicule ({asset}, actif #{asset_id}, cédé le "
-                        "{date}) : {result}, dont "
-                        "{untaxed} non imposable selon le rapport entre "
-                        "amortissements admis et comptabilisés (art. 66 §1 CIR92) — {product}"
-                        " ne la "
-                        "place pas sur un code : à traiter à la main.",
-                        asset=d.asset_label,
-                        asset_id=d.asset_id,
-                        date=d.disposal_date,
-                        result=biztax_amount(d.result),
-                        untaxed=biztax_amount(d.untaxed_gain),
-                        product=display_name(),
-                    )
+                    gain if open_rate is None else join_messages(" ", (gain, open_rate))
                 )
 
 
@@ -1079,6 +1099,48 @@ def _vehicle_rate_blockers(conn, exercise: tuple[int, ...], blockers: list[str])
         )
 
 
+def _lost_vat_rate_blockers(conn, exercise: tuple[int, ...], blockers: list[str]) -> None:
+    """Lost VAT written off in the exercise on the costs of a car whose 0 % is open.
+
+    The write-off splits a document's VAT by the nature of its costs; on a car ordered from
+    1 January 2026, in a period begun before, that nature's rate is the open question of
+    :func:`_vehicle_rate_blockers`, so the document is added back in full by prudence and
+    marked (``open_vehicle_rate`` in the frozen breakdown) until its rate is recorded
+    (``lost_vat_rate_overrides``). A breakdown frozen before the mark holds none.
+    """
+    from komptine.vat import load_vat_write_offs
+
+    for write_off in load_vat_write_offs(conn).values():
+        if write_off.expiry_year not in exercise:
+            continue
+        for item in write_off.breakdown:
+            if not item.get("open_vehicle_rate"):  # absent from an older breakdown
+                continue
+            blockers.append(
+                M_(
+                    "Time-barred VAT written off in {year}: document {document} ({amount}) was"
+                    " booked on {accounts}, the costs of a car whose 0 % the law leaves open"
+                    " (ordered from 1 January 2026, in a period begun before: loi du"
+                    " 25.11.2021, art. 3, 5° and art. 12), and is added back in full by"
+                    " prudence. Decide its rate before filing: delete the write-off, record"
+                    " the rate (komptine vat set-lost-rate {document} --rate <0..1> --basis"
+                    ' "<why>"), then book the write-off again.',
+                    fr="TVA forclose passée en perte en {year} : la pièce {document} ({amount})"
+                    " a été comptabilisée en {accounts}, les frais d'une voiture dont la loi"
+                    " laisse les 0 % ouverts (commandée à partir du 1er janvier 2026, dans une"
+                    " période commencée avant : loi du 25.11.2021, art. 3, 5° et art. 12), et"
+                    " est reprise en entier par prudence. Décider son taux avant le dépôt :"
+                    " supprimer la perte, enregistrer le taux (komptine vat set-lost-rate"
+                    ' {document} --rate <0..1> --basis "<why>"), puis passer la perte à'
+                    " nouveau.",
+                    year=write_off.expiry_year,
+                    document=item["document_id"],
+                    amount=biztax_amount(Decimal(str(item["vat"]))),
+                    accounts=", ".join(item["accounts"]),
+                )
+            )
+
+
 def _deposited_provision_blocker(conn, year: int, fiscal, blockers: list[str]) -> None:
     """Deposited accounts whose provision komptine now computes otherwise, unrecorded.
 
@@ -1102,16 +1164,16 @@ def _deposited_provision_blocker(conn, year: int, fiscal, blockers: list[str]) -
         M_(
             "The annual accounts of {year} are deposited with a tax provision of {deposited}"
             " (their year-close snapshot), and {product} now computes {computed} for the"
-            " exercise. Record the deposited provision before filing, on the deposit's"
-            " reference (komptine biztax set-filed-provision --year {year} --amount"
-            " {amount}): the deposited accounts keep it, and the first exercise not deposited"
-            " takes the difference.",
+            " exercise. Record the deposited provision before filing (komptine biztax"
+            " set-filed-provision --year {year} --amount {amount} --basis \"<the deposit's"
+            ' reference>" --username <you>): the deposited accounts keep it, and the first'
+            " exercise not deposited takes the difference.",
             fr="Les comptes annuels de {year} sont déposés avec une provision pour impôt de"
             " {deposited} (leur clôture d'exercice), et {product} calcule désormais {computed}"
             " pour l'exercice. Enregistrer la provision déposée avant de déposer la"
-            " déclaration, sur la référence du dépôt (komptine biztax set-filed-provision"
-            " --year {year} --amount {amount}) : les comptes déposés la gardent, et le premier"
-            " exercice non déposé prend la différence.",
+            " déclaration (komptine biztax set-filed-provision --year {year} --amount {amount}"
+            ' --basis "<the deposit\'s reference>" --username <you>) : les comptes déposés la'
+            " gardent, et le premier exercice non déposé prend la différence.",
             year=year,
             deposited=biztax_amount(deposited),
             computed=biztax_amount(computed),
@@ -2406,6 +2468,7 @@ def compute_fill_sheet(
     _manual_cadre_blockers(filing, blockers)
     _vehicle_disposal_blockers(conn, exercise, blockers)
     _vehicle_rate_blockers(conn, exercise, blockers)
+    _lost_vat_rate_blockers(conn, exercise, blockers)
     _deposited_provision_blocker(conn, year, fiscal, blockers)
 
     # 1410: the whole result, the 1206 car-benefit share included (it is part

@@ -540,7 +540,15 @@ resolved **at posting time** and encoded in the entry itself:
   the DNA slice in full — the cautious default: the books do not show the
   expense's nature, and its deduction is the taxpayer's to substantiate
   (art. 49 CIR92) — and is flagged `resolved=False` on the page. Deleting
-  and re-posting after the document gets matched upgrades it.
+  and re-posting after the document gets matched upgrades it;
+- a document booked on the costs of a car whose 0 % the law leaves open (a car with CO2
+  emissions ordered from 1 January 2026, in a period begun before: `design/biztax.md`,
+  « Car costs under art. 66 », point 6; `vehicles.open_rate_accounts`) has a nature but no
+  settled rate: it goes to the DNA slice in full too, `resolved=False` and
+  `open_vehicle_rate` (frozen in `breakdown_json`), and the fill sheet of the write-off's
+  exercise blocks until its rate is recorded (`komptine vat set-lost-rate`, below; delete
+  and re-post the write-off around it). The vehicle rates a split reads are those of the
+  write-off's own return (`read_by`, `vehicles.car_rate_year`).
 
 The per-document breakdown that produced the split is frozen into
 `breakdown_json`, so the entry stays explainable years later even if the

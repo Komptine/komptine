@@ -36,6 +36,7 @@ from komptine.tax_advice import tax_facts
 from komptine.vehicles import (
     add_expense_account,
     add_vehicle,
+    car_rate_year,
     compute_vehicle_dna,
     period_start_year,
     set_asset_vehicle,
@@ -301,7 +302,8 @@ def test_a_return_filed_before_the_rule_keeps_a_rate_per_calendar_year(db_conn):
     _long_first_year(db_conn, 2024, 2025)
     _file(db_conn, 2025, bnb="2026-06-30", biztax="2026-09-30")
 
-    assert period_start_year(db_conn, 2025) == 2025
+    assert car_rate_year(db_conn, 2025, read_by=2025) == 2025
+    assert period_start_year(db_conn, 2025) == 2024  # the calendar's fact stays
     # 1,000 at 90 % and 4,000 at 75 %, as it was filed.
     assert _added_back(db_conn, 2025) == Decimal("1100.00")
 
@@ -582,3 +584,299 @@ def test_a_deposited_provision_is_named_until_it_is_recorded(db_conn):
     assert not [b for b in compute_fill_sheet(db_conn, 2025).blockers if "set-filed-provision" in b]
     assert profit_and_loss(db_conn, "2024-01-01", "2025-12-31").tax_provision == deposited
     assert profit_and_loss(db_conn, "2026-01-01", "2026-12-31").tax_catchup == computed - deposited
+
+
+# ---------------------------------------------------------------------------
+# Second review of #107: a filed return reads only its own record
+# ---------------------------------------------------------------------------
+
+
+def _car_sold_in_2026(conn, car: str, *, booked: bool = False) -> int:
+    """The 2024 car is the company's own asset: 20,000 over five years from 15 October 2024,
+    sold on 30 June 2026 for 8,000; 20,000 of sales in 2026. ``booked`` books its purchase,
+    its depreciation and its disposal, so that its years can be closed."""
+    from komptine.fixed_assets import accumulated_depreciation, depreciation_for_year, get_asset
+    from komptine.journal import JournalEntryLine, create_journal_entry
+
+    asset_id = add_asset(conn, "Voiture Exemple", "241", "6302", "2419", "2024-10-15", "20000", 5)
+    set_asset_vehicle(conn, asset_id, car, username="t", reason="the car itself")
+    update_asset(conn, asset_id, disposal_date="2026-06-30")
+    set_disposal_proceeds(conn, asset_id, "8000", basis="la convention de vente", username="t")
+    _book(conn, "2026-06-15", "550", "700", "20000")
+    if booked:
+        add_account(conn, "661", "Moins-values sur réalisation d'immobilisations", "expense")
+        _book(conn, "2024-10-15", "241", "550", "20000")
+        asset = get_asset(conn, asset_id)
+        for year, day in ((2024, "2024-12-31"), (2025, "2025-12-31"), (2026, "2026-06-30")):
+            _book(conn, day, "6302", "2419", str(depreciation_for_year(asset, year).quantize(D01)))
+        accumulated = accumulated_depreciation(asset, 2026).quantize(D01)
+        zero = Decimal("0")
+        create_journal_entry(
+            conn,
+            "2026-06-30",
+            "OD",
+            "Cession",
+            [
+                JournalEntryLine("550", Decimal("8000"), zero),
+                JournalEntryLine("2419", accumulated, zero),
+                JournalEntryLine("661", Decimal("12000") - accumulated, zero),
+                JournalEntryLine("241", zero, Decimal("20000")),
+            ],
+        )
+    conn.commit()
+    return asset_id
+
+
+D01 = Decimal("0.01")
+
+
+def _filed_figures(conn, year: int) -> tuple:
+    (sale,) = vehicle_disposals(conn, year).computed
+    return (
+        sale.accepted_depreciation,
+        compute_cadre_iii(conn, year).total_dna,
+        compute_fiscal_tax(conn, year).computed_total,
+    )
+
+
+def test_refiling_an_earlier_year_moves_no_later_filed_return(db_conn):
+    """Both returns filed before the rules were recorded; 2025 is withdrawn and filed again.
+    The 2026 return's disposal still reads 2025 as it was filed with it (review of #107)."""
+    car = _long_first_year(db_conn, 2024, 2025)
+    _car_sold_in_2026(db_conn, car)
+    _file(db_conn, 2025, bnb="2026-06-30", biztax="2026-09-30T09:00:00+00:00")
+    _file(db_conn, 2026, bnb="2027-06-30", biztax="2027-09-30T09:00:00+00:00")
+    filed = _filed_figures(db_conn, 2026)
+
+    withdraw_biztax_filing(db_conn, 2025, "t")
+    mark_biztax_filed(db_conn, 2025, "t", reference="BIZTAX bis")
+
+    assert _filed_figures(db_conn, 2026) == filed
+    assert _added_back(db_conn, 2025) == Decimal("500.00")  # 2025 itself takes the rule
+
+
+def test_an_earlier_year_with_its_deposit_only_moves_no_later_filed_return(db_conn):
+    car = _long_first_year(db_conn, 2024, 2025)
+    _car_sold_in_2026(db_conn, car)
+    _file(db_conn, 2025, bnb="2026-06-30", biztax="2026-09-30T09:00:00+00:00")
+    _file(db_conn, 2026, bnb="2027-06-30", biztax="2027-09-30T09:00:00+00:00")
+    filed = _filed_figures(db_conn, 2026)
+
+    db_conn.execute("UPDATE annual_filings SET biztax_filed_at = NULL WHERE year = 2025")
+    db_conn.commit()
+
+    assert _filed_figures(db_conn, 2026) == filed
+
+
+def test_refiling_an_earlier_year_keeps_a_later_snapshot_clean(db_conn):
+    """Closed, deposited and filed without the rules. Withdrawing 2025 would give it the
+    rules and move the provision it was deposited with, so it is refused until that
+    provision is recorded; then 2025 and 2026 both read as their snapshots (review of #107)."""
+    from komptine.exceptions import ValidationError
+
+    car = _long_first_year(db_conn, 2024, 2025)
+    _car_sold_in_2026(db_conn, car, booked=True)
+    _file(db_conn, 2025, biztax="2026-09-30T09:00:00+00:00")
+    _file(db_conn, 2026, biztax="2027-09-30T09:00:00+00:00")
+    for year in (2024, 2025, 2026):
+        close_year(db_conn, year, force_warnings=True)
+    db_conn.execute("UPDATE annual_filings SET bnb_filed_at = '2026-06-30' WHERE year = 2025")
+    db_conn.execute("UPDATE annual_filings SET bnb_filed_at = '2027-06-30' WHERE year = 2026")
+    db_conn.commit()
+    assert integrity_check(db_conn, 2026)["is_clean"]
+    deposited = compute_fiscal_tax(db_conn, 2025).total_with_majoration
+
+    with pytest.raises(ValidationError, match="set-filed-provision"):
+        withdraw_biztax_filing(db_conn, 2025, "t")
+    assert integrity_check(db_conn, 2025)["is_clean"]  # nothing moved
+
+    save_filed_provision(db_conn, 2025, amount=deposited, basis="dépôt BNB de l'exercice 2025")
+    db_conn.commit()
+    withdraw_biztax_filing(db_conn, 2025, "t")
+    mark_biztax_filed(db_conn, 2025, "t", reference="BIZTAX bis")
+
+    assert _added_back(db_conn, 2025) == Decimal("500.00")  # the return takes the rule
+    assert integrity_check(db_conn, 2025)["is_clean"]  # the deposit keeps its provision
+    assert integrity_check(db_conn, 2026)["is_clean"]
+
+
+def test_a_return_filed_before_the_rules_still_carries_the_question(db_conn):
+    """The 2025–2026 return was filed before the rules were recorded: its car ordered in
+    2026 still reads an open 0 %, in its exercise and in the 2027 disposal (review of #107)."""
+    _long_first_year(db_conn, 2025, 2026)
+    _sold_in_2027(db_conn)
+    _file(db_conn, 2026, bnb="2027-06-30", biztax="2027-09-30T09:00:00+00:00")
+
+    (sale,) = vehicle_disposals(db_conn, 2027).computed
+    assert sale.result < 0 and sale.open_rate_years == (2026,)
+    assert len(_rate_blockers(db_conn, 2027)) == 1
+    assert tax_facts(db_conn, 2027, linked_conn=None)["final"] is False
+    assert len(_rate_blockers(db_conn, 2026)) == 1
+
+
+def _resold(conn, asset_id: int, proceeds) -> None:
+    set_disposal_proceeds(conn, asset_id, str(proceeds), basis="la convention", username="t")
+    conn.commit()
+
+
+def test_a_disposal_at_book_value_is_not_flagged(db_conn):
+    """Nothing to limit: the ratio reads the open 0 %, but the result is nil."""
+    _long_first_year(db_conn, 2025, 2026)
+    _, asset_id = _sold_in_2027(db_conn)
+    (sale,) = vehicle_disposals(db_conn, 2027).computed
+    _resold(db_conn, asset_id, sale.net_book_value)
+
+    assert vehicle_disposals(db_conn, 2027).computed[0].result == 0
+    assert _rate_blockers(db_conn, 2027) == []
+
+
+def test_a_gain_goes_to_the_gain_review_not_to_1205(db_conn):
+    _long_first_year(db_conn, 2025, 2026)
+    _, asset_id = _sold_in_2027(db_conn)
+    (sale,) = vehicle_disposals(db_conn, 2027).computed
+    _resold(db_conn, asset_id, sale.net_book_value + 1000)
+
+    blockers = compute_fill_sheet(db_conn, 2027).blockers
+    (gain,) = [b for b in blockers if "Plus-value sur véhicule" in b]
+    assert "art. 3, 5°" in gain  # the open rate named in the gain's own review
+    assert not [b for b in blockers if "1205" in b]
+
+
+def test_lost_vat_on_a_car_still_to_decide_blocks_its_write_off(db_conn):
+    """The VAT of a 2026 invoice for the car ordered in 2026, lost in 2029: its split would
+    reuse the open 0 %. It stays unresolved (DNA in full, the precaution) and the write-off's
+    exercise blocks until a rate is recorded for it (review of #107)."""
+    from komptine.vat import (
+        VAT_WRITE_OFF_DEDUCTIBLE_ACCOUNT,
+        VAT_WRITE_OFF_DNA_ACCOUNT,
+        VAT_WRITE_OFF_RECEIVABLE_ACCOUNT,
+        delete_vat_write_off,
+        lost_vat_breakdown,
+        post_vat_write_off,
+        set_lost_vat_rate_override,
+    )
+
+    _long_first_year(db_conn, 2025, 2026)
+    _ordered_in_2026(db_conn, cost=None)
+    for code, label, kind in (
+        (VAT_WRITE_OFF_DEDUCTIBLE_ACCOUNT, "TVA irrécupérable", "expense"),
+        (VAT_WRITE_OFF_DNA_ACCOUNT, "TVA irrécupérable DNA", "expense"),
+        (VAT_WRITE_OFF_RECEIVABLE_ACCOUNT, "TVA à récupérer", "asset"),
+    ):
+        add_account(db_conn, code, label, kind)
+    _lost_invoice(db_conn, "doc-car-2026", account="6142", vat="73.50")
+    _book(db_conn, "2029-03-01", "550", "700", "1000")
+    today = datetime.date(2030, 3, 1)
+
+    (split,) = lost_vat_breakdown(db_conn, today=today)[2029].documents
+    assert (split.resolved, split.open_vehicle_rate) == (False, True)
+    assert (split.dna, split.accounts) == (Decimal("73.50"), ("6142",))
+    post_vat_write_off(db_conn, 2029, username="t", basis="délai expiré", today=today)
+    (blocker,) = [b for b in compute_fill_sheet(db_conn, 2029).blockers if "set-lost-rate" in b]
+    assert "doc-car-" in blocker
+    assert tax_facts(db_conn, 2029, linked_conn=None)["final"] is False
+
+    # The decision: the write-off deleted, the rate recorded, the write-off booked again.
+    delete_vat_write_off(db_conn, 2029, username="t", reason="taux à décider")
+    set_lost_vat_rate_override(
+        db_conn, "doc-car-2026", rate="0", username="t", basis="0 % confirmé par le conseil"
+    )
+    db_conn.commit()
+    post_vat_write_off(db_conn, 2029, username="t", basis="délai expiré", today=today)
+    assert not [b for b in compute_fill_sheet(db_conn, 2029).blockers if "set-lost-rate" in b]
+
+
+def test_a_recorded_rate_resolves_the_lost_vat_of_that_car(db_conn):
+    from komptine.vat import lost_vat_breakdown, set_lost_vat_rate_override
+
+    _long_first_year(db_conn, 2025, 2026)
+    _ordered_in_2026(db_conn, cost=None)
+    _lost_invoice(db_conn, "doc-car-2026", account="6142", vat="73.50")
+    set_lost_vat_rate_override(
+        db_conn, "doc-car-2026", rate="0", username="t", basis="0 % confirmé par le conseil"
+    )
+    db_conn.commit()
+
+    (split,) = lost_vat_breakdown(db_conn, today=datetime.date(2030, 3, 1))[2029].documents
+    assert (split.resolved, split.open_vehicle_rate) == (True, False)
+
+
+def _lost_invoice(conn, doc_id: str, *, account: str, vat: str) -> None:
+    """A 2026 purchase invoice whose VAT was never deducted, paid and booked on ``account``."""
+    gross = Decimal("350.00") + Decimal(vat)
+    conn.execute(
+        "INSERT INTO documents (id, composite_hash, document_type, supplier_or_customer,"
+        " document_number, document_date, amount_excl_vat, vat_amount, amount_incl_vat,"
+        " source_file) VALUES (?, ?, 'purchase_invoice', 'Garage Exemple', ?, '2026-05-10',"
+        " '350.00', ?, ?, 'f.pdf')",
+        (doc_id, "ch-" + doc_id, "N-" + doc_id, vat, str(gross)),
+    )
+    conn.execute(
+        "INSERT INTO accountant_journal_bookings (source, year, quarter, period, booking_no,"
+        " document_number, deducted_vat, matched_document_id, match_method) VALUES"
+        " ('accountant_journal', 2026, 2, '2026-Q2', ?, ?, ?, ?, 'document_number')",
+        ("bk-" + doc_id, "N-" + doc_id, vat, doc_id),
+    )
+    conn.execute(
+        "INSERT INTO document_vat_lines (document_id, vat_rate, base_amount, vat_amount,"
+        " vat_grid_code) VALUES (?, '0.21', '350.00', ?, '82')",
+        (doc_id, vat),
+    )
+    from komptine.journal import JournalEntryLine, create_journal_entry
+
+    conn.execute(
+        "INSERT INTO bank_transactions (id, bank_account, tx_date, booking_date, amount,"
+        " currency, import_batch) VALUES (4242, 'BE1', '2026-05-12', '2026-05-12', ?, 'EUR',"
+        " 't')",
+        (str(-gross),),
+    )
+    create_journal_entry(
+        conn,
+        "2026-05-12",
+        "FIN",
+        "Garage",
+        [
+            JournalEntryLine(account, gross, Decimal("0")),
+            JournalEntryLine("550", Decimal("0"), gross),
+        ],
+        bank_transaction_id=4242,
+    )
+    conn.execute(
+        "INSERT INTO allocations (bank_transaction_id, document_id, allocated_amount)"
+        " VALUES (4242, ?, ?)",
+        (doc_id, str(gross)),
+    )
+    conn.commit()
+
+
+def test_the_recovery_command_is_complete_and_parses(db_conn):
+    """The fill sheet's set-filed-provision command, placeholders filled in, is accepted by
+    the CLI's own options (review of #107)."""
+    import re
+    import shlex
+
+    from komptine.cli import main
+
+    _long_first_year(db_conn, 2024, 2025)
+    _book(db_conn, "2026-03-01", "550", "700", "1000")
+    _file(db_conn, 2025, biztax="2026-09-30T09:00:00+00:00")
+    close_year(db_conn, 2024, force_warnings=True)
+    close_year(db_conn, 2025, force_warnings=True)
+    db_conn.execute(
+        "UPDATE annual_filings SET bnb_filed_at = '2026-06-30', biztax_filed_at = NULL"
+        " WHERE year = 2025"
+    )
+    db_conn.commit()
+    (blocker,) = [
+        b for b in compute_fill_sheet(db_conn, 2025).blockers if "set-filed-provision" in b
+    ]
+
+    command = re.search(r"komptine (biztax set-filed-provision [^)]*)", blocker).group(1)
+    assert "--basis" in command and "--username" in command
+    filled = command.replace("<the deposit's reference>", "BNB-2025").replace("<you>", "t")
+    group, name, *args = shlex.split(filled)
+    parent = main.make_context("komptine", [group, name, *args], resilient_parsing=True)
+    sub = main.get_command(parent, group)
+    cmd = sub.get_command(parent, name)
+    params = cmd.make_context(name, args).params  # raises on a missing or unknown option
+    assert params["year"] == 2025 and params["basis"] == "BNB-2025" and params["username"] == "t"
