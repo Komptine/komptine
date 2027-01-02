@@ -446,24 +446,24 @@ def _attach_receipts(
 
         # Align entities so the allocation passes the identity check: the
         # transaction's entity is authoritative for the document; a
-        # transaction without an entity adopts the document's.
+        # transaction without an entity adopts the document's. The change is
+        # committed with the match, which commits, or undone with its refusal.
         if tx["entity_id"] is not None:
             if created["entity_id"] != tx["entity_id"]:
                 conn.execute(
                     "UPDATE documents SET entity_id = ? WHERE id = ?",
                     (tx["entity_id"], doc_id),
                 )
-                conn.commit()
         elif created["entity_id"] is not None:
             conn.execute(
                 "UPDATE bank_transactions SET entity_id = ? WHERE id = ?",
                 (created["entity_id"], tx["id"]),
             )
-            conn.commit()
 
         try:
             amount, _sign_warning = manual_match(conn, tx["id"], doc_id)
         except ValidationError as exc:
+            conn.rollback()
             action.reason = f"document created ({doc_id}) but match failed: {exc}"
             continue
 

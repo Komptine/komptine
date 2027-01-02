@@ -14,6 +14,7 @@ import pytest
 from click.testing import CliRunner
 
 from komptine.db import init_db
+from komptine.exceptions import ValidationError
 from komptine.pleo_pack import receipt_number_of_filename, scan_pack
 from komptine.utils import compute_md5
 
@@ -505,6 +506,23 @@ def test_pleo_pack_leaves_a_document_of_a_filed_exercise_as_it_is(
     output = _pack_of_a_june_company(pack_db, tmp_path, filed=2025, paid="05.07.2025")
     assert "BNB-filed year 2025" in output and "0 attached, 1 skipped" in output
     assert "match failed" not in output
+
+
+def test_pleo_pack_keeps_the_receipt_s_entity_when_its_match_is_refused(
+    pack_db, tmp_path, mocked_services, monkeypatch
+):
+    """The match is refused after the receipt took the payment's entity: the entity
+    change made for it goes with it."""
+    import komptine.matching as matching
+
+    def refused(*_args, **_kwargs):
+        raise ValidationError("the year of this payment is closed")
+
+    monkeypatch.setattr(matching, "manual_match", refused)
+    output = _pack_of_a_june_company(pack_db, tmp_path, filed=2024, paid="05.01.2025")
+    assert "match failed" in output and "0 attached, 1 skipped" in output
+    rows = _q(pack_db, "SELECT entity_id FROM documents")
+    assert rows and all(r["entity_id"] != 901 for r in rows)
 
 
 def test_pleo_pack_leaves_a_document_of_a_deposited_long_exercise_s_first_year(
