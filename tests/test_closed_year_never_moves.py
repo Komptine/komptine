@@ -901,6 +901,76 @@ def test_a_document_of_an_earlier_open_year_is_refused_where_it_moves_the_closed
     )
 
 
+def a_closed_year_after_an_open_one(conn):
+    """2025 closed, 2024 never closed here: 2024's balances still open 2025."""
+    paid(conn, "p25", "2025-04-01", "2025-04-10")
+    close(conn, 2025)
+
+
+def test_an_entry_moved_into_an_earlier_open_year_is_refused(world):
+    """Both dates are open; the closed year between them is read through 2024's balances."""
+    conn, _, _ = world
+    a_closed_year_after_an_open_one(conn)
+    entry_id = entry(conn, "2026-03-01", [("6120", "100.00", "0"), ("550", "0", "100.00")])
+
+    refused(
+        conn,
+        lambda: update_journal_entry(
+            conn,
+            entry_id,
+            "2024-03-01",
+            "OD",
+            "Beta SRL",
+            [
+                JournalEntryLine("6120", Decimal("100.00"), Decimal("0")),
+                JournalEntryLine("550", Decimal("0"), Decimal("100.00")),
+            ],
+        ),
+        says="Changing this journal entry " + NEXT,
+        year=2025,
+    )
+    day = conn.execute("SELECT entry_date FROM journal_entries WHERE id = ?", (entry_id,))
+    assert day.fetchone()[0] == "2026-03-01"
+
+
+def test_an_entry_moved_within_the_open_years_goes_through(world):
+    conn, _, _ = world
+    a_closed_year_after_an_open_one(conn)
+    entry_id = entry(conn, "2026-03-01", [("6120", "100.00", "0"), ("550", "0", "100.00")])
+
+    goes_through(
+        conn,
+        lambda: update_journal_entry(
+            conn,
+            entry_id,
+            "2027-03-01",
+            "OD",
+            "Beta SRL",
+            [
+                JournalEntryLine("6120", Decimal("100.00"), Decimal("0")),
+                JournalEntryLine("550", Decimal("0"), Decimal("100.00")),
+            ],
+        ),
+        year=2025,
+    )
+
+
+def test_a_document_moved_into_an_earlier_open_year_is_refused(world):
+    """Its VAT and the net of its payment's entry would land in 2024, and carry into 2025."""
+    conn, client, _ = world
+    a_closed_year_after_an_open_one(conn)
+    paid(conn, "p26", "2026-02-01", "2026-02-10")
+
+    answer_refused(
+        conn,
+        client.patch("/documents/p26", json={"document_date": "2024-12-15"}),
+        says="Changing document p26 " + NEXT,
+        year=2025,
+    )
+    day = conn.execute("SELECT document_date FROM documents WHERE id = 'p26'").fetchone()[0]
+    assert day == "2026-02-01"
+
+
 # --- what was there before the first closed year -----------------------------------------
 
 

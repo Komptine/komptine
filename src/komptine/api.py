@@ -890,6 +890,19 @@ def _enrich_doc_allocations(conn, doc_dicts: list[dict]) -> None:
             d["unallocated_amount"] = str(doc_abs - alloc)
 
 
+def _years_a_document_change_reaches(conn, doc_id: str, new_date: str | None) -> frozenset[int]:
+    """The years reading a document now, and the exercise of the date it is given.
+
+    A document moved to another date is read by that date's exercise from then on (its
+    VAT, the net-of-VAT split of its entries), and by every year after it
+    (``locked_years.hold``).
+    """
+    years = years_read_through(conn, document_ids=[doc_id])
+    if new_date and len(new_date) >= 4 and new_date[:4].isdigit():
+        years |= {exercise_of(conn, new_date)}
+    return years
+
+
 def _get_company_name() -> str:
     """Read the company name from the database, defaulting to the display name."""
     try:
@@ -5963,7 +5976,9 @@ def create_app() -> FastAPI:
             with hold(
                 conn,
                 f"Changing document {doc_id}",
-                lambda: years_read_through(conn, document_ids=[doc_id]),
+                lambda: _years_a_document_change_reaches(
+                    conn, doc_id, updates.get("document_date")
+                ),
             ) as conn:
                 if updates:
                     old_values = {k: getattr(doc, k, None) for k in updates}
@@ -6569,7 +6584,9 @@ def create_app() -> FastAPI:
             with hold(
                 conn,
                 f"Changing document {doc_id}",
-                lambda: years_read_through(conn, document_ids=[doc_id]),
+                lambda: _years_a_document_change_reaches(
+                    conn, doc_id, field_updates.get("document_date")
+                ),
             ) as conn:
                 if field_updates:
                     set_clause = ", ".join(f"{k} = ?" for k in field_updates)

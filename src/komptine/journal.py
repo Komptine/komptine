@@ -563,7 +563,19 @@ def _check_not_held(conn: Connection, entry_id: int) -> None:
         raise ValidationError(hold)
 
 
-@holds("Changing this journal entry", years=_years_reading_entry)
+def _years_an_update_reaches(
+    conn: Connection, entry_id: int, date: str, *args, **kwargs
+) -> frozenset[int]:
+    """The years reading the entry now, and the exercise of the date it moves to.
+
+    An entry moved to another date is read by that date's exercise from then on, and
+    by every year after it: moved from 2026 into an open 2024, it reaches a closed 2025
+    through the balances 2024 carries into it.
+    """
+    return _years_reading_entry(conn, entry_id) | {exercise_of(conn, date)}
+
+
+@holds("Changing this journal entry", years=_years_an_update_reaches)
 def update_journal_entry(
     conn: Connection,
     entry_id: int,
