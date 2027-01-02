@@ -12,6 +12,10 @@ ORDER date — the day a purchase was ordered or a lease contract signed (circul
    (2025 / 2026 / 2027) and 0 % from 2028.  Ordered from 2026: 0 %.
 3. Electric: 100 % until acquisition year 2026, then ramp-down to 67.5 %.
 
+Each step applies to the taxable periods that BEGIN on or after 1 January of its year,
+so one rate covers every cost of a period, a long first exercise's included:
+:func:`period_start_year` is the one place that picks the year a rate is read by.
+
 The vehicle register maps PCMN expense accounts (6120, 6140, 6141, …)
 to individual vehicles.  ``vehicle_income_deductibility_overrides()``
 returns per-account overrides that ``dna_report()`` uses in place of
@@ -37,6 +41,7 @@ from decimal import Decimal
 
 from komptine.db import Connection, Row, sql_money_sum
 from komptine.exceptions import KomptineError, ValidationError
+from komptine.exercise import load_closing
 from komptine.i18n import M_
 from komptine.locked_years import FILED_PROVISION_WAY_OUT, holds
 
@@ -99,12 +104,16 @@ _ELECTRIC_FLOOR = Decimal("0.675")  # 2031+
 # individuals only — art. 198bis keeps companies out of it.
 _PHASE_OUT_ORDERED_FROM = "2023-07-01"
 _PHASE_OUT_ORDERED_THROUGH = "2025-12-31"
+#: By the calendar year the tax period STARTS in (:func:`period_start_year`).
 _PHASE_OUT_CAPS: dict[int, Decimal] = {
     2025: Decimal("0.75"),
     2026: Decimal("0.50"),
     2027: Decimal("0.25"),
 }
 _PHASE_OUT_FIRST_CAPPED_YEAR = min(_PHASE_OUT_CAPS)
+#: The 0 % of a car ordered from 1 January 2026 (loi du 25.11.2021, art. 3, 5°) is in force,
+#: by art. 12 of that law, for the taxable periods that begin on or after 1 January 2026.
+_ORDERED_FROM_2026_ZERO_FIRST_PERIOD_YEAR = 2026
 _PHEV_FUEL_FROM = "2023-01-01"
 _PHEV_FUEL_CAP = Decimal("0.50")
 #: Petrol, LPG and every hybrid take the 0,95 coefficient; diesel takes 1.
@@ -528,7 +537,8 @@ def list_vehicle_assets(conn: Connection, vehicle_id: str) -> list[int]:
 def vehicle_depreciation_charges(conn: Connection, year: int) -> list[VehicleDepreciationCharge]:
     """Register depreciation of every vehicle-linked asset in calendar ``year``.
 
-    Each charge carries the vehicle's non-fuel art. 66 rate for the year. The
+    Each charge carries the vehicle's non-fuel art. 66 rate of the taxable period
+    ``year`` belongs to (:func:`period_start_year`). The
     amount is the register's own figure for the year
     (:func:`komptine.fixed_assets.depreciation_for_year`) — the charge the P&L
     carries for that asset, booked or derived — so a year with no depreciation
@@ -540,6 +550,9 @@ def vehicle_depreciation_charges(conn: Connection, year: int) -> list[VehicleDep
         "SELECT id, vehicle_id FROM fixed_assets "
         "WHERE vehicle_id IS NOT NULL AND is_void = 0 ORDER BY id"
     ).fetchall()
+    if not rows:
+        return []
+    start_year = period_start_year(conn, year)
     charges: list[VehicleDepreciationCharge] = []
     for r in rows:
         vehicle = get_vehicle(conn, r["vehicle_id"])
@@ -556,7 +569,7 @@ def vehicle_depreciation_charges(conn: Connection, year: int) -> list[VehicleDep
                 asset_label=asset.label,
                 depreciation_account=asset.depreciation_account,
                 amount=amount,
-                deductibility_pct=compute_vehicle_deductibility(vehicle, year),
+                deductibility_pct=compute_vehicle_deductibility(vehicle, start_year),
             )
         )
     return charges
@@ -577,8 +590,9 @@ class VehicleDisposal:
     taxable, only in the ratio of the depreciation fiscally accepted to the
     depreciation booked over the years the car was held — not at the car's
     rate of the disposal year. ``accepted`` is each year's register
-    depreciation at that year's non-fuel rate, the same atom the 1205 rows of
-    those years deducted, so the ratio is what was actually allowed.
+    depreciation at the non-fuel rate of the taxable period that year belongs to
+    (:func:`period_start_year`), the same atom the 1205 rows of those years
+    deducted, so the ratio is what was actually allowed.
     """
 
     vehicle: Vehicle
@@ -655,6 +669,7 @@ def vehicle_disposals(conn: Connection, year: int) -> VehicleDisposals:
     prices = load_disposal_proceeds(conn)
     computed: list[VehicleDisposal] = []
     unresolved: list[str] = []
+    start_years: dict[int, int] = {}  # each year's period start, read once for every car
     for r in rows:
         vehicle = get_vehicle(conn, r["vehicle_id"])
         if vehicle is None:
@@ -681,7 +696,10 @@ def vehicle_disposals(conn: Connection, year: int) -> VehicleDisposals:
             if charge == ZERO:
                 continue
             booked += charge
-            accepted += (charge * compute_vehicle_deductibility(vehicle, y)).quantize(_Q)
+            if y not in start_years:
+                start_years[y] = period_start_year(conn, y)
+            rate = compute_vehicle_deductibility(vehicle, start_years[y])
+            accepted += (charge * rate).quantize(_Q)
         if booked == ZERO:
             unresolved.append(
                 f"Véhicule cédé le {asset.disposal_date} ({asset.label}, actif #{asset.id}) : "
@@ -723,13 +741,14 @@ class BenefitReduction:
 
 def benefit_base_reduction(
     vehicle: Vehicle,
-    year: int,
+    start_year: int,
     atn_amount: Decimal,
     *,
     fuel_costs: Decimal,
     other_costs: Decimal,
 ) -> BenefitReduction:
-    """How much of ``vehicle``'s art. 66 add-back the user's benefit removes.
+    """How much of ``vehicle``'s art. 66 add-back the user's benefit removes, in the tax
+    period that starts in ``start_year`` (:func:`period_start_year`).
 
     Art. 66 §3 3°: the costs the percentage limits exclude the benefit in kind
     taxed on the user (and the user's own contribution) — so the 1206 share,
@@ -737,8 +756,8 @@ def benefit_base_reduction(
     part is capped at the costs it is allocated to: the base cannot go below
     zero.
     """
-    r_fuel = compute_vehicle_deductibility(vehicle, year, fuel=True)
-    r_other = compute_vehicle_deductibility(vehicle, year)
+    r_fuel = compute_vehicle_deductibility(vehicle, start_year, fuel=True)
+    r_other = compute_vehicle_deductibility(vehicle, start_year)
     fuel_share = BENEFIT_FUEL_SHARE if r_fuel != r_other else ZERO
     to_fuel = min((atn_amount * fuel_share).quantize(_Q), max(ZERO, fuel_costs))
     to_other = min(atn_amount - (atn_amount * fuel_share).quantize(_Q), max(ZERO, other_costs))
@@ -771,14 +790,55 @@ def _co2_formula(vehicle: Vehicle, *, floored: bool) -> Decimal:
     return (pct / Decimal(100)).quantize(_Q)
 
 
-def compute_vehicle_deductibility(
-    vehicle: Vehicle, fiscal_year: int, *, fuel: bool = False
-) -> Decimal:
-    """Compute income deductibility percentage for a vehicle in a given fiscal year.
+#: The day komptine began to read a car's art. 66 rate by the calendar year its taxable
+#: period begins in, for every cost of the period. Before it, each calendar year of a long
+#: first exercise (``pnl_year_groups``) took the rate of its own year: a first exercise from
+#: 1 October 2024 to 31 December 2025 had its 2025 costs at the 75 % cap, where the law keeps
+#: the whole period on the formula. An exercise whose ISoc return was filed before this day
+#: was filed so and keeps that form (``design/core-principles.md``, « A dated rule »); one
+#: filed on or after it, or not filed, gets the rule — a BNB-filed one included, whose
+#: deposited provision ``filed_provision`` pins.
+CAR_RATE_BY_PERIOD_SINCE = "2027-01-02"
 
-    Returns a Decimal in [0, 1] representing the deductible fraction.
+
+def period_start_year(conn: Connection, year: int) -> int:
+    """The calendar year the taxable period holding ``year`` starts in: its car rates go by it.
+
+    Each step of the phase-out is in force « à partir de l'exercice d'imposition … se
+    rattachant à une période imposable qui débute au plus tôt le 1er janvier » of its
+    year: 75 % from the periods beginning on 1 January 2025 (loi du 25.11.2021, art. 3, 3°
+    and art. 12), 50 % from 1 January 2026 (art. 550 al. 4 CIR92, loi du 10.02.2026, art. 58
+    and 59), 25 % from 1 January 2027 (loi du 25.11.2021, art. 11, 4° and art. 12). So the
+    day the whole period begins decides the rate of all its costs: a long first exercise
+    (``pnl_year_groups``, :func:`komptine.biztax.exercise_for_year`) takes the rate of the
+    year it begins in for each of its calendar years. ``year`` is a calendar year of the
+    exercise, any one of them.
+
+    An exercise whose ISoc return was filed before :data:`CAR_RATE_BY_PERIOD_SINCE` keeps
+    the form it was filed with: each calendar year its own rate, ``year`` itself
+    (exercise-aware, :func:`komptine.year_close.biztax_filed_calendar_years`).
+    """
+    from komptine.biztax import exercise_for_year
+    from komptine.year_close import biztax_filed_calendar_years
+
+    if year in biztax_filed_calendar_years(conn, filed_before=CAR_RATE_BY_PERIOD_SINCE):
+        return year
+    return int(load_closing(conn).start(exercise_for_year(conn, year)[0])[:4])
+
+
+def compute_vehicle_deductibility(
+    vehicle: Vehicle, start_year: int, *, fuel: bool = False
+) -> Decimal:
+    """Compute income deductibility percentage for a vehicle in a tax period.
+
+    ``start_year`` is the calendar year the period starts in
+    (:func:`period_start_year`). Returns a Decimal in [0, 1]: the deductible fraction.
     ``fuel`` asks for the rate of its fossil FUEL, which differs from the rate
     of its other costs only for a plug-in hybrid bought from 2023.
+
+    A car with CO2 emissions ordered from 1 January 2026 reads 0 % in every period, one
+    that began before that day included: the cautious reading, which
+    :func:`zero_rate_to_review` puts before a human (see there).
     """
     acquired = vehicle.regime_date  # ordered, or leased, on that day
     acq_year = int(acquired[:4])
@@ -793,8 +853,8 @@ def compute_vehicle_deductibility(
 
     if acquired > _PHASE_OUT_ORDERED_THROUGH:
         rate = ZERO
-    elif acquired >= _PHASE_OUT_ORDERED_FROM and fiscal_year >= _PHASE_OUT_FIRST_CAPPED_YEAR:
-        cap = _PHASE_OUT_CAPS.get(fiscal_year, ZERO)
+    elif acquired >= _PHASE_OUT_ORDERED_FROM and start_year >= _PHASE_OUT_FIRST_CAPPED_YEAR:
+        cap = _PHASE_OUT_CAPS.get(start_year, ZERO)
         rate = min(_co2_formula(vehicle, floored=False), cap)
     else:
         rate = _co2_formula(vehicle, floored=True)
@@ -886,14 +946,19 @@ def vehicle_income_deductibility_overrides(conn: Connection, year: int) -> dict[
 
     The rate of the cars taking the account's costs in *year*
     (:func:`year_account_vehicles`): one car's own rate, or the average of several
-    (equal-weight pro-rata). An account no car takes that year is left out, so it
+    (equal-weight pro-rata), in the taxable period *year* belongs to
+    (:func:`period_start_year`). An account no car takes that year is left out, so it
     keeps the flat rate.
     """
     overrides: dict[str, Decimal] = {}
-    for acct, cars in year_account_vehicles(conn, year).items():
+    takers = year_account_vehicles(conn, year)
+    if not any(takers.values()):
+        return overrides
+    start_year = period_start_year(conn, year)
+    for acct, cars in takers.items():
         if cars:
             fuel = is_fuel_account(acct)
-            rates = [compute_vehicle_deductibility(v, year, fuel=fuel) for v in cars]
+            rates = [compute_vehicle_deductibility(v, start_year, fuel=fuel) for v in cars]
             overrides[acct] = (sum(rates) / len(rates)).quantize(_Q)
     return overrides
 
@@ -902,7 +967,8 @@ def compute_vehicle_dna(conn: Connection, year: int) -> VehicleDna:
     """Compute detailed vehicle DNA breakdown for a fiscal year.
 
     Returns per-vehicle, per-account rows showing expense amounts and
-    the CO2-based deductible/non-deductible split.  Only the cars taking the
+    the CO2-based deductible/non-deductible split, at the rates of the taxable
+    period *year* belongs to (:func:`period_start_year`).  Only the cars taking the
     year's costs (:func:`year_account_vehicles`) share a mapped account's cost: a
     car bought later or sold earlier takes none, and an inactive car takes
     the years it was held.
@@ -910,6 +976,7 @@ def compute_vehicle_dna(conn: Connection, year: int) -> VehicleDna:
     from komptine.journal import vat_expansion_adjustments
 
     takers = year_account_vehicles(conn, year)
+    start_year = period_start_year(conn, year)
 
     from_date = f"{year}-01-01"
     to_date = f"{year}-12-31"
@@ -961,7 +1028,7 @@ def compute_vehicle_dna(conn: Connection, year: int) -> VehicleDna:
         share = (expense / n_vehicles).quantize(_Q) if n_vehicles > 0 else expense
 
         for v in cars:
-            pct = compute_vehicle_deductibility(v, year, fuel=is_fuel_account(acct))
+            pct = compute_vehicle_deductibility(v, start_year, fuel=is_fuel_account(acct))
             deductible = (share * pct).quantize(_Q)
             non_deductible = share - deductible
 
@@ -1026,7 +1093,7 @@ def compute_vehicle_dna(conn: Connection, year: int) -> VehicleDna:
         )
         other_costs = sum((r.expense_amount for r in own), ZERO) - fuel_costs
         red = benefit_base_reduction(
-            vehicle, year, benefit.atn_amount, fuel_costs=fuel_costs, other_costs=other_costs
+            vehicle, start_year, benefit.atn_amount, fuel_costs=fuel_costs, other_costs=other_costs
         )
         if red.base != ZERO:
             rows.append(
@@ -1052,3 +1119,44 @@ def compute_vehicle_dna(conn: Connection, year: int) -> VehicleDna:
         total_deductible=total_deductible,
         total_non_deductible=total_non_deductible,
     )
+
+
+# ---------------------------------------------------------------------------
+# A rate the law leaves open: for a human to decide before filing
+# ---------------------------------------------------------------------------
+
+
+def zero_rate_to_review(conn: Connection, year: int) -> tuple[Vehicle, ...]:
+    """The cars ordered from 1 January 2026 whose costs of ``year`` fall in a period begun before.
+
+    Such a car with CO2 emissions reads 0 % (:func:`compute_vehicle_deductibility`): the
+    rate of a car ordered from that day (loi du 25.11.2021, art. 3, 5°). But art. 12 of that
+    law puts art. 3, 5° in force for the taxable periods that begin on or after 1 January
+    2026 only, and no official answer says what a period begun before gives it — a long
+    first exercise from 2025 to 2026, an exercise closing on another date than 31 December.
+    The 0 % is the cautious reading and stays the computed amount, but it is never imposed
+    silently: the BizTax fill sheet lists each such car among what to resolve before filing,
+    which ``komptine doctor`` and the tax facts carry too.
+
+    A car counts in ``year`` when it takes some of its costs (:func:`compute_vehicle_dna`):
+    an expense account it is mapped to, or its own depreciation. Calendar ``year`` is any
+    year of the exercise.
+    """
+    candidates = [
+        v
+        for v in list_vehicles(
+            conn, include_inactive=True, held_from=f"{year}-01-01", held_through=f"{year}-12-31"
+        )
+        if v.fuel_type != "electric" and v.regime_date > _PHASE_OUT_ORDERED_THROUGH
+    ]
+    if not candidates:
+        return ()
+    if period_start_year(conn, year) >= _ORDERED_FROM_2026_ZERO_FIRST_PERIOD_YEAR:
+        return ()
+    # A cost, or the car's depreciation; not the benefit row, which only lowers them.
+    with_costs = {
+        row.vehicle_id
+        for row in compute_vehicle_dna(conn, year).rows
+        if row.account_code and row.expense_amount != ZERO
+    }
+    return tuple(v for v in candidates if v.id in with_costs)

@@ -1005,6 +1005,50 @@ def _vehicle_disposal_blockers(conn, exercise: tuple[int, ...], blockers: list[s
                 )
 
 
+def _vehicle_rate_blockers(conn, exercise: tuple[int, ...], blockers: list[str]) -> None:
+    """A car deducted at 0 % where the law gives no clear rate: for a human to decide.
+
+    A car with CO2 emissions ordered from 1 January 2026 is deducted at 0 % (loi du
+    25.11.2021, art. 3, 5°), but art. 12 of that law applies that 0 % to the taxable
+    periods that begin on or after 1 January 2026 only, and no official answer covers a
+    period begun before (:func:`komptine.vehicles.zero_rate_to_review`). The 0 % stays
+    computed, the cautious reading; this blocker keeps it from being filed unseen.
+    """
+    from komptine.vehicles import period_start_year, zero_rate_to_review
+
+    cars = {}
+    for y in exercise:
+        for vehicle in zero_rate_to_review(conn, y):
+            cars.setdefault(vehicle.id, vehicle)
+    if not cars:
+        return
+    start_year = period_start_year(conn, exercise[0])
+    for vehicle in cars.values():
+        blockers.append(
+            M_(
+                "Vehicle {car}, ordered on {ordered}, in a taxable period that began in"
+                " {start}: {product} deducts none of its costs, the 0 % of a car with CO2"
+                " emissions ordered from 1 January 2026 (loi du 25.11.2021, art. 3, 5°). Art. 12"
+                " of that law applies it to the periods that begin on or after 1 January 2026,"
+                " and no official answer covers a period begun before. 0 % is the cautious"
+                " reading: have it confirmed before filing, or correct code 1205 by hand at the"
+                " rate decided.",
+                fr="Véhicule {car}, commandé le {ordered}, dans une période imposable commencée"
+                " en {start} : {product} ne déduit aucun de ses frais, les 0 % d'une voiture"
+                " émettant du CO2 commandée à partir du 1er janvier 2026 (loi du 25.11.2021, art."
+                " 3, 5°)."
+                " L'art. 12 de cette loi les applique aux périodes qui débutent au plus tôt le"
+                " 1er janvier 2026, et aucune réponse officielle ne vise une période commencée"
+                " avant. 0 % est la lecture prudente : la faire confirmer avant le dépôt, ou"
+                " corriger le code 1205 à la main au taux décidé.",
+                car=vehicle.description,
+                ordered=vehicle.regime_date,
+                start=start_year,
+                product=display_name(),
+            )
+        )
+
+
 def _profit_sections(fiscal, profit_plus_dna: Decimal, blockers: list[str]):
     """Détail des bénéfices, the « Répartition suivant provenance » grid, the base.
 
@@ -2289,6 +2333,7 @@ def compute_fill_sheet(
     _dividends_blocker(filing, blockers)
     _manual_cadre_blockers(filing, blockers)
     _vehicle_disposal_blockers(conn, exercise, blockers)
+    _vehicle_rate_blockers(conn, exercise, blockers)
 
     # 1410: the whole result, the 1206 car-benefit share included (it is part
     # of 1240); the engine keeps that share out of ``non_tax_dna``. The change

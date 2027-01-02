@@ -1090,7 +1090,9 @@ The cost/benefit is not close.
   (the engine does not add a provision back), declared dividends (komptine's
   derived reserves do not subtract them), manual cadres V/IX/XI, an art. 206/3
   block (which elements go on 1420/1421 is a judgement), an undecided 275U
-  when a 275U is due. A DNA account with no specific code goes to 1239 with a
+  when a 275U is due, a car ordered from 2026 in a period begun before (its 0 %
+  is a reading of the law for a human to confirm, « Car costs under art. 66 »,
+  point 6). A DNA account with no specific code goes to 1239 with a
   note naming it.
 - **6404 is split by the nature of its pièces**, never parked whole on 1239: a
   non-deductible VAT follows the expense it was charged on (accessory
@@ -1222,6 +1224,40 @@ empty, the acquisition date stands in, which is right when both fall in the same
 regime and wrong for a car ordered before 1 July 2023 or 1 January 2026 and
 delivered after.
 
+**One rate for the whole taxable period.** Each step is in force for the
+assessment year « se rattachant à une période imposable qui débute au plus tôt le
+1er janvier » of its year: 75 % from the periods beginning on 1 January 2025 (loi
+du 25.11.2021, art. 3, 3° and art. 12), 50 % from 1 January 2026 (art. 550 al. 4
+CIR92, loi du 10.02.2026, art. 58 and 59), 25 % from 1 January 2027 (loi du
+25.11.2021, art. 11, 4° and art. 12). The day the whole period begins decides the
+rate of all its costs. `vehicles.period_start_year(conn, year)` is the one place
+that picks that year: the calendar year the exercise holding `year` begins in, so
+each year of a long first exercise (`pnl_year_groups`) reads the year it begins in.
+Every figure reads the rate through it: the mapped costs
+(`vehicle_income_deductibility_overrides`, hence `dna_report`, Cadre III, the fill
+sheet's 1205 and the DNA split of the lost-VAT write-off), the car's depreciation
+(`vehicle_depreciation_charges`) and, year by year, the accepted depreciation of a
+disposal (`vehicle_disposals`), the user's benefit (`benefit_base_reduction`), the
+vehicle page, `GET /vehicles?year`, `GET /vehicles/{id}?year` and `GET
+/vehicles/dna`, and the tax facts (`compute_vehicle_dna`). No rate is read by
+calendar year any more. E.g. a diesel of 60 g/km in a first exercise from 1 October
+2024 to 31 December 2025 deducts 90 % (the formula) of all its costs, not 90 % then
+75 %; from 1 October 2025 to 31 December 2026, 75 %, not 75 % then 50 %.
+
+**A return filed before that rule keeps a rate per calendar year.** Until
+`vehicles.CAR_RATE_BY_PERIOD_SINCE` each calendar year of a long first exercise took
+its own year's rate. For an exercise whose ISoc return was filed before that day
+`period_start_year` returns the year itself
+(`year_close.biztax_filed_calendar_years(conn, filed_before=…)`, as
+`INACTIVE_CAR_RULE_SINCE` does): that return keeps the figures it was filed with. A
+return filed on or after that day, or not filed, gets the rule — a BNB-filed exercise
+included, whose return is still to be filed and must apply the law. Its deposited
+accounts keep their provision once `filed_provision` records it: the 670/450 stays
+as deposited, and the difference is the catch-up of the first exercise not deposited
+(`reports._filed_provision_catchup`, « The 670/450 tax provision »). Without that
+record the deposited provision moves with the DNA: record it first (`komptine biztax
+set-filed-provision`), as for any tax decision on a deposited year.
+
 **3. Plug-in hybrids are their own type.** `fuel_type` has
 `plugin_hybrid_diesel`/`plugin_hybrid_gasoline`; a `hybrid_*` is a self-charging hybrid, i.e. a
 fossil car. A PHEV bought from 2023 has its **fossil fuel capped at 50 %** (art.
@@ -1252,8 +1288,8 @@ so the car's own result needs its own price:
 set-disposal-proceeds`, API `PUT /fixed-assets/{id}/disposal-proceeds`).
 `vehicles.vehicle_disposals` takes the net book value and each year's
 depreciation from the register, and the accepted part as that year's
-depreciation at that year's non-fuel rate — the same atom the 1205 rows of those
-years deducted. A loss becomes a `dna_report` row on the car (1205), added
+depreciation at the non-fuel rate of the period that year belongs to — the same
+atom the 1205 rows of those years deducted. A loss becomes a `dna_report` row on the car (1205), added
 after the benefit reduction so a capital loss never enters that base. What
 komptine cannot settle is a fill-sheet blocker, never a guess: a car sold with no
 recorded price, a car with no depreciation booked or with depreciation from
@@ -1262,6 +1298,22 @@ has no code komptine knows how to place. E.g. a car held two years with the same
 depreciation each year, the first at 100 % (formula) and the second at 75 %, has
 87,5 % of its booked depreciation accepted, so **12,5 %** of its loss on disposal
 is added back on the disposal year's 1205.
+
+**6. A car ordered from 2026 in a period begun before: 0 %, for a human to
+decide.** A car with CO2 emissions ordered from 1 January 2026 reads 0 % (loi du
+25.11.2021, art. 3, 5°). Art. 12 of that law puts art. 3, 5° in force for the
+taxable periods that begin on or after 1 January 2026, and no official answer says
+what a period begun before gives such a car: a first exercise from 2025 to 2026, or
+an exercise that closes on another date than 31 December and straddles 1 January
+2026. komptine keeps the cautious 0 % as the computed amount, but never imposes it
+unseen: `vehicles.zero_rate_to_review` lists each such car that takes costs in the
+period, and the fill sheet makes each a **blocker**, which `komptine doctor` (step
+07) and the tax facts (`final: false`) carry. The return is not final until a human
+confirms the 0 %, or corrects 1205 by hand at the rate decided. A blocker rather than
+a note, because a note shows on the fill sheet alone, and the blocker wherever
+komptine lists what to resolve before filing. Nothing is recorded to lift it: komptine
+computes no rate for the other reading, so a recorded decision would change no
+figure; if an official answer settles the question, the rule changes instead.
 
 ## Code 1206: the car-benefit share is carved out and taxed even in a loss year
 

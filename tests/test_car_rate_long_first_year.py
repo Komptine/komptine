@@ -1,0 +1,404 @@
+"""One art. 66 rate for a whole taxable period, a long first exercise's included (#60).
+
+Each cap of the phase-out applies to the taxable periods that BEGIN on or after 1 January
+of its year: 75 % from 2025 (loi du 25.11.2021, art. 3, 3° and art. 12), 50 % from 2026
+(art. 550 al. 4 CIR92, loi du 10.02.2026, art. 58 and 59), 25 % from 2027 (loi du
+25.11.2021, art. 11, 4° and art. 12). So the day the period begins decides the rate of all
+its costs, in every figure komptine derives from it: the corporate-tax return and its fill
+sheet, the car's own depreciation and its disposal, the user's benefit, the vehicle pages
+and API, the tax facts. A return filed before the rule keeps the form it was filed with,
+and a deposited provision stays as deposited. A car ordered from 1 January 2026 in a period
+begun before keeps the cautious 0 %, flagged for a human to decide before filing.
+"""
+
+from __future__ import annotations
+
+import datetime
+import json
+import sqlite3
+from decimal import Decimal
+
+import pytest
+from fastapi.testclient import TestClient
+
+from komptine.accounts import add_account
+from komptine.biztax import (
+    compute_cadre_iii,
+    compute_fiscal_tax,
+    save_car_benefit,
+    save_filed_provision,
+)
+from komptine.biztax_fillsheet import compute_fill_sheet
+from komptine.doctor import diagnose
+from komptine.fixed_assets import add_asset, set_disposal_proceeds, update_asset
+from komptine.reports import dna_report, profit_and_loss
+from komptine.tax_advice import tax_facts
+from komptine.vehicles import (
+    CAR_RATE_BY_PERIOD_SINCE,
+    add_expense_account,
+    add_vehicle,
+    compute_vehicle_dna,
+    period_start_year,
+    set_asset_vehicle,
+    vehicle_depreciation_charges,
+    vehicle_disposals,
+    vehicle_income_deductibility_overrides,
+    zero_rate_to_review,
+)
+from tests.dbtemplate import apply_schema
+from tests.test_exercise import _book
+
+
+@pytest.mark.parametrize("first, last, added_back", [(2024, 2025, "500"), (2025, 2026, "1250")])
+def test_one_car_rate_in_a_long_first_year(db_conn, first, last, added_back):
+    add_account(db_conn, "550", "Banque", "asset")
+    add_account(db_conn, "6141", "Entretien voiture", "expense")
+    db_conn.execute(
+        "INSERT INTO company_info (key, value) VALUES ('pnl_year_groups', ?)",
+        (json.dumps([[first, last]]),),
+    )
+    ordered = f"{first}-10-15"
+    car = add_vehicle(
+        db_conn, description="Car", fuel_type="diesel", co2_gkm=60, acquisition_date=ordered
+    )
+    add_expense_account(db_conn, car, "6141")
+    _book(db_conn, f"{first}-11-01", "6141", "550", "1000")
+    _book(db_conn, f"{last}-06-01", "6141", "550", "4000")
+
+    (row,) = [r for r in compute_cadre_iii(db_conn, last).rows if r.account_code == "6141"]
+    assert row.non_deductible_amount == Decimal(added_back)
+
+
+# ---------------------------------------------------------------------------
+# The books: a first exercise from October of one year to 31 December of the next
+# ---------------------------------------------------------------------------
+
+#: A diesel of 60 g/km: the formula gives 90 %; the caps are 75 % (2025) and 50 % (2026).
+FORMULA = Decimal("0.90")
+CAP_2025 = Decimal("0.75")
+
+
+def _accounts(conn) -> None:
+    for code, label, kind in (
+        ("100", "Capital", "equity"),
+        ("241", "Matériel roulant", "asset"),
+        ("2419", "Amortissements matériel roulant", "asset"),
+        ("550", "Banque", "asset"),
+        ("6141", "Entretien voiture", "expense"),
+        ("6142", "Entretien autre voiture", "expense"),
+        ("6302", "Dotations aux amortissements", "expense"),
+        ("700", "Ventes", "income"),
+    ):
+        add_account(conn, code, label, kind)
+
+
+def _long_first_year(conn, first: int, last: int, *, groups: bool = True) -> str:
+    """A first exercise ``first``–``last`` (October to December), a diesel ordered in it
+    and mapped to 6141: 1,000 of costs in ``first``, 4,000 in ``last``; 20,000 of sales."""
+    _accounts(conn)
+    if groups:
+        conn.execute(
+            "INSERT INTO company_info (key, value) VALUES ('pnl_year_groups', ?)",
+            (json.dumps([[first, last]]),),
+        )
+    _book(conn, f"{first}-10-01", "550", "100", "50000", journal="OUV")
+    car = add_vehicle(
+        conn,
+        description="Voiture Exemple",
+        fuel_type="diesel",
+        co2_gkm=60,
+        acquisition_date=f"{first}-10-15",
+    )
+    add_expense_account(conn, car, "6141")
+    _book(conn, f"{first}-11-01", "6141", "550", "1000")
+    _book(conn, f"{last}-06-01", "6141", "550", "4000")
+    _book(conn, f"{last}-06-15", "550", "700", "20000")
+    conn.commit()
+    return car
+
+
+def _file(conn, year: int, *, bnb: str | None = None, biztax: str | None = None) -> None:
+    """Record the filing of the exercise ending in ``year`` as annual_filings holds it."""
+    conn.execute(
+        "INSERT INTO annual_filings (year, bnb_filed_at, biztax_filed_at) VALUES (?, ?, ?)",
+        (year, bnb, biztax),
+    )
+    conn.commit()
+
+
+def _car_asset(conn, car: str, acquired: str) -> int:
+    asset_id = add_asset(conn, "Voiture Exemple", "241", "6302", "2419", acquired, "20000", 5)
+    set_asset_vehicle(conn, asset_id, car, username="t", reason="the car itself")
+    return asset_id
+
+
+# ---------------------------------------------------------------------------
+# One helper picks the year
+# ---------------------------------------------------------------------------
+
+
+def test_every_year_of_the_exercise_reads_the_year_it_begins_in(db_conn):
+    _long_first_year(db_conn, 2024, 2025)
+
+    assert [period_start_year(db_conn, y) for y in (2024, 2025, 2026)] == [2024, 2024, 2026]
+
+
+def test_a_year_of_its_own_reads_itself(db_conn):
+    _long_first_year(db_conn, 2024, 2025, groups=False)
+
+    assert [period_start_year(db_conn, y) for y in (2024, 2025)] == [2024, 2025]
+    # Without a long first exercise, nothing moves: 2025 is at the 75 % cap.
+    assert vehicle_income_deductibility_overrides(db_conn, 2025) == {"6141": CAP_2025}
+
+
+# ---------------------------------------------------------------------------
+# Every consumer reads it
+# ---------------------------------------------------------------------------
+
+
+def test_the_mapped_costs_take_the_rate_of_the_period_start(db_conn):
+    _long_first_year(db_conn, 2024, 2025)
+
+    assert vehicle_income_deductibility_overrides(db_conn, 2025) == {"6141": FORMULA}
+    (row,) = compute_vehicle_dna(db_conn, 2025).rows
+    assert (row.deductibility_pct, row.non_deductible_amount) == (FORMULA, Decimal("400.00"))
+    (row,) = [r for r in dna_report(db_conn, 2025).rows if r.account_code == "6141"]
+    assert row.income_deductibility_pct == FORMULA
+
+
+def test_the_fill_sheet_declares_one_rate_on_1205(db_conn):
+    _long_first_year(db_conn, 2024, 2025)
+
+    sheet = compute_fill_sheet(db_conn, 2025)
+
+    assert sheet.line("1205").amount == Decimal("500.00")
+    assert sheet.blockers == ()
+
+
+def test_the_cars_depreciation_takes_the_rate_of_the_period_start(db_conn):
+    car = _long_first_year(db_conn, 2024, 2025)
+    asset_id = _car_asset(db_conn, car, "2024-10-15")
+
+    (charge,) = vehicle_depreciation_charges(db_conn, 2025)
+    assert charge.deductibility_pct == FORMULA
+    (row,) = [r for r in dna_report(db_conn, 2025).rows if r.asset_id == asset_id]
+    assert row.non_deductible_amount == (row.expense_amount * (1 - FORMULA)).quantize(
+        Decimal("0.01")
+    )
+
+
+def test_a_car_sold_in_the_exercise_accepts_its_depreciation_at_one_rate(db_conn):
+    """Bought in October 2025, sold in July 2026, in one exercise begun in 2025: every year
+    of its depreciation was accepted at 75 %, not 75 % then 50 %."""
+    car = _long_first_year(db_conn, 2025, 2026)
+    asset_id = _car_asset(db_conn, car, "2025-10-15")
+    update_asset(db_conn, asset_id, disposal_date="2026-07-01")
+    set_disposal_proceeds(db_conn, asset_id, "10000", basis="la convention de vente", username="t")
+
+    (sale,) = vehicle_disposals(db_conn, 2026).computed
+
+    assert sale.accepted_pct == CAP_2025
+    assert sale.accepted_depreciation == (sale.booked_depreciation * CAP_2025).quantize(
+        Decimal("0.01")
+    )
+
+
+def test_the_users_benefit_leaves_the_base_at_the_rate_of_the_period_start(db_conn):
+    car = _long_first_year(db_conn, 2024, 2025)
+    save_car_benefit(
+        db_conn,
+        2025,
+        atn_amount="1000",
+        employer_pays_fuel=False,
+        basis="les fiches de paie",
+        username="t",
+        vehicle_id=car,
+    )
+    db_conn.commit()
+
+    (row,) = [r for r in dna_report(db_conn, 2025).rows if r.vehicle_id == car]
+    # 1,000 of the 4,000 leave the base, whose 10 % was added back.
+    assert (row.expense_amount, row.non_deductible_amount) == (
+        Decimal("-1000.00"),
+        Decimal("-100.00"),
+    )
+
+
+def test_the_tax_facts_give_each_year_the_rate_of_the_period_start(db_conn):
+    _long_first_year(db_conn, 2024, 2025)
+
+    costs = tax_facts(db_conn, 2025, linked_conn=None)["vehicles"]["costs"]
+
+    assert [(c["year"], c["deductible_pct"]) for c in costs] == [(2024, "90.00"), (2025, "90.00")]
+
+
+@pytest.fixture
+def web(tmp_path, monkeypatch):
+    """The API and the dashboard over a file database holding the 2024–2025 books."""
+    db_file = tmp_path / "cars.db"
+
+    def _connect(*_args, **_kwargs):
+        conn = sqlite3.connect(str(db_file))
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON")
+        return conn
+
+    seed = _connect()
+    apply_schema(seed)
+    car = _long_first_year(seed, 2024, 2025)
+    seed.close()
+    monkeypatch.setenv("KOMPTINE_AUTH", "0")
+    for where in ("komptine.db", "komptine.api", "komptine.dashboard"):
+        monkeypatch.setattr(f"{where}.get_connection", _connect)
+    from komptine.api import create_app
+
+    with TestClient(create_app()) as client:
+        yield client, car
+
+
+def test_the_vehicle_api_gives_the_rate_of_the_period_start(web):
+    client, car = web
+
+    (listed,) = client.get("/vehicles?year=2025").json()
+    assert listed["deductibility_pct"] == "0.90"
+    assert client.get(f"/vehicles/{car}?year=2025").json()["deductibility_pct"] == "0.90"
+    (row,) = client.get("/vehicles/dna?year=2025").json()["rows"]
+    assert Decimal(row["deductibility_pct"]) == FORMULA
+
+
+def test_the_vehicle_page_gives_the_rate_of_the_period_start(web):
+    client, _ = web
+
+    page = client.get("/dashboard/vehicles?year=2025")
+
+    assert page.status_code == 200
+    assert "90.0% deductible" in page.text
+    assert "75.0%" not in page.text
+
+
+# ---------------------------------------------------------------------------
+# History: a filed return keeps its form, a deposited provision stays as deposited
+# ---------------------------------------------------------------------------
+
+
+def _added_back(conn, year: int) -> Decimal:
+    (row,) = [r for r in compute_cadre_iii(conn, year).rows if r.account_code == "6141"]
+    return row.non_deductible_amount
+
+
+def test_a_return_filed_before_the_rule_keeps_a_rate_per_calendar_year(db_conn):
+    _long_first_year(db_conn, 2024, 2025)
+    _file(db_conn, 2025, bnb="2026-06-30", biztax="2026-09-30")
+
+    assert period_start_year(db_conn, 2025) == 2025
+    # 1,000 at 90 % and 4,000 at 75 %, as it was filed.
+    assert _added_back(db_conn, 2025) == Decimal("1100.00")
+
+
+def test_a_return_filed_from_the_rule_on_has_it(db_conn):
+    _long_first_year(db_conn, 2024, 2025)
+    _file(db_conn, 2025, bnb="2026-06-30", biztax=CAR_RATE_BY_PERIOD_SINCE)
+
+    assert _added_back(db_conn, 2025) == Decimal("500.00")
+
+
+def test_a_deposited_provision_stays_and_the_difference_goes_to_the_next_exercise(db_conn):
+    """The accounts of 2024–2025 were deposited with the provision of a rate per calendar
+    year; the return is still to be filed. The return applies the law, the deposit keeps
+    its provision (``filed_provision``), and the next exercise takes the difference."""
+    _long_first_year(db_conn, 2024, 2025)
+    _book(db_conn, "2026-03-01", "550", "700", "1000")
+    _file(db_conn, 2025, biztax="2026-09-30")
+    deposited = compute_fiscal_tax(db_conn, 2025).total_with_majoration  # per calendar year
+    db_conn.execute(
+        "UPDATE annual_filings SET bnb_filed_at = '2026-06-30', biztax_filed_at = NULL"
+        " WHERE year = 2025"
+    )
+    db_conn.commit()
+    save_filed_provision(db_conn, 2025, amount=deposited, basis="dépôt BNB de l'exercice 2025")
+    db_conn.commit()
+
+    assert _added_back(db_conn, 2025) == Decimal("500.00")
+    computed = compute_fiscal_tax(db_conn, 2025).total_with_majoration
+    assert computed < deposited
+    assert profit_and_loss(db_conn, "2024-01-01", "2025-12-31").tax_provision == deposited
+    later = profit_and_loss(db_conn, "2026-01-01", "2026-12-31")
+    assert later.tax_catchup == computed - deposited
+
+
+# ---------------------------------------------------------------------------
+# A car ordered from 2026 in a period begun before: 0 %, for a human to decide
+# ---------------------------------------------------------------------------
+
+
+def _ordered_in_2026(conn, *, fuel_type: str = "diesel", cost: str | None = "2000") -> str:
+    """A second car, ordered on 10 March 2026, on 6142."""
+    car = add_vehicle(
+        conn,
+        description="Voiture commandée en 2026",
+        fuel_type=fuel_type,
+        co2_gkm=None if fuel_type == "electric" else 60,
+        acquisition_date="2026-04-01",
+        order_date="2026-03-10",
+    )
+    add_expense_account(conn, car, "6142")
+    if cost is not None:
+        _book(conn, "2026-05-01", "6142", "550", cost)
+    conn.commit()
+    return car
+
+
+def _rate_blockers(conn, year: int) -> list[str]:
+    return [b for b in compute_fill_sheet(conn, year).blockers if "art. 3, 5°" in b]
+
+
+def test_a_car_ordered_in_2026_in_a_period_begun_in_2025_is_flagged(db_conn):
+    _long_first_year(db_conn, 2025, 2026)
+    car = _ordered_in_2026(db_conn)
+
+    # The cautious 0 % stays the computed amount.
+    (row,) = [r for r in compute_cadre_iii(db_conn, 2026).rows if r.account_code == "6142"]
+    assert row.non_deductible_amount == Decimal("2000.00")
+    assert [v.id for v in zero_rate_to_review(db_conn, 2026)] == [car]
+    # Never silently: the fill sheet lists it among what to resolve before filing.
+    (blocker,) = _rate_blockers(db_conn, 2026)
+    assert "Voiture commandée en 2026" in blocker
+    assert "2026-03-10" in blocker and "2025" in blocker
+    assert "art. 12" in blocker
+
+
+def test_the_flag_reaches_the_doctor_and_the_tax_facts(db_conn):
+    _long_first_year(db_conn, 2025, 2026)
+    _ordered_in_2026(db_conn)
+    (blocker,) = _rate_blockers(db_conn, 2026)
+
+    facts = tax_facts(db_conn, 2026, linked_conn=None)
+    assert facts["final"] is False
+    assert blocker in facts["blockers"]
+
+    diagnosis = diagnose(db_conn, 2026, today=datetime.date(2027, 3, 1), linked_conn=None)
+    (year_end,) = [s for s in diagnosis.steps if s.step == "07"]
+    assert any(
+        f.level == "todo" and f.message == f"BizTax fill sheet: {blocker}"
+        for f in year_end.findings
+    )
+
+
+def test_a_car_ordered_in_a_period_begun_in_2026_is_not_flagged(db_conn):
+    """Art. 3, 5° is in force for the periods that begin from 1 January 2026: no question."""
+    _long_first_year(db_conn, 2025, 2026, groups=False)
+    _ordered_in_2026(db_conn)
+
+    assert zero_rate_to_review(db_conn, 2026) == ()
+    assert _rate_blockers(db_conn, 2026) == []
+
+
+@pytest.mark.parametrize(
+    "fuel_type, cost", [("electric", "2000"), ("diesel", None)], ids=["electric", "no-cost"]
+)
+def test_an_electric_car_or_one_without_costs_is_not_flagged(db_conn, fuel_type, cost):
+    _long_first_year(db_conn, 2025, 2026)
+    _ordered_in_2026(db_conn, fuel_type=fuel_type, cost=cost)
+
+    assert zero_rate_to_review(db_conn, 2026) == ()
+    assert _rate_blockers(db_conn, 2026) == []

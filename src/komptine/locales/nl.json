@@ -2739,6 +2739,7 @@
     "Vehicle DNA Breakdown ({year})": "Uitsplitsing VU voertuigen ({year})",
     "Vehicle ID": "Voertuig-ID",
     "Vehicle Register": "Voertuigregister",
+    "Vehicle {car}, ordered on {ordered}, in a taxable period that began in {start}: {product} deducts none of its costs, the 0 % of a car with CO2 emissions ordered from 1 January 2026 (loi du 25.11.2021, art. 3, 5°). Art. 12 of that law applies it to the periods that begin on or after 1 January 2026, and no official answer covers a period begun before. 0 % is the cautious reading: have it confirmed before filing, or correct code 1205 by hand at the rate decided.": "Voertuig {car}, besteld op {ordered}, in een belastbaar tijdperk dat begon in {start}: {product} trekt geen enkele van zijn kosten af, de 0 % van een wagen met CO2-uitstoot besteld vanaf 1 januari 2026 (wet van 25.11.2021, art. 3, 5°). Art. 12 van die wet past ze toe op de tijdperken die ten vroegste op 1 januari 2026 beginnen, en geen officieel antwoord betreft een tijdperk dat eerder begon. 0 % is de voorzichtige lezing: laat ze bevestigen vóór de aangifte, of verbeter code 1205 met de hand tegen het beslist percentage.",
     "Vehicles": "Voertuigen",
     "Vendor's privilege — book value": "Voorrecht verkoper — boekwaarde",
     "Vendor's privilege — unpaid price": "Voorrecht verkoper — niet-betaalde prijs",
