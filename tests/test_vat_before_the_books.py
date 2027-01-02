@@ -35,13 +35,13 @@ from komptine.year_close import (
     VAT_REVERSE_CHARGE_ROUNDING_KEY,
     CurrentSnapshot,
     close_year,
+    current_snapshots,
     integrity_check,
     post_closed_year_correction,
     reopen_year,
     vat_before_books_form,
     vat_before_books_forms,
     vat_before_books_in_force,
-    vat_reverse_charge_rounding_in_force,
     year_lock,
 )
 
@@ -429,7 +429,8 @@ def test_a_year_closed_by_110_keeps_its_instalment_rounding(db_conn, monkeypatch
             out[atom.account_code] = out.get(atom.account_code, Decimal(0)) + atom.deductible_vat
         return out
 
-    assert vat_reverse_charge_rounding_in_force(db_conn) == "instalment"
+    rounding = vat_before_books_forms(current_snapshots(db_conn))
+    assert [(f["year"], f["rounding"]) for f in rounding] == [(2024, "instalment")]
     assert by_account("2024-01-01", "2024-12-31") == {
         "613": Decimal("-1.36"),
         "614": Decimal("-1.38"),
@@ -448,6 +449,72 @@ def test_a_year_closed_by_110_keeps_its_instalment_rounding(db_conn, monkeypatch
         "SELECT metadata_json FROM year_snapshots WHERE year = 2024 AND superseded_at IS NULL"
     ).fetchone()[0]
     assert f'"{VAT_REVERSE_CHARGE_ROUNDING_KEY}":"day"' in meta.replace(" ", "")
+    assert integrity_check(db_conn, 2024)["is_clean"]
+
+
+def test_a_year_closed_by_110_leaves_a_later_line_s_rounding_alone(db_conn, monkeypatch):
+    """#110 froze 2023 alone: a reverse charge paid in 2024 and 2025 is rounded by day."""
+    _chart(db_conn)
+    add_account(db_conn, "614", "Other fees", "expense")
+    for account in ("613", "614"):
+        set_vat_deductibility(
+            db_conn,
+            account,
+            Decimal("0.35"),
+            effective_from="2022-01-01",
+            basis="A third of these services is deductible",
+            username="test",
+        )
+    _entry(db_conn, "2023-01-02", "550", "1109", "1000")
+    db_conn.commit()
+    _close_as(
+        db_conn,
+        monkeypatch,
+        2023,
+        "2027-01-02T16:10:00+00:00",
+        "payment",
+        recorded="payment",
+        rounding="instalment",
+    )
+    _document(db_conn, "rc", "2022-12-05", "40.06", "0", grid="87", rate="0")
+    db_conn.execute(
+        "INSERT INTO bank_transactions (bank_account, tx_date, booking_date, amount, "
+        "counterparty_name, bank_ref, import_batch, account_code) "
+        "VALUES ('BE', '2024-03-05', '2024-03-05', '-20.03', 'Alpha NV', 'split', 'b', '550')"
+    )
+    tx = db_conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+    create_journal_entry(
+        db_conn,
+        "2024-03-05",
+        "FIN",
+        "Alpha NV rc",
+        [
+            JournalEntryLine("613", Decimal("10.01"), Decimal("0")),
+            JournalEntryLine("614", Decimal("10.02"), Decimal("0")),
+            JournalEntryLine("550", Decimal("0"), Decimal("20.03")),
+        ],
+        bank_transaction_id=tx,
+    )
+    db_conn.execute(
+        "INSERT INTO allocations (bank_transaction_id, document_id, allocated_amount) "
+        "VALUES (?, 'rc', '20.03')",
+        (tx,),
+    )
+    db_conn.commit()
+    close_year(db_conn, 2024, closed_by="test", force_warnings=True)
+    db_conn.commit()
+
+    def by_account(*window):
+        out: dict[str, Decimal] = {}
+        for atom in vat_expansion_atoms(db_conn, *window):
+            out[atom.account_code] = out.get(atom.account_code, Decimal(0)) + atom.deductible_vat
+        return out
+
+    first = by_account("2024-01-01", "2024-12-31")
+    assert first == {"613": Decimal("-1.37"), "614": Decimal("-1.37")}
+    _payment(db_conn, "rc", "2025-03-05", "-20.03")
+    db_conn.commit()
+    assert by_account("2024-01-01", "2024-12-31") == first
     assert integrity_check(db_conn, 2024)["is_clean"]
 
 
