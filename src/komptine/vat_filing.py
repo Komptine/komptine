@@ -1203,7 +1203,8 @@ def _documents(
         "SELECT d.id, d.document_type, d.document_date, d.currency, d.entity_id,"
         " d.supplier_or_customer, d.amount_incl_vat, d.structured_comm,"
         " d.addressee_entity_id, d.duplicate_of, d.document_number,"
-        " orig.document_number AS duplicate_original_number"
+        " orig.document_number AS duplicate_original_number,"
+        " orig.not_invoice_or_assimilated AS duplicate_original_excluded"
         " FROM documents d"
         " LEFT JOIN documents orig ON orig.id = d.duplicate_of"
         " WHERE d.document_date >= ? AND d.document_date <= ?"
@@ -1234,6 +1235,35 @@ def _documents(
     # A mark the duplicate rule no longer holds (the original redated, corrected or voided
     # since the scan): the copy is left out for nothing.
     stale = stale_duplicate_marks(conn, [d["id"] for d in docs if d["duplicate_of"]])
+    # An automatic mark on an original since marked as not an invoice: the copy is a second
+    # scan of that quote, or the invoice it announced. The scan keeps it; a human decides.
+    manual_marks = None
+    orphaned: set[str] = set()
+    if any(d["duplicate_of"] and d["duplicate_original_excluded"] for d in docs):
+        manual_marks = _manual_duplicate_marks(conn)
+        orphaned = {
+            d["id"]
+            for d in docs
+            if d["duplicate_of"]
+            and d["duplicate_original_excluded"]
+            and d["id"] not in stale
+            and manual_marks.get(d["id"]) != d["duplicate_of"]
+        }
+    # Which of them, left out, would lower the VAT due (see below): a reverse-charged
+    # purchase declares the VAT due on its own lines.
+    reverse_charged: set[str] = set()
+    if stale or orphaned:
+        undecided = sorted({*stale, *orphaned})
+        marks = ",".join("?" * len(undecided))
+        reverse_charged = {
+            r["document_id"]
+            for r in conn.execute(
+                "SELECT DISTINCT document_id FROM document_vat_lines"
+                f" WHERE document_id IN ({marks})"
+                f" AND vat_grid_code IN ({','.join('?' * len(_REVERSE_CHARGE_GRIDS))})",
+                [*undecided, *_REVERSE_CHARGE_GRIDS],
+            )
+        }
 
     # Originals without a number, of the numbered sale copies: the scan preserves a
     # payment-linked one (its numbered twin is the same sale), not an unlinked one. The
@@ -1252,11 +1282,11 @@ def _documents(
     linked_originals = _linked_document_ids(conn, sorted(copy_numbers))
 
     counted = []
-    manual_marks = None
     for d in docs:
         if payroll_id is not None and (d["entity_id"] == payroll_id or d["id"] in payroll_docs):
             continue  # payroll VAT comes from the wage redistribution records
         if d["duplicate_of"]:
+            issue = None
             if d["id"] in stale:
                 issue = Issue(
                     "stale_duplicate",
@@ -1268,10 +1298,30 @@ def _documents(
                     ),
                     d["id"],
                 )
-                # A sale left out is output VAT undeclared; a purchase left out, a deduction
-                # not taken, which the next return can still take.
-                own_sale = d["document_type"] in SALE_TYPES and d["addressee_entity_id"] == own_id
-                (blockers if own_sale else warnings).append(issue)
+            elif d["id"] in orphaned:
+                issue = Issue(
+                    "stale_duplicate",
+                    M_(
+                        "marked a duplicate of {original}, which is marked as not an invoice"
+                        " since: mark this one as not an invoice too if it is the same paper,"
+                        " or clear its mark (`komptine doc clear-duplicate`) if it is an"
+                        " invoice of its own",
+                        original=d["duplicate_of"],
+                    ),
+                    d["id"],
+                )
+            if issue is not None:
+                # Left out, a sale is output VAT undeclared, and so is a purchase credit
+                # note (VAT due back in 63, or 61/62 on a reverse charge) and a
+                # reverse-charged purchase (55-57, of which 59 may deduct less): each lowers
+                # the VAT due, and blocks. A purchase left out is a deduction not taken,
+                # which the next return can still take: it warns.
+                lowers_due = d["addressee_entity_id"] == own_id and (
+                    d["document_type"] in SALE_TYPES
+                    or d["document_type"] in CREDIT_NOTE_TYPES
+                    or d["id"] in reverse_charged
+                )
+                (blockers if lowers_due else warnings).append(issue)
             norm_doc = normalize_document_number(d["document_number"], d["id"])
             norm_orig = normalize_document_number(d["duplicate_original_number"], d["duplicate_of"])
             # Correcting a number can invalidate a copy's automatic mark: the copy's own

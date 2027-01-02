@@ -1618,6 +1618,13 @@ def detect_duplicates(conn: Connection) -> DuplicateDetectionResult:
     passes only ever touch rows where ``duplicate_of IS NULL``: clearing first
     lets the same pass re-point it at its group's real original.
 
+    A document marked as not an invoice (``not_invoice_or_assimilated``: a quote, a
+    delivery note) becomes no document's original here: it is out of every figure. A copy
+    marked against it before it was excluded keeps its mark: it may be a second scan of the
+    same quote, or the invoice the quote announced, and nothing here tells which. The VAT
+    return reads such a copy as a mark to decide (``vat_filing``): excluded too, or cleared
+    (:func:`clear_duplicate_mark`), after which this scan no longer marks it.
+
     Uses bulk SELECTs + batched UPDATEs (no N+1 round-trips over remote DB)
     and evaluates :func:`normalize_document_number` in Python so Unicode case
     and whitespace are normalized identically everywhere. Documents whose date
@@ -1631,7 +1638,8 @@ def detect_duplicates(conn: Connection) -> DuplicateDetectionResult:
 
     rows = conn.execute(
         "SELECT rowid, id, document_type, entity_id, supplier_or_customer, "
-        "structured_comm, document_date, amount_incl_vat, currency, document_number, duplicate_of "
+        "structured_comm, document_date, amount_incl_vat, currency, document_number, duplicate_of, "
+        "not_invoice_or_assimilated "
         "FROM documents WHERE is_void = 0 ORDER BY rowid"
     ).fetchall()
     if not rows:
@@ -1649,6 +1657,7 @@ def detect_duplicates(conn: Connection) -> DuplicateDetectionResult:
             "duplicate_of": r["duplicate_of"],
             "orig_duplicate_of": r["duplicate_of"],
             "locked": is_locked(r["document_date"]),
+            "excluded": bool(r["not_invoice_or_assimilated"]),
         }
         by_id[doc["id"]] = doc
         ordered_docs.append(doc)
@@ -1787,7 +1796,8 @@ def detect_duplicates(conn: Connection) -> DuplicateDetectionResult:
     for key_fn in strategy_extractors:
         groups: dict[tuple, list[dict]] = {}
         for doc in ordered_docs:
-            if doc["duplicate_of"] is not None:
+            # A document out of every figure is no invoice's original, nor a copy to mark.
+            if doc["duplicate_of"] is not None or doc["excluded"]:
                 continue
             k = key_fn(doc)
             if k is None:

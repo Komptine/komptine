@@ -2909,6 +2909,7 @@
     "categories needing no invoice": "categorieën zonder factuurplicht",
     "category \"none\" — excluded from the scheme (art. 75 CIR92)": "categorie \"none\" — uitgesloten van de regeling (art. 75 WIB92)",
     "check the invoice numbers and duplicate status of this sale and {other} before filing. Rescan duplicates after correcting a number.": "controleer vóór indiening de factuurnummers en de duplicaatstatus van deze verkoop en {other}. Zoek opnieuw naar duplicaten nadat u een nummer hebt gecorrigeerd.",
+    "marked a duplicate of {original}, which is marked as not an invoice since: mark this one as not an invoice too if it is the same paper, or clear its mark (`komptine doc clear-duplicate`) if it is an invoice of its own": "gemarkeerd als duplicaat van {original}, dat sindsdien als geen factuur is gemarkeerd: markeer dit stuk ook als geen factuur als het hetzelfde papier is, of hef de markering op (`komptine doc clear-duplicate`) als het een eigen factuur is",
     "marked a duplicate of {original}, which no longer has its date, amount, party or kind: run `komptine doc detect-dupes` again, or mark it by hand if it is the same pièce": "gemarkeerd als duplicaat van {original}, dat zijn datum, bedrag, partij of soort niet meer heeft: voer `komptine doc detect-dupes` opnieuw uit, of markeer het met de hand als het hetzelfde stuk is",
     "closed {date}": "gesloten {date}",
     "closing\u0004Close": "Afsluiting",
