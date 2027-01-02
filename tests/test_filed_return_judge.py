@@ -148,3 +148,23 @@ def test_a_write_that_moves_no_filed_return_passes(db_conn):
     car = _filed_and_deposited(db_conn)
 
     update_vehicle(db_conn, car, description="Voiture Exemple (grise)")
+
+
+def test_a_constitution_bound_that_moves_a_filed_return_is_refused(db_conn):
+    """Code 1496 reads the bound: « Non » as filed. Moving the bound into the exercise would
+    leave it blank, so the write is refused and rolls back, the bound as it was."""
+    from komptine.biztax import load_constituted_before, save_constituted_before
+    from tests.test_car_rate_long_first_year import _long_first_year
+
+    _long_first_year(db_conn, 2024, 2025)
+    save_constituted_before(db_conn, "2000-01-01", basis="KBO extract", username="t")
+    db_conn.commit()
+    _file(db_conn, 2025, bnb="2026-06-30", biztax="2026-09-30T09:00:00+00:00")
+    codes = _codes(db_conn, 2025)
+    assert codes[("275.1.A", "1496")][2] == "Non"
+
+    with pytest.raises(ValidationError, match="filed ISoc return of 2025: code 1496"):
+        save_constituted_before(db_conn, "2025-06-01", basis="KBO extract", username="t")
+    db_conn.rollback()
+    assert load_constituted_before(db_conn) == "2000-01-01"
+    assert _codes(db_conn, 2025) == codes

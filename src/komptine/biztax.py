@@ -1846,7 +1846,6 @@ def load_constituted_before(conn: Connection) -> str | None:
     return raw
 
 
-@holds("Recording this tax decision", filed_way_out=FILED_PROVISION_WAY_OUT)
 def _stored_as_written(conn: Connection, key: str) -> str | None:
     """A start-date key as stored, read or not: what its writer replaces.
 
@@ -1861,6 +1860,7 @@ def _stored_as_written(conn: Connection, key: str) -> str | None:
     return str(row["v"]).strip()
 
 
+@holds("Recording this tax decision", filed_way_out=FILED_PROVISION_WAY_OUT)
 def save_constituted_before(conn: Connection, before: str, *, basis: str, username: str) -> None:
     """Record that the company was constituted strictly before ``before``, audited.
 

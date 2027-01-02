@@ -66,10 +66,13 @@ names the way out, the audited `vat_filing.repair_vat_filing` (`vat repair-filin
 <year>-Q<n> [--end <year>-Q<n>] --basis … --username …`, no API route). It is refused while the
 mode reads, and checks the replacement on its own: each quarter a VAT year, the end after the
 start, the company quarterly; every quarter komptine exported, filed or regularised still its
-own; no return filed outside komptine among the quarters it will prepare; no closed exercise among
-the quarters whose engine changes. A stored quarter written like one counts there as it reads
-(1900-Q4 covered every quarter from 1900 on); an unreadable one, from the new start on. The audit
-row keeps the values it replaced.
+own; no return filed outside komptine among the quarters it will prepare. What the stored value
+meant cannot be read, and it may have replaced the one a closed year was computed with (2024 filed
+from 2024-Q1, its start overwritten since; repaired to 2025-Q1, its unpaid May sale left 2024-Q2).
+So once the repair is written, every closed or deposited exercise is read against its snapshot,
+waived differences apart (`locked_years.refuse_unless_as_frozen`: `locked_years.hold` leaves out a
+year it cannot compute before a write, as this one), and a repair that moves one is undone. The
+audit row keeps the values it replaced.
 
 **Which year a quarter belongs to.** A snapshot names an exercise, a quarter a calendar year.
 The closed-year refusals of the start, the end and their removal (`vat_filing._closed_year_among`)
