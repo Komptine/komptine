@@ -638,6 +638,93 @@ def test_a_refund_paired_with_an_earlier_year_s_payment_is_that_year_s(fdb):
     assert not [w for w in result.warnings if "NOT taken off the fees, as" in w]
 
 
+def test_a_refund_is_paired_with_a_payment_of_a_closed_year(fdb):
+    """The slips are done once the earlier year is closed: the pair the warning asks for
+    must be possible then. It moves none of 2024's figures (judged against its snapshot),
+    while a pair inside the closed year would change its slip and is refused."""
+    from komptine.exceptions import YearClosedError
+    from komptine.matching import create_offset, delete_offset
+    from komptine.year_close import close_year, integrity_check
+
+    _entity(fdb, 1, "Far Away Ltd")
+    old = _tx(fdb, f"{YEAR - 1}-10-01", "-500", 1, "613910")
+    old_back = _tx(fdb, f"{YEAR - 1}-11-01", "100", 1, "613910")
+    _tx(fdb, f"{YEAR}-04-01", "-600", 1, "613910")
+    back = _tx(fdb, f"{YEAR}-05-01", "500", 1, "613910")
+    fdb.commit()
+    close_year(fdb, YEAR - 1, closed_by="tester", force_warnings=True)
+
+    with pytest.raises(YearClosedError):
+        create_offset(fdb, old_back, old, username="tester")
+    fdb.rollback()
+    create_offset(fdb, back, old, username="tester")
+    fdb.commit()
+    assert integrity_check(fdb, YEAR - 1)["is_clean"]
+
+    result = compute_fiches(fdb, YEAR)
+    assert [f.amount_eur for f in result.unresolved] == [Decimal("600.00")]
+    assert any(f"check the slip of {YEAR - 1}" in w for w in result.warnings)
+
+    (offset_id,) = [r[0] for r in fdb.execute("SELECT id FROM bank_transaction_offsets")]
+    delete_offset(fdb, offset_id, username="tester")
+    fdb.commit()
+    assert fdb.execute("SELECT COUNT(*) FROM bank_transaction_offsets").fetchone()[0] == 0
+
+
+def test_an_earlier_year_s_credit_note_is_no_refund_of_this_year_s_fees(fdb):
+    """Outside the exemption every payment is reportable: 1,000.00 invoiced and paid in
+    2024, credited 500.00 on 1 December 2024 and refunded in 2025, 600.00 paid in 2025. The
+    refund matched to the 2024 credit note cut the 600.00 to 100.00, under the threshold:
+    it is 2024's, named for that slip, and the 600.00 is reportable."""
+    _entity(fdb, 1, "Far Away Ltd")
+    _invoice(fdb, 1, f"{YEAR - 1}-10-01", "inv", excl="1000")
+    _match(fdb, _tx(fdb, f"{YEAR - 1}-10-05", "-1000", 1, "613910"), "inv")
+    _credit_note(fdb, 1, f"{YEAR - 1}-12-01", "cn1", excl="500", vat="0")
+    _match(fdb, _tx(fdb, f"{YEAR}-02-05", "500", 1, "613910"), "cn1")
+    _tx(fdb, f"{YEAR}-03-01", "-600", 1, "613910")
+    fdb.commit()
+
+    result = compute_fiches(fdb, YEAR)
+    assert [f.amount_eur for f in result.unresolved] == [Decimal("600.00")]
+    assert any(f"on cn1 of {YEAR - 1}: check the slip" in w for w in result.warnings)
+    assert not [w for w in result.warnings if "NOT taken off the fees, as" in w]
+
+
+def test_a_refund_paired_with_a_movement_never_booked_ties_nothing(fdb):
+    """A pair ties a refund to a fee paid in the year only when that payment is one: paired
+    with a movement imported and never booked, 500.00 back cut 600.00 to 100.00 silently."""
+    from komptine.matching import create_offset
+
+    _entity(fdb, 1, "Far Away Ltd")
+    fdb.execute(
+        "INSERT INTO bank_transactions (id, bank_account, tx_date, booking_date, amount,"
+        " currency, entity_id, account_code, import_batch)"
+        " VALUES (99, 'BE00 TEST', ?, ?, '-500', 'EUR', 1, '550000', 'test')",
+        (f"{YEAR}-02-01", f"{YEAR}-02-01"),
+    )
+    _tx(fdb, f"{YEAR}-03-01", "-600", 1, "613910")
+    back = _tx(fdb, f"{YEAR}-04-01", "500", 1, "613910")
+    fdb.commit()
+    create_offset(fdb, back, 99, username="tester")
+    fdb.commit()
+
+    result = compute_fiches(fdb, YEAR)
+    assert [f.amount_eur for f in result.unresolved] == [Decimal("600.00")]
+    assert any(f"offsets no payment of {YEAR}" in w for w in result.warnings)
+
+
+def test_a_payee_with_only_a_refund_left_out_is_listed_nowhere(fdb):
+    """Nothing paid in the year, one refund tied to nothing: the warning names it, and the
+    payee is no « net cash paid 0.00 » line under the threshold."""
+    _entity(fdb, 1, "Far Away Ltd")
+    _tx(fdb, f"{YEAR}-04-01", "500", 1, "613910")
+    fdb.commit()
+
+    result = compute_fiches(fdb, YEAR)
+    assert not result.below_threshold and not result.unresolved and not result.fiches
+    assert any("NOT taken off" in w for w in result.warnings)
+
+
 def test_a_refund_of_an_earlier_year_leaves_this_year_s_other_payments_reportable(fdb):
     """2024 invoiced and paid, and credited for 500.00; in 2025, the 500.00 back, matched to
     that credit note, and 600.00 paid without an invoice: the 600.00 is reportable, and the

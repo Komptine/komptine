@@ -65,8 +65,13 @@ for the amount that is tied, no more: the part its credit notes or invoices are 
 part paired with a payment of the year it returns (a wash inside one account,
 `matching.create_offset`, whose `amount` is what the pair covers). The rest is left out and named:
 500.00 paired with a payment of 100.00 netted whole and left 200.00 of 700.00 paid. A part paired
-with a payment of an earlier year is that year's refund, left out of this year's amounts and named
-for that year's slip. Until January 2027 a
+with a payment of an earlier year, or allocated to a credit note or an invoice of an earlier year,
+is that year's refund, left out of this year's amounts and named for that year's slip: a 2024
+credit note refunded in 2025 cut 600.00 paid in 2025 to 100.00 for a payee outside the
+exemption. A pair ties only to a payment the slips count, booked on a fee account: paired with a
+movement imported and never booked, 500.00 back cut 600.00 to 100.00 with no warning. The pair
+can be made once the earlier year is closed (`design/schema.md`, `bank_transaction_offsets`). A
+payee left with refunds alone is listed nowhere but in the warnings. Until January 2027 a
 refund kept its VAT and covered nothing: a credit note of 100.00 + 21.00 took 121.00 off the
 fees, and for a payee in the EEA took it off the part with no invoice (#77). Under the exemption the invoiced and uninvoiced parts are added up apart: what is reportable is what the payments without an invoice come to, whatever the refunds of invoiced supplies, so a refund of an earlier year's invoice (500.00 back in 2025 on a supply of 2024) never cancels this year's 600.00 paid without one. A refund that reverses documents of earlier years is named in a warning, each year with the part of the refund allocated to its invoices (500.00 over a 2023 invoice and a 2024 one: 200.00 on 2023, 300.00 on 2024), since each year's slip is the one to check. It gives the bank refund, which its invoices were allocated, and its part on fee accounts when the two differ (500.00 refunded, 300.00 of it fees); a credit note booked unpaid and settled later the same way, from the settlement's own amount. The warning about the year's invoices linked to no payment counts them one by one: an invoice of an earlier year that a refund of this one is linked to is not one of the year's, and no longer hides one left unmatched. The summaries show the two parts, never their netted total: a payee under the threshold shows what it was paid without an invoice (249.00, not the -251.00 a 500.00 refund of a 2024 invoice leaves), an exempt payee its invoiced part plus its uninvoiced one, each at least 0. The reconciliation with the filed slips and the Excel récap read the same amounts.
 
