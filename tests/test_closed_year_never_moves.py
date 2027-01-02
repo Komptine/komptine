@@ -1168,13 +1168,8 @@ def test_an_entry_dated_before_the_closed_year_is_refused(world):
 
 
 def test_a_document_of_an_earlier_open_year_is_refused_where_it_moves_the_closed_one(world):
-    """Its VAT lands in 2023, and stays a claim on the State through closed 2024.
-
-    2023 is a year of the books here: one dated before the books is counted with its
-    payment (the next test).
-    """
+    """Its VAT lands in 2023, and stays a claim on the State through closed 2024."""
     conn, _, _ = world
-    paid(conn, "p23", "2023-06-01", "2023-06-10")
     profitable_2024(conn)
     close(conn)
     document(conn, "old", "2023-12-15", "121.00")
@@ -1189,26 +1184,8 @@ def test_a_document_of_an_earlier_open_year_is_refused_where_it_moves_the_closed
     )
 
 
-def test_a_document_dated_before_the_books_leaves_the_closed_year_alone(world):
-    """Its VAT is counted with its payment of 2025: closed 2024 reads nothing of it."""
-    conn, _, _ = world
-    profitable_2024(conn)
-    close(conn)
-    document(conn, "old", "2023-12-15", "121.00")
-    payment = movement(conn, "2025-01-15", "-121.00")
-    book_bank_transaction(conn, payment, "6120")
-    conn.commit()
-
-    goes_through(conn, lambda: manual_match(conn, payment, "old", username=WHO))
-    assert (
-        conn.execute("SELECT COUNT(*) FROM allocations WHERE document_id = 'old'").fetchone()[0]
-        == 1
-    )
-
-
 def a_closed_year_after_an_open_one(conn):
     """2025 closed, 2024 never closed here: 2024's balances still open 2025."""
-    paid(conn, "p24", "2024-06-01", "2024-06-10")
     paid(conn, "p25", "2025-04-01", "2025-04-10")
     close(conn, 2025)
 

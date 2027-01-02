@@ -139,7 +139,7 @@ and the **closed-year attach** gate. Read `design/schema.md` +
 ### VAT system
 - VAT amounts live on `document_vat_lines`; entries are stored **2-line gross**; no 411/451 in the DB.
 - **VAT expansion is read-time** (`expand_entry_vat()`), proportion-aware, over both `allocations` and `entry_document_links`.
-- **Accrual basis**: directly-allocated doc VAT is recognized at its `document_date`, not payment date (before the books: the entry's). Implied VAT: `je.entry_date`; links: `edl.vat_date`.
+- **Accrual basis**: an allocated doc's VAT is recognized at its `document_date`, at the earliest the books' first day, not payment date. Implied: `je.entry_date`; links: `edl.vat_date`.
 - **Grid codes**: purchases 81=goods, 82=services, 83=capital goods; sales 01/02/03 at 6/12/21 %; 59=total input; 54=output; 71=54+55+56−59. Autoliquidation 86/87/88 (45 = co-contractor **sales only**). Exports 46/47. Non-VAT grids TAX/OTHER/WRITEOFF excluded from the return.
 - **Foreign VAT**: only Belgian rates (6/12/21 %) reclaimable; foreign rates zeroed and folded into base.
 - **Companies whose VAT komptine files** (`vat_filing`, from their start quarter): the return is on the **invoice basis** (`vat_filing.py`), every invoice once at its date, paid or not; everything above is the payment-linked engine of the other companies. `vat prepare` → `vat export-xml` → the human uploads it in Intervat → `vat record-filing --xml`: `design/vat-filing.md`.

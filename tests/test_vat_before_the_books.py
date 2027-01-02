@@ -3,8 +3,9 @@
 The books count their years from the exercise of their first entry. An invoice dated
 before that day and paid inside it used to put its VAT in 411 while no year of the
 books held it in its result: every balance sheet was out by that VAT. It is now counted
-on the date of the entry that pays it, with the cost it is taken off; the VAT return
-and the deduction rules still read the invoice's own date.
+on the books' first day, in the first year; the VAT return and the deduction rules
+still read the invoice's own date. A snapshot frozen before the rule keeps the earlier
+form in every year.
 """
 
 from __future__ import annotations
@@ -17,7 +18,8 @@ import pytest
 from komptine.accounts import add_account, set_vat_deductibility
 from komptine.audit import _check_balance_sheet_equation, _check_ledger_trial_balance_consistency
 from komptine.company import set_company
-from komptine.exceptions import ValidationError
+from komptine.exceptions import KomptineError, ValidationError
+from komptine.exercise import Closing
 from komptine.journal import (
     JournalEntryLine,
     create_journal_entry,
@@ -27,7 +29,15 @@ from komptine.journal import (
 )
 from komptine.reports import balance_sheet, profit_and_loss
 from komptine.vat import compute_vat_return
-from komptine.year_close import close_year, year_lock
+from komptine.year_close import (
+    VAT_BEFORE_BOOKS_KEY,
+    close_year,
+    integrity_check,
+    post_closed_year_correction,
+    reopen_year,
+    vat_before_books_in_books,
+    year_lock,
+)
 
 
 def _chart(conn) -> None:
@@ -36,6 +46,7 @@ def _chart(conn) -> None:
         ("451", "VAT due", "liability"),
         ("550", "Bank", "asset"),
         ("613", "Fees", "expense"),
+        ("7000", "Sales", "income"),
         ("1109", "Contribution", "equity"),
     ):
         with contextlib.suppress(Exception):
@@ -56,44 +67,51 @@ def _entry(conn, day: str, debit: str, credit: str, amount: str) -> int:
     )
 
 
-def _paid_invoice(conn, doc_id: str, invoice_day: str, pay_day: str, base: str, vat: str) -> int:
-    """A purchase invoice, its payment booked gross on 613 and matched: the bank tx id."""
+def _document(conn, doc_id, day, base, vat, *, kind="purchase_invoice", grid="82", rate="0.21"):
     total = Decimal(base) + Decimal(vat)
     conn.execute(
         "INSERT INTO documents (id, composite_hash, document_type, supplier_or_customer, "
         "document_number, document_date, amount_excl_vat, vat_amount, amount_incl_vat, "
-        "source_file) VALUES (?, ?, 'purchase_invoice', 'Supplier', ?, ?, ?, ?, ?, 'f.pdf')",
-        (doc_id, f"ch_{doc_id}", f"N-{doc_id}", invoice_day, base, vat, str(total)),
+        "source_file) VALUES (?, ?, ?, 'Alpha NV', ?, ?, ?, ?, ?, 'f.pdf')",
+        (doc_id, f"ch_{doc_id}", kind, f"N-{doc_id}", day, base, vat, str(total)),
     )
     conn.execute(
         "INSERT INTO document_vat_lines (document_id, vat_rate, base_amount, vat_amount, "
-        "vat_grid_code) VALUES (?, '0.21', ?, ?, '82')",
-        (doc_id, base, vat),
+        "vat_grid_code) VALUES (?, ?, ?, ?, ?)",
+        (doc_id, rate, base, vat, grid),
     )
+
+
+def _payment(conn, doc_id, day, amount, *, account="613") -> int:
+    """A bank movement of ``amount`` (negative = paid out), booked gross and matched."""
+    value = abs(Decimal(amount))
     conn.execute(
         "INSERT INTO bank_transactions (bank_account, tx_date, booking_date, amount, "
         "counterparty_name, bank_ref, import_batch, account_code) "
-        "VALUES ('BE', ?, ?, ?, 'Supplier', ?, 'b', '550')",
-        (pay_day, pay_day, str(-total), f"ref_{doc_id}"),
+        "VALUES ('BE', ?, ?, ?, 'Alpha NV', ?, 'b', '550')",
+        (day, day, amount, f"ref_{doc_id}_{day}"),
     )
     tx_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+    bank = JournalEntryLine("550", Decimal("0"), value)
+    other = JournalEntryLine(account, value, Decimal("0"))
+    if Decimal(amount) > 0:
+        bank = JournalEntryLine("550", value, Decimal("0"))
+        other = JournalEntryLine(account, Decimal("0"), value)
     create_journal_entry(
-        conn,
-        pay_day,
-        "FIN",
-        f"Supplier {doc_id}",
-        [
-            JournalEntryLine("613", total, Decimal("0")),
-            JournalEntryLine("550", Decimal("0"), total),
-        ],
-        bank_transaction_id=tx_id,
+        conn, day, "FIN", f"Alpha NV {doc_id}", [other, bank], bank_transaction_id=tx_id
     )
     conn.execute(
         "INSERT INTO allocations (bank_transaction_id, document_id, allocated_amount) "
         "VALUES (?, ?, ?)",
-        (tx_id, doc_id, str(total)),
+        (tx_id, doc_id, str(value)),
     )
     return tx_id
+
+
+def _paid_invoice(conn, doc_id: str, invoice_day: str, pay_day: str, base: str, vat: str) -> int:
+    """A purchase invoice, its payment booked gross on 613 and matched: the bank tx id."""
+    _document(conn, doc_id, invoice_day, base, vat)
+    return _payment(conn, doc_id, pay_day, str(-(Decimal(base) + Decimal(vat))))
 
 
 def _books_with_a_december_invoice(conn) -> int:
@@ -107,6 +125,12 @@ def _books_with_a_december_invoice(conn) -> int:
 
 def _row(rows, code):
     return next((r for r in rows if r.account_code == code), None)
+
+
+def _balanced(conn, day: str) -> Decimal:
+    bs = balance_sheet(conn, day)
+    assert bs.total_assets == bs.total_liabilities_equity, day
+    return bs.total_assets
 
 
 def test_the_balance_sheet_balances_and_the_first_year_bears_the_cost(db_conn):
@@ -127,16 +151,25 @@ def test_the_balance_sheet_balances_and_the_first_year_bears_the_cost(db_conn):
     assert _check_ledger_trial_balance_consistency(db_conn).passed
 
 
-def test_the_vat_is_counted_on_the_day_of_the_payment(db_conn):
+def test_the_vat_is_counted_on_the_books_first_day(db_conn):
     _books_with_a_december_invoice(db_conn)
 
     assert vat_books_start(db_conn) == "2025-01-01"
     [atom] = vat_expansion_atoms(db_conn)
-    assert atom.recognition_date == "2025-01-10"
-    # Before the payment, neither the cost nor its VAT is in the books.
-    early = balance_sheet(db_conn, "2025-01-05")
-    assert early.total_assets == early.total_liabilities_equity == Decimal("10000.00")
-    assert _row(early.assets, "411") is None
+    assert atom.recognition_date == "2025-01-01"
+    # From that day, as any VAT counted before its payment's entry (design/vat.md).
+    assert _balanced(db_conn, "2025-01-05") == Decimal("10210.00")
+    assert _row(balance_sheet(db_conn, "2025-01-05").assets, "411").balance == Decimal("210.00")
+
+
+@pytest.mark.parametrize("month", range(1, 13))
+def test_the_query_reads_the_same_first_day(db_conn, month):
+    closing = Closing(month)
+    for day in ("2024-01-01", "2024-06-30", "2024-07-01", "2024-12-31", "2025-02-28"):
+        sql = db_conn.execute(f"SELECT {closing.sql_start('d')} FROM (SELECT ? AS d)", (day,))
+        assert sql.fetchone()[0] == closing.start(closing.year_of(day)), (month, day)
+    empty = db_conn.execute(f"SELECT {closing.sql_start('d')} FROM (SELECT NULL AS d)")
+    assert empty.fetchone()[0] is None
 
 
 def test_before_the_books_follows_the_closing_date(db_conn):
@@ -150,9 +183,8 @@ def test_before_the_books_follows_the_closing_date(db_conn):
 
     assert vat_books_start(db_conn) == "2025-07-01"
     dates = {a.document_id: a.recognition_date for a in vat_expansion_atoms(db_conn)}
-    assert dates == {"june": "2025-07-10", "july": "2025-07-03"}
-    bs = balance_sheet(db_conn, "2026-06-30")
-    assert bs.total_assets == bs.total_liabilities_equity == Decimal("8900.00")
+    assert dates == {"june": "2025-07-01", "july": "2025-07-03"}
+    assert _balanced(db_conn, "2026-06-30") == Decimal("8900.00")
 
 
 def test_the_vat_return_keeps_the_invoice_quarter(db_conn):
@@ -178,9 +210,8 @@ def test_the_deduction_is_read_on_the_invoice_date(db_conn):
     # The December invoice keeps the rule of its own date; February's takes the new one.
     by_doc = {a.document_id: a.deductible_vat for a in vat_expansion_atoms(db_conn)}
     assert by_doc == {"dec": Decimal("210.00"), "feb": Decimal("10.50")}
-    bs = balance_sheet(db_conn, "2025-12-31")
-    assert bs.total_assets == bs.total_liabilities_equity
-    assert _row(bs.assets, "411").balance == Decimal("220.50")
+    _balanced(db_conn, "2025-12-31")
+    assert _row(balance_sheet(db_conn, "2025-12-31").assets, "411").balance == Decimal("220.50")
 
 
 def test_an_invoice_of_the_books_keeps_its_own_date(db_conn):
@@ -190,24 +221,47 @@ def test_an_invoice_of_the_books_keeps_its_own_date(db_conn):
 
     dates = {a.document_id: a.recognition_date for a in vat_expansion_atoms(db_conn)}
     assert dates["late"] == "2025-12-20"
-    bs = balance_sheet(db_conn, "2025-12-31")
-    assert bs.total_assets == bs.total_liabilities_equity
+    _balanced(db_conn, "2025-12-31")
 
 
-def test_a_payment_in_a_later_year_carries_the_vat_into_that_year(db_conn):
+def test_a_payment_in_a_later_year_still_counts_on_the_first_day(db_conn):
     _chart(db_conn)
     _entry(db_conn, "2025-01-01", "550", "1109", "10000")
     _paid_invoice(db_conn, "old", "2024-11-05", "2026-03-02", "1000", "210")
     db_conn.commit()
 
-    bs_2025 = balance_sheet(db_conn, "2025-12-31")
-    assert bs_2025.total_assets == bs_2025.total_liabilities_equity == Decimal("10000.00")
-    assert _row(bs_2025.assets, "411") is None
-    bs_2026 = balance_sheet(db_conn, "2026-12-31")
-    assert bs_2026.total_assets == bs_2026.total_liabilities_equity == Decimal("9000.00")
-    assert profit_and_loss(db_conn, "2026-01-01", "2026-12-31").result_before_tax == Decimal(
-        "-1000.00"
+    assert _balanced(db_conn, "2025-12-31") == Decimal("10210.00")
+    assert _balanced(db_conn, "2026-12-31") == Decimal("9000.00")
+    first = profit_and_loss(db_conn, "2025-01-01", "2025-12-31").result_before_tax
+    second = profit_and_loss(db_conn, "2026-01-01", "2026-12-31").result_before_tax
+    assert (first, second) == (Decimal("210.00"), Decimal("-1210.00"))
+
+
+def test_instalments_in_two_years_share_one_rounding(db_conn):
+    """A reverse charge 35 % deductible, paid in 2024 and 2025: one decision, not two."""
+    _chart(db_conn)
+    set_vat_deductibility(
+        db_conn,
+        "613",
+        Decimal("0.35"),
+        effective_from="2023-01-01",
+        basis="A third of these services is deductible",
+        username="test",
     )
+    _entry(db_conn, "2024-01-01", "550", "1109", "1000")
+    _document(db_conn, "rc", "2023-12-05", "100.04", "0", grid="87", rate="0")
+    _payment(db_conn, "rc", "2024-03-05", "-50.02")
+    _payment(db_conn, "rc", "2025-03-05", "-50.02")
+    db_conn.commit()
+
+    def total(*window):
+        return sum((a.deductible_vat for a in vat_expansion_atoms(db_conn, *window)), Decimal(0))
+
+    whole = total()
+    assert whole == Decimal("-13.66")
+    assert total("2024-01-01", "2024-12-31") + total("2025-01-01", "2025-12-31") == whole
+    _balanced(db_conn, "2024-12-31")
+    _balanced(db_conn, "2025-12-31")
 
 
 def test_an_earlier_entry_gives_the_invoice_its_own_date_back(db_conn):
@@ -218,8 +272,7 @@ def test_an_earlier_entry_gives_the_invoice_its_own_date_back(db_conn):
     assert vat_books_start(db_conn) == "2024-01-01"
     [atom] = vat_expansion_atoms(db_conn)
     assert atom.recognition_date == "2024-12-17"
-    bs = balance_sheet(db_conn, "2025-12-31")
-    assert bs.total_assets == bs.total_liabilities_equity == Decimal("9500.00")
+    assert _balanced(db_conn, "2025-12-31") == Decimal("9500.00")
 
 
 def test_the_first_year_closes_and_an_earlier_entry_may_not_move_it(db_conn):
@@ -233,7 +286,88 @@ def test_the_first_year_closes_and_an_earlier_entry_may_not_move_it(db_conn):
         _entry(db_conn, "2024-12-01", "550", "1109", "500")
 
 
-def test_a_locked_year_before_the_books_holds_no_payment(db_conn):
+def test_a_correction_before_the_books_may_not_move_a_later_closed_year(db_conn):
+    """Two entries that cancel out, in an empty closed year before the books."""
+    _chart(db_conn)
+    _entry(db_conn, "2024-01-01", "550", "1109", "10000")
+    _paid_invoice(db_conn, "dec", "2023-12-15", "2024-02-10", "100", "21")
+    db_conn.commit()
+    close_year(db_conn, 2023, closed_by="test", force_warnings=True)
+    close_year(db_conn, 2024, closed_by="test", force_warnings=True)
+    db_conn.commit()
+    lines = [{"account_code": "550", "debit": "1", "credit": "0"}]
+    back = [{"account_code": "1109", "debit": "0", "credit": "1"}]
+    entries = [
+        {"entry_date": "2023-06-30", "description": "Transfer", "lines": lines + back},
+        {
+            "entry_date": "2023-06-30",
+            "description": "Transfer back",
+            "lines": [
+                {"account_code": "1109", "debit": "1", "credit": "0"},
+                {"account_code": "550", "debit": "0", "credit": "1"},
+            ],
+        },
+    ]
+
+    with pytest.raises(KomptineError, match="closed year 2024"):
+        post_closed_year_correction(db_conn, entries, "test")
+    count = db_conn.execute("SELECT COUNT(*) FROM journal_entries WHERE entry_date < '2024-01-01'")
+    assert count.fetchone()[0] == 0
+    assert integrity_check(db_conn, 2024)["is_clean"]
+
+
+def _lines(conn, year: int) -> dict[str, Decimal]:
+    pnl = profit_and_loss(conn, f"{year}-01-01", f"{year}-12-31")
+    return {r.account_code: r.amount for r in pnl.rows if r.account_code in ("613", "7000")}
+
+
+def test_a_snapshot_frozen_before_the_rule_keeps_the_earlier_form(db_conn, monkeypatch):
+    """A purchase and a sale before the books, whose VAT cancels out in 411.
+
+    Without the rule their VAT stays outside every year of the books, so 2024 balances
+    and closes with the purchase's gross cost. The rule moves both into 2024: the same
+    total, other lines. A snapshot frozen without it keeps that form, in every year,
+    until its year is reopened.
+    """
+    _chart(db_conn)
+    _entry(db_conn, "2024-01-01", "550", "1109", "10000")
+    _paid_invoice(db_conn, "buy", "2023-12-10", "2024-02-10", "1000", "210")
+    _document(db_conn, "sell", "2023-12-12", "1000", "210", kind="sale_invoice", grid="03")
+    _payment(db_conn, "sell", "2025-02-10", "1210", account="7000")
+    db_conn.commit()
+    # Closed as a release without the rule would have closed it.
+    import komptine.year_close as year_close
+
+    monkeypatch.setattr(year_close, "vat_before_books_in_books", lambda conn, **_: False)
+    close_year(db_conn, 2024, closed_by="test", force_warnings=True)
+    db_conn.commit()
+    monkeypatch.undo()
+
+    assert not vat_before_books_in_books(db_conn)
+    assert {a.recognition_date for a in vat_expansion_atoms(db_conn)} == {
+        "2023-12-10",
+        "2023-12-12",
+    }
+    assert _balanced(db_conn, "2024-12-31") == Decimal("8790.00")
+    assert _lines(db_conn, 2024) == {"613": Decimal("1210.00")}
+    assert integrity_check(db_conn, 2024)["is_clean"]
+
+    reopen_year(db_conn, 2024, reopened_by="test", reason="close it with the rule")
+    db_conn.commit()
+    assert vat_before_books_in_books(db_conn)
+    assert _balanced(db_conn, "2024-12-31") == Decimal("8790.00")
+    assert _lines(db_conn, 2024) == {"613": Decimal("1000.00"), "7000": Decimal("-210.00")}
+    close_year(db_conn, 2024, closed_by="test", force_warnings=True)
+    db_conn.commit()
+    meta = db_conn.execute(
+        "SELECT metadata_json FROM year_snapshots WHERE year = 2024 AND superseded_at IS NULL"
+    ).fetchone()[0]
+    assert f'"{VAT_BEFORE_BOOKS_KEY}": true' in meta
+    assert integrity_check(db_conn, 2024)["is_clean"]
+
+
+def test_a_locked_year_before_the_books_still_holds_its_payment(db_conn):
+    """The VAT return of the invoice's quarter reads the payment's entry, whatever the books."""
     tx_id = _books_with_a_december_invoice(db_conn)
     db_conn.execute(
         "INSERT INTO year_snapshots (year, closed_at, balance_sheet_json, pnl_json, "
@@ -243,5 +377,5 @@ def test_a_locked_year_before_the_books_holds_no_payment(db_conn):
     db_conn.commit()
 
     assert year_lock(db_conn, 2024)
-    # The invoice's VAT is counted in 2025, with its payment: 2024 reads nothing of it.
-    assert payment_document_hold(db_conn, tx_id, "2025-01-10") is None
+    hold = payment_document_hold(db_conn, tx_id, "2025-01-10")
+    assert (hold.document_id, hold.year) == ("dec", 2024)
