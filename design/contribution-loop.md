@@ -177,6 +177,17 @@ settings tells the contributor and the maintainer before that.
 chosen at least two weeks after its release; gitleaks is pinned by version and checksum; ruff and
 pytest by version, so a new release cannot change the verdict of an unchanged pull request.
 
+**A defect fix is held to its rule.** In January 2027 several fixes to the figures of closed
+years went through four review rounds each. Every round fixed the case it was given, with its
+test, and the next review found the same rule broken through another command, a year without a
+snapshot, or a database closed by an earlier release. Each round cost a whole review and a whole
+correction. `CONTRIBUTING.md` (« Fixing a defect ») now asks the author for the rule, every way
+into it, the databases that already exist and an attempt to break the fix, before review.
+`REVIEW.md` (« One thorough review ») asks the reviewer for every finding at once, each one
+labelled and replayable. The pull-request template carries the questions. Two points come from
+what those rounds kept missing: a clean integrity check says nothing of a figure no snapshot
+holds, and a second exception is a question about the model, for the maintainers to answer.
+
 ## Left to the repository's settings
 
 Branch protection (with "Require review from Code Owners"), rebase-only merges, the approval of
