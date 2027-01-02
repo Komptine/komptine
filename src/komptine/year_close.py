@@ -9,7 +9,7 @@ from dataclasses import dataclass, fields
 from decimal import Decimal
 
 from komptine.company import require_corporate
-from komptine.db import Connection, sql_money_sum
+from komptine.db import Connection, OperationalError, sql_money_sum
 from komptine.exceptions import KomptineError, ValidationError, YearClosedError
 from komptine.exercise import exercise_of, load_closing
 from komptine.i18n import M_, Message
@@ -857,7 +857,7 @@ def biztax_old_form_years(conn: Connection, rule: str) -> frozenset[int]:
         rows = conn.execute(
             "SELECT year, biztax_rules FROM annual_filings WHERE biztax_filed_at IS NOT NULL"
         ).fetchall()
-    except Exception:
+    except OperationalError:
         # A database the migration has not reached records no rules: every filed return
         # lacks them (and a hand-built schema without the table has none filed).
         return biztax_filed_calendar_years(conn, filed_before=None)
