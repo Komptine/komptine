@@ -842,12 +842,7 @@ def preserve_legacy_vat_policy(conn: Connection, *, username: str) -> None:
 #: What is recorded per exercise, or valued at its closing date: ``(what, query)``. Another
 #: closing date would give it to other dates.
 #: The closing entries ``open_items.book_unpaid`` wrote that still link their invoice.
-_BOOKED_UNPAID_SQL = (
-    "SELECT 1 FROM audit_log a "
-    "JOIN entry_document_links edl ON edl.document_id = a.entity_id "
-    "AND edl.entry_id = json_extract(a.changes, '$.entry_id.new') "
-    "WHERE a.action = 'book_unpaid' AND a.entity_type = 'document'"
-)
+_BOOKED_UNPAID_SQL = "SELECT 1 FROM entry_document_links WHERE origin = 'book_unpaid'"
 
 _HELD_PER_EXERCISE = (
     # A reopened year keeps its superseded snapshot, under the same number.
@@ -876,8 +871,9 @@ _HELD_PER_EXERCISE = (
     ("write-downs of customer invoices", "SELECT 1 FROM receivable_write_downs"),
     # The closing entry of an invoice unpaid at the closing date is dated that day: under
     # another closing date it would sit in another exercise, with its revenue or charge.
-    # Read from book_unpaid's own audit rows, so a closing entry whose accounts changed since
-    # still holds the date, and an invoice booked by hand on 400 / 440 does not.
+    # Read from the origin book_unpaid gives the link, so a closing entry whose accounts
+    # changed since still holds the date, and an invoice booked by hand on 400 / 440 (or on
+    # an entry id reused after a deletion) does not.
     ("invoices booked unpaid at a closing date", _BOOKED_UNPAID_SQL),
     ("invoices booked unpaid and settled", "SELECT 1 FROM open_item_settlements"),
     ("vehicles", "SELECT 1 FROM vehicles"),
