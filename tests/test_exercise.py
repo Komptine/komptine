@@ -830,6 +830,13 @@ def test_a_filed_exercise_answers_for_its_document_paid_in_the_next_one(june_tra
         "INSERT INTO annual_filings (year, bnb_filed_at, bnb_filed_by) "
         "VALUES (2025, '2025-12-01', 'test')"
     )
+    # Matched without the filed-year override: the filed exercise answers for nothing.
+    assert _filed_years_its_documents_answer_for(june_trade, "2025-08-01", tx) == frozenset()
+    june_trade.execute(
+        "INSERT INTO audit_log (username, action, entity_type, entity_id, changes) "
+        "VALUES ('test', 'filed_year_override', 'bank_transaction', ?, ?)",
+        (str(tx), '{"document_id": {"old": null, "new": "s1"}, "reason": "late invoice"}'),
+    )
     assert _filed_years_its_documents_answer_for(june_trade, "2025-08-01", tx) == {2025}
     # Paid before 30 June, the document is of the entry's own exercise.
     assert _filed_years_its_documents_answer_for(june_trade, "2025-06-20", tx) == frozenset()
