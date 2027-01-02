@@ -870,6 +870,49 @@ def test_a_filed_year_correction_goes_through_while_no_later_year_is_locked(worl
     assert "grid_59" in moved  # the superuser's decision: the deposited year now deducts it
 
 
+def test_a_payment_matched_before_the_filing_is_not_booked_into_the_filed_year(world):
+    """No override was asked for: 2024 was open when the invoice met its payment."""
+    conn, _, _ = world
+    profitable_2024(conn)
+    document(conn, "late", "2024-12-15", "121.00")
+    payment = movement(conn, "2025-01-15", "-121.00")
+    manual_match(conn, payment, "late", username=WHO)
+    conn.commit()
+    close(conn)
+    mark_bnb_filed(conn, 2024, WHO)
+
+    with pytest.raises(KomptineError, match="BNB-filed year 2024 reads that document's VAT"):
+        book_bank_transaction(conn, payment, "6120")
+    conn.rollback()
+    assert integrity_check(conn, 2024)["is_clean"]
+    assert (
+        conn.execute(
+            "SELECT 1 FROM journal_entries WHERE bank_transaction_id = ?", (payment,)
+        ).fetchone()
+        is None
+    )
+
+
+def test_the_override_of_one_document_does_not_answer_for_another(world):
+    """Two invoices of the filed year on one payment: only the one the override matched."""
+    conn, _, _ = world
+    profitable_2024(conn)
+    document(conn, "early", "2024-12-10", "121.00")
+    document(conn, "late", "2024-12-15", "121.00")
+    payment = movement(conn, "2025-01-15", "-242.00")
+    manual_match(conn, payment, "early", username=WHO)
+    conn.commit()
+    close(conn)
+    mark_bnb_filed(conn, 2024, WHO)
+    manual_match(conn, payment, "late", allow_filed_year=True, username=WHO, reason="late invoice")
+    conn.commit()
+
+    with pytest.raises(KomptineError, match="pays document early"):
+        book_bank_transaction(conn, payment, "6120")
+    conn.rollback()
+    assert integrity_check(conn, 2024)["is_clean"]
+
+
 def test_an_entry_dated_before_the_closed_year_is_refused(world):
     """2023 was never closed here, and every balance of 2024 starts from it."""
     conn, _, _ = world
