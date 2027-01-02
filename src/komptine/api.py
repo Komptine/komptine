@@ -934,6 +934,18 @@ def _get_company_vat() -> str | None:
 _ASSET_DECISION_FIELDS = ("deduction_category", "deduction_attestation")
 
 
+#: company_info keys of komptine's VAT filing: ``vat_filing`` writes them, with its checks.
+_VAT_FILING_KEYS = frozenset({"vat_filing", "vat_filing_start", "vat_filing_end"})
+
+
+#: company_info keys with a writer of their own in ``biztax`` (checks, a basis, the
+#: locked-years hold): ``PUT /company-info/{key}`` goes through it, never around it.
+_DATED_WRITERS = {
+    "constitution_date": "save_constitution_date",
+    "constituted_before": "save_constituted_before",
+}
+
+
 def _log_audit(conn, request, action, entity_type, entity_id, changes):
     """Record an audit-log entry, resolving the authenticated user from the request."""
     from komptine.audit import log_audit
@@ -1674,9 +1686,15 @@ def create_app() -> FastAPI:
         A company setting (``company.SETTING_KEYS``: the name, the numbers, the legal
         form, the address, the contact) goes through ``company.set_company``, which
         validates it and refuses a new enterprise or VAT number or model once
-        something was filed under them. Any other key is stored as
-        given, with its previous value in the audit log; ``pnl_year_groups`` (a long
-        first exercise) only for a financial year closing on 31 December.
+        something was filed under them. ``constitution_date`` and ``constituted_before``
+        go through their own writers (``biztax.save_constitution_date`` /
+        ``save_constituted_before``) and need a ``basis`` (400 without one, and for
+        what those writers refuse, such as a start date over a whole first annuity of
+        that year). The keys of komptine's VAT filing (``vat_filing``,
+        ``vat_filing_start``, ``vat_filing_end``) are refused: ``/vat/filing-mode``
+        writes them. Any other key is stored as given, with its previous value in the
+        audit log; ``pnl_year_groups`` (a long first exercise) only for a financial
+        year closing on 31 December.
         """
         from komptine.audit import log_audit
         from komptine.auth import require_authenticated_user
@@ -1693,11 +1711,33 @@ def create_app() -> FastAPI:
                         "company.set_company and cannot be overwritten directly"
                     ),
                 )
+            if key in _VAT_FILING_KEYS:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"{key} is {display_name()}'s VAT filing, written by its own routes "
+                        "with their checks: POST /vat/filing-mode, POST /vat/filing-mode/end, "
+                        "DELETE /vat/filing-mode"
+                    ),
+                )
             if key == "pnl_year_groups":
                 # It merges calendar years into one exercise.
                 require_calendar_year(conn, "a long first financial year")
             if key in SETTING_KEYS:
                 set_company(conn, {key: body.value}, username=username, basis=body.basis)
+            elif key in _DATED_WRITERS:
+                if not (body.basis or "").strip():
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"{key} needs a basis (the deed, the KBO extract), recorded with it",
+                    )
+                from komptine import biztax
+
+                writer = getattr(biztax, _DATED_WRITERS[key])
+                try:
+                    writer(conn, body.value, basis=body.basis, username=username)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
             else:
                 # A setting has no date: the figures of every year read it.
                 with hold(conn, f"Setting {key}") as conn:
@@ -4065,8 +4105,12 @@ def create_app() -> FastAPI:
                     "refuses a new enterprise or VAT number or model once something was "
                     "filed under them; financial_year_end (MM-DD) needs the basis and is "
                     "refused once data exists by exercise; pnl_year_groups (a long first "
-                    "financial year) is refused unless the year closes on 31 December; any "
-                    "other key is stored as given; audited with its previous value."
+                    "financial year) is refused unless the year closes on 31 December; "
+                    "constitution_date and constituted_before go through their biztax writers "
+                    "and need the basis (400 without it, and for what those writers refuse); "
+                    "vat_filing, vat_filing_start and vat_filing_end are refused (400): "
+                    "/vat/filing-mode writes them; any other key is stored as given; audited "
+                    "with its previous value."
                 ),
                 "api_tokens": (
                     "GET /auth/tokens?username=... — the API tokens: everyone's for a "
