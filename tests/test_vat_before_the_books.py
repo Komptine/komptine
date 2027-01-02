@@ -526,6 +526,67 @@ def test_a_later_year_takes_the_cent_a_year_closed_by_106_left(db_conn, monkeypa
     assert sum(_by_account(db_conn, "2024-01-01", "2026-12-31").values()) == Decimal("-20.48")
 
 
+def test_three_split_reverse_charges_closed_by_106_are_settled_with_its_rounding(
+    db_conn, monkeypatch
+):
+    """Three lines each paid over 613 and 614 in 2024, then in 2025: #106 froze 1.37 and
+    1.37 on each, three cents from #110's rounding on each account, more than the
+    integrity check lets pass. Settled, the year keeps #106's rounding and reads clean."""
+    _split_reverse_charge(db_conn)
+    for n in (2, 3):
+        _document(db_conn, f"rc{n}", "2023-12-05", "40.06", "0", grid="87", rate="0")
+        db_conn.execute(
+            "INSERT INTO bank_transactions (bank_account, tx_date, booking_date, amount, "
+            "counterparty_name, bank_ref, import_batch, account_code) VALUES "
+            "('BE', '2024-03-05', '2024-03-05', '-20.03', 'Alpha NV', ?, 'b', '550')",
+            (f"split{n}",),
+        )
+        tx = db_conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        create_journal_entry(
+            db_conn,
+            "2024-03-05",
+            "FIN",
+            "Alpha NV rc",
+            [
+                JournalEntryLine("613", Decimal("10.01"), Decimal("0")),
+                JournalEntryLine("614", Decimal("10.02"), Decimal("0")),
+                JournalEntryLine("550", Decimal("0"), Decimal("20.03")),
+            ],
+            bank_transaction_id=tx,
+        )
+        db_conn.execute(
+            "INSERT INTO allocations (bank_transaction_id, document_id, allocated_amount) "
+            "VALUES (?, ?, '20.03')",
+            (tx, f"rc{n}"),
+        )
+    for doc in ("rc", "rc2", "rc3"):
+        _payment(db_conn, doc, "2025-03-05", "-20.03")
+    _written_at(db_conn, "2027-01-02 14:50:00")  # all in the books when #106 closed 2024
+    db_conn.commit()
+    _close_as(db_conn, monkeypatch, 2024, CLOSED_BY_106, "payment", rounding="year")
+    assert vat_before_books_unsettled(db_conn) == [2024]
+
+    assert settle_vat_before_books_form(db_conn, 2024, username="test") == "payment"
+    db_conn.commit()
+    assert _by_account(db_conn, "2024-01-01", "2024-12-31") == {
+        "613": Decimal("-4.11"),
+        "614": Decimal("-4.11"),
+    }
+    assert integrity_check(db_conn, 2024)["is_clean"]
+
+
+def test_a_settlement_rolled_back_by_its_caller_records_nothing(db_conn, monkeypatch):
+    _cancelling_books(db_conn)
+    _close_as(db_conn, monkeypatch, 2024, CLOSED_BY_106, "payment")
+    assert settle_vat_before_books_form(db_conn, 2024, username="test") == "payment"
+    db_conn.rollback()
+    assert _form_of(db_conn, 2024) is None
+    audited = db_conn.execute(
+        "SELECT COUNT(*) FROM audit_log WHERE action = 'set_vat_before_books_form'"
+    ).fetchone()[0]
+    assert audited == 0
+
+
 def test_a_year_closed_by_110_keeps_its_instalment_rounding(db_conn, monkeypatch):
     """#110 took the running total instalment by instalment: its closed years read so."""
     _chart(db_conn)

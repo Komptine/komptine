@@ -603,7 +603,8 @@ def settle_vat_before_books_form(
         conn.execute("ROLLBACK TO settle_vat_before_books")
         conn.execute("RELEASE settle_vat_before_books")
         raise
-    conn.execute("RELEASE settle_vat_before_books")
+    # Left to the caller's commit or rollback: releasing it would commit the records
+    # whenever the savepoint opened the transaction itself (as ``locked_years.hold``).
     return form
 
 
