@@ -986,6 +986,76 @@ def test_a_link_under_the_invoice_basis_takes_the_invoices_own_date(linked_world
     assert on_411 == prepare_return(conn, 2026, 2).grids["59"] == Decimal("21.00")
 
 
+def _a_july_rule_and_a_purchase(conn, day):
+    """6120 deductible at 50 % from 2026-07-01; a purchase of 100.00 + 21.00 dated ``day``."""
+    from komptine.accounts import set_vat_deductibility
+    from tests.test_closed_year_never_moves import document, entry
+
+    own = conn.execute("INSERT INTO entities (name, entity_type) VALUES ('Alpha NV', 'other')")
+    conn.execute(
+        "INSERT OR REPLACE INTO company_info (key, value) VALUES ('own_entity_id', ?)",
+        (str(own.lastrowid),),
+    )
+    set_vat_deductibility(
+        conn, "6120", Decimal("0.5"), effective_from="2026-07-01", basis="mixed use", username="t"
+    )
+    document(conn, "p1", day, "121.00")
+    conn.execute("UPDATE documents SET addressee_entity_id = ?", (own.lastrowid,))
+    conn.commit()
+    return entry(conn, "2026-07-05", [("6120", "121.00", "0"), ("550", "0", "121.00")])
+
+
+def _blocked_by_the_rate(conn, quarter) -> bool:
+    return "link_vat_rate" in {b.code for b in prepare_return(conn, 2026, quarter).blockers}
+
+
+def test_an_invoice_redated_after_its_link_blocks_the_return(linked_world):
+    """Linked with its own date, then dated otherwise: the books and the return part."""
+    conn, client = linked_world
+    enable_vat_filing(conn, start="2026-Q1", basis="komptine files", username="t")
+    july = _a_july_rule_and_a_purchase(conn, "2026-07-05")
+    linked = client.post(
+        f"/journal/entries/{july}/link-document",
+        json={"document_id": "p1", "vat_date": "2026-07-05"},
+    )
+    assert linked.status_code == 201, linked.text
+    assert not _blocked_by_the_rate(conn, 3)
+
+    moved = client.patch("/documents/p1", json={"document_date": "2026-06-20"})
+    assert moved.status_code == 200, moved.text
+    conn.commit()
+    assert _blocked_by_the_rate(conn, 2)
+
+
+def test_a_link_made_before_the_filing_mode_blocks_the_return(linked_world):
+    """Free before komptine files, the VAT date must then agree with the return's rate."""
+    conn, client = linked_world
+    july = _a_july_rule_and_a_purchase(conn, "2026-06-20")
+    linked = client.post(
+        f"/journal/entries/{july}/link-document",
+        json={"document_id": "p1", "vat_date": "2026-07-05"},
+    )
+    assert linked.status_code == 201, linked.text
+    enable_vat_filing(conn, start="2026-Q1", basis="komptine files", username="t")
+    conn.commit()
+
+    result = prepare_return(conn, 2026, 2)
+    (blocker,) = [b for b in result.blockers if b.code == "link_vat_rate"]
+    assert blocker.document_id == "p1" and "2026-06-20" in str(blocker.message)
+
+
+def test_a_link_at_another_date_with_the_same_rate_only_warns(linked_world):
+    conn, client = linked_world
+    july = _a_july_rule_and_a_purchase(conn, "2026-07-02")
+    client.post(
+        f"/journal/entries/{july}/link-document",
+        json={"document_id": "p1", "vat_date": "2026-07-05"},
+    )
+    enable_vat_filing(conn, start="2026-Q1", basis="komptine files", username="t")
+    conn.commit()
+    assert not _blocked_by_the_rate(conn, 3)
+
+
 @pytest.fixture
 def linked_world(tmp_path, monkeypatch):
     """The books of the closed-year tests, in a file database reached by the API."""

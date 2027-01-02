@@ -151,7 +151,7 @@ once. That avoids the payment-linked engine's de-duplication key, which has no l
   (`accounts.set_vat_deductibility`) with it, so for a quarter komptine prepares the link route
   refuses (400) a `vat_date` other than the document's own date: a June invoice linked in July,
   with 6120 at 50 % from 1 July, put 10.50 on 411 while the return deducted 21.00 (#81). Links
-  written before that rule keep their date, and the warning names them.
+  written before that rule keep their date, and the warning names them. A link can still come to differ from its invoice's date afterwards (the invoice redated or read again, a link written before komptine prepared the return): where the two dates give another deduction rate on an account the entry books, the return blocks (`link_vat_rate`) until the link is made again with the invoice's date. A filed quarter keeps its recorded figures.
 - Foreign currency: the whole document at the ECB rate of its date (`exchange_rates`, art.
   26bis CTVA), never the paid fraction. A rate more than 7 days older than the document
   blocks.

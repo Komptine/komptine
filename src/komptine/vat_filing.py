@@ -2043,6 +2043,7 @@ def prepare_return(
     placed += sources
     quarter_docs = [d for d in docs.counted if _quarter_of(d["document_date"]) == (year, quarter)]
     _warn_links_out_of_quarter(conn, quarter_docs, year, quarter, warnings)
+    _block_links_read_at_another_rate(conn, quarter_docs, blockers)
     _flag_implied_vat(conn, start, end, blockers, warnings)
     if quarter == 4:
         _client_listing_issues(conn, mode, year, blockers, warnings)
@@ -2973,6 +2974,73 @@ def _warn_links_out_of_quarter(conn, counted, year, quarter, warnings) -> None:
                     r["document_id"],
                 )
             )
+
+
+def _block_links_read_at_another_rate(conn, counted, blockers) -> None:
+    """A purchase linked with a VAT date whose deduction rate is not its own date's.
+
+    The return deducts the invoice at its own date; the books read the link at its VAT date
+    (the 411 and the rate of a dated decision, ``accounts.set_vat_deductibility``, or of the
+    company's own deduction right). A link written with the invoice's date can come to
+    differ from it afterwards: the invoice redated, read again, or the link written before
+    komptine prepared the return. Where the two dates give another rate on an account the
+    entry books, the two would disagree: the return waits for the link to be made again
+    with the invoice's date. Where the rate is the same, nothing moves.
+    """
+    purchases = {
+        d["id"]: d["document_date"] for d in counted if d["document_type"] in PURCHASE_TYPES
+    }
+    if not purchases:
+        return
+    marks = ",".join("?" * len(purchases))
+    links = conn.execute(
+        "SELECT entry_id, document_id, vat_date FROM entry_document_links "
+        f"WHERE document_id IN ({marks}) ORDER BY id",
+        list(purchases),
+    ).fetchall()
+    links = [r for r in links if r["vat_date"] and r["vat_date"] != purchases[r["document_id"]]]
+    if not links:
+        return
+    from komptine.journal import expansion_document_shares
+    from komptine.vat import (
+        load_company_vat_policy,
+        load_vat_deductibility_overrides,
+        resolve_vat_deductibility,
+    )
+
+    policy = load_company_vat_policy(conn)
+    overrides = load_vat_deductibility_overrides(conn, policy=policy)
+    shares = expansion_document_shares(conn, {r["entry_id"] for r in links})
+
+    def rate(account: str, day: str) -> Decimal:
+        return resolve_vat_deductibility(
+            account, overrides, on_date=day, company_deductible=policy.deductible_on(day)
+        )
+
+    flagged = set()
+    for r in links:
+        own_day = purchases[r["document_id"]]
+        accounts = {
+            account for _share, account in shares.get((r["entry_id"], r["document_id"]), ())
+        }
+        if r["document_id"] in flagged or all(
+            rate(a, own_day) == rate(a, r["vat_date"]) for a in accounts
+        ):
+            continue
+        flagged.add(r["document_id"])
+        blockers.append(
+            Issue(
+                "link_vat_rate",
+                M_(
+                    "linked with VAT date {vat_date}: the books deduct it at that date's rate,"
+                    " this return at its own date's, {day}, and the two differ. Link it again"
+                    " with VAT date {day}",
+                    vat_date=r["vat_date"],
+                    day=own_day,
+                ),
+                r["document_id"],
+            )
+        )
 
 
 def _flag_implied_vat(conn, start, end, blockers, warnings) -> None:
