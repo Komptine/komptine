@@ -2267,6 +2267,36 @@ def test_an_internal_sale_is_no_duplicate_of_a_purchase_with_the_same_key(db_con
     assert doc_id and kinds == {"purchase_invoice", "sale_invoice"}
 
 
+def test_internal_documents_of_two_types_with_one_key_are_two_documents(db_conn):
+    """A ticket sold and a purchase recorded from the same source, party, number, date and
+    amount: two documents, two ids. The same one twice is still refused."""
+    from dataclasses import replace
+
+    from komptine.documents import create_internal_document
+
+    kwargs = dict(
+        supplier_or_customer="Participant",
+        document_number="TICKET-1",
+        document_date="2019-05-18",
+        description="Event ticket",
+        source_tag="event-ticket",
+    )
+    bought = [replace(line, vat_grid_code="82") for line in _ticket_lines()]
+    sale = create_internal_document(
+        db_conn, document_type="sale_invoice", vat_lines=_ticket_lines(), **kwargs
+    )
+    purchase = create_internal_document(
+        db_conn, document_type="purchase_invoice", vat_lines=bought, **kwargs
+    )
+    assert sale != purchase
+    kinds = dict(db_conn.execute("SELECT id, document_type FROM documents").fetchall())
+    assert kinds == {sale: "sale_invoice", purchase: "purchase_invoice"}
+    with pytest.raises(ValidationError, match="already exists"):
+        create_internal_document(
+            db_conn, document_type="purchase_invoice", vat_lines=bought, **kwargs
+        )
+
+
 def test_create_internal_document_requires_description(db_conn):
     from komptine.documents import create_internal_document
 

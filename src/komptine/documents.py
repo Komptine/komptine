@@ -208,10 +208,16 @@ def create_internal_document(
         )
 
     source_file = source_tag if source_tag.startswith("internal:") else f"internal:{source_tag}"
-    doc_id = hashlib.md5(
-        f"{source_file}|{supplier_or_customer}|{document_number}|{document_date}|{incl}".encode()
-    ).hexdigest()
-    if conn.execute("SELECT 1 FROM documents WHERE id = ?", (doc_id,)).fetchone():
+    key = f"{supplier_or_customer}|{document_number}|{document_date}|{incl}"
+    doc_id = hashlib.md5(f"{source_file}|{key}".encode()).hexdigest()
+    held = conn.execute("SELECT document_type FROM documents WHERE id = ?", (doc_id,)).fetchone()
+    if held is not None and held["document_type"] != document_type:
+        # That id is another type's (a purchase from the party the company sold to, with
+        # the same number, date and amount): this one's id names its type too. The ids
+        # already given keep their spelling, so a document recorded again still meets its own.
+        doc_id = hashlib.md5(f"{source_file}|{document_type}|{key}".encode()).hexdigest()
+        held = conn.execute("SELECT 1 FROM documents WHERE id = ?", (doc_id,)).fetchone()
+    if held is not None:
         raise ValidationError(f"Internal document {doc_id} already exists")
 
     conn.execute(
