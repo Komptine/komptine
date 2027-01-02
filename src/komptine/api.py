@@ -3305,7 +3305,13 @@ def create_app() -> FastAPI:
                     "GET /fixed-assets — list all registered assets with depreciation. "
                     "GET /fixed-assets/{id} — single asset with full depreciation schedule. "
                     "PATCH /fixed-assets/{id} — update label, useful_life_years, notes, "
-                    "etc. full_first_year (true or false) goes through its own audited "
+                    "etc. disposal_date records a sale: the year of the sale must be open, "
+                    "the year of purchase may be closed. Then book the entry of the sale: "
+                    "it credits the asset and debits its accumulated account for all of its "
+                    "depreciation, also what was left to the register. The year closes only "
+                    "once 'Fixed-asset register vs balance sheet' (GET /audit) ties every "
+                    "account of the register: a sale date without its entry stops the close. "
+                    "full_first_year (true or false) goes through its own audited "
                     "writer under the caller's name and is refused once the acquisition "
                     "year is closed. "
                     "deduction_category and deduction_attestation are positions on the "
@@ -11895,6 +11901,14 @@ def create_app() -> FastAPI:
     @app.patch("/fixed-assets/{asset_id}", tags=["fixed-assets"])
     def api_update_fixed_asset(asset_id: int, body: dict, request: Request):
         """Update an asset's fields, including label, useful_life_years and notes.
+
+        ``disposal_date`` is the day the asset is sold, ``null`` when it is not sold after
+        all: its depreciation stops the day before. Sent without another figure, it needs
+        the year of the sale open, and of the date it replaces; the year of purchase may
+        be closed. The entry of the sale is booked apart (``POST /journal/entries``): it
+        takes all of the asset's depreciation off its accumulated account, also what was
+        left to the register; until it does, « Fixed-asset register vs balance sheet » fails
+        and the year does not close.
 
         ``full_first_year`` (true or false) chooses between whole annuities and the pro
         rata shares: true is a sole proprietor's choice, refused for a company (art. 196

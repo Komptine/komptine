@@ -66,6 +66,9 @@ _READINESS_ERROR_CHECKS = {
     "internal_transfers",
     "voided_doc_allocs",
     "fixed_asset_coverage",
+    # The balance sheet balances whatever the register says: only the register tells a
+    # sale without its entry, or one asset's depreciation on another's account.
+    "fa_register_accounts",
     # A drifted accrual defers an amount that no longer matches the cost it
     # defers, so the cut-off it implements is wrong in both years it touches.
     # Freezing that into a snapshot is exactly what a close must not do — and
@@ -402,6 +405,12 @@ def integrity_check(conn: Connection, year: int, snapshot_id: int | None = None)
     from komptine.positions import position_pnl_breakdown
 
     non_eur_accounts |= set(position_pnl_breakdown(conn, start, end))
+    # A snapshot frozen before the depreciation as charged holds the ledger's former
+    # ``AMO`` rows (on the 2x9 account of an asset sold that year, the last months again
+    # where the journal had booked them): its trial balance is compared with those rows,
+    # so no account leaves the comparison and any other difference stays in sight.
+    if not _frozen_with("depreciation_as_charged", row):
+        tb = _with_former_depreciation_rows(conn, tb, year)
     _diff_tb(diffs, snap_tb, tb, tolerance, non_eur_accounts)
 
     # --- VAT diffs ---
@@ -655,6 +664,10 @@ SNAPSHOT_RULES: dict[str, str] = {
     "non_recurring_legal_chart": "2026-12-24T17:40:22+00:00",
     # realised gains and losses 752/652 shown gross (``reports._pretax_pnl``)
     "realised_gains_gross": "2026-12-24T17:40:22+00:00",
+    # the balance sheet's derived depreciation is what the income statements charged
+    # (``fixed_assets.accumulated_by_account``, the ledger's ``AMO`` rows): #67, after
+    # every snapshot that does not record its rules
+    "depreciation_as_charged": "2027-01-02T18:00:00+00:00",
 }
 
 
@@ -2952,6 +2965,30 @@ def _diff_rows(
                     "delta": str(delta),
                 }
             )
+
+
+def _with_former_depreciation_rows(conn: Connection, tb: list[dict], year: int) -> list[dict]:
+    """The recomputed trial balance of ``year`` with the ledger's derived depreciation rows
+    as the rule before ``depreciation_as_charged`` wrote them, the rest unchanged."""
+    from komptine.fixed_assets import derived_depreciation_atoms
+
+    start, end = load_closing(conn).bounds(year)
+    moved: dict[str, list[Decimal]] = {}
+    for sign, atoms in (
+        (Decimal("1"), derived_depreciation_atoms(conn, start, end, former={year})),
+        (Decimal("-1"), derived_depreciation_atoms(conn, start, end)),
+    ):
+        for atom in atoms:
+            debit, credit = moved.setdefault(atom.account_code, [Decimal("0"), Decimal("0")])
+            moved[atom.account_code] = [debit + sign * atom.debit, credit + sign * atom.credit]
+    rows = {r["account_code"]: dict(r) for r in tb}
+    for code, (debit, credit) in moved.items():
+        if debit == credit == Decimal("0"):
+            continue
+        r = rows.setdefault(code, {"account_code": code, "period_debit": "0", "period_credit": "0"})
+        r["period_debit"] = str(Decimal(r["period_debit"]) + debit)
+        r["period_credit"] = str(Decimal(r["period_credit"]) + credit)
+    return list(rows.values())
 
 
 def _diff_tb(

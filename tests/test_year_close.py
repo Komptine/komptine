@@ -846,6 +846,17 @@ class TestEnforcementFixedAssets:
         add_account(year_db, "6302", "Dotations amort.", "expense")
         add_account(year_db, "2409", "Amort. mobilier", "asset")
 
+        # Booked as well as registered: a register asset the ledger lacks stops the close.
+        create_journal_entry(
+            year_db,
+            "2025-06-01",
+            "OD",
+            "Desk",
+            [
+                JournalEntryLine("2400", Decimal("1000"), Decimal("0")),
+                JournalEntryLine("550", Decimal("0"), Decimal("1000")),
+            ],
+        )
         asset_id = add_asset(
             year_db,
             "Desk",
@@ -871,6 +882,17 @@ class TestEnforcementFixedAssets:
         add_account(year_db, "6302", "Dotations amort.", "expense")
         add_account(year_db, "2409", "Amort. mobilier", "asset")
 
+        # Booked as well as registered: a register asset the ledger lacks stops the close.
+        create_journal_entry(
+            year_db,
+            "2025-06-01",
+            "OD",
+            "Desk",
+            [
+                JournalEntryLine("2400", Decimal("1000"), Decimal("0")),
+                JournalEntryLine("550", Decimal("0"), Decimal("1000")),
+            ],
+        )
         asset_id = add_asset(
             year_db,
             "Desk",

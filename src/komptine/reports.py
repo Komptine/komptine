@@ -1686,7 +1686,8 @@ def _group_fixed_assets(assets: list[BalanceSheetRow]) -> list[BalanceSheetRow]:
             )
             consumed.add(code)
             consumed.add(dep_code)
-        else:
+        elif merged.balance or len(rows_by_code[code]) == 1:
+            # A sale takes the derived depreciation off: the two cancel out, no row is left.
             result.append(merged)
 
     return result

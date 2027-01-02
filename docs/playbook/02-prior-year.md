@@ -176,9 +176,11 @@ uv run compta <slug> fa add --label "Van" --asset-account 241 --depreciation-acc
     --prior-accumulated 2000 --prior-through-year 2024 --deduction-category none
 ```
 
-The register's net values must add up to rubrics 21–27 of the opening balance. Without a
-depreciation table, register the main assets with the parameters you can justify and mark them
-provisional in `decisions.md`.
+The register's net values must add up to rubrics 21–27 of the opening balance, account by
+account: a cost or a depreciation on a register account that no asset of the register holds stops
+the close (« Fixed-asset register vs balance sheet »). Without a depreciation table, register the
+assets with the parameters you can justify, one lump-sum asset per account for the rest if need
+be, and mark them provisional in `decisions.md`.
 
 ## Record in `decisions.md`
 

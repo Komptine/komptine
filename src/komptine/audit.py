@@ -1419,6 +1419,122 @@ def _check_fa_note_ties_to_balance_sheet(
     )
 
 
+def _register_vs_balance_sheet(conn: Connection, year: int) -> list[tuple[str, Decimal, Decimal]]:
+    """``(account, balance sheet, register)`` for each account of the register they differ on.
+
+    At the exercise's end an accumulated account holds the depreciation of the assets still
+    held, prior and derived included, and an asset account their cost as the balance sheet
+    carries it, net of the VAT it nets off. A sold asset holds nothing: the entry of the
+    sale took its cost off at that value, and all of its depreciation. The cost is compared
+    on the ledger, where that VAT is still in (it cancels out of both sides), with the note's
+    own attribution of it (``bnb.fa_vat_by_asset``), and shown in the balance sheet's figures.
+    """
+    from komptine.bnb import fa_vat_by_asset
+    from komptine.fixed_assets import accumulated_depreciation, list_assets
+    from komptine.reports import balance_sheet
+
+    assets = list_assets(conn)
+    if not assets:
+        return []
+    end = exercise_end(conn, year)
+    zero = Decimal("0")
+    vat = fa_vat_by_asset(conn, year)
+    #: Per asset account, what the ledger must hold; per accumulated account, minus the
+    #: depreciation the balance sheet must show.
+    cost: dict[str, Decimal] = {}
+    depreciation: dict[str, Decimal] = {}
+    for asset in assets:
+        on_cost = cost.setdefault(asset.asset_account, zero)
+        on_depreciation = depreciation.setdefault(asset.accumulated_account, zero)
+        if asset.acquisition_date > end:
+            continue
+        if asset.disposal_date and asset.disposal_date <= end:
+            # The sale credited the cost less the VAT netted off it: that VAT stays.
+            cost[asset.asset_account] = on_cost + vat.get(asset.id, zero)
+            continue
+        booked = asset.acquisition_cost
+        if not asset.bank_transaction_id:
+            booked += vat.get(asset.id, zero)  # stored net of it, booked with it
+        cost[asset.asset_account] = on_cost + booked
+        depreciation[asset.accumulated_account] = on_depreciation - accumulated_depreciation(
+            asset, year
+        )
+
+    ledger = dict.fromkeys(cost, zero)
+    for r in conn.execute(
+        f"SELECT jel.account_code, COALESCE({sql_money_sum('jel.debit')}, 0) AS debit, "
+        f"COALESCE({sql_money_sum('jel.credit')}, 0) AS credit "
+        "FROM journal_entry_lines jel JOIN journal_entries je ON je.id = jel.entry_id "
+        f"WHERE jel.account_code IN ({','.join('?' for _ in cost)}) AND je.entry_date <= ? "
+        "GROUP BY jel.account_code",
+        [*cost, end],
+    ).fetchall():
+        ledger[r["account_code"]] = Decimal(str(r["debit"])) - Decimal(str(r["credit"]))
+    shown = dict.fromkeys(cost.keys() | depreciation.keys(), zero)
+    for row in balance_sheet(conn, end).assets:
+        for part in row.subrows or (row,):
+            if part.account_code in shown:
+                shown[part.account_code] += Decimal(str(part.balance))
+
+    differences = []
+    for code in sorted(shown):
+        # What the books hold beyond the register: the same on the ledger and on the sheet.
+        excess = ledger[code] - cost[code] if code in cost else shown[code] - depreciation[code]
+        if abs(excess) > Decimal("0.01"):
+            differences.append((code, shown[code], shown[code] - excess))
+    return differences
+
+
+def _check_fixed_asset_register_vs_balance_sheet(
+    conn: Connection,
+    year: int | None = None,
+) -> AuditCheck:
+    """Each account of the register holds what the register says, at each exercise's end.
+
+    The balance sheet balances whatever the register says, so only the register can tell
+    that a sale date has no entry, that an entry took another amount off, or that one
+    asset's depreciation sits on another's account. Per account, for a company and for a
+    sole proprietor alike, and a failure stops the close (``year_close``).
+    """
+    name = M_("Fixed-asset register vs balance sheet")
+    desc = M_(
+        "Compares, account by account at the end of the audited exercise (or of every "
+        "exercise still open for BNB filing), what the balance sheet holds on the register's "
+        "asset and {contras} accounts with what the register says: the cost of the assets "
+        "still held and their accumulated depreciation. A sold asset holds nothing: its "
+        "entry takes its cost and all of its depreciation off, booked or left to the "
+        "register. A difference means a sale without its entry, an entry with another "
+        "amount, depreciation booked on another asset's account, or an asset on the account "
+        "that the register does not hold (one of the opening balance, say): register it.",
+        contras="2x9",
+    )
+    check = functools.partial(AuditCheck, name, severity="error", description=desc)
+    years = [year] if year is not None else _fa_note_open_years(conn)
+    problems: list[str] = []
+    failing_years: list[str] = []
+    for y in years:
+        for code, shown, register in _register_vs_balance_sheet(conn, y):
+            problems.append(
+                M_(
+                    "{year}: {account}: balance sheet {balance_sheet} EUR, register "
+                    "{register} EUR (diff {diff})",
+                    year=y,
+                    account=code,
+                    balance_sheet=f"{shown:.2f}",
+                    register=f"{register:.2f}",
+                    diff=f"{shown - register:.2f}",
+                )
+            )
+            if str(y) not in failing_years:
+                failing_years.append(str(y))
+    if problems:
+        return check(passed=False, details=join_messages("; ", problems), years=failing_years)
+    return check(
+        passed=True,
+        details=M_("Every account of the fixed-asset register ties to the balance sheet"),
+    )
+
+
 def _class2_non_contra(alias: str) -> str:
     """SQL: ``alias.account_code`` is a depreciable asset account, not a contra."""
     return depreciable_asset_sql(f"{alias}.account_code")
@@ -4389,6 +4505,10 @@ def run_audit(
         ("partial_documents", lambda: _check_partially_allocated_documents(conn, year)),
         ("fixed_asset_coverage", lambda: _check_fixed_asset_register_coverage(conn, year)),
         ("fa_note_bs_footing", lambda: _check_fa_note_ties_to_balance_sheet(conn, year)),
+        (
+            "fa_register_accounts",
+            lambda: _check_fixed_asset_register_vs_balance_sheet(conn, year),
+        ),
         (
             "class2_credits_unregistered",
             lambda: _check_class2_credits_without_register_event(conn, year),

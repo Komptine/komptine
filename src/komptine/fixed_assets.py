@@ -7,8 +7,8 @@ the balance sheet are injected as synthetic rows in :mod:`komptine.reports`.
 A company may instead book the year-end dotation as a manual
 63x OD for GL/SAF-T completeness, so the synthetic injection is
 **shortfall-aware**: reports only top up whatever the journal does not carry
-yet (:func:`depreciation_shortfall_by_account` for the P&L,
-:func:`accumulated_by_account` netting for the B/S).  Register-only books
+yet (:func:`depreciation_shortfall_by_account` for the P&L, and the same
+amounts on the B/S, :func:`accumulated_by_account`).  Register-only books
 (no ODs booked) get the full injection; fully
 booked ODs inject nothing; a partial booking injects only the difference.
 Over-booking never injects negatives — the "Fixed-asset depreciation booked"
@@ -33,6 +33,7 @@ from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from komptine.accounts import contra_account_sql, is_contra_account
 from komptine.company import require_corporate
 from komptine.db import Connection, OperationalError, Row, sql_money_sum
 from komptine.exceptions import KomptineError, ValidationError
@@ -1533,11 +1534,16 @@ def write_asset_fields(conn: Connection, asset_id: int, fields: dict) -> None:
     if set(fields) - _NON_FINANCIAL_FIELDS:
         from komptine.year_close import check_year_closed_for_date
 
-        check_year_closed_for_date(conn, asset.acquisition_date)
+        # A sale moves its own year and the later ones, never the year of purchase: its
+        # date alone is judged by the year it names and the one it leaves, and the hold
+        # still compares every closed year since the purchase with its snapshot.
+        if set(fields) - _NON_FINANCIAL_FIELDS - {"disposal_date"}:
+            check_year_closed_for_date(conn, asset.acquisition_date)
         if "acquisition_date" in fields:
             check_year_closed_for_date(conn, fields["acquisition_date"])
-        if "disposal_date" in fields and fields["disposal_date"]:
-            check_year_closed_for_date(conn, fields["disposal_date"])
+        if "disposal_date" in fields:
+            for date in filter(None, (asset.disposal_date, fields["disposal_date"])):
+                check_year_closed_for_date(conn, date)
 
     for k in ("asset_account", "depreciation_account", "accumulated_account"):
         if k in fields:
@@ -1961,6 +1967,18 @@ def depreciation_schedule(asset: FixedAsset) -> list[DepreciationScheduleRow]:
     return rows
 
 
+def _full_exercise(closing: Closing, from_date: str, to_date: str) -> int:
+    """The exercise a window covers, which must run from its first to its last day."""
+    year = closing.year_of(to_date)
+    if (from_date, to_date) != closing.bounds(year):
+        msg = (
+            "depreciation_for_period currently requires a single full financial "
+            f"year (got {from_date}..{to_date})."
+        )
+        raise ValidationError(msg)
+    return year
+
+
 def depreciation_for_period(
     conn: Connection,
     from_date: str,
@@ -1971,15 +1989,7 @@ def depreciation_for_period(
     The range must cover one exercise, from its first to its last day.
     Individual assets apply pro rata temporis in their acquisition year.
     """
-    closing = load_closing(conn)
-    year = closing.year_of(to_date)
-    if (from_date, to_date) != closing.bounds(year):
-        msg = (
-            "depreciation_for_period currently requires a single full financial "
-            f"year (got {from_date}..{to_date})."
-        )
-        raise ValidationError(msg)
-
+    year = _full_exercise(load_closing(conn), from_date, to_date)
     results: list[DepreciationPeriod] = []
     for asset in list_assets(conn):
         expense = depreciation_for_year(asset, year)
@@ -1996,47 +2006,227 @@ def depreciation_for_period(
     return results
 
 
-def journal_net_debit_by_account(
-    conn: Connection,
-    account_codes: Collection[str],
-    from_date: str | None = None,
-    to_date: str | None = None,
-) -> dict[str, Decimal]:
-    """Net journal movement (debit − credit) per account, excluding OUV.
+@dataclass(frozen=True)
+class _BookedDepreciation:
+    """The depreciation one journal entry books."""
 
-    ``from_date``/``to_date`` bound ``je.entry_date`` inclusively when given.
-    Accounts with no matching lines are absent from the result.  Opening
-    (OUV) entries are excluded: they carry prior-system balances that the
-    register already accounts for via ``prior_accumulated_depreciation``.
+    date: str
+    #: Per expense account (63x), its net debit.
+    charged: dict[str, Decimal]
+    #: Per accumulated account (2x9), what it books there.
+    landed: dict[str, Decimal]
+
+
+def _put(
+    amount: Decimal,
+    accounts: Collection[str],
+    room: dict[str, Decimal],
+    spread: dict[str, Decimal],
+) -> Decimal:
+    """Put an amount on accounts, in the order of the chart, each up to its room.
+
+    Adds it to ``spread``, takes it off ``room``, and returns what found no room.
     """
-    if not account_codes:
-        return {}
-    codes = sorted(set(account_codes))
-    placeholders = ",".join("?" for _ in codes)
-    clauses = ""
-    params: list = list(codes)
-    if from_date is not None:
-        clauses += " AND je.entry_date >= ?"
-        params.append(from_date)
-    if to_date is not None:
-        clauses += " AND je.entry_date <= ?"
-        params.append(to_date)
-    rows = conn.execute(
-        "SELECT jel.account_code, jel.debit, jel.credit "
+    zero = Decimal("0")
+    for account in sorted(accounts):
+        part = max(zero, min(room[account], amount))
+        room[account] -= part
+        spread[account] = spread.get(account, zero) + part
+        amount -= part
+    return amount
+
+
+def _booked_depreciation(
+    conn: Connection, assets: list[FixedAsset], to_date: str
+) -> list[_BookedDepreciation]:
+    """The depreciation the entries up to a date book on the register's 63x accounts.
+
+    The 63x lines of an entry say how much it books, its 2x9 lines where. In a
+    dotation, its correction or a move between two 2x9 accounts the two agree. In the
+    entry of a sale they do not: that debit takes the sold asset's depreciation off
+    its 2x9 account, and books none beyond what the same entry charges to 63x.
+
+    An entry that sells assets on several accounts and charges their last months on
+    one 63x line gives each account its own assets' share, as the register plans it
+    for the exercise of their sale. Whatever the register cannot share stays on the
+    first of them, where « Fixed-asset register vs balance sheet » names it.
+
+    Opening (OUV) entries are left out: they carry a prior system's balances, which
+    the register holds as ``prior_accumulated_depreciation``.
+    """
+    zero = Decimal("0")
+    expense = {a.depreciation_account for a in assets}
+    contra_of = {a.asset_account: a.accumulated_account for a in assets}
+    accumulated = {a.accumulated_account for a in assets}
+    closing = assets[0].closing
+    #: ``{(exercise, accumulated account): the register's charge of that exercise}`` for
+    #: the assets sold in it: what an entry that sells them charges for their last months.
+    last_months: dict[tuple[int, str], Decimal] = {}
+    for a in assets:
+        if a.disposal_date:
+            year = closing.year_of(a.disposal_date)
+            key = (year, a.accumulated_account)
+            last_months[key] = last_months.get(key, zero) + _yearly_charges(a).get(year, zero)
+    codes = expense | accumulated | contra_of.keys()
+    entries: dict[int, tuple[str, dict[str, Decimal]]] = {}
+    for r in conn.execute(
+        "SELECT je.id, je.entry_date, jel.account_code, jel.debit, jel.credit "
         "FROM journal_entry_lines jel "
         "JOIN journal_entries je ON je.id = jel.entry_id "
-        f"WHERE jel.account_code IN ({placeholders}) "
-        f"AND je.journal_code != 'OUV'{clauses}",
-        params,
-    ).fetchall()
-    totals: dict[str, Decimal] = {}
-    for r in rows:
-        totals[r["account_code"]] = (
-            totals.get(r["account_code"], Decimal("0"))
-            + Decimal(r["debit"] or "0")
-            - Decimal(r["credit"] or "0")
-        )
-    return totals
+        f"WHERE (jel.account_code IN ({','.join('?' for _ in codes)}) "
+        f"OR (jel.account_code < '28' AND {contra_account_sql('jel.account_code')})) "
+        "AND je.journal_code != 'OUV' AND je.entry_date <= ? "
+        "ORDER BY je.entry_date, je.id",
+        [*sorted(codes), to_date],
+    ).fetchall():
+        _, lines = entries.setdefault(r["id"], (r["entry_date"], {}))
+        net = Decimal(r["debit"] or "0") - Decimal(r["credit"] or "0")
+        lines[r["account_code"]] = lines.get(r["account_code"], zero) + net
+
+    booked: list[_BookedDepreciation] = []
+    for date, lines in entries.values():
+        charged = {a: net for a, net in lines.items() if a in expense}
+        landed = {a: -net for a, net in lines.items() if a in accumulated or is_contra_account(a)}
+        total = sum(charged.values(), zero)
+        if sum(landed.values(), zero) != total:
+            # What the entry charges itself goes to the accounts it credits, and the rest
+            # to the accounts of the assets it sells: each its own assets' last months.
+            sold = sorted(
+                {a for a, amount in landed.items() if amount < 0}
+                or {contra_of[a] for a, net in lines.items() if a in contra_of and net < 0}
+            )
+            credited, landed = landed, {}
+            rest = _put(total, credited, credited, landed)
+            if len(sold) > 1:
+                year = closing.year_of(date)
+                share = {a: last_months.get((year, a), zero) for a in sold}
+                rest = _put(rest, sold, share, landed)
+            for account in sold[:1]:
+                landed[account] = landed.get(account, zero) + rest
+        booked.append(_BookedDepreciation(date, charged, landed))
+    return booked
+
+
+class _TopUps:
+    """The depreciation the register plans and the journal does not book.
+
+    One reading of both for the income statement, the balance sheet and the ledger's
+    ``AMO`` rows. What an income statement adds (:attr:`charged`) is what the balance
+    sheet carries from then on (:meth:`accumulated`): that total is never computed a
+    second time, so no entry can set the two sides apart.
+    """
+
+    def __init__(self, conn: Connection, to_date: str) -> None:
+        self.closing = load_closing(conn)
+        assets = list_assets(conn)
+        self._plans = [(asset, _yearly_charges(asset)) for asset in assets]
+        self._booked = _booked_depreciation(conn, assets, to_date) if assets else []
+        #: ``{exercise: {expense account: amount}}``, what each income statement adds:
+        #: ``max(0, planned − max(0, booked))``. An exercise with no charge is absent.
+        self.charged = self._charged()
+
+    def _charged(self) -> dict[int, dict[str, Decimal]]:
+        zero = Decimal("0")
+        planned: dict[int, dict[str, Decimal]] = {}
+        for asset, charges in self._plans:
+            for year, charge in charges.items():
+                by_account = planned.setdefault(year, {})
+                by_account[asset.depreciation_account] = (
+                    by_account.get(asset.depreciation_account, zero) + charge
+                )
+        booked: dict[tuple[int, str], Decimal] = {}
+        for entry in self._booked:
+            for account, amount in entry.charged.items():
+                key = (self.closing.year_of(entry.date), account)
+                booked[key] = booked.get(key, zero) + amount
+        return {
+            year: {
+                account: max(zero, amount - max(zero, booked.get((year, account), zero)))
+                for account, amount in by_account.items()
+            }
+            for year, by_account in planned.items()
+        }
+
+    def accumulated(self, as_of_date: str) -> dict[str, Decimal]:
+        """What the balance sheet carries at a date, per accumulated account.
+
+        The total is what the income statements of the exercises closed by then added.
+        What an expense account added goes to the accounts of its own assets, each up to
+        what it is short of (:meth:`_short`) within what its assets plan, then to any
+        other account short within its plan; only then beyond a plan (an entry took
+        depreciation off the account), and what is still left to its own first account.
+
+        Within the plans first, so each account takes what its own assets are short of
+        whenever that adds up to what the income statements added: the split the former
+        rule gave every sheet it balanced, those of the years already deposited included
+        (« A rule changed after a deposit keeps its old form », ``design/core-principles.md``).
+        """
+        zero = Decimal("0")
+        last = self.closing.year_of(as_of_date)
+        if as_of_date < self.closing.end(last):
+            last -= 1  # the exercise is not over: its depreciation is not counted yet
+        added: dict[str, Decimal] = {}
+        for year, by_account in self.charged.items():
+            if year <= last:
+                for expense, amount in by_account.items():
+                    added[expense] = added.get(expense, zero) + amount
+        accounts_of: dict[str, set[str]] = {}
+        for asset, charges in self._plans:
+            if any(year <= last for year in charges):
+                accounts_of.setdefault(asset.depreciation_account, set()).add(
+                    asset.accumulated_account
+                )
+
+        planned, short = self._short(last, as_of_date)
+        due = {account: min(max(s, zero), planned[account]) for account, s in short.items()}
+        beyond = {account: s - due[account] for account, s in short.items()}
+        spread: dict[str, Decimal] = {}
+        left = {
+            expense: _put(amount, accounts_of[expense], due, spread)
+            for expense, amount in sorted(added.items())
+        }
+        for expense, amount in left.items():
+            rest = _put(amount, due, due, spread)
+            rest = _put(rest, beyond, beyond, spread)
+            spread[min(accounts_of[expense])] += rest  # booked elsewhere, or twice
+        return {account: amount for account, amount in spread.items() if amount != zero}
+
+    def _short(self, last: int, as_of_date: str) -> tuple[dict[str, Decimal], dict[str, Decimal]]:
+        """Per accumulated account, the charges up to an exercise, and those no entry books.
+
+        The second is negative where the entries up to the date book more than the
+        register plans, and above the first where they took depreciation off.
+        """
+        zero = Decimal("0")
+        planned: dict[str, Decimal] = {}
+        counted_after: dict[str, int] = {}
+        for asset, charges in self._plans:
+            charge = sum((c for year, c in charges.items() if year <= last), zero)
+            if charge == zero:
+                continue
+            account = asset.accumulated_account
+            planned[account] = planned.get(account, zero) + charge
+            # What a prior system charged is in ``prior_accumulated_depreciation``: an
+            # OD that repeats it in the journal books none of the charges counted here.
+            prior = asset.prior_accumulated_through_year
+            counted_after[account] = min(counted_after.get(account, prior), prior)
+
+        booked = dict.fromkeys(planned, zero)
+        under_way = dict.fromkeys(planned, zero)
+        for entry in self._booked:
+            if entry.date > as_of_date:
+                continue
+            year = self.closing.year_of(entry.date)
+            into = under_way if year > last and any(entry.charged.values()) else booked
+            for account, amount in entry.landed.items():
+                if account in planned and year > counted_after[account]:
+                    into[account] += amount
+        # The exercise under way charges itself with what it books. Below zero, it takes
+        # back what an earlier one booked too much.
+        return planned, {
+            account: charge - booked[account] - min(under_way[account], zero)
+            for account, charge in planned.items()
+        }
 
 
 def depreciation_shortfall_by_account(
@@ -2049,11 +2239,9 @@ def depreciation_shortfall_by_account(
     Under the booked-OD convention the year-end 63x dotation lives in the
     journal, so report-time injection must only top up whatever the journal
     does not carry yet — otherwise a booked OD would double-count against the
-    full injection.  Per depreciation account:
-    ``max(0, expected − max(0, booked))``, where ``expected`` is the
-    per-account aggregation of :func:`depreciation_for_period` (same
-    full-financial-year contract) and ``booked`` is the net non-OUV journal
-    debit on that account in the same window.
+    full injection: per account ``max(0, expected − max(0, booked))``, where
+    ``booked`` is the net non-OUV journal debit in the same window.  Same
+    full-financial-year contract as :func:`depreciation_for_period`.
 
     With nothing booked this equals the per-account aggregation of
     :func:`depreciation_for_period` exactly (the pure injection of
@@ -2062,47 +2250,8 @@ def depreciation_shortfall_by_account(
     depreciation booked" audit check is responsible for surfacing those
     mismatches.
     """
-    expected: dict[str, Decimal] = {}
-    for d in depreciation_for_period(conn, from_date, to_date):
-        expected[d.depreciation_account] = (
-            expected.get(d.depreciation_account, Decimal("0")) + d.expense
-        )
-    if not expected:
-        return {}
-    booked = journal_net_debit_by_account(conn, expected.keys(), from_date, to_date)
-    shortfall: dict[str, Decimal] = {}
-    for account, amount in expected.items():
-        b = max(Decimal("0"), booked.get(account, Decimal("0")))
-        shortfall[account] = max(Decimal("0"), amount - b)
-    return shortfall
-
-
-def accumulated_charge_shortfall_by_account(
-    conn: Connection,
-    from_date: str,
-    to_date: str,
-) -> dict[str, Decimal]:
-    """Register-expected 2x9 credits NOT yet booked, per accumulated account.
-
-    Period twin of :func:`depreciation_shortfall_by_account` on the contra-asset
-    side: ``max(0, expected − booked_credit)`` where ``booked_credit`` is
-    ``max(0, −(debit − credit))`` on the account over the same non-OUV window.
-    The two shortfalls balance (Σ expense shortfall = Σ accum shortfall) for
-    any register whose assets map expense and accum accounts consistently.
-    """
-    expected: dict[str, Decimal] = {}
-    for d in depreciation_for_period(conn, from_date, to_date):
-        expected[d.accumulated_account] = (
-            expected.get(d.accumulated_account, Decimal("0")) + d.expense
-        )
-    if not expected:
-        return {}
-    booked_net = journal_net_debit_by_account(conn, expected.keys(), from_date, to_date)
-    shortfall: dict[str, Decimal] = {}
-    for account, amount in expected.items():
-        booked_credit = max(Decimal("0"), -booked_net.get(account, Decimal("0")))
-        shortfall[account] = max(Decimal("0"), amount - booked_credit)
-    return shortfall
+    top_ups = _TopUps(conn, to_date)
+    return top_ups.charged.get(_full_exercise(top_ups.closing, from_date, to_date), {})
 
 
 # Synthetic journal code for register-derived amortisation top-ups.  Mirrors
@@ -2117,7 +2266,7 @@ class DerivedDepreciationAtom:
     """One synthetic debit or credit top-up from the fixed-asset register.
 
     Balanced per year: the sum of expense-account debits equals the sum of
-    accumulated-account credits.  ``source`` is always ``"depreciation"`` so
+    accumulated-account net credits.  ``source`` is always ``"depreciation"`` so
     UI markers match position/VAT synthetic rows.
     """
 
@@ -2159,31 +2308,47 @@ def derived_depreciation_atoms(
     conn: Connection,
     from_date: str | None,
     to_date: str | None,
+    *,
+    former: Collection[int] | None = None,
 ) -> list[DerivedDepreciationAtom]:
     """Balanced synthetic amortisation top-ups for each full year in the window.
 
-    One atom per (year, account) with a positive shortfall — expense accounts
-    as debits, accumulated accounts as credits.  Empty when the window covers
+    One atom per (year, account) with a shortfall — expense accounts as debits,
+    accumulated accounts as credits, or as a debit where an entry of the year
+    moves its depreciation to another account.  Empty when the window covers
     no full financial year or the journal already carries the full register
     charge.  Shared by the ledger, trial balance, ledger index, journal page
     and every export that reads those surfaces.
+
+    ``former`` names the exercises read in the form before
+    :data:`DEPRECIATION_AS_CHARGED`; by default the BNB-filed ones frozen without it
+    (:func:`_former_years`). The integrity check names the year of an older snapshot.
     """
     atoms: list[DerivedDepreciationAtom] = []
     closing = load_closing(conn)
-    for year in _full_years_in_window(closing, from_date, to_date):
-        ys, ye = closing.bounds(year)
-        try:
-            exp_short = depreciation_shortfall_by_account(conn, ys, ye)
-            acc_short = accumulated_charge_shortfall_by_account(conn, ys, ye)
-        except ValidationError:
-            continue
+    years = _full_years_in_window(closing, from_date, to_date)
+    if not years:
+        return atoms
+    top_ups = _TopUps(conn, closing.end(years[-1]))
+    former = _former_years(conn) if former is None else frozenset(former)
+    zero = Decimal("0")
+
+    def carried(year: int) -> dict[str, Decimal]:
+        """The balance sheet's rows at the end of an exercise, in the form it reads."""
+        end = closing.end(year)
+        if year in former:
+            return _former_accumulated_by_account(conn, end)
+        return top_ups.accumulated(end)
+
+    for year in years:
+        ye = closing.end(year)
         desc = M_(
             "Derived depreciation {year} — fixed asset register (unbooked top-up)",
             fr="Amortissement dérivé {year} — registre immobilisations"
             " (complément non comptabilisé)",
             year=year,
         )
-        for account, amount in sorted(exp_short.items()):
+        for account, amount in sorted(top_ups.charged.get(year, {}).items()):
             if amount == Decimal("0"):
                 continue
             atoms.append(
@@ -2196,16 +2361,26 @@ def derived_depreciation_atoms(
                     description=desc,
                 )
             )
-        for account, amount in sorted(acc_short.items()):
-            if amount == Decimal("0"):
+        if year in former:
+            moved = _former_accumulated_charges(conn, year)
+        else:
+            # What the exercise adds to the balance sheet's rows: in total, its charge;
+            # negative on an account whose depreciation an entry moves away.
+            before, after = carried(year - 1), carried(year)
+            moved = {
+                account: after.get(account, zero) - before.get(account, zero)
+                for account in sorted(before.keys() | after.keys())
+            }
+        for account, amount in moved.items():
+            if amount == zero:
                 continue
             atoms.append(
                 DerivedDepreciationAtom(
                     year=year,
                     entry_date=ye,
                     account_code=account,
-                    debit=Decimal("0"),
-                    credit=amount,
+                    debit=max(-amount, Decimal("0")),
+                    credit=max(amount, Decimal("0")),
                     description=desc,
                 )
             )
@@ -2213,85 +2388,124 @@ def derived_depreciation_atoms(
 
 
 def accumulated_by_account(conn: Connection, as_of_date: str) -> dict[str, Decimal]:
-    """Accumulated depreciation grouped by accumulated_account code,
-    *excluding* everything that is already booked in the general ledger:
-    ``prior_accumulated_depreciation`` (carried via an opening-balance entry
-    that gross-ups a carry-over asset) and any non-OUV credits on the 2x9
-    contra account (year-end dotation ODs under the booked-OD convention).
-    Returns ``{account_code: balance}`` for use as synthetic balance-sheet
-    rows on top of the existing GL balance.
+    """Accumulated depreciation the journal does not carry, per accumulated account.
 
-    For greenfield register-only assets (no prior, no booked ODs) this
-    returns the full accumulated depreciation, since the GL balance of the
-    contra-asset account is zero.  The booked-credit netting window per account starts *after* the
-    earliest ``prior_accumulated_through_year`` of its contributing assets:
-    a dotation OD booked for a prior-system year (e.g. the imported 2024
-    charge on a carry-over asset) is already inside
-    ``prior_accumulated_depreciation`` and must not be excluded twice.  The
-    booked credit is clamped to ``[0, derived]`` per account so an
-    over-booked or net-debited 2x9 account never flips the synthetic row's
-    sign or inflates it — the "Fixed-asset depreciation booked" audit check
-    surfaces such mismatches instead.
+    The synthetic rows the balance sheet adds to the ledger's own balances.  Their
+    total is what the income statements up to ``as_of_date`` added
+    (:func:`depreciation_shortfall_by_account`), and each account takes the charges
+    of its assets that no entry books on it.  ``prior_accumulated_depreciation`` is
+    not in it: the opening entry carries it.
 
-    Assets **disposed of** on or before ``as_of_date`` contribute nothing: a
-    disposal entry credits the gross asset (240/241) and debits the 2x9
-    contra account, so both sides are already off the ledger and a synthetic
-    row would reduce assets for depreciation on something the company no
-    longer owns.  Excluding them also keeps the ``credit − debit`` netting
-    below honest — the disposal debit cancels exactly that asset's own
-    dotation credits, so what remains on the account is the live assets'
-    booked depreciation.  A register disposal with no
-    corresponding GL disposal entry is a data error the "Fixed-asset register
-    coverage" check surfaces (GL gross ≠ register).
+    A **sold** asset stays in it for what those income statements added while it was
+    held.  The entry of the sale debits the 2x9 account for all of its depreciation,
+    booked or left to the register; this row is what that debit takes off, and the
+    account ends at zero.  An entry that takes off another amount leaves the
+    difference on the account, where "Fixed-asset register vs balance sheet" finds it.
+
+    An exercise deposited at the BNB with a snapshot frozen before this rule keeps the
+    rows it was deposited with (:func:`_former_accumulated_by_account`): they balanced,
+    and this rule keeps their total, but it may split it otherwise over two accounts of
+    two rubrics (``design/core-principles.md``).
+    """
+    if load_closing(conn).year_of(as_of_date) in _former_years(conn):
+        return _former_accumulated_by_account(conn, as_of_date)
+    return _TopUps(conn, as_of_date).accumulated(as_of_date)
+
+
+#: The name ``year_close.SNAPSHOT_RULES`` knows this rule by: the balance sheet's derived
+#: depreciation is what the income statements charged (:class:`_TopUps`).
+DEPRECIATION_AS_CHARGED = "depreciation_as_charged"
+
+
+def _former_years(conn: Connection) -> frozenset[int]:
+    """The BNB-filed years frozen before :data:`DEPRECIATION_AS_CHARGED`: they keep the
+    former rows (« A rule changed after a deposit keeps its old form »)."""
+    from komptine.year_close import old_form_years
+
+    return old_form_years(conn, DEPRECIATION_AS_CHARGED)
+
+
+def _former_journal_net_debit(
+    conn: Connection, accounts: Collection[str], from_date: str | None, to_date: str
+) -> dict[str, Decimal]:
+    """Net non-OUV journal debit per account, ``entry_date`` within the bounds given."""
+    codes = sorted(set(accounts))
+    if not codes:
+        return {}
+    clause, params = "", [*codes, to_date]
+    if from_date is not None:
+        clause, params = " AND je.entry_date >= ?", [*params, from_date]
+    totals: dict[str, Decimal] = {}
+    for r in conn.execute(
+        "SELECT jel.account_code, jel.debit, jel.credit "
+        "FROM journal_entry_lines jel JOIN journal_entries je ON je.id = jel.entry_id "
+        f"WHERE jel.account_code IN ({','.join('?' for _ in codes)}) "
+        f"AND je.journal_code != 'OUV' AND je.entry_date <= ?{clause}",
+        params,
+    ).fetchall():
+        totals[r["account_code"]] = (
+            totals.get(r["account_code"], Decimal("0"))
+            + Decimal(r["debit"] or "0")
+            - Decimal(r["credit"] or "0")
+        )
+    return totals
+
+
+def _former_accumulated_by_account(conn: Connection, as_of_date: str) -> dict[str, Decimal]:
+    """The balance sheet's derived 2x9 rows as they were computed before this rule.
+
+    Per account, the register's depreciation of the assets still held, less what non-OUV
+    entries credit to it after the account's earliest ``prior_accumulated_through_year``,
+    held within ``[0, derived]``. A sold asset counts no more.
     """
     closing = load_closing(conn)
-    as_of_year = closing.year_of(as_of_date)
-    # If date is mid-year, only assets fully depreciated up to end of previous
-    # year count: the whole year's depreciation is counted if as_of_date
-    # is that year's closing date, else the prior year's.
-    if as_of_date < closing.end(as_of_year):
-        as_of_year -= 1
-
-    totals: dict[str, Decimal] = {}
-    window_start: dict[str, int] = {}
+    last = closing.year_of(as_of_date)
+    if as_of_date < closing.end(last):
+        last -= 1
+    zero = Decimal("0")
+    derived: dict[str, Decimal] = {}
+    counted_after: dict[str, int] = {}
     for asset in list_assets(conn):
         if asset.disposal_date and asset.disposal_date <= as_of_date:
             continue
-        accumulated = accumulated_depreciation(asset, as_of_year)
-        derived = accumulated - asset.prior_accumulated_depreciation
-        if derived == Decimal("0"):
+        amount = accumulated_depreciation(asset, last) - asset.prior_accumulated_depreciation
+        if amount == zero:
             continue
         account = asset.accumulated_account
-        totals[account] = totals.get(account, Decimal("0")) + derived
-        # Credits booked up to and including this year belong to the prior
-        # system's accumulated (already excluded above via prior_accumulated_
-        # depreciation); only later credits net against the derived charge.
-        pt = asset.prior_accumulated_through_year
-        window_start[account] = min(window_start.get(account, pt), pt)
-
-    # Net out journal-booked accumulated depreciation (credit − debit on the
-    # 2x9 account, non-OUV, within each account's netting window): when the
-    # dotation OD is booked the GL already reduces the assets, so the
-    # synthetic row must only carry the shortfall or the B/S double-reduces.
+        derived[account] = derived.get(account, zero) + amount
+        prior = asset.prior_accumulated_through_year
+        counted_after[account] = min(counted_after.get(account, prior), prior)
     booked: dict[str, Decimal] = {}
-    accounts_by_window: dict[int, list[str]] = {}
-    for account, pt in window_start.items():
-        accounts_by_window.setdefault(pt, []).append(account)
-    for pt, accounts in accounts_by_window.items():
-        from_date = closing.start(pt + 1) if pt > 0 else None
-        booked.update(
-            journal_net_debit_by_account(conn, accounts, from_date=from_date, to_date=as_of_date)
-        )
+    for prior in sorted(set(counted_after.values())):
+        accounts = [a for a, p in counted_after.items() if p == prior]
+        start = closing.start(prior + 1) if prior > 0 else None
+        booked.update(_former_journal_net_debit(conn, accounts, start, as_of_date))
+    rows: dict[str, Decimal] = {}
+    for account, amount in derived.items():
+        left = amount
+        if amount > zero:
+            left = amount - min(max(-booked.get(account, zero), zero), amount)
+        if left != zero:
+            rows[account] = left
+    return rows
 
-    netted: dict[str, Decimal] = {}
-    for account, derived in totals.items():
-        remaining = derived
-        if derived > Decimal("0"):
-            booked_credit = -booked.get(account, Decimal("0"))
-            remaining = derived - min(max(booked_credit, Decimal("0")), derived)
-        if remaining != Decimal("0"):
-            netted[account] = remaining
-    return netted
+
+def _former_accumulated_charges(conn: Connection, year: int) -> dict[str, Decimal]:
+    """The ledger's former ``AMO`` credits of an exercise, per accumulated account.
+
+    ``max(0, planned − booked credit)`` over the exercise, with the register's charge of
+    the year planned (the last months of an asset sold in it included).
+    """
+    start, end = load_closing(conn).bounds(year)
+    zero = Decimal("0")
+    planned: dict[str, Decimal] = {}
+    for d in depreciation_for_period(conn, start, end):
+        planned[d.accumulated_account] = planned.get(d.accumulated_account, zero) + d.expense
+    booked = _former_journal_net_debit(conn, planned.keys(), start, end)
+    return {
+        account: max(zero, amount - max(zero, -booked.get(account, zero)))
+        for account, amount in sorted(planned.items())
+    }
 
 
 @dataclass(frozen=True)

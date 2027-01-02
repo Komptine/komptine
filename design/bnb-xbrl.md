@@ -331,7 +331,7 @@ Two guards are all-or-nothing — `_gl_accum_balance` returns None when the acco
 
 ## A disposed asset leaves the note's closing accumulated depreciation
 
-`fixed_assets.accumulated_depreciation` is **FROZEN, not zeroed, at the disposal year** (a sold asset stops depreciating). Summed into `closing_depr` unconditionally, beside the disposal column (`depr_disposed`), it would keep the disposed asset's accumulated in the closing balance, and the note's NBV would understate the balance sheet — whose derived layer excludes disposed assets outright — by exactly the reprise.
+`fixed_assets.accumulated_depreciation` is **FROZEN, not zeroed, at the disposal year** (a sold asset stops depreciating). Summed into `closing_depr` unconditionally, beside the disposal column (`depr_disposed`), it would keep the disposed asset's accumulated in the closing balance, and the note's NBV would understate the balance sheet — where the entry of the sale has taken it off — by exactly the reprise.
 
 **Rule:** an asset disposed inside the fiscal window contributes its **at-disposal** accumulated (`accumulated_depreciation(asset, year)`, which the freeze makes include the disposal-year pro-rata charge) to `depr_disposed` and **nothing** to `closing_depr`; `depr_charged` keeps the pro-rata charge, so the per-asset identity `closing = opening + charged − disposed` foots to zero and the CBSO assertion `22/27 = 8199 + 8259 − 8329` holds. The *opening* accumulated would be right for a Jan-1 disposal only.
 
@@ -472,6 +472,12 @@ EXACT figures sections 6.1.1/6.1.2 emit (register costs netted by the B/S's own 
 different quantity — and asserts the CBSO legal footings (21 = 8059 − 8129, 22/27 = 8199 + 8259 −
 8329) against the computed balance sheet, per audited year or (globally) every exercise still open
 for BNB filing (severity **error**).
+
+It foots rubric totals, so it cannot see one asset's depreciation on another's account within
+22/27 (2409 against 2609, rubrics 24 and 26). `audit._check_fixed_asset_register_vs_balance_sheet`
+compares each account of the register instead, for a sole proprietor too, with the note's own VAT
+attribution (`bnb.fa_vat_by_asset`), and stops the close (`design/core-principles.md`, « The entry
+of a sale takes off all of the depreciation »).
 
 The register-coverage check cannot catch this class: it is debit-only and tolerates a
 recoverable-VAT-wide band. Its booking-time sibling `_check_class2_credits_without_register_event`
