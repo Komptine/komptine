@@ -602,6 +602,43 @@ def test_cli_records_the_closing_date(tmp_path, monkeypatch):
     assert done.exit_code == 0 and "financial_year_end: — → 06-30" in done.output
 
 
+# --- komptine's VAT filing: quarters read by exercise -------------------------------------
+
+
+def _vat_filing_from(conn, start: str, end: str | None = None):
+    from komptine.vat_filing import enable_vat_filing, end_vat_filing
+
+    enable_vat_filing(conn, start=start, basis="komptine files", username="test")
+    if end is not None:
+        end_vat_filing(conn, from_quarter=end, basis="an accountant files", username="test")
+    conn.commit()
+
+
+def test_the_end_of_the_vat_filing_does_not_move_into_a_closed_exercise(june_db):
+    """2025-Q4 belongs to exercise 2026 (July 2025 to June 2026): its engine stays."""
+    from komptine.vat_filing import end_vat_filing
+    from komptine.year_close import close_year
+
+    _vat_filing_from(june_db, "2025-Q3", end="2026-Q1")
+    close_year(june_db, 2026, "test", force_warnings=True)
+
+    with pytest.raises(ValidationError, match="2026 is closed"):
+        end_vat_filing(june_db, from_quarter="2025-Q4", basis="moved earlier", username="test")
+    with pytest.raises(ValidationError, match="2026 is closed"):
+        end_vat_filing(june_db, from_quarter="2026-Q2", basis="moved later", username="test")
+
+
+def test_the_vat_filing_starts_after_a_closed_exercise_in_the_same_calendar_year(june_db):
+    """Exercise 2025 ends on 30 June 2025: from 2025-Q3 on, no quarter of it changes engine."""
+    from komptine.vat_filing import enable_vat_filing, filing_mode
+
+    _close_2025(june_db)
+    with pytest.raises(ValidationError, match="2025 is closed"):
+        enable_vat_filing(june_db, start="2025-Q2", basis="komptine files", username="test")
+    _vat_filing_from(june_db, "2025-Q3")
+    assert filing_mode(june_db).start == (2025, 3)
+
+
 # --- the year end of an exercise closing on 30 June ---------------------------------------
 
 
