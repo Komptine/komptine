@@ -176,8 +176,9 @@ def override_matched_documents(conn: Connection, bank_tx_id: int) -> frozenset[s
     and answers only while the document is still dated in that exercise and that filing
     still stands. A withdrawn and recorded again filing, or a document dated since into
     another exercise, needs a new decision. An override recorded before it kept those
-    two answers only for a filing recorded before it. A document matched while its year
-    was open carries no decision at all.
+    two answers only for a filing recorded in an earlier second than itself (its time is
+    to the second: within the same one, which came first is unknown). A document matched
+    while its year was open carries no decision at all.
     """
     rows = conn.execute(
         "SELECT a.created_at, a.changes, d.document_date FROM audit_log a "
@@ -205,7 +206,9 @@ def override_matched_documents(conn: Connection, bank_tx_id: int) -> frozenset[s
                 changes["filing"] or {}
             ).get("new") == stamp
         else:
-            decided = _second(row["created_at"]) >= _second(stamp)
+            # To the second only: the same second cannot tell which came first, and only a
+            # decision surely given after the filing answers for it.
+            decided = _second(row["created_at"]) > _second(stamp)
         if decided:
             documents.add(str(document_id))
     return frozenset(documents)

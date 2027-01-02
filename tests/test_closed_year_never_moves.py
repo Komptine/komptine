@@ -11,6 +11,7 @@ its snapshot, or the write moves nothing and goes through.
 
 from __future__ import annotations
 
+import datetime
 import json
 import re
 import sqlite3
@@ -1040,6 +1041,53 @@ def test_an_override_recorded_before_its_filing_was_named_answers_for_none_after
         says="BNB-filed year 2025 reads that document's VAT",
         year=2025,
     )
+
+
+def an_older_override_of_filed_2024(conn, created_at):
+    """2024 filed, a late invoice matched by the override, its row in the older form."""
+    profitable_2024(conn)
+    close(conn)
+    mark_bnb_filed(conn, 2024, WHO)
+    document(conn, "late", "2024-12-15", "121.00")
+    payment = movement(conn, "2025-01-15", "-121.00")
+    manual_match(conn, payment, "late", allow_filed_year=True, username=WHO, reason="late invoice")
+    (row,) = conn.execute("SELECT id, changes FROM audit_log WHERE action = 'filed_year_override'")
+    older = {
+        k: v for k, v in json.loads(row["changes"]).items() if k not in ("filed_year", "filing")
+    }
+    filed_at = conn.execute("SELECT bnb_filed_at FROM annual_filings WHERE year = 2024").fetchone()
+    conn.execute(
+        "UPDATE audit_log SET changes = ?, created_at = ? WHERE id = ?",
+        (json.dumps(older), created_at(str(filed_at[0])), row["id"]),
+    )
+    conn.commit()
+    return payment
+
+
+def test_an_older_override_of_the_filing_s_own_second_answers_for_nothing(world):
+    """Recorded to the second: in the filing's own second, which came first is unknown."""
+    conn, _, _ = world
+    payment = an_older_override_of_filed_2024(conn, lambda filed: filed[:19].replace("T", " "))
+
+    refused(
+        conn,
+        lambda: book_bank_transaction(conn, payment, "6120"),
+        says="BNB-filed year 2024 reads that document's VAT",
+    )
+
+
+def test_an_older_override_of_a_later_second_answers_for_its_filing(world):
+    conn, _, _ = world
+
+    def a_minute_later(filed: str) -> str:
+        moment = datetime.datetime.fromisoformat(filed) + datetime.timedelta(minutes=1)
+        return moment.strftime("%Y-%m-%d %H:%M:%S")
+
+    payment = an_older_override_of_filed_2024(conn, a_minute_later)
+    book_bank_transaction(conn, payment, "6120")
+    conn.commit()
+    moved = {d["account_or_grid"] for d in integrity_check(conn, 2024)["diffs"]}
+    assert "grid_59" in moved  # the superuser's decision: the deposited year now deducts it
 
 
 def test_a_payment_matched_before_the_filing_is_not_booked_into_the_filed_year(world):
