@@ -121,13 +121,25 @@ class FilingMode:
         )
 
 
+def _well_formed_quarter(text: str | None) -> tuple[int, int] | None:
+    """``text`` as ``(year, quarter)`` when it is written like 2026-Q3, whatever the year."""
+    match = re.fullmatch(r"(\d{4})-Q([1-4])", str(text or "").strip())
+    return None if match is None else (int(match.group(1)), int(match.group(2)))
+
+
 def parse_quarter(text: str) -> tuple[int, int]:
-    match = re.fullmatch(r"(\d{4})-Q([1-4])", text.strip())
-    if not match:
+    quarter = _well_formed_quarter(text)
+    if quarter is None:
         raise ValidationError(f"{text!r} is not a quarter like 2026-Q3")
-    year = int(match.group(1))
-    check_vat_year(year)  # 0000-Q1 is well formed, and no VAT year
-    return year, int(match.group(2))
+    check_vat_year(quarter[0])  # 0000-Q1 is well formed, and no VAT year
+    return quarter
+
+
+#: What to do about a stored quarter that no longer reads (:func:`repair_vat_filing`).
+_REPAIR = (
+    "record the quarters {product} prepares the returns for with `komptine vat repair-filing"
+    " --start <year>-Q<n> [--end <year>-Q<n>] --basis … --username …`"
+)
 
 
 def filing_mode(conn: Connection) -> FilingMode | None:
@@ -150,11 +162,21 @@ def filing_mode(conn: Connection) -> FilingMode | None:
     settings = {r["key"]: r["value"] for r in rows}
     if settings.get("vat_filing") != "quarter":
         return None
-    end = settings.get("vat_filing_end")  # absent until end_vat_filing records one
-    return FilingMode(
-        start=parse_quarter(settings["vat_filing_start"]),
-        end=None if end is None else parse_quarter(end),
-    )
+    quarters = {}
+    for key in ("vat_filing_start", "vat_filing_end"):
+        value = settings.get(key)  # the end is absent until end_vat_filing records one
+        if value is None and key == "vat_filing_end":
+            quarters[key] = None
+            continue
+        try:
+            quarters[key] = parse_quarter(str(value))
+        except ValidationError as exc:
+            # Stored before its writers checked the year (1900-Q4), or as given by
+            # PUT /company-info before it refused these keys.
+            raise ValidationError(
+                f"company_info.{key} is {value!r}: {exc}; " + _REPAIR.format(product=display_name())
+            ) from exc
+    return FilingMode(start=quarters["vat_filing_start"], end=quarters["vat_filing_end"])
 
 
 def _quarter_label(quarter: tuple[int, int]) -> str:
@@ -555,6 +577,122 @@ def disable_vat_filing(conn: Connection, *, basis: str, username: str) -> Filing
         changes["vat_filing_end"] = {"old": current.end_label, "new": None}
     log_audit(conn, username, "disable", "company_info", "vat_filing", changes)
     return current
+
+
+def repair_vat_filing(
+    conn: Connection, *, start: str, end: str | None, basis: str, username: str
+) -> FilingMode:
+    """Replace the stored quarters of komptine's VAT filing that no longer read; audited.
+
+    A quarter the writers accepted before they checked its year (1900-Q4, 9999-Q2), or a
+    value ``PUT /company-info`` stored as given before it refused these keys, leaves
+    :func:`filing_mode` unreadable, and every writer reads the current mode first: none of
+    them could correct it. This one is refused while the mode reads (:func:`enable_vat_filing`,
+    :func:`end_vat_filing` and :func:`disable_vat_filing` change it then), and checks the
+    replacement on its own: each quarter well formed and a VAT year, the end after the start,
+    the company quarterly; every quarter komptine exported, filed or regularised still its
+    own; no return filed outside komptine among the quarters it will prepare; and no closed
+    exercise among the quarters whose engine changes. The stored quarters count there where
+    they are written like a quarter (1900-Q4 covered every quarter from 1900 on); an
+    unreadable one counts from the new start on. The caller commits.
+    """
+    if not username.strip():
+        raise ValidationError("repairing VAT filing needs a username (audited)")
+    if not basis.strip():
+        raise ValidationError("repairing VAT filing needs a basis (who files, from when)")
+    try:
+        filing_mode(conn)
+    except ValidationError as exc:
+        problem = str(exc)
+    else:
+        raise ValidationError(
+            f"{display_name()}'s VAT filing reads as stored: nothing to repair. Change it with"
+            " `komptine vat enable-filing`, `vat end-filing` or `vat disable-filing`"
+        )
+    new_start = parse_quarter(start)
+    new_end = None if end is None else parse_quarter(end)
+    if new_end is not None and new_end <= new_start:
+        raise ValidationError(
+            f"the end {_quarter_label(new_end)} must come after the start"
+            f" {_quarter_label(new_start)}"
+        )
+    _refuse_other_regime(conn)
+    last = None if new_end is None else _previous_quarter(new_end)
+    for table, what in (
+        ("vat_filings", "filed"),
+        ("vat_exports", "exported"),
+        ("vat_regularisations", "regularised"),
+    ):
+        for row in conn.execute(
+            f"SELECT DISTINCT year, period FROM {table} WHERE period_type = 'quarter'"
+            " ORDER BY year, period"
+        ).fetchall():
+            quarter = (row["year"], row["period"])
+            if quarter < new_start or (last is not None and quarter > last):
+                raise ValidationError(
+                    f"{display_name()} {what} {_quarter_label(quarter)}: the quarters it prepares"
+                    " must include it"
+                )
+    elsewhere = _filed_elsewhere_from(conn, new_start, last)
+    if elsewhere is not None:
+        raise ValidationError(
+            f"the return of {elsewhere} was filed outside {display_name()}: its quarters cannot"
+            f" include it"
+        )
+    stored = {
+        r["key"]: r["value"]
+        for r in conn.execute(
+            "SELECT key, value FROM company_info"
+            " WHERE key IN ('vat_filing_start', 'vat_filing_end')"
+        ).fetchall()
+    }
+    old_start = _well_formed_quarter(stored.get("vat_filing_start"))
+    old_end = _well_formed_quarter(stored.get("vat_filing_end"))
+    if "vat_filing_end" in stored and old_end is None:
+        old_end = new_start  # unreadable: whatever it meant, read from the new start on
+    changing: list[tuple[tuple[int, int], tuple[int, int] | None]] = []
+    if old_start is None:
+        changing.append((new_start, None))
+    elif old_start != new_start:
+        changing.append((min(old_start, new_start), _previous_quarter(max(old_start, new_start))))
+    if old_end != new_end:
+        ends = [q for q in (old_end, new_end) if q is not None]
+        upper = None if None in (old_end, new_end) else _previous_quarter(max(ends))
+        changing.append((min(ends), upper))
+    for first, upto in changing:
+        closed = _closed_year_among(conn, first, upto)
+        if closed is not None:
+            raise ValidationError(
+                f"{closed} is closed: its quarters keep the engine they were closed with, so"
+                f" {display_name()}'s filing cannot change over them until it is reopened"
+            )
+    label = _quarter_label(new_start)
+    for key, value in (("vat_filing", "quarter"), ("vat_filing_start", label)):
+        conn.execute("INSERT OR REPLACE INTO company_info (key, value) VALUES (?, ?)", (key, value))
+    if new_end is None:
+        conn.execute("DELETE FROM company_info WHERE key = 'vat_filing_end'")
+    else:
+        conn.execute(
+            "INSERT OR REPLACE INTO company_info (key, value) VALUES ('vat_filing_end', ?)",
+            (_quarter_label(new_end),),
+        )
+    log_audit(
+        conn,
+        username,
+        "repair",
+        "company_info",
+        "vat_filing",
+        {
+            "vat_filing_start": {"old": stored.get("vat_filing_start"), "new": label},
+            "vat_filing_end": {
+                "old": stored.get("vat_filing_end"),
+                "new": None if new_end is None else _quarter_label(new_end),
+            },
+            "unreadable": {"old": problem, "new": None},
+            "basis": {"old": None, "new": basis.strip()},
+        },
+    )
+    return FilingMode(start=new_start, end=new_end)
 
 
 # ---------------------------------------------------------------------------

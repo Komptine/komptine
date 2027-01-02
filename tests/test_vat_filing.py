@@ -874,6 +874,95 @@ def connect(tmp_path, monkeypatch):
     return _connect
 
 
+def _stored(conn, **values):
+    """Quarters as a version that did not check them stored them (or PUT /company-info)."""
+    conn.execute(
+        "INSERT OR REPLACE INTO company_info (key, value) VALUES ('vat_filing', 'quarter')"
+    )
+    for key, value in values.items():
+        conn.execute("INSERT OR REPLACE INTO company_info (key, value) VALUES (?, ?)", (key, value))
+    conn.commit()
+
+
+@pytest.mark.parametrize("stored", ["1900-Q4", "9999-Q2", "Q3 2026"])
+def test_a_stored_quarter_that_no_longer_reads_is_repaired(db_conn, stored):
+    """Stored before the writers checked the year, or as given by the company-info route:
+    every writer read the mode first and refused, so none could correct it. The repair
+    checks the new quarters on their own, and is audited with the value it replaces."""
+    from komptine.vat_filing import disable_vat_filing, end_vat_filing, repair_vat_filing
+
+    _stored(db_conn, vat_filing_start=stored)
+    for write in (
+        lambda: enable_vat_filing(db_conn, start="2026-Q1", basis="fix", username="t"),
+        lambda: end_vat_filing(db_conn, from_quarter="2027-Q1", basis="fix", username="t"),
+        lambda: disable_vat_filing(db_conn, basis="fix", username="t"),
+    ):
+        with pytest.raises(ValidationError, match="komptine vat repair-filing"):
+            write()
+
+    with pytest.raises(ValidationError, match="a VAT year from"):
+        repair_vat_filing(db_conn, start="1900-Q4", end=None, basis="fix", username="t")
+    mode = repair_vat_filing(
+        db_conn, start="2026-Q1", end=None, basis="we file from 2026", username="t"
+    )
+    db_conn.commit()
+    assert filing_mode(db_conn) == mode and mode.start == (2026, 1)
+    changes = json.loads(
+        db_conn.execute(
+            "SELECT changes FROM audit_log WHERE action = 'repair' AND entity_id = 'vat_filing'"
+        ).fetchone()["changes"]
+    )
+    assert changes["vat_filing_start"] == {"old": stored, "new": "2026-Q1"}
+    with pytest.raises(ValidationError, match="nothing to repair"):
+        repair_vat_filing(db_conn, start="2026-Q2", end=None, basis="fix", username="t")
+
+
+def test_the_repair_never_moves_a_closed_year_or_a_quarter_komptine_prepared(db_conn):
+    """1900-Q4 covered every quarter: a closed 2024 keeps its engine, and so does a quarter
+    komptine regularised. A start that leaves both as they were is taken."""
+    from komptine.vat_filing import repair_vat_filing
+    from komptine.year_close import close_year
+
+    enable_vat_filing(db_conn, start="2024-Q1", basis="test company", username="t")
+    db_conn.commit()
+    close_year(db_conn, 2024, closed_by="t", force_warnings=True)
+    reg = add_regularisation(
+        db_conn, 2025, 3, grid="61", amount=Decimal("10.00"), basis="a correction", username="t"
+    )
+    db_conn.commit()
+    _stored(db_conn, vat_filing_start="1900-Q4")
+
+    with pytest.raises(ValidationError, match="2024 is closed"):
+        repair_vat_filing(db_conn, start="2025-Q1", end=None, basis="fix", username="t")
+    with pytest.raises(ValidationError, match="regularised 2025-Q3"):
+        repair_vat_filing(db_conn, start="2024-Q1", end="2025-Q3", basis="fix", username="t")
+    repair_vat_filing(db_conn, start="2024-Q1", end=None, basis="fix", username="t")
+    db_conn.commit()
+    assert filing_mode(db_conn).start == (2024, 1)
+    assert reg.id
+
+
+def test_the_cli_repairs_the_filing(connect):
+    conn = connect()
+    _stored(conn, vat_filing_start="1900-Q4")
+    conn.close()
+    result = CliRunner().invoke(
+        main,
+        [
+            "vat",
+            "repair-filing",
+            "--start",
+            "2026-Q1",
+            "--basis",
+            "we file from 2026",
+            "--username",
+            "t",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert "from 2026-Q1" in result.output
+
+
 @pytest.mark.parametrize("quarter", ["0000-Q1", "1900-Q4", "9999-Q2"])
 def test_a_quarter_outside_the_vat_years_is_refused(db_conn, quarter):
     """Well formed but no VAT year: refused as such, never a crash (HTTP 500)."""

@@ -1847,11 +1847,26 @@ def load_constituted_before(conn: Connection) -> str | None:
 
 
 @holds("Recording this tax decision", filed_way_out=FILED_PROVISION_WAY_OUT)
+def _stored_as_written(conn: Connection, key: str) -> str | None:
+    """A start-date key as stored, read or not: what its writer replaces.
+
+    ``PUT /company-info`` stored these keys as given before it went through their writers
+    (« 19/08/2025 »). Their loaders refuse such a value, and the writers that correct it read
+    the previous value for the audit only: they read it as it is written, and check the
+    replacement on its own.
+    """
+    row = conn.execute("SELECT value AS v FROM company_info WHERE key = ?", (key,)).fetchone()
+    if row is None or not str(row["v"] or "").strip():
+        return None
+    return str(row["v"]).strip()
+
+
 def save_constituted_before(conn: Connection, before: str, *, basis: str, username: str) -> None:
     """Record that the company was constituted strictly before ``before``, audited.
 
     ``basis`` (where the bound comes from — KBO, statutes) and ``username``
     are mandatory; the basis lives in the audit log, the key holds the date.
+    It replaces a stored value its loader refuses (:func:`_stored_as_written`).
     """
     from komptine.audit import log_audit
 
@@ -1859,7 +1874,7 @@ def save_constituted_before(conn: Connection, before: str, *, basis: str, userna
     if not who or not ground:
         raise ValueError("constituted_before requires a username and a basis")
     datetime.date.fromisoformat(before)
-    previous = load_constituted_before(conn)
+    previous = _stored_as_written(conn, CONSTITUTED_BEFORE_KEY)
     conn.execute(
         "INSERT OR REPLACE INTO company_info (key, value) VALUES (?, ?)",
         (CONSTITUTED_BEFORE_KEY, before),
@@ -1881,6 +1896,8 @@ def save_constitution_date(conn: Connection, date: str, *, basis: str, username:
     ``basis`` (the deed, the KBO extract) and ``username`` are mandatory. An
     exact date supersedes any ``constituted_before`` bound, which is removed
     in the same audited write so the company carries one answer, not two.
+    It replaces a stored value its loader refuses, and a stored bound that is no
+    date bounds nothing (:func:`_stored_as_written`).
     """
     from komptine.audit import log_audit
 
@@ -1888,9 +1905,13 @@ def save_constitution_date(conn: Connection, date: str, *, basis: str, username:
     if not who or not ground:
         raise ValueError("constitution_date requires a username and a basis")
     datetime.date.fromisoformat(date)
-    previous = load_constitution_date(conn)
-    bound = load_constituted_before(conn)
-    if bound is not None and date >= bound:
+    previous = _stored_as_written(conn, "constitution_date")
+    bound = _stored_as_written(conn, CONSTITUTED_BEFORE_KEY)
+    try:
+        readable = bound is not None and bool(datetime.date.fromisoformat(bound))
+    except ValueError:
+        readable = False
+    if readable and date >= bound:
         raise ValueError(
             f"constitution date {date} contradicts the recorded bound « before {bound} »"
         )

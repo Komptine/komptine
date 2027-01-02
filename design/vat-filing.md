@@ -58,6 +58,19 @@ recorded. `end_vat_filing` is refused:
 - when a year whose quarters change engine is closed;
 - moving the end later over a return recorded outside komptine.
 
+**A stored quarter that no longer reads.** The writers accepted a well-formed quarter outside
+the VAT years (1900-Q4, 9999-Q2) until they checked its year, and `PUT /company-info` stored
+these keys as given until it refused them. Such a value leaves `filing_mode` unreadable, and
+every writer above reads the current mode first, so none of them could correct it: the error now
+names the way out, the audited `vat_filing.repair_vat_filing` (`vat repair-filing --start
+<year>-Q<n> [--end <year>-Q<n>] --basis … --username …`, no API route). It is refused while the
+mode reads, and checks the replacement on its own: each quarter a VAT year, the end after the
+start, the company quarterly; every quarter komptine exported, filed or regularised still its
+own; no return filed outside komptine among the quarters it will prepare; no closed exercise among
+the quarters whose engine changes. A stored quarter written like one counts there as it reads
+(1900-Q4 covered every quarter from 1900 on); an unreadable one, from the new start on. The audit
+row keeps the values it replaced.
+
 **Which year a quarter belongs to.** A snapshot names an exercise, a quarter a calendar year.
 A year of a long first exercise counts as closed once the exercise is deposited, though only its
 last year has a snapshot.
