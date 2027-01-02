@@ -370,6 +370,93 @@ def test_the_origin_of_the_closing_links_written_before_it_is_recorded(db_conn):
     assert closing_entry != later
 
 
+def _migrate_origins(conn) -> dict:
+    """Run migrations/508 on a database of the version before it, all written in one second."""
+    from komptine.db import apply_migration, shipped_path
+
+    second = "2026-01-05 10:00:00"
+    conn.execute("UPDATE entry_document_links SET origin = NULL, created_at = ?", (second,))
+    conn.execute("UPDATE audit_log SET created_at = ?", (second,))
+    conn.execute("UPDATE entry_deletions SET deleted_at = ?", (second,))
+    conn.commit()
+    sql = (shipped_path("migrations") / "508_entry_link_origin.sql").read_text(encoding="utf-8")
+    apply_migration(conn, "508_entry_link_origin.sql", sql)
+    return dict(conn.execute("SELECT document_id, origin FROM entry_document_links").fetchall())
+
+
+@pytest.mark.parametrize("by_hand", [True, False], ids=["audited", "unaudited"])
+def test_a_reused_entry_id_linked_in_the_same_second_is_not_a_closing_link(db_conn, by_hand):
+    """The closing entry deleted, its id given to a manual booking of the same invoice, linked,
+    all in one second, then the upgrade: the manual link is an ordinary one."""
+    from komptine import open_items
+    from komptine.audit import log_audit
+    from komptine.journal import delete_entry_by_hand, delete_journal_entry
+
+    _calendar_trade(db_conn)
+    ((_doc, closing_entry),) = open_items.book_unpaid(db_conn, 2025, username="test").booked
+    if by_hand:  # audited: the API's DELETE and its link route
+        delete_entry_by_hand(db_conn, closing_entry, username="test", reason="booked by hand")
+    else:  # a writer that leaves only its entry_deletions row
+        delete_journal_entry(db_conn, closing_entry, "rebooked", deleted_by="test")
+    manual = _book(db_conn, "2025-06-10", "400", "703", "1210.00")
+    assert manual == closing_entry  # the id is given again
+    db_conn.execute(
+        "INSERT INTO entry_document_links (entry_id, document_id, allocated_amount, vat_date) "
+        "VALUES (?, 's1', '1210.00', '2025-06-10')",
+        (manual,),
+    )
+    if by_hand:
+        log_audit(
+            db_conn,
+            "test",
+            "create",
+            "entry_document_link",
+            manual,
+            {"entry_id": {"old": None, "new": manual}, "document_id": {"old": None, "new": "s1"}},
+        )
+
+    assert _migrate_origins(db_conn) == {"s1": None}
+    assert open_items.closing_link_hold(db_conn, manual, "s1") is None
+    _change_closing(db_conn, "06-30")
+    assert load_company(db_conn)["financial_year_end"] == "06-30"
+
+
+def test_a_closing_link_unlinked_and_linked_again_in_the_same_second_is_an_ordinary_one(db_conn):
+    """The link the human wrote again is theirs: a fresh database records no origin for it."""
+    from komptine import open_items
+    from komptine.audit import log_audit
+
+    _calendar_trade(db_conn)
+    ((_doc, closing_entry),) = open_items.book_unpaid(db_conn, 2025, username="test").booked
+    db_conn.execute("DELETE FROM entry_document_links")
+    log_audit(
+        db_conn,
+        "test",
+        "delete",
+        "entry_document_link",
+        closing_entry,
+        {
+            "entry_id": {"old": closing_entry, "new": None},
+            "document_id": {"old": "s1", "new": None},
+        },
+    )
+    db_conn.execute(
+        "INSERT INTO entry_document_links (entry_id, document_id, allocated_amount, vat_date) "
+        "VALUES (?, 's1', '1210.00', '2025-06-10')",
+        (closing_entry,),
+    )
+    assert _migrate_origins(db_conn) == {"s1": None}
+
+
+def test_a_closing_link_of_the_same_second_keeps_its_origin(db_conn):
+    """Nothing after book_unpaid touched its entry or its link: the origin is recorded."""
+    from komptine import open_items
+
+    _calendar_trade(db_conn)
+    open_items.book_unpaid(db_conn, 2025, username="test")
+    assert _migrate_origins(db_conn) == {"s1": "book_unpaid"}
+
+
 def test_an_invoice_booked_by_hand_does_not_hold_the_closing_date(db_conn):
     """An OD on 604 / 440 linked to its supplier invoice is an ordinary booking, not a year end."""
     _calendar_trade(db_conn)
