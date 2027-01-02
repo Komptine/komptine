@@ -156,14 +156,36 @@ def _differences(conn: Connection, year: int) -> dict:
     }
 
 
+class _Unfrozen(dict):
+    """A locked year with no snapshot of its own, read before the write."""
+
+
+def _vat_figures(conn: Connection, year: int) -> dict:
+    """The grids of the VAT returns of ``year``'s quarters, as they read now.
+
+    What a locked year with no snapshot of its own is judged by: a year of a long
+    first exercise, whose deposit and snapshot are its last year's. That snapshot
+    holds the exercise's result and balance sheet, but only its last year's
+    quarters, while a document of the earlier year reads in its own quarter.
+    """
+    from komptine.vat import compute_vat_return
+
+    figures = {}
+    for vat_year, quarter in load_closing(conn).quarters_ending_in(year):
+        for grid, value in compute_vat_return(conn, vat_year, quarter).grids.items():
+            figures[(f"vat_{vat_year}_Q{quarter}", f"grid_{grid}")] = str(value)
+    return figures
+
+
 def _judged_now(conn: Connection, watched: dict[int, str], action: str) -> dict[int, dict]:
     """The differences of each watched year that can be judged, before the write.
 
-    A locked year with no snapshot (a deposit recorded for a year never closed here)
-    has nothing to be compared with. A year whose figures cannot be computed now
-    cannot be judged either, and refusing every write for it would also refuse the
-    one that repairs it: it is left out, and logged, as its integrity check already
-    shows the cause.
+    A locked year with no snapshot of its own (a year of a long first exercise, or a
+    deposit recorded for a year never closed here) is judged by its VAT returns, which
+    must read the same after the write (:func:`_vat_figures`). A year whose figures
+    cannot be computed now cannot be judged either, and refusing every write for it
+    would also refuse the one that repairs it: it is left out, and logged, as its
+    integrity check already shows the cause.
     """
     snapshots = {
         row[0]
@@ -173,10 +195,12 @@ def _judged_now(conn: Connection, watched: dict[int, str], action: str) -> dict[
     }
     before = {}
     for year in sorted(watched):
-        if year not in snapshots:
-            continue
         try:
-            before[year] = _differences(conn, year)
+            before[year] = (
+                _differences(conn, year)
+                if year in snapshots
+                else _Unfrozen(_vat_figures(conn, year))
+            )
         except KomptineError as exc:
             logger.warning(
                 "%s: %s year %s cannot be compared with its snapshot (%s); not judged",
@@ -424,6 +448,20 @@ def _judge(conn: Connection, before: dict, action: str, filed_way_out: str | Non
         if lock is None:
             continue  # reopened by this write: the year is open, and moves freely
         way_out = _way_out(lock, year, filed_way_out)
+        if isinstance(was, _Unfrozen):
+            now = _vat_figures(conn, year)
+            moved = sorted(
+                (key for key in set(now) | set(was) if now.get(key) != was.get(key)),
+                key=_telling_first,
+            )
+            if moved:
+                more = f" ({len(moved) - 1} more figures move with it)" if len(moved) > 1 else ""
+                raise ValidationError(
+                    f"{action} would change {lock} year {year}: {_figure(*moved[0])} would "
+                    f"read {now.get(moved[0], '0')} where it reads {was.get(moved[0], '0')}"
+                    f"{more}. {way_out}"
+                )
+            continue
         try:
             now = _differences(conn, year)
         except KomptineError as exc:

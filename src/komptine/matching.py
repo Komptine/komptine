@@ -37,8 +37,8 @@ from komptine.journal import (
 from komptine.locked_years import holds, years_read_through
 from komptine.utils import StructuredComm
 from komptine.year_close import (
+    bnb_filed_calendar_years,
     check_year_closed_for_date,
-    is_bnb_filed,
     lock_way_out,
     reopen_year,
     year_lock,
@@ -651,7 +651,9 @@ def check_document_year_not_filed(
     retroactively changes the filed year's figures at read time.  Documents
     without a parseable date are not blocked (there is nothing to recognise
     retroactively against).  ``allow_filed_year=True`` skips the check for
-    deliberate, documented corrections.
+    deliberate, documented corrections. A year of a long first exercise is filed
+    with it, though the deposit is recorded under its last year: the document's VAT
+    return period reads the payment all the same.
     """
     if allow_filed_year:
         return
@@ -660,7 +662,7 @@ def check_document_year_not_filed(
     if doc_year is None:
         return
     tx_year = closing.year_of(tx_date)
-    if doc_year != tx_year and is_bnb_filed(conn, doc_year):
+    if doc_year != tx_year and doc_year in bnb_filed_calendar_years(conn):
         raise ValidationError(
             f"Document {document_id} is dated {doc_date}, in BNB-filed year "
             f"{doc_year}, while bank transaction {bank_tx_id} is dated {tx_date}: "
