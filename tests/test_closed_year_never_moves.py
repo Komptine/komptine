@@ -46,7 +46,7 @@ from komptine.entities import (
     link_documents_to_entities,
     merge_entities,
 )
-from komptine.exceptions import KomptineError, YearClosedError
+from komptine.exceptions import KomptineError, ValidationError, YearClosedError
 from komptine.implied_vat import set_implied_vat
 from komptine.journal import (
     JournalEntryLine,
@@ -65,7 +65,13 @@ from komptine.matching import (
 from komptine.positions import create_position, void_position
 from komptine.reports import profit_and_loss
 from komptine.vat import compute_vat_return
-from komptine.vat_filing import add_regularisation, delete_regularisation, enable_vat_filing
+from komptine.vat_filing import (
+    add_regularisation,
+    delete_regularisation,
+    enable_vat_filing,
+    end_vat_filing,
+    filing_mode,
+)
 from komptine.year_close import (
     close_year,
     create_integrity_waiver,
@@ -1471,6 +1477,45 @@ def test_a_document_moved_into_a_deposited_long_exercise_s_first_year_is_refused
     )
     day = conn.execute("SELECT document_date FROM documents WHERE id = 'jan'").fetchone()[0]
     assert day == "2025-01-05"
+
+
+def test_a_reclassification_in_a_deposited_long_exercise_s_first_year_is_refused(world):
+    """The deposit's turnover holds 2023's sales: moving them from 700 to 740 changes it."""
+    conn, _, _ = world
+    add_account(conn, "7400", "Other operating income", "income")
+    conn.execute(
+        "INSERT INTO company_info (key, value) VALUES ('pnl_year_groups', '[[2023, 2024]]')"
+    )
+    conn.commit()
+    document(conn, "s23", "2023-06-01", "121.00", grid="03", kind="sale_invoice")
+    receipt = movement(conn, "2023-06-10", "121.00")
+    manual_match(conn, receipt, "s23", username=WHO)
+    book_bank_transaction(conn, receipt, "7000")
+    profitable_2024(conn)
+    close(conn)
+    mark_bnb_filed(conn, 2024, WHO)
+    conn.commit()
+
+    refused(
+        conn,
+        lambda: entry(conn, "2023-12-31", [("7000", "100.00", "0"), ("7400", "0", "100.00")]),
+        says="would change BNB-filed year 2023",
+    )
+
+
+def test_komptine_s_vat_filing_may_not_end_within_a_deposited_long_exercise(world):
+    """2023 has no snapshot, but it was deposited with 2024: its quarters keep their engine."""
+    conn, _, _ = world
+    conn.execute("INSERT INTO company_info (key, value) VALUES ('vat_regime', 'quarterly')")
+    enable_vat_filing(conn, start="2023-Q1", basis="komptine files", username=WHO)
+    end_vat_filing(conn, from_quarter="2024-Q1", basis="an accountant files", username=WHO)
+    conn.commit()
+    a_long_exercise_deposited_on_its_last_year(conn)
+
+    with pytest.raises(ValidationError, match="2023 is closed"):
+        end_vat_filing(conn, from_quarter="2023-Q4", basis="earlier", username=WHO)
+    conn.rollback()
+    assert filing_mode(conn).end == (2024, 1)
 
 
 # --- the invoice basis: a document is read for its date alone ------------------------------

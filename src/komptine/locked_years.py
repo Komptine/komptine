@@ -160,18 +160,28 @@ class _Unfrozen(dict):
     """A locked year with no snapshot of its own, read before the write."""
 
 
-def _vat_figures(conn: Connection, year: int) -> dict:
-    """The grids of the VAT returns of ``year``'s quarters, as they read now.
+def _year_figures(conn: Connection, year: int) -> dict:
+    """``year``'s figures as they read now: its result by account, its balance sheet at
+    its end, the grids of its quarters' VAT returns.
 
     What a locked year with no snapshot of its own is judged by: a year of a long
     first exercise, whose deposit and snapshot are its last year's. That snapshot
-    holds the exercise's result and balance sheet, but only its last year's
-    quarters, while a document of the earlier year reads in its own quarter.
+    does not hold the earlier year's own lines (moving 100 from 700 to 740 in it
+    changes the deposited turnover) nor its quarters (a document of the earlier year
+    reads in its own quarter).
     """
+    from komptine.reports import balance_sheet, profit_and_loss
     from komptine.vat import compute_vat_return
 
-    figures = {}
-    for vat_year, quarter in load_closing(conn).quarters_ending_in(year):
+    closing = load_closing(conn)
+    start, end = closing.bounds(year)
+    pnl = profit_and_loss(conn, start, end)
+    figures = {("pnl", row.account_code): str(row.amount) for row in pnl.rows}
+    figures[("pnl", "result before tax")] = str(pnl.result_before_tax)
+    bs = balance_sheet(conn, end)
+    for row in (*bs.assets, *bs.liabilities_equity):
+        figures[("balance_sheet", row.account_code or str(row.account_label))] = str(row.balance)
+    for vat_year, quarter in closing.quarters_ending_in(year):
         for grid, value in compute_vat_return(conn, vat_year, quarter).grids.items():
             figures[(f"vat_{vat_year}_Q{quarter}", f"grid_{grid}")] = str(value)
     return figures
@@ -180,9 +190,10 @@ def _vat_figures(conn: Connection, year: int) -> dict:
 def _judged_now(conn: Connection, watched: dict[int, str], action: str) -> dict[int, dict]:
     """The differences of each watched year that can be judged, before the write.
 
-    A locked year with no snapshot of its own (a year of a long first exercise, or a
-    deposit recorded for a year never closed here) is judged by its VAT returns, which
-    must read the same after the write (:func:`_vat_figures`). A year whose figures
+    A year of a long first exercise with no snapshot of its own, whose exercise was
+    closed here on its last year, is judged by its own figures, which must read the same
+    after the write (:func:`_year_figures`). A deposit recorded for a year never closed
+    here has nothing to be compared with. A year whose figures
     cannot be computed now cannot be judged either, and refusing every write for it
     would also refuse the one that repairs it: it is left out, and logged, as its
     integrity check already shows the cause.
@@ -193,13 +204,19 @@ def _judged_now(conn: Connection, watched: dict[int, str], action: str) -> dict[
             "SELECT year FROM year_snapshots WHERE superseded_at IS NULL"
         ).fetchall()
     }
+    from komptine.biztax import _pnl_year_group_map
+
+    groups = _pnl_year_group_map(conn) if any(y not in snapshots for y in watched) else {}
     before = {}
     for year in sorted(watched):
+        closed_with = groups.get(year, ())
+        if year not in snapshots and not (closed_with and max(closed_with) in snapshots):
+            continue
         try:
             before[year] = (
                 _differences(conn, year)
                 if year in snapshots
-                else _Unfrozen(_vat_figures(conn, year))
+                else _Unfrozen(_year_figures(conn, year))
             )
         except KomptineError as exc:
             logger.warning(
@@ -449,7 +466,7 @@ def _judge(conn: Connection, before: dict, action: str, filed_way_out: str | Non
             continue  # reopened by this write: the year is open, and moves freely
         way_out = _way_out(lock, year, filed_way_out)
         if isinstance(was, _Unfrozen):
-            now = _vat_figures(conn, year)
+            now = _year_figures(conn, year)
             moved = sorted(
                 (key for key in set(now) | set(was) if now.get(key) != was.get(key)),
                 key=_telling_first,
