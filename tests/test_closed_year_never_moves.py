@@ -899,6 +899,26 @@ def test_a_snapshot_without_its_rules_is_read_by_what_it_holds(world):
     assert result_2024(conn) == (Decimal("1920.00"), Decimal("1920.00"))
 
 
+def test_a_reversal_on_652_in_an_older_snapshot_reads_as_the_gross_form(world):
+    """-90 on 652 alone: the net form would have shown +90 on 752, so the snapshot is gross."""
+    from komptine.year_close import old_form_years
+
+    conn, _, _ = world
+    for code, label, kind in (("652", "Losses on current assets", "expense"),):
+        if conn.execute("SELECT 1 FROM accounts WHERE code = ?", (code,)).fetchone() is None:
+            add_account(conn, code, label, kind)
+    entry(conn, "2024-03-01", [("550", "1000.00", "0"), ("7000", "0", "1000.00")])
+    entry(conn, "2024-06-01", [("550", "90.00", "0"), ("652", "0", "90.00")])
+    before = result_2024(conn)
+    close(conn)
+    frozen_before_the_rules(conn, "2026-12-24T19:00:00+00:00", appropriation=True, gross=True)
+
+    mark_bnb_filed(conn, 2024, WHO)
+    assert 2024 not in old_form_years(conn, "realised_gains_gross")
+    assert result_2024(conn) == before
+    assert integrity_check(conn, 2024)["is_clean"]
+
+
 def test_a_snapshot_without_its_rules_is_read_by_the_second_a_rule_took_effect(world):
     """#12 reached master at 17:40:22 UTC on 24 December 2026: a close at noon was without it."""
     from komptine.year_close import old_form_years

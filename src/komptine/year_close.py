@@ -658,17 +658,25 @@ SNAPSHOT_RULES: dict[str, str] = {
 }
 
 
-def _pnl_codes(pnl: dict) -> set[str]:
-    return {str(row.get("account_code")) for row in pnl.get("rows") or ()}
+def _realised_gross(pnl: dict) -> bool:
+    """Whether a snapshot's P&L shows 752/652 in the gross form.
+
+    752 and 652 side by side are the gross form. So is a line below zero: the net form
+    puts the net on the side of its sign and never leaves one (a reversal of 90 on 652
+    reads -90 on 652 gross, +90 on 752 net). One positive line alone is the net line, or a
+    year that had only one of them, where both forms read the same.
+    """
+    rows = [r for r in pnl.get("rows") or () if str(r.get("account_code")) in ("752", "652")]
+    if {"752", "652"} <= {str(r["account_code"]) for r in rows}:
+        return True
+    return any(Decimal(str(r.get("amount") or "0")) < 0 for r in rows)
 
 
 #: What a snapshot's own P&L says of the two rules that change it, for a snapshot frozen
-#: before it recorded its rules. ``appropriation_rows`` came with the 69/79 rule. 752 and
-#: 652 side by side are the gross form; one of them alone is the net line, or a year that
-#: had only one of them, where both forms read the same.
+#: before it recorded its rules. ``appropriation_rows`` came with the 69/79 rule.
 _SNAPSHOT_EVIDENCE = {
     "appropriation_outside_result": lambda pnl: "appropriation_rows" in pnl,
-    "realised_gains_gross": lambda pnl: {"752", "652"} <= _pnl_codes(pnl),
+    "realised_gains_gross": _realised_gross,
 }
 
 
