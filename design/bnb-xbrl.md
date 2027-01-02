@@ -473,6 +473,12 @@ different quantity — and asserts the CBSO legal footings (21 = 8059 − 8129, 
 8329) against the computed balance sheet, per audited year or (globally) every exercise still open
 for BNB filing (severity **error**).
 
+It foots rubric totals, so it cannot see one asset's depreciation on another's account within
+22/27 (2409 against 2609, rubrics 24 and 26). `audit._check_fixed_asset_register_vs_balance_sheet`
+compares each account of the register instead, for a sole proprietor too, with the note's own VAT
+attribution (`bnb.fa_vat_by_asset`), and stops the close (`design/core-principles.md`, « The entry
+of a sale takes off all of the depreciation »).
+
 The register-coverage check cannot catch this class: it is debit-only and tolerates a
 recoverable-VAT-wide band. Its booking-time sibling `_check_class2_credits_without_register_event`
 (warning) flags class-2 credit lines (non-2x9, non-OUV) with no register explanation — no class-2

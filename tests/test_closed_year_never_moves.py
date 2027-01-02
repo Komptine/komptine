@@ -719,6 +719,7 @@ def asset_of_2024(conn, **extra):
             add_account(conn, code, label, "asset")
     if conn.execute("SELECT 1 FROM accounts WHERE code = '6302'").fetchone() is None:
         add_account(conn, "6302", "Depreciation", "expense")
+    entry(conn, "2024-02-01", [("2400", "12000.00", "0"), ("550", "0", "12000.00")])
     asset = fixed_assets.add_asset(
         conn, "Server", "2400", "6302", "2409", "2024-02-01", "12000.00", 5, **extra
     )
@@ -831,6 +832,14 @@ def test_a_sale_date_neither_enters_nor_leaves_a_closed_year(world):
     assert (response.status_code, CLOSED_2024 in response.text) == (400, True)
 
     assert sell(client, asset, "2025-06-30").status_code == 200
+    # Sold at its book value: the entry takes the cost and the depreciation off.
+    taken_off = fixed_assets.accumulated_depreciation(fixed_assets.get_asset(conn, asset), 2025)
+    entry(
+        conn,
+        "2025-06-30",
+        [("550", str(Decimal("12000.00") - taken_off), "0"), ("2409", str(taken_off), "0")]
+        + [("2400", "0", "12000.00")],
+    )
     close(conn, 2025)
     for day in ("2025-09-30", "2026-01-01", None):
         response = sell(client, asset, day)

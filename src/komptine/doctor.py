@@ -91,6 +91,7 @@ _AUDIT_STEP = {
     "open_items": "05",
     "fixed_asset_coverage": "07",
     "fa_note_bs_footing": "07",
+    "fa_register_accounts": "07",
     "class2_credits_unregistered": "07",
     "fa_depreciation_booked": "07",
     "wage_redistribution": "07",

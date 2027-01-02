@@ -12,9 +12,11 @@ from decimal import Decimal
 
 import pytest
 
+from komptine import fixed_assets, year_close
 from komptine.accounts import add_account
 from komptine.audit import run_audit
 from komptine.company import set_company
+from komptine.exceptions import KomptineError
 from komptine.fixed_assets import (
     accumulated_by_account,
     add_asset,
@@ -23,7 +25,7 @@ from komptine.fixed_assets import (
 )
 from komptine.journal import JournalEntryLine, create_journal_entry
 from komptine.reports import account_ledger, balance_sheet, profit_and_loss
-from komptine.year_close import close_year, integrity_check
+from komptine.year_close import close_year, integrity_check, mark_bnb_filed
 
 ACCOUNTS = {
     "1109": "equity",
@@ -40,11 +42,13 @@ ACCOUNTS = {
     "416": "asset",
     "550": "asset",
     "6302": "expense",
+    "6301": "expense",
     "6303": "expense",
     "6340": "expense",
     "763": "income",
 }
 NOTE = "Fixed-asset note vs balance sheet"
+REGISTER = "Fixed-asset register vs balance sheet"
 BOOKED = "Fixed-asset depreciation booked"
 
 
@@ -191,7 +195,7 @@ def test_a_year_closed_with_the_former_trial_balance_stays_clean(books, machine)
         return [d["account_or_grid"] for d in integrity_check(books, 2026)["diffs"]]
 
     assert differences() == ["2409/closing_credit"]
-    del metadata["depreciation_as_charged"]
+    metadata["rules"].remove("depreciation_as_charged")
     assert differences() == []
 
 
@@ -209,7 +213,46 @@ def test_a_wrong_entry_stays_in_sight_and_the_sheet_balances(books, machine, tak
     if taken_off is not None:
         sale(books, taken_off)
     assert fixed_assets_left(books, "2026-12-31") == left
-    assert errors(books, 2026) == [NOTE]
+    assert errors(books, 2026) == [NOTE, REGISTER]
+    with pytest.raises(KomptineError, match=REGISTER):
+        close_year(books, 2026, closed_by="t", force_warnings=True)
+
+
+@pytest.mark.parametrize("form", ["SRL", "PP"])
+def test_a_sale_date_without_its_entry_stops_the_close(books, machine, form):
+    """5,000 bought, 2,000 depreciated, the sale date recorded and no entry: 3,000 is left.
+
+    The sheet balances, so only the register can tell, for a company as for a sole proprietor.
+    """
+    set_company(books, {"legal_form": form}, username="t")
+    update_asset(books, machine, disposal_date="2026-01-01")
+    assert fixed_assets_left(books, "2026-12-31") == {"240": Decimal("3000")}
+    with pytest.raises(KomptineError, match=REGISTER) as refused:
+        close_year(books, 2026, closed_by="t", force_warnings=True)
+    assert "240: balance sheet 5000.00 EUR, register 0.00 EUR" in str(refused.value)
+    assert "2409: balance sheet -2000.00 EUR, register 0.00 EUR" in str(refused.value)
+
+    sale(books, "2000")
+    close_year(books, 2026, closed_by="t", force_warnings=True)
+
+
+def test_the_register_is_compared_account_by_account(books, machine):
+    """The whole of 22/27 foots, but the machine's 2409 holds 100 of the fittings' 2609."""
+    entry(books, "2024-01-01", {"260": "6000", "550": "-6000"})
+    add_asset(books, "Fittings", "260", "6302", "2609", "2024-01-01", "6000", 5)
+    entry(books, "2024-12-31", {"6302": "2200", "2409": "-1100", "2609": "-1100"})
+    assert fixed_assets_left(books, "2024-12-31") == {
+        "240": Decimal("3900"),
+        "260": Decimal("4900"),
+    }
+    check = next(c for c in run_audit(books, 2024).checks if str(c.name) == REGISTER)
+    assert not check.passed
+    assert check.years == ["2024"]
+    assert str(check.details) == (
+        "2024: 2409: balance sheet -1100.00 EUR, register -1000.00 EUR (diff -100.00); "
+        "2024: 2609: balance sheet -1100.00 EUR, register -1200.00 EUR (diff 100.00)"
+    )
+    assert NOTE not in errors(books, 2024)
 
 
 def test_a_correction_is_not_taken_for_a_sale(books, machine):
@@ -225,7 +268,7 @@ def test_depreciation_booked_a_year_late_is_named_and_the_sheet_balances(books, 
     entry(books, "2026-03-10", {"6302": "1000", "2409": "-1000"})
     depreciation(books, 2026)
     assert fixed_assets_left(books, "2026-12-31") == {"240": Decimal("1000")}
-    assert errors(books, 2026) == [NOTE]
+    assert errors(books, 2026) == [NOTE, REGISTER]
     assert BOOKED in [str(check.name) for check in run_audit(books, 2026).warnings]
 
 
@@ -338,6 +381,177 @@ def test_a_sale_leaves_the_other_assets_alone(books, machine, three_assets, day,
     left = {"241": Decimal("1200"), "260": Decimal("2400")}
     assert fixed_assets_left(books, "2026-12-31") == left
     assert errors(books, 2026) == []
+
+
+#: The fittings' share of 2026 up to 1 July: 181 days of €1,200 a year.
+FITTINGS_LAST = "595.07"
+
+
+def test_two_assets_sold_in_one_entry_each_take_their_last_months(books, machine, three_assets):
+    """One 63x line for both: each accumulated account takes its own asset's share."""
+    fittings = books.execute("SELECT id FROM fixed_assets WHERE asset_account = '260'").fetchone()
+    for asset in (machine, fittings["id"]):
+        update_asset(books, asset, disposal_date="2026-07-01")
+    both = Decimal(LAST) + Decimal(FITTINGS_LAST)
+    entry(
+        books,
+        "2026-07-01",
+        {
+            **{"416": "8000", "6302": str(both), "2409": "2000", "2609": "2400"},
+            **{"240": "-5000", "260": "-6000", "763": "-2490.96"},
+        },
+    )
+    assert fixed_assets_left(books, "2026-12-31") == {"241": Decimal("1200")}
+    year = profit_and_loss(books, "2026-01-01", "2026-12-31")
+    assert {r.account_code: r.amount for r in year.rows} == {
+        "6302": both,
+        "6303": Decimal("600"),
+        "763": Decimal("2490.96"),
+    }
+    assert errors(books, 2026) == []
+
+
+def test_two_assets_sold_with_other_last_months_are_named(books, machine, three_assets):
+    """The entry charges 1,000 for the two: the register cannot share it, and says so."""
+    fittings = books.execute("SELECT id FROM fixed_assets WHERE asset_account = '260'").fetchone()
+    for asset in (machine, fittings["id"]):
+        update_asset(books, asset, disposal_date="2026-07-01")
+    entry(
+        books,
+        "2026-07-01",
+        {
+            **{"416": "8000", "6302": "1000", "2409": "2000", "2609": "2400"},
+            **{"240": "-5000", "260": "-6000", "763": "-2400"},
+        },
+    )
+    fixed_assets_left(books, "2026-12-31")
+    assert REGISTER in errors(books, 2026)
+
+
+def test_a_sheet_the_former_rule_balanced_keeps_its_split(books, three_assets):
+    """The van's year is booked on the fittings' account, and 1,000 moved off the machine's.
+
+    The sheet balanced before this rule, and a year deposited with it keeps each rubric:
+    the fittings (26) keep the van's 600 beside their own 600, the van (24) takes its year
+    from the register, and the machine (24) shows the 1,000 moved to 2319.
+    """
+    entry(books, "2024-12-31", {"6303": "600", "2609": "-600"})
+    entry(books, "2024-12-31", {"2409": "1000", "2319": "-1000"})
+    assert fixed_assets_left(books, "2024-12-31") == {
+        "2319": Decimal("-1000"),
+        "240": Decimal("5000"),
+        "241": Decimal("2400"),
+        "260": Decimal("4800"),
+    }
+
+
+def misbooked_2024(books):
+    """The van's year on 6303 but 2319, and 600 on the fittings' 2609 against 6301.
+
+    Both rules balance this sheet, and split it otherwise: the former counts the 600 on 2609
+    as the fittings' own, and gives the van its year from the register.
+    """
+    entry(books, "2024-12-31", {"6301": "600", "2609": "-600"})
+    entry(books, "2024-12-31", {"6303": "600", "2319": "-600"})
+
+
+FORMER_2024 = {
+    "2319": Decimal("-600"),
+    "240": Decimal("4000"),
+    "241": Decimal("2400"),
+    "260": Decimal("4800"),
+}
+
+
+def closed_before_the_rule(books, monkeypatch, year=2024):
+    """Close ``year`` as a version before this rule did: the former rows in its snapshot,
+    the rule not among those it lists, and no register check before the close."""
+    with monkeypatch.context() as before:
+        before.setattr(fixed_assets, "_former_years", lambda conn: frozenset({year}))
+        before.setattr(
+            year_close, "readiness_check", lambda conn, y: {"errors": [], "warnings": []}
+        )
+        rules = dict(year_close.SNAPSHOT_RULES)
+        del rules[fixed_assets.DEPRECIATION_AS_CHARGED]
+        before.setattr(year_close, "SNAPSHOT_RULES", rules)
+        close_year(books, year, closed_by="t")
+
+
+def test_a_year_deposited_with_the_former_rows_keeps_them(books, three_assets, monkeypatch):
+    """A rule changed after a deposit keeps its old form: 24 and 26 stay as deposited."""
+    misbooked_2024(books)
+    assert fixed_assets_left(books, "2024-12-31") == {
+        **FORMER_2024,
+        "241": Decimal("3000"),
+        "260": Decimal("4200"),
+    }
+    closed_before_the_rule(books, monkeypatch)
+    assert fixed_assets_left(books, "2024-12-31") != FORMER_2024  # closed, not deposited
+
+    mark_bnb_filed(books, 2024, "t")
+    assert fixed_assets_left(books, "2024-12-31") == FORMER_2024
+    assert integrity_check(books, 2024)["is_clean"]
+    # The next exercise reads the rule, and its ledger starts where the deposit left off.
+    left = fixed_assets_left(books, "2025-12-31")
+    assert left == {
+        "2319": Decimal("-600"),
+        "240": Decimal("3000"),
+        "241": Decimal("2400"),
+        "260": Decimal("3000"),
+    }
+    for account, cost in three_assets.items():
+        rows = account_ledger(books, account + "9", from_date="2024-01-01", to_date="2025-12-31")
+        assert sum(r.credit - r.debit for r in rows) == cost - left[account]
+
+
+def test_a_year_closed_with_the_rule_keeps_it_once_deposited(books, machine):
+    close_year(books, 2024, closed_by="t", force_warnings=True)
+    [metadata] = books.execute("SELECT metadata_json FROM year_snapshots").fetchone()
+    assert fixed_assets.DEPRECIATION_AS_CHARGED in json.loads(metadata)["rules"]
+    mark_bnb_filed(books, 2024, "t")
+    assert fixed_assets._former_years(books) == frozenset()
+    assert integrity_check(books, 2024)["is_clean"]
+
+
+def test_an_older_trial_balance_is_compared_with_the_former_rows(books, three_assets, monkeypatch):
+    """Nothing is sold, yet the former AMO rows credit 2419 and 2609 otherwise than now.
+
+    The recomputed trial balance takes the former rows for this year: no account leaves
+    the comparison. Read with this rule, the two accounts would differ.
+    """
+    misbooked_2024(books)
+    closed_before_the_rule(books, monkeypatch)
+
+    def trial_balance_diffs():
+        diffs = integrity_check(books, 2024)["diffs"]
+        return [d["account_or_grid"] for d in diffs if d["section"] == "trial_balance"]
+
+    assert trial_balance_diffs() == []
+    row = books.execute("SELECT metadata_json FROM year_snapshots").fetchone()
+    metadata = json.loads(row["metadata_json"])
+    metadata["rules"].append(fixed_assets.DEPRECIATION_AS_CHARGED)
+    books.execute("UPDATE year_snapshots SET metadata_json = ?", (json.dumps(metadata),))
+    books.commit()
+    assert trial_balance_diffs() == ["2419/closing_credit", "2609/closing_credit"]
+
+
+def test_an_older_snapshot_compares_the_accounts_of_the_assets_it_did_not_sell(books, machine):
+    """Before the rule, a change on the 2x9 account of an asset nothing sold is reported."""
+    close_year(books, 2024, closed_by="t", force_warnings=True)
+    row = books.execute("SELECT trial_balance_json, metadata_json FROM year_snapshots").fetchone()
+    trial, metadata = (json.loads(column) for column in row)
+    [accumulated] = [r for r in trial if r["account_code"] == "2409"]
+    assert accumulated["period_credit"] == "1000.00"
+    accumulated["period_credit"] = "999.00"
+    metadata["rules"].remove("depreciation_as_charged")
+    books.execute(
+        "UPDATE year_snapshots SET trial_balance_json = ?, metadata_json = ?",
+        (json.dumps(trial), json.dumps(metadata)),
+    )
+    books.commit()
+    assert [d["account_or_grid"] for d in integrity_check(books, 2024)["diffs"]] == [
+        "2409/closing_credit"
+    ]
 
 
 def test_a_charge_booked_outside_the_register_stays_where_it_is(books, three_assets):

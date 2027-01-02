@@ -3282,6 +3282,20 @@ def _fa_atom_netting(
     return prior, period, per_asset
 
 
+def fa_vat_by_asset(conn: Connection, year: int) -> dict[int, Decimal]:
+    """Per register asset, the VAT atoms the balance sheet nets off its account by the end
+    of the exercise ``year``: the note's own attribution (:func:`_fa_atom_netting`), over
+    every exercise since the register's first acquisition."""
+    from komptine.fixed_assets import list_assets
+
+    assets = list_assets(conn)
+    if not assets:
+        return {}
+    closing = load_closing(conn)
+    first = min(closing.year_of(a.acquisition_date) for a in assets)
+    return _fa_atom_netting(conn, year, min(first, year))[2]
+
+
 def _compute_fa_movements(
     conn: Connection,
     year: int,

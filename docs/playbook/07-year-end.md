@@ -164,8 +164,12 @@ the calculation.
   sale (`POST /journal/entries`): credit the asset at its cost less the VAT deducted, debit its
   `2x9` account for that **whole** total, booked or left to the register. The gain goes on
   `741` and the loss on `641` for an ordinary replacement, on `763` and `663` for a sale that
-  does not recur. The audit's « Fixed-asset note vs balance sheet » names the difference when
-  the entry takes off another amount.
+  does not recur. Several assets sold in one entry may share one `63x` line for their last
+  months: each `2x9` account takes its own assets' share. The sale invoice itself goes in as a
+  sales document (step 04, `sale_invoice`), so that its VAT reaches grids 03 and 54 of the
+  return. « Fixed-asset register vs balance sheet » compares each account with the register,
+  for a company and a sole proprietor alike: a sale date without its entry, or an entry that
+  takes off another amount, fails it, and the year does not close until it passes.
 - **Payroll:** `uv run compta <slug> wage status`. When it shows class 62 activity that is not
   gross payroll awaiting a split, record why with
   `uv run compta <slug> wage no-payroll --year <year> --reason "<why>"`. With no class 62 activity
