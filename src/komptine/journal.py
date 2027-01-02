@@ -17,6 +17,7 @@ import json
 import logging
 from collections.abc import Collection
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from decimal import Decimal
 
 from komptine.accounts import SOLE_PROPRIETOR_ACCOUNT, depreciable_asset_sql
@@ -2044,13 +2045,14 @@ def _vat_expansion_rows(
         "SELECT line_id, entry_id, entry_date, recognition_date, rule_date, implied_entry, "
         "document_id, dvl_id, account_code, base_amount, vat_amount, vat_grid_code, debit, credit, "
         "document_type, "
-        "account_type, allocated_amount, amount_incl_vat, vat_rate FROM ("
+        "account_type, allocated_amount, amount_incl_vat, vat_rate, made_at FROM ("
         "SELECT jel.id AS line_id, je.id AS entry_id, je.entry_date AS entry_date, "
         f"{direct_day} AS recognition_date, d.document_date AS rule_date, NULL AS implied_entry, "
         "d.id AS document_id, dvl.id AS dvl_id, jel.account_code, dvl.base_amount, dvl.vat_amount, "
         "dvl.vat_grid_code, jel.debit, jel.credit, "
         "d.document_type, acc.account_type, "
-        "a.allocated_amount, d.amount_incl_vat, dvl.vat_rate "
+        "a.allocated_amount, d.amount_incl_vat, dvl.vat_rate, "
+        "MAX(COALESCE(a.created_at, ''), COALESCE(je.created_at, '')) AS made_at "
         "FROM journal_entry_lines jel "
         "JOIN journal_entries je ON jel.entry_id = je.id "
         "JOIN accounts acc ON acc.code = jel.account_code "
@@ -2067,7 +2069,8 @@ def _vat_expansion_rows(
         "d.id AS document_id, dvl.id AS dvl_id, jel.account_code, dvl.base_amount, dvl.vat_amount, "
         "dvl.vat_grid_code, jel.debit, jel.credit, "
         "d.document_type, acc.account_type, "
-        "a.allocated_amount, d.amount_incl_vat, dvl.vat_rate "
+        "a.allocated_amount, d.amount_incl_vat, dvl.vat_rate, "
+        "COALESCE(je.created_at, '') AS made_at "
         "FROM journal_entry_lines jel "
         "JOIN journal_entries je ON jel.entry_id = je.id "
         "JOIN accounts acc ON acc.code = jel.account_code "
@@ -2086,7 +2089,8 @@ def _vat_expansion_rows(
         "d.id AS document_id, dvl.id AS dvl_id, jel.account_code, dvl.base_amount, dvl.vat_amount, "
         "dvl.vat_grid_code, jel.debit, jel.credit, "
         "d.document_type, acc.account_type, "
-        "edl.allocated_amount, d.amount_incl_vat, dvl.vat_rate "
+        "edl.allocated_amount, d.amount_incl_vat, dvl.vat_rate, "
+        "MAX(COALESCE(edl.created_at, ''), COALESCE(je.created_at, '')) AS made_at "
         "FROM journal_entry_lines jel "
         "JOIN journal_entries je ON jel.entry_id = je.id "
         "JOIN accounts acc ON acc.code = jel.account_code "
@@ -2119,10 +2123,13 @@ def _atom_row_key(row) -> tuple:
     )
 
 
-def _spread_reverse_charge(items: list, rate: Decimal, total: Decimal) -> list[Decimal]:
+def _spread_reverse_charge(
+    items: list, rate: Decimal, total: Decimal, *, capped: bool = False
+) -> list[Decimal]:
     """``total`` over ``items``, in their order: each its own rounding, the cents the
     rounding left over to those it shorted most, one each in turn until none is left, so
-    the shares always add up to ``total``."""
+    the shares always add up to ``total``. ``capped`` gives one cent each at most, as #106
+    and #110 spread them: the years they froze keep it."""
     cent = Decimal("0.01")
     exact_vats = [b * Decimal("0.21") * (_ONE - rate) for _r, b in items]
     rounded_vats = [v.quantize(cent) for v in exact_vats]
@@ -2138,12 +2145,62 @@ def _spread_reverse_charge(items: list, rate: Decimal, total: Decimal) -> list[D
             ),
             reverse=True,
         )
-        for k in range(abs(diff_cents)):
+        given = min(abs(diff_cents), len(items)) if capped else abs(diff_cents)
+        for k in range(given):
             rounded_vats[order[k % len(items)]] += step
     return rounded_vats
 
 
-def _reverse_charge_shares(items: list, rate: Decimal, rounding: str = "day") -> list[Decimal]:
+def _reverse_charge_due(bases: Decimal, rate: Decimal) -> Decimal:
+    """The unrecovered self-assessed VAT of ``bases``, rounded once."""
+    cent = Decimal("0.01")
+    due = (bases * Decimal("0.21")).quantize(cent)
+    return due - (due * rate).quantize(cent)
+
+
+def _instalment_shares(items: list, rate: Decimal) -> list[Decimal]:
+    """#110's shares of the instalments a line held, in their (sorted) order: one spread
+    when they share a day, else each instalment what it adds to the rounded running
+    total."""
+    cent = Decimal("0.01")
+    if len({r["recognition_date"] for r, _b in items}) <= 1:
+        total = _reverse_charge_due(sum((b.quantize(cent) for _r, b in items), _ZERO), rate)
+        return _spread_reverse_charge(items, rate, total, capped=True)
+    shares: list[Decimal] = []
+    running = done = _ZERO
+    for _row, base in items:
+        running += base.quantize(cent)
+        target = _reverse_charge_due(running, rate)
+        shares.append(target - done)
+        done = target
+    return shares
+
+
+def _held_at(row, closed_at: str | None) -> bool:
+    """Whether an instalment was in the books when a year was closed at ``closed_at``.
+
+    Its ``made_at`` is when its allocation or entry, the later of the two, was written.
+    Without either time it is taken as held.
+    """
+    made = row["made_at"]
+    if not made or closed_at is None:
+        return True
+    try:
+        moment = datetime.fromisoformat(str(made).replace(" ", "T"))
+        closed = datetime.fromisoformat(closed_at)
+    except ValueError:
+        return True
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return moment <= closed
+
+
+def _reverse_charge_shares(
+    items: list,
+    rate: Decimal,
+    frozen: dict[int, tuple[str, str | None]] | None = None,
+    year_of=None,
+) -> list[Decimal]:
     """The unrecovered self-assessed VAT of a VAT line's instalments, in ``items`` order.
 
     One rounding decision for the line, taken day by day: each day, in order, takes
@@ -2156,29 +2213,53 @@ def _reverse_charge_shares(items: list, rate: Decimal, rounding: str = "day") ->
     year may hold. Sorts ``items`` in place: the input order can differ between a full
     scan and a selected entry.
 
-    ``rounding`` is ``"instalment"`` for a line with an instalment in a year #110 froze
-    (``year_close.vat_reverse_charge_rounding``): #110 took the running total instalment
-    by instalment on a line paid on several days, and those years keep it. Every other
-    line is rounded by day.
+    ``frozen`` maps a year a release before this one closed to its rounding and its
+    close (``year_close.vat_reverse_charge_rounding``); ``year_of`` dates an instalment.
+    Such a year keeps what it froze. ``"year"``, #106's, rounded the year's instalments
+    on their own. ``"instalment"``, #110's, rounded the instalments the line held when
+    the year was closed: its own and the earlier ones, and a later one already in the
+    books; one spread when they shared a day, else instalment by instalment. The days
+    after take what they add to the line's rounded total after what those years hold.
     """
     items.sort(
         key=lambda item: (item[0]["recognition_date"], item[0]["entry_id"], item[0]["line_id"])
     )
-    by_instalment = rounding == "instalment" and len({r["recognition_date"] for r, _b in items}) > 1
     cent = Decimal("0.01")
-    shares: list[Decimal] = []
-    running = done = _ZERO
+    shares: list[Decimal | None] = [None] * len(items)
+    if frozen:
+        years = [year_of(r["recognition_date"]) for r, _b in items]
+        for year, (rounding, closed_at) in frozen.items():
+            mine = [i for i, y in enumerate(years) if y == year]
+            if not mine:
+                continue
+            if rounding == "year":
+                part = [items[i] for i in mine]
+                total = _reverse_charge_due(sum((b.quantize(cent) for _r, b in part), _ZERO), rate)
+                kept = _spread_reverse_charge(part, rate, total, capped=True)
+            else:
+                held = [
+                    i for i, y in enumerate(years) if y <= year or _held_at(items[i][0], closed_at)
+                ]
+                every = _instalment_shares([items[i] for i in held], rate)
+                kept = [every[held.index(i)] for i in mine]
+            for i, share in zip(mine, kept, strict=True):
+                shares[i] = share
+    running = _ZERO
     start = 0
     while start < len(items):
         day = items[start][0]["recognition_date"]
         end = start + 1
-        while not by_instalment and end < len(items) and items[end][0]["recognition_date"] == day:
+        while end < len(items) and items[end][0]["recognition_date"] == day:
             end += 1
         running += sum((b.quantize(cent) for _r, b in items[start:end]), _ZERO)
-        due = (running * Decimal("0.21")).quantize(cent)
-        target = due - (due * rate).quantize(cent)
-        shares.extend(_spread_reverse_charge(items[start:end], rate, target - done))
-        done = target
+        todo = [i for i in range(start, end) if shares[i] is None]
+        if todo:
+            given = sum((share for share in shares[:end] if share is not None), _ZERO)
+            spread = _spread_reverse_charge(
+                [items[i] for i in todo], rate, _reverse_charge_due(running, rate) - given
+            )
+            for i, share in zip(todo, spread, strict=True):
+                shares[i] = share
         start = end
     return shares
 
@@ -2206,7 +2287,12 @@ def _vat_expansion_atoms(
     closing = load_closing(conn)
     forms = vat_before_books_forms(snapshots)
     dated = {"closing": closing, "before_books_forms": forms}
-    instalment_years = {f["year"] for f in forms if f["rounding"] == "instalment"}
+    # The years a release before this one closed keep its reverse-charge rounding.
+    frozen = {
+        f["year"]: (f["rounding"], f["closed_at"])
+        for f in forms
+        if f["rounding"] in ("instalment", "year")
+    }
     rows = _vat_expansion_rows(
         conn, from_date, to_date, exclude_ouv, entry_ids, owner_account=owner, **dated
     )
@@ -2417,11 +2503,7 @@ def _vat_expansion_atoms(
         )
 
     for (_line, _day, _implied, rate), items in rc_groups.items():
-        # #110's years keep its rounding, for the lines they hold an instalment of.
-        by_instalment = any(
-            closing.year_of(r["recognition_date"]) in instalment_years for r, _b in items
-        )
-        rounded_vats = _reverse_charge_shares(items, rate, "instalment" if by_instalment else "day")
+        rounded_vats = _reverse_charge_shares(items, rate, frozen, closing.year_of)
         for (row, _raw_base), rc_vat_due in zip(items, rounded_vats, strict=True):
             if rc_vat_due == _ZERO or (selected and row["entry_id"] not in selected):
                 continue

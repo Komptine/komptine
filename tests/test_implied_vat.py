@@ -119,7 +119,8 @@ def _setup_db():
             entry_date TEXT NOT NULL,
             journal_code TEXT NOT NULL DEFAULT 'ACH',
             description TEXT NOT NULL DEFAULT '',
-            bank_transaction_id INTEGER UNIQUE
+            bank_transaction_id INTEGER UNIQUE,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
 
         CREATE TABLE journal_entry_lines (
@@ -139,6 +140,7 @@ def _setup_db():
             document_id TEXT NOT NULL REFERENCES documents(id),
             allocated_amount TEXT NOT NULL,
             journal_entry_id INTEGER,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             UNIQUE(bank_transaction_id, document_id)
         );
 
