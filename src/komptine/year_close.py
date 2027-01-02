@@ -344,6 +344,59 @@ def _differences_in(conn: Connection, year: int, form: str) -> frozenset:
         conn.execute("RELEASE vat_before_books_form")
 
 
+def vat_before_books_conflicts(
+    conn: Connection, *, snapshots: list[CurrentSnapshot] | None = None
+) -> list[tuple[int, str]]:
+    """The current snapshots of the books, with their forms, when those forms disagree.
+
+    The books read one form, the last close's (:func:`vat_before_books_in_force`): a
+    snapshot frozen with another reads with differences. Empty when they agree, or when
+    no document dated before the books makes the forms differ; a snapshot recorded
+    ``"any"`` agrees with every form.
+    """
+    snapshots = current_snapshots(conn) if snapshots is None else snapshots
+    if len(snapshots) < 2:
+        return []
+    first = conn.execute("SELECT MIN(entry_date) AS d FROM journal_entries").fetchone()["d"]
+    if first is None:
+        return []
+    first_year = exercise_of(conn, first)
+    decided = [
+        (s.year, vat_before_books_form(s))
+        for s in snapshots
+        if s.year >= first_year and vat_before_books_form(s) != "any"
+    ]
+    if len({form for _y, form in decided}) < 2 or not _dated_before_the_books(conn):
+        return []
+    return sorted(decided)
+
+
+def _current_differences(conn: Connection, year: int) -> frozenset:
+    diffs = integrity_check(conn, year)["diffs"]
+    return frozenset((d["section"], d["account_or_grid"], str(d["computed_value"])) for d in diffs)
+
+
+def _record_vat_before_books_form(
+    conn: Connection, year: int, form: str, *, username: str, basis: str, old: object
+) -> None:
+    from komptine.audit import log_audit
+
+    conn.execute(
+        "UPDATE year_snapshots SET metadata_json = "
+        "json_set(COALESCE(metadata_json, '{}'), '$.' || ?, ?) "
+        "WHERE year = ? AND superseded_at IS NULL",
+        (VAT_BEFORE_BOOKS_KEY, form, year),
+    )
+    log_audit(
+        conn,
+        username,
+        "set_vat_before_books_form",
+        "year_snapshot",
+        year,
+        {VAT_BEFORE_BOOKS_KEY: {"old": old, "new": form}, "basis": {"new": basis}},
+    )
+
+
 def settle_vat_before_books_form(
     conn: Connection,
     year: int,
@@ -360,10 +413,17 @@ def settle_vat_before_books_form(
     compared with its snapshot. The form that adds no difference is recorded;
     ``"any"`` when both read alike, as the year holds none of that VAT. When neither
     can be told apart that way, nothing is recorded and the refusal asks for ``form``
-    with a ``basis``: the human states what the year was closed with. Only a snapshot
-    that records no form is settled; its figures do not change.
+    with a ``basis``: the human states what the year was closed with.
+
+    The books read one form, so the other current snapshots must agree with it. One
+    frozen with another form that reads alike in this one holds none of that VAT: it is
+    recorded ``"any"`` and no longer decides. One that reads otherwise cannot hold
+    with this year: nothing is recorded, and the refusal names it. The settled year must
+    then read as the chosen form reads it, or nothing is recorded either. A snapshot
+    that already records its form is settled again only while the snapshots disagree
+    (:func:`vat_before_books_conflicts`). No figure changes.
     """
-    from komptine.audit import log_audit, require_audit_identity
+    from komptine.audit import require_audit_identity
 
     row = conn.execute(
         "SELECT metadata_json FROM year_snapshots WHERE year = ? AND superseded_at IS NULL",
@@ -371,7 +431,8 @@ def settle_vat_before_books_form(
     ).fetchone()
     if row is None:
         raise ValidationError(f"Year {year} has no current snapshot")
-    if VAT_BEFORE_BOOKS_KEY in json.loads(row["metadata_json"] or "{}"):
+    previous = json.loads(row["metadata_json"] or "{}").get(VAT_BEFORE_BOOKS_KEY)
+    if previous is not None and year not in {y for y, _f in vat_before_books_conflicts(conn)}:
         raise ValidationError(
             f"The snapshot of {year} already records how it counted the VAT of a document"
             " dated before the books"
@@ -385,6 +446,7 @@ def settle_vat_before_books_form(
     else:
         if not (username or "").strip():
             raise ValidationError("settle_vat_before_books_form requires a username")
+        username = username.strip()
         document = _differences_in(conn, year, "document")
         payment = _differences_in(conn, year, "payment")
         if document == payment:
@@ -400,20 +462,47 @@ def settle_vat_before_books_form(
                 " why (--basis)"
             )
         basis = "read from the snapshot's figures"
-    conn.execute(
-        "UPDATE year_snapshots SET metadata_json = "
-        "json_set(COALESCE(metadata_json, '{}'), '$.' || ?, ?) "
-        "WHERE year = ? AND superseded_at IS NULL",
-        (VAT_BEFORE_BOOKS_KEY, form, year),
-    )
-    log_audit(
-        conn,
-        username.strip(),
-        "set_vat_before_books_form",
-        "year_snapshot",
-        year,
-        {VAT_BEFORE_BOOKS_KEY: {"old": None, "new": form}, "basis": {"new": basis}},
-    )
+
+    conn.execute("SAVEPOINT settle_vat_before_books")
+    try:
+        _record_vat_before_books_form(
+            conn, year, form, username=username, basis=basis, old=previous
+        )
+        if form != "any":
+            first = conn.execute("SELECT MIN(entry_date) AS d FROM journal_entries").fetchone()
+            first_year = exercise_of(conn, first["d"])
+            for other in current_snapshots(conn):
+                theirs = vat_before_books_form(other)
+                if other.year == year or other.year < first_year or theirs in ("any", form):
+                    continue
+                if _differences_in(conn, other.year, form) != _differences_in(
+                    conn, other.year, theirs
+                ):
+                    raise ValidationError(
+                        f"The snapshot of {other.year} counted the VAT of a document dated"
+                        f" before the books in the {theirs} form and reads otherwise in the"
+                        f" {form} form of {year}'s: the books read one form, and the two"
+                        " snapshots cannot both hold. Nothing was recorded; reopen one of"
+                        " the two years"
+                    )
+                _record_vat_before_books_form(
+                    conn,
+                    other.year,
+                    "any",
+                    username=username,
+                    basis=f"reads alike in the {form} form of the snapshot of {year}",
+                    old=other.metadata.get(VAT_BEFORE_BOOKS_KEY),
+                )
+            if _current_differences(conn, year) != _differences_in(conn, year, form):
+                raise ValidationError(
+                    f"The snapshot of {year} would still not read as the {form} form reads"
+                    " it: nothing was recorded"
+                )
+    except BaseException:
+        conn.execute("ROLLBACK TO settle_vat_before_books")
+        conn.execute("RELEASE settle_vat_before_books")
+        raise
+    conn.execute("RELEASE settle_vat_before_books")
     return form
 
 

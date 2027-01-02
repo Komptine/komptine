@@ -41,6 +41,7 @@ from komptine.year_close import (
     readiness_check,
     reopen_year,
     settle_vat_before_books_form,
+    vat_before_books_conflicts,
     vat_before_books_form,
     vat_before_books_forms,
     vat_before_books_in_force,
@@ -848,6 +849,52 @@ def test_a_stated_form_needs_its_basis_and_a_recorded_one_stays(db_conn, monkeyp
     db_conn.commit()
     with pytest.raises(ValidationError, match="already records"):
         settle_vat_before_books_form(db_conn, 2024, username="test")
+
+
+def _form_of(conn, year):
+    meta = conn.execute(
+        "SELECT metadata_json FROM year_snapshots WHERE year = ? AND superseded_at IS NULL",
+        (year,),
+    ).fetchone()[0]
+    return json.loads(meta or "{}").get(VAT_BEFORE_BOOKS_KEY)
+
+
+def test_a_later_snapshot_that_holds_none_of_that_vat_stops_deciding(db_conn, monkeypatch):
+    """2024 closed before #106, 2026 closed by #110: settling 2024 settles 2026 too."""
+    _cancelling_books(db_conn)
+    _close_as(db_conn, monkeypatch, 2024, "2026-03-01T10:00:00+00:00", "document")
+    _entry(db_conn, "2026-03-01", "550", "1109", "100")
+    db_conn.commit()
+    _close_as(db_conn, monkeypatch, 2026, AFTER_106, "payment", recorded="payment")
+
+    assert vat_before_books_conflicts(db_conn) == [(2024, "document"), (2026, "payment")]
+    assert not integrity_check(db_conn, 2024)["is_clean"]  # read as 2026's form
+    assert settle_vat_before_books_form(db_conn, 2024, username="test") == "document"
+    db_conn.commit()
+    assert (_form_of(db_conn, 2024), _form_of(db_conn, 2026)) == ("document", "any")
+    assert vat_before_books_conflicts(db_conn) == []
+    assert integrity_check(db_conn, 2024)["is_clean"]
+    assert integrity_check(db_conn, 2026)["is_clean"]
+    errors = [str(e["name"]) for e in readiness_check(db_conn, 2027)["errors"]]
+    assert not any("form to settle" in name for name in errors)
+
+
+def test_two_snapshots_that_cannot_both_hold_stay_unsettled(db_conn, monkeypatch):
+    """2026 holds a purchase before the books paid in 2026: it needs the payment's date."""
+    _cancelling_books(db_conn)
+    _paid_invoice(db_conn, "buy2", "2023-12-20", "2026-02-10", "1000", "210")
+    _document(db_conn, "sell2", "2023-12-21", "1000", "210", kind="sale_invoice", grid="03")
+    _payment(db_conn, "sell2", "2027-02-10", "1210", account="7000")
+    db_conn.commit()
+    _close_as(db_conn, monkeypatch, 2024, "2026-03-01T10:00:00+00:00", "document")
+    _close_as(db_conn, monkeypatch, 2026, AFTER_106, "payment", recorded="payment")
+
+    assert vat_before_books_conflicts(db_conn) == [(2024, "document"), (2026, "payment")]
+    with pytest.raises(ValidationError, match="cannot both hold"):
+        settle_vat_before_books_form(db_conn, 2024, username="test")
+    db_conn.rollback()
+    assert (_form_of(db_conn, 2024), _form_of(db_conn, 2026)) == (None, "payment")
+    assert vat_before_books_conflicts(db_conn) != []
 
 
 def test_the_command_settles_a_year(db_conn, monkeypatch):

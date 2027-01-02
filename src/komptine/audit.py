@@ -3578,9 +3578,11 @@ def _check_vat_before_books_form(conn: Connection) -> AuditCheck:
     may hold that VAT on the payment's date or at the document's, and its close time
     cannot tell; until its form is settled from its own figures
     (``year_close.settle_vat_before_books_form``), it reads as the document's date, and
-    may read with differences. Only where such a document is in the books.
+    may read with differences. Snapshots whose forms disagree are listed too: the books
+    read one form, and the others read with differences. Only where such a document is
+    in the books.
     """
-    from komptine.year_close import vat_before_books_unsettled
+    from komptine.year_close import vat_before_books_conflicts, vat_before_books_unsettled
 
     desc = M_(
         "Lists the years whose snapshot does not record how it counted the VAT of a "
@@ -3594,7 +3596,9 @@ def _check_vat_before_books_form(conn: Connection) -> AuditCheck:
         description=desc,
         scope="global",
     )
-    years = vat_before_books_unsettled(conn)
+    years = sorted(
+        set(vat_before_books_unsettled(conn)) | {y for y, _f in vat_before_books_conflicts(conn)}
+    )
     if not years:
         return check(passed=True, details=M_("Every snapshot's form is known"))
     listed = ", ".join(str(y) for y in years)
