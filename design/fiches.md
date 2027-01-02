@@ -10,8 +10,8 @@ komptine.
 ## Cash-paid basis, gated on the journal expense leg
 
 Art. 57 CIR92 declares *sommes payées ou attribuées* (cash basis, hors TVA).
-komptine derives this from `bank_transactions` (signed amounts net refunds
-automatically), but the **nature** of a payment lives on the journal entry:
+komptine derives this from `bank_transactions` (signed amounts: a refund nets
+once it says what it reverses, below), but the **nature** of a payment lives on the journal entry:
 the non-`55x` leg of the tx's entry is the expense leg, and only fee-nature
 accounts qualify (`FEE_ACCOUNT_PREFIXES` 603x and 618x, give or take the
 company's own accounts). For the rare mixed-nature
@@ -55,7 +55,14 @@ each invoice's own share of VAT. A payment linked to no invoice shows no VAT and
 stands whole. `Fiche.native_totals` keeps what left the bank. A refund is read the same
 way, with its sign: linked to a credit note (or to the invoice it reverses), it takes that
 document's VAT out and reduces the part invoices cover, since the supply it reverses was
-invoiced; a refund linked to nothing stays whole and covers nothing. Until January 2027 a
+invoiced. A refund linked to no credit note or invoice, settling nothing and paired with no
+payment (`komptine bank offset`) says neither which supply it reverses nor of which year: it is
+**not netted**, and a warning names it with the two commands that tie it. Netted, it let a refund
+of an earlier year's supply cancel an unrelated fee of this one: an invoice of 2024 paid in full
+(the matcher then refuses the refund on it, nothing being left to allocate), 500.00 back in 2025
+and 600.00 paid without an invoice left 100.00, under the threshold, and no slip. Paired with
+the payment it returns (a wash inside one account, `matching.create_offset`) or matched to its
+credit note, a refund nets as before. Until January 2027 a
 refund kept its VAT and covered nothing: a credit note of 100.00 + 21.00 took 121.00 off the
 fees, and for a payee in the EEA took it off the part with no invoice (#77). Under the exemption the invoiced and uninvoiced parts are added up apart: what is reportable is what the payments without an invoice come to, whatever the refunds of invoiced supplies, so a refund of an earlier year's invoice (500.00 back in 2025 on a supply of 2024) never cancels this year's 600.00 paid without one. A refund that reverses documents of earlier years is named in a warning, each year with the part of the refund allocated to its invoices (500.00 over a 2023 invoice and a 2024 one: 200.00 on 2023, 300.00 on 2024), since each year's slip is the one to check. It gives the bank refund, which its invoices were allocated, and its part on fee accounts when the two differ (500.00 refunded, 300.00 of it fees); a credit note booked unpaid and settled later the same way, from the settlement's own amount. The warning about the year's invoices linked to no payment counts them one by one: an invoice of an earlier year that a refund of this one is linked to is not one of the year's, and no longer hides one left unmatched. The summaries show the two parts, never their netted total: a payee under the threshold shows what it was paid without an invoice (249.00, not the -251.00 a 500.00 refund of a 2024 invoice leaves), an exempt payee its invoiced part plus its uninvoiced one, each at least 0. The reconciliation with the filed slips and the Excel récap read the same amounts.
 

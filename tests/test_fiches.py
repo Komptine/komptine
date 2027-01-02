@@ -267,10 +267,13 @@ def test_iso_nis_map():
 
 
 def test_nature_gate_and_cash_paid_netting(fdb):
+    from komptine.matching import create_offset
+
     _entity(fdb, 1, "Kappa Ltd")
     _entity(fdb, 2, "Lambda Management")
-    _tx(fdb, f"{YEAR}-02-01", "-45000", 1, "613910")
-    _tx(fdb, f"{YEAR}-03-01", "9000", 1, "613910")  # refund nets against
+    paid = _tx(fdb, f"{YEAR}-02-01", "-45000", 1, "613910")
+    back = _tx(fdb, f"{YEAR}-03-01", "9000", 1, "613910")
+    create_offset(fdb, back, paid, username="tester")  # the refund nets against its payment
     _tx(fdb, f"{YEAR}-04-01", "-250000", 2, "416100")  # intercompany: no fiche
     _tx(fdb, f"{YEAR}-05-01", "-5000", 2, "618000")  # director remuneration: no fiche
     fdb.commit()
@@ -287,11 +290,14 @@ def test_nature_gate_and_cash_paid_netting(fdb):
 
 
 def test_negative_net_floored_and_de_minimis(fdb):
+    from komptine.matching import create_offset
+
     _entity(fdb, 1, "Refundo GmbH")
     _entity(fdb, 2, "Smallfry Ltd")
     _entity(fdb, 3, "Boundary Ltd")
-    _tx(fdb, f"{YEAR}-02-01", "-1000", 1, "613910")
-    _tx(fdb, f"{YEAR}-03-01", "1500", 1, "613910")  # net −500 → floored at 0
+    paid = _tx(fdb, f"{YEAR}-02-01", "-1000", 1, "613910")
+    back = _tx(fdb, f"{YEAR}-03-01", "1500", 1, "613910")  # net −500 → floored at 0
+    create_offset(fdb, back, paid, username="tester")
     _tx(fdb, f"{YEAR}-02-01", "-249.99", 2, "603000")  # below €250
     _tx(fdb, f"{YEAR}-02-01", "-250", 3, "603000")  # exactly €250 → fiche due
     fdb.commit()
@@ -505,23 +511,86 @@ def test_a_refund_of_an_invoiced_supply_leaves_the_uninvoiced_part_reportable(fd
     _credit_note(fdb, 1, f"{YEAR}-04-01", "cn1", excl="100", vat="0")
     back = _tx(fdb, f"{YEAR}-04-05", "100", 1, "613910")
     _allocate(fdb, back, "cn1", "100")
-    _tx(fdb, f"{YEAR}-05-05", "50", 1, "613910")  # money back with no document: stays whole
+    _tx(fdb, f"{YEAR}-05-05", "50", 1, "613910")  # money back tied to nothing: not netted
     fdb.commit()
 
-    (fiche,) = compute_fiches(fdb, YEAR).unresolved
+    result = compute_fiches(fdb, YEAR)
+    (fiche,) = result.unresolved
     assert fiche.covered_eur == Decimal("900.00")
-    assert fiche.amount_eur == Decimal("950.00")  # 1,000 - 50 without an invoice
+    assert fiche.amount_eur == Decimal("1000.00")
+    assert any("50.00 EUR refunded" in w and "NOT taken off" in w for w in result.warnings)
+
+
+def _match(conn, tx_id, doc_id):
+    """What the human does: the matcher's own checks, not a raw allocation."""
+    from komptine.matching import manual_match
+
+    conn.commit()
+    manual_match(conn, tx_id, doc_id, username="tester")
+    conn.commit()
+
+
+def test_a_refund_the_matcher_cannot_link_cancels_no_fee_of_the_year(fdb):
+    """A 2024 invoice paid in full; in 2025, 500.00 back and 600.00 paid without an invoice.
+    The matcher refuses the refund on the invoice it reverses (nothing left to allocate), and
+    the refund left unmatched took 500.00 off the 600.00: 100.00, under the threshold, no
+    slip. Linked to nothing, a refund is now named in a warning, not netted; matched to the
+    credit note it refunds, it takes back from the invoiced part only."""
+    _nl_payee(fdb, 1, "Earlier Invoice BV")
+    _invoice(fdb, 1, f"{YEAR - 1}-10-01", "doc1", excl="1000")
+    _match(fdb, _tx(fdb, f"{YEAR - 1}-10-05", "-1000", 1, "613910"), "doc1")
+    back = _tx(fdb, f"{YEAR}-02-05", "500", 1, "613910")
+    with pytest.raises(ValidationError, match="0 unallocated"):
+        _match(fdb, back, "doc1")
+    fdb.rollback()
+    _tx(fdb, f"{YEAR}-03-01", "-600", 1, "613910")  # no invoice for this one
+    fdb.commit()
+
+    result = compute_fiches(fdb, YEAR)
+    (fiche,) = result.unresolved
+    assert fiche.amount_eur == Decimal("600.00")
+    (warning,) = [w for w in result.warnings if "NOT taken off" in w]
+    assert f"500.00 EUR refunded on {YEAR}-02-05 (tx {back})" in warning
+
+    _credit_note(fdb, 1, f"{YEAR}-02-01", "cn1", excl="500", vat="0")
+    _match(fdb, back, "cn1")
+    result = compute_fiches(fdb, YEAR)
+    (fiche,) = result.unresolved
+    assert fiche.amount_eur == Decimal("600.00")
+    assert not [w for w in result.warnings if "NOT taken off" in w]
+
+
+def test_a_refund_linked_to_nothing_is_not_netted_for_a_payee_without_the_exemption(fdb):
+    """The same for a payee outside the exemption: 600.00 paid, 500.00 back tied to
+    nothing. Paired with the payment it returns, the refund nets."""
+    from komptine.matching import create_offset
+
+    _entity(fdb, 1, "Far Away Ltd")
+    paid = _tx(fdb, f"{YEAR}-03-01", "-600", 1, "613910")
+    back = _tx(fdb, f"{YEAR}-04-01", "500", 1, "613910")
+    fdb.commit()
+
+    result = compute_fiches(fdb, YEAR)
+    assert [f.amount_eur for f in result.unresolved] == [Decimal("600.00")]
+    assert any("NOT taken off" in w for w in result.warnings)
+
+    create_offset(fdb, back, paid, username="tester")
+    fdb.commit()
+    result = compute_fiches(fdb, YEAR)
+    assert not result.unresolved
+    assert [b.amount_eur for b in result.below_threshold] == [Decimal("100.00")]
+    assert not any("NOT taken off" in w for w in result.warnings)
 
 
 def test_a_refund_of_an_earlier_year_leaves_this_year_s_other_payments_reportable(fdb):
-    """2024 invoiced and paid; in 2025, 500.00 back on that invoice and 600.00 paid without
-    one: the 600.00 is reportable, and the refund is named for the 2024 slip."""
+    """2024 invoiced and paid, and credited for 500.00; in 2025, the 500.00 back, matched to
+    that credit note, and 600.00 paid without an invoice: the 600.00 is reportable, and the
+    refund is named for the 2024 slip."""
     _nl_payee(fdb, 1, "Earlier Invoice BV")
     _invoice(fdb, 1, f"{YEAR - 1}-10-01", "doc1", excl="1000")
-    paid = _tx(fdb, f"{YEAR - 1}-10-05", "-1000", 1, "613910")
-    _allocate(fdb, paid, "doc1", "1000")
-    back = _tx(fdb, f"{YEAR}-02-05", "500", 1, "613910")
-    _allocate(fdb, back, "doc1", "500")
+    _match(fdb, _tx(fdb, f"{YEAR - 1}-10-05", "-1000", 1, "613910"), "doc1")
+    _credit_note(fdb, 1, f"{YEAR - 1}-12-01", "cn1", excl="500", vat="0")
+    _match(fdb, _tx(fdb, f"{YEAR}-02-05", "500", 1, "613910"), "cn1")
     _tx(fdb, f"{YEAR}-03-01", "-600", 1, "613910")  # no invoice for this one
     fdb.commit()
 

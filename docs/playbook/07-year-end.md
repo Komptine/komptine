@@ -284,6 +284,10 @@ uv run compta <slug> export workbook --year <year> --output books-<year>.xlsx
   A payee outside the EEA gets a slip, invoice or not.
 - **Which amount:** excluding VAT. The VAT of the invoice a payment settles is taken out; a
   payment without an invoice stands whole. No slip under €250 a year for one payee.
+- **Refunds:** money back from a payee counts only once it says what it reverses: match it to
+  the credit note it refunds (`uv run compta <slug> match manual <tx> <credit note>`), or pair
+  it with the payment it returns (`uv run compta <slug> bank offset <tx> <payment>`). A refund
+  tied to neither is left out of the amounts and named in a warning: tie it, then compute again.
 - The 281.20 (directors) and 281.10 (employees) slips come from the social secretariat; check that
   their totals match the books.
 
