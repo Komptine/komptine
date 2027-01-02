@@ -452,13 +452,20 @@ def test_pleo_pack_skips_cross_year_bnb_filed(pack_db, tmp_path, mocked_services
     assert _q(pack_db, "SELECT COUNT(*) AS n FROM allocations")[0]["n"] == 0
 
 
-def _pack_of_a_june_company(factory, tmp_path, *, filed: int, paid: str) -> str:
+def _pack_of_a_june_company(
+    factory, tmp_path, *, filed: int, paid: str, groups: str | None = None
+) -> str:
     """Attach the receipt dated 2024-12-30 to its payment of ``paid``, for a company closing
-    on 30 June whose exercise ``filed`` is BNB-filed; returns the command's output."""
+    on 30 June whose exercise ``filed`` is BNB-filed (``groups``: its long exercises);
+    returns the command's output."""
     from komptine.company import set_company
 
     conn = factory()
     set_company(conn, {"financial_year_end": "06-30"}, username="test", basis="art. 10")
+    if groups is not None:
+        conn.execute(
+            "INSERT INTO company_info (key, value) VALUES ('pnl_year_groups', ?)", (groups,)
+        )
     conn.execute(
         "INSERT INTO annual_filings (year, bnb_filed_at, bnb_filed_by) "
         "VALUES (?, '2025-12-15T00:00:00', 'test')",
@@ -498,6 +505,19 @@ def test_pleo_pack_leaves_a_document_of_a_filed_exercise_as_it_is(
     output = _pack_of_a_june_company(pack_db, tmp_path, filed=2025, paid="05.07.2025")
     assert "BNB-filed year 2025" in output and "0 attached, 1 skipped" in output
     assert "match failed" not in output
+
+
+def test_pleo_pack_leaves_a_document_of_a_deposited_long_exercise_s_first_year(
+    pack_db, tmp_path, mocked_services
+):
+    """Exercises 2025 and 2026 are one, deposited under 2026: the receipt of exercise 2025
+    is skipped before any write, its entity as it was."""
+    output = _pack_of_a_june_company(
+        pack_db, tmp_path, filed=2026, paid="05.07.2026", groups="[[2025, 2026]]"
+    )
+    assert "BNB-filed year 2025" in output and "0 attached, 1 skipped" in output
+    rows = _q(pack_db, "SELECT entity_id FROM bank_transactions")
+    assert [r["entity_id"] for r in rows] == [901]
     [doc] = _q(
         pack_db,
         "SELECT e.name FROM documents d JOIN entities e ON e.id = d.entity_id",

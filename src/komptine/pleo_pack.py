@@ -325,9 +325,10 @@ def _attach_receipts(
     )
     from komptine.exercise import load_closing
     from komptine.matching import manual_match
-    from komptine.year_close import is_bnb_filed
+    from komptine.year_close import bnb_filed_calendar_years
 
     closing = load_closing(conn)
+    filed_years = bnb_filed_calendar_years(conn)  # a long exercise's earlier years too
     company_name, company_vat = _company_context(conn)
 
     # Group rows by receipt number; a number shared by several distinct
@@ -436,7 +437,7 @@ def _attach_receipts(
         doc_date = created["parsed"].get("document_date") or ""
         doc_year = closing.year_of(doc_date) if doc_date[:4].isdigit() else None
         tx_year = closing.year_of(tx["tx_date"])
-        if doc_year is not None and doc_year != tx_year and is_bnb_filed(conn, doc_year):
+        if doc_year is not None and doc_year != tx_year and doc_year in filed_years:
             action.reason = (
                 f"document dated {doc_date} falls in BNB-filed year {doc_year} "
                 f"(transaction is {tx['tx_date']}) — review manually"

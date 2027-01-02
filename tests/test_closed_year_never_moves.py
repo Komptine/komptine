@@ -1538,6 +1538,81 @@ def test_a_deposited_long_exercise_keeps_its_years(world, groups):
     assert value.fetchone()[0] == "[[2023, 2024]]"
 
 
+def a_long_exercise_deposited_elsewhere(conn):
+    """The same exercise, its deposit recorded under 2024 with no snapshot here."""
+    conn.execute(
+        "INSERT INTO company_info (key, value) VALUES ('pnl_year_groups', '[[2023, 2024]]')"
+    )
+    profitable_2024(conn)
+    conn.execute(
+        "INSERT INTO annual_filings (year, bnb_filed_at, bnb_filed_by) "
+        "VALUES (2024, '2025-06-30', ?)",
+        (WHO,),
+    )
+    conn.commit()
+
+
+def a_long_exercise_deposited_with_an_unreadable_vat_setting(conn):
+    """Closed and deposited here, then a VAT filing start no release can read."""
+    a_long_exercise_deposited_on_its_last_year(conn)
+    conn.execute(
+        "INSERT INTO company_info (key, value) VALUES ('vat_filing', 'quarter'), "
+        "('vat_filing_start', 'Q5 2024')"
+    )
+    conn.commit()
+
+
+@pytest.mark.parametrize(
+    "deposit",
+    [a_long_exercise_deposited_elsewhere, a_long_exercise_deposited_with_an_unreadable_vat_setting],
+)
+def test_a_deposit_keeps_its_years_where_no_figure_can_be_judged(world, deposit):
+    """No snapshot to compare, or no VAT quarter to compute: the membership still holds."""
+    conn, client, _ = world
+    deposit(conn)
+
+    response = client.put("/company-info/pnl_year_groups", json={"value": "[]"})
+    assert response.status_code == 400, response.text
+    assert (
+        "would change the years of the exercise deposited under 2024 (2023-2024)"
+        in (response.json()["detail"])
+    )
+    conn.commit()  # end this connection's read, to see what the route left
+    value = conn.execute("SELECT value FROM company_info WHERE key = 'pnl_year_groups'")
+    assert value.fetchone()[0] == "[[2023, 2024]]"
+
+
+@pytest.mark.parametrize(
+    "deposit", [a_long_exercise_deposited_on_its_last_year, a_long_exercise_deposited_elsewhere]
+)
+def test_a_link_into_a_deposited_long_exercise_s_first_year_is_refused(world, deposit):
+    """A vat_date in 2023 is in the deposit: the route answers 409, as for 2024."""
+    conn, client, _ = world
+    deposit(conn)
+    document(conn, "dec", "2023-12-15", "121.00")
+    entry_id = entry(conn, "2025-03-01", [("6120", "121.00", "0"), ("550", "0", "121.00")])
+
+    response = client.post(
+        f"/journal/entries/{entry_id}/link-document",
+        json={"document_id": "dec", "vat_date": "2023-12-15"},
+    )
+    assert response.status_code == 409, response.text
+    assert "BNB-filed year 2023" in response.text
+    assert compute_vat_return(conn, 2023, 4).grids["59"] == 0
+
+
+def test_the_duplicate_scan_leaves_a_deposited_long_exercise_s_first_year(world):
+    """2023 has no snapshot and no VAT return of its own: it is locked by the deposit."""
+    from komptine.documents import _locked_period_check
+
+    conn, _, _ = world
+    a_long_exercise_deposited_elsewhere(conn)
+    locked = _locked_period_check(conn)
+    assert locked("2023-06-01")
+    assert locked("2024-06-01")
+    assert not locked("2025-06-01")
+
+
 # --- the invoice basis: a document is read for its date alone ------------------------------
 
 QUARTER = "would change closed year 2024: grid"

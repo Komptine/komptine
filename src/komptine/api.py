@@ -7904,7 +7904,7 @@ def create_app() -> FastAPI:
         from komptine.audit import log_audit
         from komptine.auth import get_authenticated_user, is_superuser, require_authenticated_user
         from komptine.journal import get_journal_entry
-        from komptine.year_close import is_bnb_filed, reopen_year, year_lock
+        from komptine.year_close import bnb_filed_calendar_years, reopen_year, year_lock
 
         for flag, on in (
             ("allow_filed_year", body.allow_filed_year),
@@ -7973,7 +7973,8 @@ def create_app() -> FastAPI:
                 if len(body.vat_date) >= 4 and body.vat_date[:4].isdigit()
                 else None
             )
-            if vat_year is not None and not body.allow_filed_year and is_bnb_filed(conn, vat_year):
+            filed = vat_year is not None and vat_year in bnb_filed_calendar_years(conn)
+            if filed and not body.allow_filed_year:
                 raise HTTPException(
                     status_code=409,
                     detail=(

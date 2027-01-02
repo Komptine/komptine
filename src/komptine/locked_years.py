@@ -457,10 +457,11 @@ def hold(
         return
     before = _judged_now(conn, watched, action) if watched else {}
     returns_before = _returns_now(conn, returns, action) if returns else {}
-    if not before and not returns_before:
+    # Read apart from the figures: a deposit's years hold even where none can be computed.
+    deposited = _deposited_exercises(conn)
+    if not before and not returns_before and not deposited:
         yield conn
         return
-    deposited = _deposited_exercises(conn)
 
     savepoint = f"locked_years_{next(_SAVEPOINTS)}"
     conn.execute(f"SAVEPOINT {savepoint}")

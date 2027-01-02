@@ -24,6 +24,7 @@ from komptine.matching import (
     find_match_candidates,
     manual_match,
     match_report,
+    matchable_entities,
     recalculate_vat_entries,
 )
 
@@ -5379,6 +5380,25 @@ def test_a_payment_in_a_deposited_long_exercise_s_first_year_is_not_proposed(mat
 
     candidates, *_ = find_match_candidates(matching_db)
     assert not any(c.document_id == "doc_iota_2024" for c in candidates)
+
+
+def test_an_entity_in_a_deposited_long_exercise_s_first_year_is_not_matchable(matching_db):
+    """Its only open payment and document are in 2024, deposited with 2025."""
+    tx_id = _insert_filed_year_pair(matching_db, doc_date="2024-11-15")
+    matching_db.execute(
+        "UPDATE bank_transactions SET tx_date = '2024-12-05', booking_date = '2024-12-05' "
+        "WHERE id = ?",
+        (tx_id,),
+    )
+    matching_db.commit()
+    assert any(e["name"] == "Iota Consulting" for e in matchable_entities(matching_db))
+
+    matching_db.execute(
+        "INSERT INTO company_info (key, value) VALUES ('pnl_year_groups', '[[2024, 2025]]')"
+    )
+    _mark_bnb_filed(matching_db, 2025)
+
+    assert not any(e["name"] == "Iota Consulting" for e in matchable_entities(matching_db))
 
 
 def test_auto_match_proposes_cross_year_when_not_filed(matching_db):
