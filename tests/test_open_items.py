@@ -782,6 +782,41 @@ def test_the_api_keeps_a_settled_invoice_on_its_closing_entry(served_books):
     assert open_items.book_unpaid(conn, YEAR, username=WHO).booked == []
 
 
+def test_a_closing_entry_reclassified_keeps_its_invoice(served_books):
+    """Moved from 400 to 290 by hand, the entry book_unpaid wrote still holds the revenue."""
+    conn, client = served_books
+    add_account(conn, "290", "Receivables after one year", "asset")
+    _doc(conn, "s1", "sale_invoice", CUSTOMER, "2025-06-10", "121.00")
+    ((_booked, entry_id),) = open_items.book_unpaid(conn, YEAR, username=WHO).booked
+    conn.commit()
+    raw = client.get(f"/journal/entries/{entry_id}?raw=true").json()
+    lines = [
+        {
+            "account_code": "290" if line["account_code"] == "400" else line["account_code"],
+            "debit": line["debit"],
+            "credit": line["credit"],
+        }
+        for line in raw["lines"]
+    ]
+    moved = client.put(
+        f"/journal/entries/{entry_id}",
+        json={
+            "date": raw["entry_date"],
+            "journal_code": raw["journal_code"],
+            "description": raw["description"],
+            "lines": lines,
+        },
+    )
+    assert moved.status_code == 200, moved.text
+
+    answer = client.request(
+        "DELETE", f"/journal/entries/{entry_id}/link-document/s1", json={"reason": "moved"}
+    )
+    assert answer.status_code == 409, answer.text
+    conn.commit()
+    assert open_items.book_unpaid(conn, YEAR, username=WHO).booked == []
+
+
 def test_a_voided_or_excluded_invoice_is_no_open_item(books):
     _doc(books, "s1", "sale_invoice", CUSTOMER, "2025-12-10", "1000.00")
     _doc(books, "s2", "sale_invoice", CUSTOMER, "2025-12-11", "700.00")
