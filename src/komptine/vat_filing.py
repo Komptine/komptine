@@ -1231,16 +1231,20 @@ def _documents(
     )
 
     # Originals without a number, of the numbered sale copies: the scan preserves a
-    # payment-linked one (its numbered twin is the same sale), not an unlinked one.
-    unnumbered_originals = [
-        d["duplicate_of"]
-        for d in docs
-        if d["duplicate_of"]
-        and d["document_type"] in SALE_TYPES
-        and normalize_document_number(d["document_number"], d["id"])
-        and not normalize_document_number(d["duplicate_original_number"], d["duplicate_of"])
-    ]
-    linked_originals = _linked_document_ids(conn, sorted(set(unnumbered_originals)))
+    # payment-linked one (its numbered twin is the same sale), not an unlinked one. The
+    # payment proves one sale: copies of it that carry two numbers or more are two sales,
+    # or one of them is wrong, and none of them is preserved.
+    copy_numbers: dict[str, set[str]] = {}
+    for d in docs:
+        number = normalize_document_number(d["document_number"], d["id"])
+        if (
+            d["duplicate_of"]
+            and d["document_type"] in SALE_TYPES
+            and number
+            and not normalize_document_number(d["duplicate_original_number"], d["duplicate_of"])
+        ):
+            copy_numbers.setdefault(d["duplicate_of"], set()).add(number)
+    linked_originals = _linked_document_ids(conn, sorted(copy_numbers))
 
     counted = []
     manual_marks = None
@@ -1255,7 +1259,12 @@ def _documents(
             # payment holds (two unnumbered sales, one of them numbered since). A
             # deliberate, audited mark still wins.
             contradicted = bool(norm_doc) and norm_doc != norm_orig
-            if contradicted and not norm_orig and d["duplicate_of"] in linked_originals:
+            if (
+                contradicted
+                and not norm_orig
+                and d["duplicate_of"] in linked_originals
+                and len(copy_numbers[d["duplicate_of"]]) == 1
+            ):
                 contradicted = False  # a payment-linked original keeps its numbered twin
             if (
                 contradicted
