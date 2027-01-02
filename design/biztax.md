@@ -1118,7 +1118,13 @@ The cost/benefit is not close.
   form's **row letter** as their code — `(a)` value (typed), `(b)` = a ×
   Pourcent. (computed) — with the rate in the column heading rather than on a
   line of its own. `form275u.grid_placement` holds the EI 2026 map; an older
-  relevé or an unmapped column gets no letter and, from EI 2026, a blocker.
+  relevé or an unmapped column gets no letter and, from EI 2026, a blocker. A block
+  the relevé reserves to small companies (`GridPlacement.small_companies_only`: the basic
+  deduction, and from 2025 the « Déduction majorée thématique – petites sociétés ») is
+  never offered to a company recorded as not small (`Form275UResult.small_company`): its
+  thematic deduction is at its own rate (30 % for 2025), the other companies' block is not
+  mapped here, and the sheet asks for that box by hand rather than name the small
+  companies' one (#76).
   Typed recap codes that are nil are not listed one by one: the note names them
   once (« Laisser vides : … »), so the handful that must be typed stand out;
   1437.1 is always shown because it must equal 1437.

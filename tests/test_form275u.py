@@ -413,6 +413,60 @@ def test_fill_sheet_places_the_grid_value_on_its_row_letter(u_db):
     assert recap.title.startswith("Détermination")
 
 
+def test_a_company_that_is_not_small_is_never_sent_to_a_small_companies_block(u_db):
+    """Its thematic deduction is at its own rate (30 % for 2025): the fill sheet names the
+    figure and asks for its box by hand, never the « petites sociétés » block."""
+    from komptine.form275u import grid_placement
+
+    add_asset(
+        u_db,
+        label="Heat pump",
+        asset_account="240",
+        depreciation_account="6302",
+        accumulated_account="2409",
+        acquisition_date="2025-06-01",
+        acquisition_cost=Decimal("10000"),
+        useful_life_years=5,
+        deduction_category="energy",
+        deduction_attestation="regional attestation of 2025-09-01",
+    )
+    save_small_company(u_db, 2025, applies=False, basis="two criteria exceeded two years running")
+
+    result = compute_275u(u_db, 2025)
+    (column,) = result.columns
+    assert (column.column, column.rate) == ("energy", Decimal("30"))
+    assert result.small_company is False
+    assert grid_placement(column, result.assessment_year, small_company=False) is None
+
+    sheet, sections = _fill_sheet_275u(u_db)
+    titles = " ".join(s.title for s in sections)
+    assert "petites sociétés" not in titles
+    assert any("case de la grille non identifiée" in b for b in sheet.blockers)
+
+
+def test_a_small_company_keeps_its_thematic_block(u_db):
+    from komptine.form275u import grid_placement
+
+    add_asset(
+        u_db,
+        label="Heat pump",
+        asset_account="240",
+        depreciation_account="6302",
+        accumulated_account="2409",
+        acquisition_date="2025-06-01",
+        acquisition_cost=Decimal("10000"),
+        useful_life_years=5,
+        deduction_category="energy",
+        deduction_attestation="regional attestation of 2025-09-01",
+    )
+    save_small_company(u_db, 2025, applies=True, basis="aucun critère dépassé")
+
+    result = compute_275u(u_db, 2025)
+    (column,) = result.columns
+    placement = grid_placement(column, result.assessment_year, small_company=True)
+    assert placement.block.endswith("Déduction majorée thématique – petites sociétés")
+
+
 def test_a_loss_year_tells_the_filer_to_type_8382(u_db):
     """8382 left blank makes the site compute 8370 = 0,00, declaring none of
     the deduction carried forward."""
