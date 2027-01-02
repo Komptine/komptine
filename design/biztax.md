@@ -1092,7 +1092,8 @@ The cost/benefit is not close.
   block (which elements go on 1420/1421 is a judgement), an undecided 275U
   when a 275U is due, a car ordered from 2026 in a period begun before (its 0 %
   is a reading of the law for a human to confirm, « Car costs under art. 66 »,
-  point 6, in its own exercise and in that of a later disposal), deposited accounts
+  point 6, in its own exercise, in that of a later disposal at a loss or a gain, and in
+  that of a write-off of its lost VAT), deposited accounts
   whose provision komptine now computes otherwise while nothing records the deposited
   one (the snapshot's figure is named). A DNA account with no specific code goes to 1239 with a
   note naming it.
@@ -1249,22 +1250,35 @@ calendar year any more. E.g. a diesel of 60 g/km in a first exercise from 1 Octo
 **A return filed without that rule keeps a rate per calendar year.** Before it each
 calendar year of a long first exercise took its own year's rate. An ISoc return records
 the rules it is computed with when it is marked filed (`annual_filings.biztax_rules`,
-`year_close.BIZTAX_RULES`, written by `mark_biztax_filed`): for an exercise whose filed
-return lacks `car_rate_by_period`, `period_start_year` returns the year itself
-(`year_close.biztax_old_form_years`), so that return keeps the figures it was filed
-with. That is every return recorded before the record, whatever its date: a date says
-when a return was marked filed, not which computation it came from (a return marked
-filed on 5 January 2027 by an earlier version keeps its 1,100). Withdrawn and filed
-again, a return takes the rules in force. A return not filed gets the rule — a BNB-filed
-exercise included, whose return is still to be filed and must apply the law. Its
-deposited accounts keep their provision once `filed_provision` records it: the 670/450
-stays as deposited, and the difference is the catch-up of the first exercise not
-deposited (`reports._filed_provision_catchup`, « The 670/450 tax provision »). Until
-then the fill sheet blocks and names the provision the year-close snapshot holds
-(`year_close.snapshot_tax_provision`, `_deposited_provision_blocker`), with the command
-that records it. It is not recorded by itself: the snapshot is komptine's own figure,
-not the deposit, whose reference the record names, and a pin read from every snapshot
-would reach every deposited year of every company, whatever rule moved it.
+`year_close.BIZTAX_RULES`, written by `mark_biztax_filed`). The return being computed
+decides the form, never the return of a year it reads: `vehicles.car_rate_year(conn, year,
+read_by=…)` gives the year a rate is read by, `period_start_year` when the return of
+`read_by` holds `car_rate_by_period`, the year itself when it was filed without it
+(`year_close.biztax_old_form_years`). A year's own costs are read by their year; a
+disposal's ratio reads the earlier years' depreciation by the disposal's year; the lost
+VAT of a document by the write-off's year. So a filed return's figures depend on its own
+record alone: withdrawing and filing an earlier year again, or an earlier year whose
+return is open, moves none of them. Every return recorded before the record is in the
+old form, whatever its date: a date says when a return was marked filed, not which
+computation it came from (a return marked filed on 5 January 2027 by an earlier version
+keeps its 1,100). `period_start_year` itself is the calendar's fact, whatever form a
+return keeps: it says whether the law's question on a car ordered from 2026 is open
+(point 6).
+
+Withdrawn, a return reads the rules in force, so one filed without them computes another
+provision: for a deposited exercise that is a move of its deposited accounts, and of
+every balance sheet after it. `withdraw_biztax_filing` is judged like any write on a
+locked year (`locked_years.hold`) and refused until the deposited provision is recorded
+(`filed_provision`, which may be recorded while the return is filed: the accounts read
+it, the return never does). Filed again, the return takes the rules; the deposit keeps
+its provision, and the difference is the catch-up of the first exercise not deposited
+(`reports._filed_provision_catchup`, « The 670/450 tax provision »). A deposited exercise
+whose return was never filed gets the rules on the upgrade itself: its fill sheet blocks
+and names the provision the year-close snapshot holds (`year_close.snapshot_tax_provision`,
+`_deposited_provision_blocker`), with the whole command that records it. It is not
+recorded by itself: the snapshot is komptine's own figure, not the deposit, whose
+reference the record names, and a pin read from every snapshot would reach every
+deposited year of every company, whatever rule moved it.
 
 **A shared account adds back what each car's share does.** When several cars take one
 account's costs (`year_account_vehicles`), the cost is split equally to the cent
@@ -1276,7 +1290,10 @@ comes off its own car's share (`car_costs_of`), and the vehicle detail
 foreign-currency line at its euro value, not its native amount). No rate is rounded before
 an amount: a diesel at 75 % and an electric car at 100 % on 4,000 add back 500, not 4,000 at
 an average rounded to 88 % (480); a 2,000 benefit on the diesel then leaves 0 on 1205, not
-−20. A return filed without the rule `car_costs_shared_by_car` keeps the rounded average.
+−20. A benefit over the whole of a car's costs cancels their add-back as rounded, never a
+cent more (`benefit_base_reduction(…, added_back=…)`): 2,000.15 at 90 % adds back 200.01,
+where 10 % of the benefit is 200.02. A return filed without the rule
+`car_costs_shared_by_car` keeps the rounded average.
 
 **3. Plug-in hybrids are their own type.** `fuel_type` has
 `plugin_hybrid_diesel`/`plugin_hybrid_gasoline`; a `hybrid_*` is a self-charging hybrid, i.e. a
@@ -1331,15 +1348,22 @@ period, and the fill sheet makes each a **blocker**, which `komptine doctor` (st
 07) and the tax facts (`final: false`) carry. The return is not final until a human
 confirms the 0 %, or corrects 1205 by hand at the rate decided. A blocker rather than
 a note, because a note shows on the fill sheet alone, and the blocker wherever
-komptine lists what to resolve before filing. The question follows the car: a
-disposal whose accepted depreciation reads such a period
+komptine lists what to resolve before filing. Whether the question is open goes by the
+actual start of the period (`period_start_year`), whatever form a filed return keeps: the
+old form changes the rate read, never whether the law's question is open. The question
+follows the car: a disposal whose accepted depreciation reads such a period
 (`VehicleDisposal.open_rate_years`) limits its result by that ratio, so the fill sheet of
 the disposal's exercise blocks too when the period lies in an earlier exercise (one in the
-same exercise is already flagged). The cars the check reads are those with costs as the
-corporate tax reads them, in euros: a refund in another currency cancels only what it is
-worth. Nothing is recorded to lift it yet: a decision that records the rate accepted for
-that car in that period, with its basis, and that the period's costs and the later
-disposal then read, is the next step once the rate to apply is settled.
+same exercise is already flagged) — a loss with the 1205 correction, a gain inside its own
+« to handle by hand » review, a sale at book value not at all (nothing to limit). The lost
+VAT of a document booked on that car's costs stays unresolved, DNA in full, and blocks
+the write-off's exercise until `komptine vat set-lost-rate` records its rate
+(`design/vat.md`). The cars the check reads are those with costs as the corporate tax
+reads them, in euros: a refund in another currency cancels only what it is worth.
+Nothing is recorded yet to lift the blocker on the car's own costs and disposal: a
+decision that records the rate accepted for that car in that period, with its basis, and
+that the period's costs and the later disposal then read, is the next step once the rate
+to apply is settled.
 
 ## Code 1206: the car-benefit share is carved out and taxed even in a loss year
 

@@ -3249,6 +3249,9 @@ class LostVatDocumentSplit:
     deductible: Decimal
     dna: Decimal
     resolved: bool  # False = no booked nature found → conservative full DNA
+    #: Its nature is a car whose 0 % the law leaves open (``vehicles.open_rate_accounts``):
+    #: unresolved, DNA in full, until a rate is recorded for it (``lost_vat_rate_overrides``).
+    open_vehicle_rate: bool = False
 
 
 @dataclass(frozen=True)
@@ -3664,7 +3667,7 @@ def lost_vat_breakdown(conn: Connection, *, today=None) -> dict[int, LostVatPool
     final.
     """
     from komptine.journal import split_entry_document_weights
-    from komptine.vehicles import vehicle_income_deductibility_overrides
+    from komptine.vehicles import open_rate_accounts, vehicle_income_deductibility_overrides
 
     report = vat_timebar_states(conn, today=today)
     lost = _write_off_pool_documents(report, load_lost_deduction_confirmations(conn))
@@ -3704,6 +3707,7 @@ def lost_vat_breakdown(conn: Connection, *, today=None) -> dict[int, LostVatPool
     rate_overrides = load_lost_vat_rate_overrides(conn)
     income_overrides = load_income_deductibility_overrides(conn)
     vehicle_cache: dict[int, dict[str, Decimal]] = {}
+    open_cache: dict[int, frozenset[str]] = {}
     pools: dict[int, list[LostVatDocumentSplit]] = {}
     deadlines: dict[int, str] = {}
     for d in lost:
@@ -3712,7 +3716,11 @@ def lost_vat_breakdown(conn: Connection, *, today=None) -> dict[int, LostVatPool
         expiry_year = int(d.deadline[:4])
         doc_year = d.chargeability_year
         if doc_year not in vehicle_cache:
-            vehicle_cache[doc_year] = vehicle_income_deductibility_overrides(conn, doc_year)
+            # Read by the write-off's year, whose return takes the 6404 (vehicles.car_rate_year).
+            vehicle_cache[doc_year] = vehicle_income_deductibility_overrides(
+                conn, doc_year, read_by=expiry_year
+            )
+            open_cache[doc_year] = open_rate_accounts(conn, doc_year)
         by_acct = (
             {acct: abs(amount) for acct, amount in d.deductible_by_account if amount}
             if d.deductible_by_account
@@ -3736,6 +3744,21 @@ def lost_vat_breakdown(conn: Connection, *, today=None) -> dict[int, LostVatPool
                 deductible=deductible,
                 dna=d.vat_amount - deductible,
                 resolved=True,
+            )
+        elif total_w > 0 and open_cache[doc_year].intersection(by_acct):
+            # A car whose 0 % the law leaves open: not a nature to split by, DNA in full by
+            # prudence until the rate is recorded for the document (komptine vat set-lost-rate).
+            split = LostVatDocumentSplit(
+                document_id=d.document_id,
+                document_date=d.document_date,
+                supplier_or_customer=d.supplier_or_customer,
+                vat_amount=d.vat_amount,
+                accounts=tuple(sorted(by_acct, key=lambda a: -by_acct[a])),
+                rate=Decimal("0"),
+                deductible=Decimal("0"),
+                dna=d.vat_amount,
+                resolved=False,
+                open_vehicle_rate=True,
             )
         elif total_w > 0:
             blended = (
@@ -4010,6 +4033,7 @@ def post_vat_write_off(
             "deductible": str(d.deductible),
             "dna": str(d.dna),
             "resolved": d.resolved,
+            "open_vehicle_rate": d.open_vehicle_rate,
         }
         for d in pool.documents
     ]

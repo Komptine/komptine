@@ -3359,7 +3359,7 @@ def dna_report(
     from komptine.vehicles import (
         car_cost_shares,
         car_costs_by_car_apply,
-        period_start_year,
+        car_rate_year,
         vehicle_income_deductibility_overrides,
         year_account_vehicles,
     )
@@ -3380,7 +3380,7 @@ def dna_report(
     # average rate, rounded to the cent as it was then.
     by_car = bool(vehicle_overrides) and car_costs_by_car_apply(conn, year)
     car_takers = year_account_vehicles(conn, year) if by_car else {}
-    car_start_year = period_start_year(conn, year) if by_car else None
+    car_start_year = car_rate_year(conn, year, read_by=year) if by_car else None
     car_shares: list = []
     company_deductible = company_input_vat_deductible(conn, on_date=to_date)
     vat_overrides = load_vat_deductibility_overrides(conn)
@@ -3571,12 +3571,19 @@ def dna_report(
         benefit = load_car_benefit(conn, year)
         if benefit is not None and benefit.vehicle_id:
             vid = benefit.vehicle_id
+            added_back = None  # a return filed before the shares keeps its form
             if by_car:
                 # The car's own shares and its depreciation, as the vehicle detail reads them.
-                depreciation = sum(
-                    (r.expense_amount for r in rows if r.vehicle_id == vid), Decimal("0")
+                own_depreciation = [r for r in rows if r.vehicle_id == vid]
+                costs = car_costs_of(
+                    vid,
+                    car_shares,
+                    depreciation=sum((r.expense_amount for r in own_depreciation), Decimal("0")),
+                    depreciation_added_back=sum(
+                        (r.non_deductible_amount for r in own_depreciation), Decimal("0")
+                    ),
                 )
-                fuel_costs, other_costs = car_costs_of(vid, car_shares, depreciation)
+                fuel_costs, other_costs, added_back = costs.fuel, costs.other, costs.added_back
             else:  # a return filed before the shares: the account's cost divided, unrounded
                 if inactive_car_rule_applies(conn, year):
                     # A shared account is split among the cars taking its costs that
@@ -3601,10 +3608,11 @@ def dna_report(
                                 other_costs += share
             red = benefit_base_reduction(
                 get_vehicle(conn, vid),
-                period_start_year(conn, year),
+                car_rate_year(conn, year, read_by=year),
                 benefit.atn_amount,
                 fuel_costs=fuel_costs,
                 other_costs=other_costs,
+                added_back=added_back,
             )
             if red.base != Decimal("0"):
                 rows.append(

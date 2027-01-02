@@ -13,6 +13,7 @@ from komptine.db import Connection, OperationalError, sql_money_sum
 from komptine.exceptions import KomptineError, ValidationError, YearClosedError
 from komptine.exercise import exercise_of, load_closing
 from komptine.i18n import M_, Message
+from komptine.locked_years import FILED_PROVISION_WAY_OUT, holds
 
 logger = logging.getLogger("komptine.year_close")
 
@@ -1070,10 +1071,16 @@ def withdraw_bnb_filing(conn: Connection, year: int, withdrawn_by: str) -> dict:
     return {"year": year, "stage": "bnb", "status": "withdrawn"}
 
 
+@holds("Withdrawing this ISoc return", filed_way_out=FILED_PROVISION_WAY_OUT)
 def withdraw_biztax_filing(conn: Connection, year: int, withdrawn_by: str) -> dict:
     """Withdraw the ISoc/BizTax filing (stage 2), unlocking its data.
 
-    Leaves the BNB filing in place; the row remains (BizTax fields cleared).
+    Leaves the BNB filing in place; the row remains (BizTax fields cleared), and so does
+    the rules record (``biztax_rules``) clear: the return open again reads the rules in
+    force. A return filed without one of them then computes another provision, which a
+    deposited exercise must not take silently: the withdrawal is judged like any write on
+    a locked year (``locked_years.hold``) and refused until the deposited provision is
+    recorded (``biztax.save_filed_provision``, allowed while the return is filed).
     """
     require_corporate(conn)
     if not is_biztax_filed(conn, year):
