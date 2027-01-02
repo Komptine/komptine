@@ -47,7 +47,9 @@ closed-year locks, accruals, write-downs, the audit checks, the doctor and the d
   on the eve of its first day. Those answers, write-downs and settlements are held by exercise, so
   they refuse a change of closing date too, and so do the closing entries of the invoices booked
   unpaid, settled or not: under another closing date a sale of June 2025 booked unpaid on
-  31 December 2025 would sit in exercise 2026 with its revenue.
+  31 December 2025 would sit in exercise 2026 with its revenue. Those entries are the ones
+  `book_unpaid` wrote (its audit rows, whatever accounts the entry carries since); an invoice
+  booked on 400 / 440 by hand is an ordinary booking and holds nothing.
 
 - **The hold on locked years** (`locked_years.py`): the dates a write reaches are read as
   exercises, and so are the years a caller answers for (`exempt`). VAT years stay calendar years
