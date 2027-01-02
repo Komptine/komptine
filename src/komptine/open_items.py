@@ -224,6 +224,29 @@ def _rests_on(conn: Connection, document_id: str) -> list[str]:
     return steps
 
 
+def closing_link_hold(conn: Connection, entry_id: int, document_id: str) -> str | None:
+    """Why the link between ``document_id`` and its closing entry ``entry_id`` stays, if it does.
+
+    The entry booked the invoice unpaid at a closing date. Without the link the entry keeps
+    its revenue or its charge on the trade account with no invoice, the invoice reads as not
+    booked, and :func:`book_unpaid` books it a second time. The entry goes instead, after what
+    rests on it (:func:`booked_unpaid_hold` lists the same steps).
+    """
+    row = conn.execute(
+        _ACCRUAL_FROM + " WHERE edl.entry_id = ? AND edl.document_id = ?",
+        (entry_id, document_id),
+    ).fetchone()
+    if row is None:
+        return None
+    steps = _rests_on(conn, document_id)
+    steps.append(f"delete its closing entry {entry_id} (komptine journal delete {entry_id})")
+    return (
+        f"Entry {entry_id} books document {document_id} unpaid at a closing date: without "
+        "the link the entry keeps its amount with no invoice, and the invoice would be booked "
+        "unpaid a second time. First " + "; then ".join(steps)
+    )
+
+
 def closing_entry_hold(conn: Connection, entry_id: int) -> str | None:
     """Why entry ``entry_id`` cannot be deleted or rewritten by hand now, if it cannot.
 

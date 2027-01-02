@@ -3630,7 +3630,9 @@ def create_app() -> FastAPI:
                     "closed year). "
                     "DELETE /journal/entries/{entry_id}/link-document/{document_id} — unlink "
                     "with {reason}, audited on the entry link and document (400 on absent or blank "
-                    "reason, 409 when the vat_date falls in a closed or BNB-filed year). "
+                    "reason, 409 when the vat_date falls in a closed or BNB-filed year, and for "
+                    "an invoice booked unpaid on its closing entry: delete that entry instead, "
+                    "after its settlements, as the 409 says). "
                     "GET /journal/entries/{entry_id}/linked-documents — list linked documents."
                 ),
                 "void_document": (
@@ -7995,10 +7997,13 @@ def create_app() -> FastAPI:
         Refused (409) when the link's vat_date falls in a closed or BNB-filed
         year: unlinking withdraws the document's VAT from that year's figures as
         much as linking recognised it. Reopen the year first (a filed one:
-        withdraw its filing first).
+        withdraw its filing first). Refused (409) too for the link of an invoice
+        booked unpaid to its closing entry (``open_items.closing_link_hold``): the
+        closing entry is deleted instead, after its settlement or write-down.
         """
         from komptine.audit import log_audit, require_audit_identity
         from komptine.auth import require_authenticated_user
+        from komptine.open_items import closing_link_hold
         from komptine.year_close import date_lock
 
         username, reason = require_audit_identity(
@@ -8021,6 +8026,9 @@ def create_app() -> FastAPI:
                     status_code=404,
                     detail="Link not found",
                 )
+            held = closing_link_hold(conn, entry_id, document_id)
+            if held:
+                raise HTTPException(status_code=409, detail=held)
             vat_date = row["vat_date"] or ""
             locked = date_lock(conn, vat_date)
             if locked:

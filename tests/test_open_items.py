@@ -20,6 +20,7 @@ from komptine.fiches import compute_fiches
 from komptine.implied_vat import set_implied_vat
 from komptine.journal import (
     JournalEntryLine,
+    create_journal_entry,
     delete_entry_by_hand,
     delete_journal_entry,
     update_journal_entry,
@@ -41,6 +42,10 @@ WHO = "agent"
 @pytest.fixture
 def books(db_conn):
     """A company with one customer and one supplier, each with its booking rule."""
+    return _trade(db_conn)
+
+
+def _trade(db_conn):
     for code, label, kind in (
         ("400", "Customers", "asset"),
         ("409", "Write-downs on customers", "asset"),
@@ -675,6 +680,100 @@ def test_an_invoice_booked_unpaid_is_not_voided_or_excluded_until_undone(books):
     delete_journal_entry(books, item.entry_ids[0], "invoice sent twice", deleted_by=WHO)
     books.commit()
     assert void_document(books, "s1", reason="sent twice", username=WHO)
+
+
+def test_the_link_of_a_closing_entry_stays_while_the_entry_does(books):
+    """Unlinked, the entry keeps its revenue with no invoice, and the invoice is unpaid again."""
+    _doc(books, "s1", "sale_invoice", CUSTOMER, "2025-12-10", "1000.00")
+    open_items.book_unpaid(books, YEAR, username=WHO)
+    (item,) = open_items.open_items(books)
+    (entry_id,) = item.entry_ids
+
+    held = open_items.closing_link_hold(books, entry_id, "s1")
+    assert held.endswith(
+        f"First delete its closing entry {entry_id} (komptine journal delete {entry_id})"
+    )
+
+    tx = _tx(books, "2026-01-10", "400.00", CUSTOMER)
+    open_items.settle(books, tx, "s1", username=WHO)
+    (settlement,) = open_items.list_settlements(books, "s1")
+    held = open_items.closing_link_hold(books, entry_id, "s1")
+    assert f"remove its settlement {settlement['id']}" in held
+    assert held.index("settlement") < held.index("delete its closing entry")
+
+
+def test_the_link_of_any_other_entry_is_no_closing_link(books):
+    _doc(books, "p1", "purchase_invoice", SUPPLIER, "2025-11-10", "121.00")
+    entry_id = create_journal_entry(
+        books,
+        "2025-11-20",
+        "OD",
+        "by hand",
+        [
+            JournalEntryLine("6120", Decimal("121.00"), Decimal("0")),
+            JournalEntryLine("550", Decimal("0"), Decimal("121.00")),
+        ],
+    )
+    books.execute(
+        "INSERT INTO entry_document_links (entry_id, document_id, allocated_amount, vat_date) "
+        "VALUES (?, 'p1', '121.00', '2025-11-10')",
+        (entry_id,),
+    )
+    assert open_items.closing_link_hold(books, entry_id, "p1") is None
+
+
+@pytest.fixture
+def served_books(tmp_path, monkeypatch):
+    """The books of ``books`` in a file database, reached by the API too."""
+    import sqlite3
+
+    from fastapi.testclient import TestClient
+
+    from komptine.api import create_app
+    from komptine.db import init_db
+
+    db_file = tmp_path / "books.db"
+
+    def connect():
+        conn = sqlite3.connect(str(db_file))
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    conn = connect()
+    init_db(conn)
+    _trade(conn)
+    monkeypatch.setenv("KOMPTINE_AUTH", "0")
+    for module in ("komptine.db", "komptine.api", "komptine.dashboard"):
+        monkeypatch.setattr(f"{module}.get_connection", connect)
+    with TestClient(create_app(), raise_server_exceptions=False) as client:
+        yield conn, client
+    conn.close()
+
+
+def test_the_api_keeps_a_settled_invoice_on_its_closing_entry(served_books):
+    """Unlinked, the invoice would be booked unpaid again: 121 of revenue twice."""
+    conn, client = served_books
+    _doc(conn, "s1", "sale_invoice", CUSTOMER, "2025-11-10", "121.00")
+    ((_doc_booked, entry_id),) = open_items.book_unpaid(conn, YEAR, username=WHO).booked
+    tx = _tx(conn, "2026-01-15", "121.00", CUSTOMER)
+    open_items.settle(conn, tx, "s1", username=WHO)
+    conn.commit()
+
+    answer = client.request(
+        "DELETE",
+        f"/journal/entries/{entry_id}/link-document/s1",
+        json={"reason": "wrong document"},
+    )
+    assert answer.status_code == 409, answer.text
+    assert "remove its settlement" in answer.json()["detail"]
+    conn.commit()  # end this connection's read, to see what the route left
+    assert (
+        conn.execute(
+            "SELECT COUNT(*) FROM entry_document_links WHERE entry_id = ?", (entry_id,)
+        ).fetchone()[0]
+        == 1
+    )
+    assert open_items.book_unpaid(conn, YEAR, username=WHO).booked == []
 
 
 def test_a_voided_or_excluded_invoice_is_no_open_item(books):
