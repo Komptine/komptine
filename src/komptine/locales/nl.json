@@ -2985,6 +2985,7 @@
     "legal rate for accounting year {year}": "wettelijk percentage boekjaar {year}",
     "liability": "schuld",
     "linked with VAT date {vat_date}: counted at its own date instead": "gekoppeld met btw-datum {vat_date}: in de plaats daarvan op de eigen datum meegeteld",
+    "linked with VAT date {vat_date}: the books deduct it at that date's rate, this return at its own date's, {day}, and the two differ. Link it again with VAT date {day}": "gekoppeld met btw-datum {vat_date}: de boekhouding trekt ze af tegen het percentage van die datum, deze aangifte tegen dat van haar eigen datum, {day}, en die verschillen. Koppel ze opnieuw met btw-datum {day}",
     "listed total < threshold": "opgelijst totaal < drempel",
     "managed in the canonical database": "beheerd in de canonieke databank",
     "manual": "manueel",

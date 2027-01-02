@@ -2753,6 +2753,7 @@
     "legal rate for accounting year {year}": "taux légal année comptable {year}",
     "liability": "dette",
     "linked with VAT date {vat_date}: counted at its own date instead": "liée avec la date TVA {vat_date} : comptée à sa propre date à la place",
+    "linked with VAT date {vat_date}: the books deduct it at that date's rate, this return at its own date's, {day}, and the two differ. Link it again with VAT date {day}": "liée avec la date TVA {vat_date} : la comptabilité la déduit au taux de cette date, cette déclaration au taux de sa propre date, {day}, et les deux diffèrent. Liez-la à nouveau avec la date TVA {day}",
     "listed total < threshold": "total listé < seuil",
     "managed in the canonical database": "gérées dans la base de données canonique",
     "manual": "manuel",
