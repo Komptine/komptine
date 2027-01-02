@@ -46,6 +46,7 @@ from komptine.audit import log_audit
 from komptine.branding import display_name
 from komptine.db import Connection
 from komptine.exceptions import KomptineError, ValidationError
+from komptine.exercise import load_closing
 from komptine.i18n import M_
 from komptine.locked_years import holds
 from komptine.vat import _quarter_dates, check_vat_period, check_vat_year
@@ -222,12 +223,19 @@ def _filed_elsewhere_from(
 def _closed_year_among(
     conn: Connection, first: tuple[int, int], last: tuple[int, int] | None
 ) -> int | None:
-    """The first closed year among the quarters ``first`` to ``last`` (None: on), if any."""
+    """The first closed exercise among the quarters ``first`` to ``last`` (None: on), if any.
+
+    A snapshot names an exercise, a quarter a calendar year: each quarter is read by the
+    exercises its days fall in. For a company closing on 30 June, 2025-Q4 belongs to
+    exercise 2026 (2025-07-01 to 2026-06-30), and a quarter may straddle two exercises
+    when the closing month is not a quarter's last.
+    """
+    closing = load_closing(conn)
     sql = "SELECT MIN(year) AS y FROM year_snapshots WHERE superseded_at IS NULL AND year >= ?"
-    params: list[int] = [first[0]]
+    params: list[int] = [closing.year_of(_quarter_dates(*first)[0])]
     if last is not None:
         sql += " AND year <= ?"
-        params.append(last[0])
+        params.append(closing.year_of(_quarter_dates(*last)[1]))
     return conn.execute(sql, params).fetchone()["y"]
 
 
@@ -333,13 +341,10 @@ def enable_vat_filing(conn: Connection, *, start: str, basis: str, username: str
         return _withdraw_end(conn, current, basis=basis, username=username)
     _refuse_start_over_filed_returns(conn, new)
     first = new if current is None else min(new, current.start)
-    closed = conn.execute(
-        "SELECT MIN(year) AS y FROM year_snapshots WHERE superseded_at IS NULL AND year >= ?",
-        (first[0],),
-    ).fetchone()
-    if closed is not None and closed["y"] is not None:
+    closed = _closed_year_among(conn, first, None)
+    if closed is not None:
         raise ValidationError(
-            f"{closed['y']} is closed: {display_name()} can prepare the returns only from the first"
+            f"{closed} is closed: {display_name()} can prepare the returns only from the first"
             " "
             "quarter of a year that is not closed, and a closed year's quarters keep the engine"
             " they were closed with"

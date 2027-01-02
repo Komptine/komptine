@@ -56,6 +56,14 @@ recorded. `end_vat_filing` is refused:
 - when a year whose quarters change engine is closed;
 - moving the end later over a return recorded outside komptine.
 
+**Which year a quarter belongs to.** A snapshot names an exercise, a quarter a calendar year.
+The closed-year refusals of the start, the end and their removal (`vat_filing._closed_year_among`)
+read each quarter by the exercises its days fall in: for a company closing on 30 June, 2025-Q4
+belongs to exercise 2026, so an end moved from 2026-Q1 to 2025-Q4 is refused once exercise 2026
+is closed, and a start in 2025-Q3 is accepted once exercise 2025 (to 30 June 2025) is closed. A
+quarter that straddles two exercises (a closing month that is not a quarter's last) is read by
+both.
+
 **Decision — one period per company.** The end can move, and `vat enable-filing --start <the
 start>` withdraws it, as long as no return of a quarter it gives back to komptine is recorded
 outside komptine. Another start once an end is recorded — komptine taking the returns again after
