@@ -985,6 +985,7 @@ def compute_fiches(
                 "entity_ids": set(),
                 "no_entity": [],
                 "invoices": set(),
+                "refunds": [],
             },
         )
         # Excluding VAT, and the part an invoice covers. A refund (negative) takes them
@@ -998,6 +999,8 @@ def compute_fiches(
             (tx_id, tx["tx_date"], tx["currency"], contribution, net, covered_net)
         )
         bucket["invoices"].update(invoices)
+        if contribution < 0 and invoices:
+            bucket["refunds"].append((tx["tx_date"], contribution, tx["currency"], invoices))
         bucket["accounts"].update(code for code, _ in fee_legs)
         if entity_id is not None:
             bucket["entity_ids"].add(entity_id)
@@ -1022,6 +1025,7 @@ def compute_fiches(
                 "entity_ids": set(),
                 "no_entity": [],
                 "invoices": set(),
+                "refunds": [],
             },
         )
         contribution = fee["contribution"]
@@ -1032,11 +1036,26 @@ def compute_fiches(
             (fee["tx_id"], fee["tx_date"], fee["currency"], contribution, net, covered_net)
         )
         bucket["invoices"].add(fee["invoice"])
+        if contribution < 0:
+            bucket["refunds"].append(
+                (fee["tx_date"], contribution, fee["currency"], {fee["invoice"]})
+            )
         bucket["accounts"].update(fee["accounts"])
         if entity_id is not None:
             bucket["entity_ids"].add(entity_id)
         else:
             bucket["no_entity"].append(fee["tx_id"])
+
+    # The documents a refund reverses, by date: one of an earlier year is that year's supply.
+    reversed_ids = sorted({d for b in paid.values() for *_r, docs in b["refunds"] for d in docs})
+    reversed_dates: dict[str, str] = {}
+    for start in range(0, len(reversed_ids), 400):
+        batch = reversed_ids[start : start + 400]
+        marks = ",".join("?" * len(batch))
+        for r in conn.execute(
+            f"SELECT id, document_date FROM documents WHERE id IN ({marks})", batch
+        ).fetchall():
+            reversed_dates[r["id"]] = r["document_date"] or ""
 
     # --- supporting evidence: invoices on file + establishment country ------
     invoice_counts: dict[int, int] = {}
@@ -1127,27 +1146,44 @@ def compute_fiches(
         invoice_count = len(bucket["invoices"])  # the invoices its payments settle
         on_file = sum(invoice_counts.get(eid, 0) for eid in group)
 
+        # A refund of a supply of an earlier year: that year's slip is the one to check.
+        for tx_date, contribution, ccy, docs in bucket["refunds"]:
+            earlier = sorted(
+                d
+                for d in docs
+                if reversed_dates.get(d, "")[:4].isdigit() and int(reversed_dates[d][:4]) < year
+            )
+            if earlier:
+                result.warnings.append(
+                    f"{name}: {-contribution} {ccy} refunded on {tx_date} reverses "
+                    f"{', '.join(earlier)} of {reversed_dates[earlier[0]][:4]}: check the "
+                    "slip of that year"
+                )
+
+        # Exemption (art. 57 al. 3 CIR92): the supplies of an EEA-established payee for
+        # which an invoice was issued, so payment by payment. The human's override
+        # decides for the whole payee, either way. The invoiced and uninvoiced parts are
+        # added up apart: a refund linked to an invoice or a credit note takes back from the
+        # invoiced part only, never from the payments without an invoice (one reversing a
+        # supply of an earlier year leaves this year's other payments whole).
+        override = identity.dispense_override if identity else None
+        exempt_eur = Decimal("0.00")
+        reportable_eur = amount_eur
+        if override is None and country in EEA_COUNTRIES:
+            exempt_eur = max(covered_eur, Decimal("0.00"))
+            reportable_eur = max(amount_eur - covered_eur, Decimal("0.00"))
+
         # negative floor (fiche amounts are never negative)
-        floored = max(amount_eur, Decimal("0.00"))
-        if amount_eur <= 0:
+        if reportable_eur <= 0 and exempt_eur <= 0:
             result.below_threshold.append(
                 BelowThresholdBeneficiary(
                     name=name,
                     entity_ids=member_ids,
-                    amount_eur=floored,
+                    amount_eur=max(amount_eur, Decimal("0.00")),
                     reason=f"net cash paid {amount_eur} EUR ≤ 0 (floored at 0)",
                 )
             )
             continue
-
-        # Exemption (art. 57 al. 3 CIR92): the supplies of an EEA-established payee for
-        # which an invoice was issued, so payment by payment. The human's override
-        # decides for the whole payee, either way.
-        override = identity.dispense_override if identity else None
-        exempt_eur = Decimal("0.00")
-        if override is None and country in EEA_COUNTRIES:
-            exempt_eur = min(max(covered_eur, Decimal("0.00")), amount_eur)
-        reportable_eur = amount_eur - exempt_eur
         if override is None and country in EEA_COUNTRIES and reportable_eur and on_file:
             unlinked = on_file - invoice_count
             if unlinked > 0:

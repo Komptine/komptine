@@ -57,7 +57,7 @@ way, with its sign: linked to a credit note (or to the invoice it reverses), it 
 document's VAT out and reduces the part invoices cover, since the supply it reverses was
 invoiced; a refund linked to nothing stays whole and covers nothing. Until January 2027 a
 refund kept its VAT and covered nothing: a credit note of 100.00 + 21.00 took 121.00 off the
-fees, and for a payee in the EEA took it off the part with no invoice (#77).
+fees, and for a payee in the EEA took it off the part with no invoice (#77). Under the exemption the invoiced and uninvoiced parts are added up apart: what is reportable is what the payments without an invoice come to, whatever the refunds of invoiced supplies, so a refund of an earlier year's invoice (500.00 back in 2025 on a supply of 2024) never cancels this year's 600.00 paid without one. A refund that reverses a document of an earlier year is named in a warning: that year's slip is the one to check.
 
 **The exemption is per supply.** Art. 57 al. 3 CIR92 (law of 21 January 2022, for
 sums attributed from 2021) exempts the supplies of a taxable person established in

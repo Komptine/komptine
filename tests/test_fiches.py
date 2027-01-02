@@ -513,6 +513,24 @@ def test_a_refund_of_an_invoiced_supply_leaves_the_uninvoiced_part_reportable(fd
     assert fiche.amount_eur == Decimal("950.00")  # 1,000 - 50 without an invoice
 
 
+def test_a_refund_of_an_earlier_year_leaves_this_year_s_other_payments_reportable(fdb):
+    """2024 invoiced and paid; in 2025, 500.00 back on that invoice and 600.00 paid without
+    one: the 600.00 is reportable, and the refund is named for the 2024 slip."""
+    _nl_payee(fdb, 1, "Earlier Invoice BV")
+    _invoice(fdb, 1, f"{YEAR - 1}-10-01", "doc1", excl="1000")
+    paid = _tx(fdb, f"{YEAR - 1}-10-05", "-1000", 1, "613910")
+    _allocate(fdb, paid, "doc1", "1000")
+    back = _tx(fdb, f"{YEAR}-02-05", "500", 1, "613910")
+    _allocate(fdb, back, "doc1", "500")
+    _tx(fdb, f"{YEAR}-03-01", "-600", 1, "613910")  # no invoice for this one
+    fdb.commit()
+
+    result = compute_fiches(fdb, YEAR)
+    (fiche,) = result.unresolved
+    assert fiche.amount_eur == Decimal("600.00")
+    assert any("Earlier Invoice BV" in w and f"of {YEAR - 1}" in w for w in result.warnings)
+
+
 def test_dispense_override_and_country_from_identity(fdb):
     _entity(fdb, 1, "Forced Dispense Ltd")  # non-EEA but override=1
     _entity(fdb, 2, "Forced Fiche BV")  # EEA + invoice but override=0
