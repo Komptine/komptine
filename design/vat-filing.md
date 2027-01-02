@@ -59,6 +59,8 @@ recorded. `end_vat_filing` is refused:
 - moving the end later over a return recorded outside komptine.
 
 **Which year a quarter belongs to.** A snapshot names an exercise, a quarter a calendar year.
+A year of a long first exercise counts as closed once the exercise is deposited, though only its
+last year has a snapshot.
 The closed-year refusals of the start, the end and their removal (`vat_filing._closed_year_among`)
 read each quarter by the exercises its days fall in: for a company closing on 30 June, 2025-Q4
 belongs to exercise 2026, so an end moved from 2026-Q1 to 2025-Q4 is refused once exercise 2026

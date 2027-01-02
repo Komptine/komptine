@@ -5348,6 +5348,18 @@ def test_auto_match_skips_filed_year_candidate(matching_db):
     assert alloc["n"] == 0
 
 
+def test_a_deposited_long_exercise_s_first_year_is_filed_for_the_candidates(matching_db):
+    """The deposit is recorded under 2025 and holds 2024: neither is proposed across years."""
+    from komptine.matching import _build_match_context
+
+    matching_db.execute(
+        "INSERT INTO company_info (key, value) VALUES ('pnl_year_groups', '[[2024, 2025]]')"
+    )
+    _mark_bnb_filed(matching_db, 2025)
+
+    assert {2024, 2025} <= _build_match_context(matching_db).filed_years
+
+
 def test_auto_match_proposes_cross_year_when_not_filed(matching_db):
     """Sanity: without the BNB filing the same in-window cross-year pair IS proposed."""
     _insert_filed_year_pair(matching_db, doc_date="2025-11-15")

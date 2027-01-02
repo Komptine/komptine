@@ -230,15 +230,20 @@ def _closed_year_among(
     A snapshot names an exercise, a quarter a calendar year: each quarter is read by the
     exercises its days fall in. For a company closing on 30 June, 2025-Q4 belongs to
     exercise 2026 (2025-07-01 to 2026-06-30), and a quarter may straddle two exercises
-    when the closing month is not a quarter's last.
+    when the closing month is not a quarter's last. A year of a long first exercise is
+    closed with it once it is deposited, though only its last year has a snapshot.
     """
+    from komptine.year_close import bnb_filed_calendar_years
+
     closing = load_closing(conn)
-    sql = "SELECT MIN(year) AS y FROM year_snapshots WHERE superseded_at IS NULL AND year >= ?"
-    params: list[int] = [closing.year_of(_quarter_dates(*first)[0])]
-    if last is not None:
-        sql += " AND year <= ?"
-        params.append(closing.year_of(_quarter_dates(*last)[1]))
-    return conn.execute(sql, params).fetchone()["y"]
+    low = closing.year_of(_quarter_dates(*first)[0])
+    high = closing.year_of(_quarter_dates(*last)[1]) if last is not None else None
+    years = {
+        int(r["year"])
+        for r in conn.execute("SELECT year FROM year_snapshots WHERE superseded_at IS NULL")
+    } | set(bnb_filed_calendar_years(conn))
+    inside = [y for y in years if y >= low and (high is None or y <= high)]
+    return min(inside) if inside else None
 
 
 def _last_quarter_handed_out(conn: Connection) -> tuple[int, int] | None:

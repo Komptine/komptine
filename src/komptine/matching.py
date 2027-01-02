@@ -475,12 +475,9 @@ def _build_match_context(
                 "SELECT year FROM year_snapshots WHERE superseded_at IS NULL"
             ).fetchall()
         },
-        filed_years={
-            r["year"]
-            for r in conn.execute(
-                "SELECT year FROM annual_filings WHERE bnb_filed_at IS NOT NULL"
-            ).fetchall()
-        },
+        # Every year of a deposited exercise, as check_document_year_not_filed reads it:
+        # what is proposed is what applying it accepts.
+        filed_years=set(bnb_filed_calendar_years(conn)),
         submitted_vat_periods=_submitted_vat_period_keys(conn),
     )
 
