@@ -777,10 +777,13 @@ ORDER BY bt.tx_date, bt.id
 """
 
 
-def _invoice_coverage(conn: Connection, year: int) -> dict[int, tuple[Decimal, Decimal, set[str]]]:
+def _invoice_coverage(
+    conn: Connection, year: int
+) -> dict[int, tuple[Decimal, Decimal, dict[str, Decimal]]]:
     """Per bank payment of ``year``: how much of it invoices cover, and how much is VAT.
 
-    ``tx_id: (covered, vat, invoices)``, the first two as fractions of the bank amount.
+    ``tx_id: (covered, vat, invoices)``, the first two as fractions of the bank amount,
+    ``invoices`` each invoice with the amount allocated to it.
     *covered* is the part allocated to invoices (the supplies « pour lesquelles une facture
     a été délivrée », art. 57 al. 3 CIR92); *vat* is the VAT inside that part, each
     allocation taking its invoice's own share of VAT. A payment linked to no invoice has
@@ -804,10 +807,10 @@ def _invoice_coverage(conn: Connection, year: int) -> dict[int, tuple[Decimal, D
         allocated = abs(_d(r["allocated_amount"]))
         gross = abs(_d(r["amount_incl_vat"]))
         vat_share = abs(_d(r["vat_amount"])) / gross if gross else Decimal(0)
-        entry = sums.setdefault(r["tx_id"], [Decimal(0), Decimal(0), set(), paid])
+        entry = sums.setdefault(r["tx_id"], [Decimal(0), Decimal(0), {}, paid])
         entry[0] += allocated
         entry[1] += allocated * vat_share
-        entry[2].add(r["document_id"])
+        entry[2][r["document_id"]] = entry[2].get(r["document_id"], Decimal(0)) + allocated
     coverage = {}
     for tx_id, (allocated, vat, invoices, paid) in sums.items():
         covered = min(Decimal(1), allocated / paid)
@@ -992,7 +995,7 @@ def compute_fiches(
         # from the credit note or the invoice it is linked to: the VAT it returns is no
         # fee, and the supply it reverses was invoiced. A refund linked to nothing stays
         # whole and covers nothing.
-        covered, vat, invoices = coverage.get(tx_id, (Decimal(0), Decimal(0), set()))
+        covered, vat, invoices = coverage.get(tx_id, (Decimal(0), Decimal(0), {}))
         net = contribution * (1 - vat)
         covered_net = contribution * (covered - vat)
         bucket["payments"].append(
@@ -1038,7 +1041,7 @@ def compute_fiches(
         bucket["invoices"].add(fee["invoice"])
         if contribution < 0:
             bucket["refunds"].append(
-                (fee["tx_date"], contribution, fee["currency"], {fee["invoice"]})
+                (fee["tx_date"], contribution, fee["currency"], {fee["invoice"]: -contribution})
             )
         bucket["accounts"].update(fee["accounts"])
         if entity_id is not None:
@@ -1146,18 +1149,24 @@ def compute_fiches(
         invoice_count = len(bucket["invoices"])  # the invoices its payments settle
         on_file = sum(invoice_counts.get(eid, 0) for eid in group)
 
-        # A refund of a supply of an earlier year: that year's slip is the one to check.
+        # A refund of a supply of an earlier year: that year's slip is the one to check,
+        # for the part of the refund allocated to its invoices.
         for tx_date, contribution, ccy, docs in bucket["refunds"]:
-            earlier = sorted(
-                d
-                for d in docs
-                if reversed_dates.get(d, "")[:4].isdigit() and int(reversed_dates[d][:4]) < year
-            )
-            if earlier:
+            by_year: dict[int, list[str]] = {}
+            for d in sorted(docs):
+                day = reversed_dates.get(d, "")
+                if day[:4].isdigit() and int(day[:4]) < year:
+                    by_year.setdefault(int(day[:4]), []).append(d)
+            if by_year:
+                parts = "; ".join(
+                    f"{sum((docs[d] for d in ids), Decimal(0)).quantize(Decimal('0.01'))} "
+                    f"{ccy} on {', '.join(ids)} of {y}"
+                    for y, ids in sorted(by_year.items())
+                )
+                which = "that year" if len(by_year) == 1 else "each of those years"
                 result.warnings.append(
-                    f"{name}: {-contribution} {ccy} refunded on {tx_date} reverses "
-                    f"{', '.join(earlier)} of {reversed_dates[earlier[0]][:4]}: check the "
-                    "slip of that year"
+                    f"{name}: {-contribution} {ccy} refunded on {tx_date} reverses {parts}: "
+                    f"check the slip of {which}"
                 )
 
         # Exemption (art. 57 al. 3 CIR92): the supplies of an EEA-established payee for
@@ -1199,7 +1208,7 @@ def compute_fiches(
                 BelowThresholdBeneficiary(
                     name=name,
                     entity_ids=member_ids,
-                    amount_eur=amount_eur,
+                    amount_eur=reportable_eur,
                     reason="below €250 de-minimis (art. 30 §1 AR/CIR92)",
                 )
             )
@@ -1226,7 +1235,7 @@ def compute_fiches(
                 DispensedBeneficiary(
                     name=name,
                     entity_ids=member_ids,
-                    amount_eur=amount_eur,
+                    amount_eur=exempt_eur + reportable_eur,
                     country_code=country,
                     invoice_count=invoice_count,
                     reason=(
