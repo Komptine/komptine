@@ -920,6 +920,57 @@ def test_a_reversal_on_652_in_an_older_snapshot_reads_as_the_gross_form(world):
     assert integrity_check(conn, 2024)["is_clean"]
 
 
+@pytest.mark.parametrize(
+    "closed_at, deposited",
+    [
+        # Closed once 752/652 showed gross, before snapshots recorded their rules.
+        ("2026-12-28T10:00:00+00:00", {"752": Decimal("300.00"), "652": Decimal("100.00")}),
+        # Closed before: the exercise was deposited netted.
+        ("2026-12-20T10:00:00+00:00", {"752": Decimal("200.00")}),
+    ],
+    ids=["after-the-rule", "before-the-rule"],
+)
+def test_a_long_exercise_reads_its_realised_lines_as_its_deposit(world, closed_at, deposited):
+    """2023 and 2024 are one exercise: 300.00 on 752 in 2023, 100.00 on 652 in 2024. Each
+    year's snapshot holds one line, which both forms read the same, so neither told the form:
+    both were taken for the net one, and recording the deposit turned the exercise's 300.00 /
+    100.00 into 200.00 / 0.00, integrity clean. The exercise is read as one deposit: by the
+    time its snapshots were closed, where none of them can tell."""
+    from komptine.year_close import old_form_years
+
+    conn, _, _ = world
+    conn.execute(
+        "INSERT INTO company_info (key, value) VALUES ('pnl_year_groups', '[[2023, 2024]]')"
+    )
+    for code, label, kind in (
+        ("752", "Gains on current assets", "income"),
+        ("652", "Losses on current assets", "expense"),
+    ):
+        add_account(conn, code, label, kind)
+    conn.commit()
+    entry(conn, "2023-03-01", [("550", "1000.00", "0"), ("7000", "0", "1000.00")])
+    entry(conn, "2023-05-01", [("550", "300.00", "0"), ("752", "0", "300.00")])
+    entry(conn, "2024-06-01", [("652", "100.00", "0"), ("550", "0", "100.00")])
+
+    def realised():
+        pnl = profit_and_loss(conn, "2023-01-01", "2024-12-31")
+        return {r.account_code: r.amount for r in pnl.rows if r.account_code in ("752", "652")}
+
+    assert realised() == {"752": Decimal("300.00"), "652": Decimal("100.00")}
+    for year in (2023, 2024):
+        close(conn, year)
+        conn.execute(
+            "UPDATE year_snapshots SET closed_at = ?, metadata_json = ? WHERE year = ?",
+            (closed_at, json.dumps({"bs_presentation": "filed", "mixed_credit_notes": True}), year),
+        )
+    conn.commit()
+
+    mark_bnb_filed(conn, 2024, WHO)
+    assert realised() == deposited
+    assert (2023 in old_form_years(conn, "realised_gains_gross")) == ("652" not in deposited)
+    assert integrity_check(conn, 2023)["is_clean"] and integrity_check(conn, 2024)["is_clean"]
+
+
 def test_a_snapshot_without_its_rules_is_read_by_the_second_a_rule_took_effect(world):
     """#12 reached master at 17:40:22 UTC on 24 December 2026: a close at noon was without it."""
     from komptine.year_close import old_form_years
