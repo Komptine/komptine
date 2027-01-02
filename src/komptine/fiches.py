@@ -962,6 +962,15 @@ def compute_fiches(
     # payments per beneficiary group root (and per anonymous counterparty)
     accounts = fee_accounts(conn)
     coverage = _invoice_coverage(conn, year)
+    # The movements paired as a wash (``matching.create_offset``): a refund that returns a
+    # payment it is paired with says what it reverses.
+    offset_txs = {
+        tx_id
+        for r in conn.execute(
+            "SELECT bank_transaction_id, offset_transaction_id FROM bank_transaction_offsets"
+        ).fetchall()
+        for tx_id in (r["bank_transaction_id"], r["offset_transaction_id"])
+    }
     paid: dict[object, dict] = {}
     for tx_id, tx in sorted(txs.items()):
         fee_legs = [(code, net) for code, net in tx["legs"] if is_fee_account(code, accounts)]
@@ -991,13 +1000,26 @@ def compute_fiches(
                 "no_entity": [],
                 "invoices": set(),
                 "refunds": [],
+                "unlinked_refunds": [],
             },
         )
+        if entity_id is not None:
+            bucket["entity_ids"].add(entity_id)
+        else:
+            bucket["no_entity"].append(tx_id)
         # Excluding VAT, and the part an invoice covers. A refund (negative) takes them
         # from the credit note or the invoice it is linked to: the VAT it returns is no
-        # fee, and the supply it reverses was invoiced. A refund linked to nothing stays
-        # whole and covers nothing.
+        # fee, and the supply it reverses was invoiced.
         covered, vat, invoices = coverage.get(tx_id, (Decimal(0), Decimal(0), {}))
+        if contribution < 0 and not invoices and tx_id not in offset_txs:
+            # Money back linked to no credit note or invoice, and paired with no payment:
+            # nothing says which supply it reverses, nor of which year. Taken off the year's
+            # fees, a refund of a supply of an earlier year (which the matcher cannot link
+            # to its invoice, paid in full) cancelled an unrelated fee of this year: 600.00
+            # paid without an invoice, less 500.00 back, left 100.00 and no slip. It is
+            # named in a warning instead.
+            bucket["unlinked_refunds"].append((tx_id, tx["tx_date"], tx["currency"], contribution))
+            continue
         net = contribution * (1 - vat)
         covered_net = contribution * (covered - vat)
         bucket["payments"].append(
@@ -1009,10 +1031,6 @@ def compute_fiches(
                 (tx["tx_date"], contribution, abs(tx["amount"]), tx["currency"], invoices)
             )
         bucket["accounts"].update(code for code, _ in fee_legs)
-        if entity_id is not None:
-            bucket["entity_ids"].add(entity_id)
-        else:
-            bucket["no_entity"].append(tx_id)
 
     # A fee invoice booked unpaid at a closing date: its payment sits on the supplier
     # account, and counts here for what it settles, wholly linked to its invoice.
@@ -1033,6 +1051,7 @@ def compute_fiches(
                 "no_entity": [],
                 "invoices": set(),
                 "refunds": [],
+                "unlinked_refunds": [],
             },
         )
         contribution = fee["contribution"]
@@ -1161,6 +1180,16 @@ def compute_fiches(
         # of this one settles (a refund of a 2024 credit note) is not one of them.
         on_file_ids = set().union(*(year_invoices.get(eid, set()) for eid in group))
         on_file = len(on_file_ids)
+
+        for tx_id, tx_date, ccy, contribution in bucket["unlinked_refunds"]:
+            result.warnings.append(
+                f"{name}: {(-contribution).quantize(Decimal('0.01'))} {ccy} refunded on"
+                f" {tx_date} (tx {tx_id}) on fee accounts is linked to no credit note or"
+                " invoice and offsets no payment: it is NOT taken off the fees, as nothing says"
+                " which supply it reverses, nor of which year. Match it to the credit note it"
+                f" refunds (komptine match manual {tx_id} <document>), or pair it with the"
+                f" payment it returns (komptine bank offset {tx_id} <payment>)"
+            )
 
         # A refund of a supply of an earlier year: that year's slip is the one to check,
         # for the part of the refund allocated to its invoices.
