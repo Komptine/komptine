@@ -1224,7 +1224,23 @@ def _documents(
             )
         }
 
-    from komptine.documents import _manual_duplicate_marks, normalize_document_number
+    from komptine.documents import (
+        _linked_document_ids,
+        _manual_duplicate_marks,
+        normalize_document_number,
+    )
+
+    # Originals without a number, of the numbered sale copies: the scan preserves a
+    # payment-linked one (its numbered twin is the same sale), not an unlinked one.
+    unnumbered_originals = [
+        d["duplicate_of"]
+        for d in docs
+        if d["duplicate_of"]
+        and d["document_type"] in SALE_TYPES
+        and normalize_document_number(d["document_number"], d["id"])
+        and not normalize_document_number(d["duplicate_original_number"], d["duplicate_of"])
+    ]
+    linked_originals = _linked_document_ids(conn, sorted(set(unnumbered_originals)))
 
     counted = []
     manual_marks = None
@@ -1234,14 +1250,23 @@ def _documents(
         if d["duplicate_of"]:
             norm_doc = normalize_document_number(d["document_number"], d["id"])
             norm_orig = normalize_document_number(d["duplicate_original_number"], d["duplicate_of"])
+            # Correcting a number can invalidate a copy's automatic mark: the copy's own
+            # number against the original's, or against an original with none that no
+            # payment holds (two unnumbered sales, one of them numbered since). A
+            # deliberate, audited mark still wins.
+            contradicted = bool(norm_doc) and norm_doc != norm_orig
+            if contradicted and not norm_orig and d["duplicate_of"] in linked_originals:
+                contradicted = False  # a payment-linked original keeps its numbered twin
+            if (
+                contradicted
+                and d["document_type"] in SALE_TYPES
+                and d["addressee_entity_id"] == own_id
+            ):
+                if manual_marks is None:
+                    manual_marks = _manual_duplicate_marks(conn)
+                if manual_marks.get(d["id"]) != d["duplicate_of"]:
+                    blockers.append(_number_conflict(d["id"], d["duplicate_of"]))
             if norm_doc and norm_orig and norm_doc != norm_orig:
-                # Correcting an original's missing number can invalidate a copy's
-                # automatic mark. A deliberate, audited override still wins.
-                if d["document_type"] in SALE_TYPES and d["addressee_entity_id"] == own_id:
-                    if manual_marks is None:
-                        manual_marks = _manual_duplicate_marks(conn)
-                    if manual_marks.get(d["id"]) != d["duplicate_of"]:
-                        blockers.append(_number_conflict(d["id"], d["duplicate_of"]))
                 msg = M_(
                     "duplicate of {original} ({number} vs {original_number}): not counted",
                     original=d["duplicate_of"],
