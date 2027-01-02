@@ -818,14 +818,19 @@ def default_year(today: date | None = None) -> int:
     return (today or date.today()).year - 1
 
 
+#: The file :func:`build` writes into the demo's workspace first, saying whose it is.
+DEMO_MARKER = ".demo"
+
+
 def holds_the_demo(folder: Path) -> bool:
-    """Whether ``folder`` is a workspace this command built: its ``.env`` names the demo
-    company and its inbox holds the demo's bank statements."""
-    env = folder / ".env"
-    if not env.is_file() or not (folder / "inbox" / "extraits.json").is_file():
-        return False
-    first = env.read_text(encoding="utf-8").splitlines()[:1]
-    return bool(first) and f"workspace of {COMPANY_NAME}," in first[0]
+    """Whether ``folder`` is a workspace this command built: it holds :data:`DEMO_MARKER`.
+
+    Only the marker tells. A company may bear the demo company's name and keep a statement
+    file at the same place (even an empty one): its folder was told to be removed. A demo
+    built before the marker is called a company's folder too, and the refusal then asks for
+    another name, which never costs a company its books.
+    """
+    return (folder / DEMO_MARKER).is_file()
 
 
 def build(
@@ -879,6 +884,11 @@ def build(
         root=root,
         vat_regime="quarterly",
         vat_start=f"{year}-Q1",
+    )
+    (ws.path / DEMO_MARKER).write_text(
+        f"Built by `komptine demo`: {COMPANY_NAME} is an invented company, and this folder"
+        f" holds its books of {year} and nothing else. Removing the folder removes the demo.\n",
+        encoding="utf-8",
     )
     inbox = write_inbox(ws.path / "inbox", year_plan)
     with _company_environment(ws):

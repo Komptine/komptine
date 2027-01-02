@@ -179,6 +179,31 @@ def test_a_company_folder_is_never_called_the_demo(tmp_path):
     assert (tmp_path / "alpha-nv" / ".env").is_file()
 
 
+def test_a_company_named_like_the_demo_is_never_called_the_demo(tmp_path):
+    """The demo company's own name, and a statement file (empty) where the demo keeps its
+    own: still a company's workspace. Only the marker the demo writes says it is the demo's."""
+    from komptine.workspace import create_workspace
+
+    create_workspace(
+        "alpha-conseil",
+        company_name=demo.COMPANY_NAME,
+        legal_form="app",
+        vat_number=demo.COMPANY_VAT,
+        enterprise_number=None,
+        username="owner",
+        root=tmp_path,
+        vat_regime="quarterly",
+    )
+    inbox = tmp_path / "alpha-conseil" / "inbox"
+    inbox.mkdir(exist_ok=True)
+    (inbox / "extraits.json").write_text("", encoding="utf-8")
+
+    with pytest.raises(ValidationError, match="not the demo's") as refused:
+        demo.build("alpha-conseil", year=YEAR, root=tmp_path, say=lambda line: None)
+    assert "remove" not in str(refused.value).lower()
+    assert not (tmp_path / "alpha-conseil" / demo.DEMO_MARKER).exists()
+
+
 def test_a_year_that_is_not_over_is_refused(tmp_path):
     with pytest.raises(ValidationError, match="is not over"):
         demo.build("demo", year=date.today().year, root=tmp_path, say=lambda line: None)
