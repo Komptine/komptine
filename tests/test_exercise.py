@@ -255,6 +255,24 @@ def test_a_whole_first_annuity_holds_the_closing_date(db_conn):
         _change_closing(db_conn, "06-30")
 
 
+def test_an_invoice_booked_unpaid_holds_the_closing_date(db_conn):
+    """Booked unpaid on 31 December 2025, a sale of June 2025 would sit in exercise 2026 under
+    a 30 June closing, with its revenue, though nothing settles it yet."""
+    from komptine import open_items
+    from komptine.matching import add_rule
+
+    for code, label, kind in (("400", "Clients", "asset"), ("703", "Services", "income")):
+        add_account(db_conn, code, label, kind)
+    set_company(db_conn, {"name": "Exemple SRL", "legal_form": "app"}, username="test")
+    db_conn.execute("INSERT INTO entities (name, entity_type) VALUES ('Alpha NV', 'customer')")
+    add_rule(db_conn, entity_id=1, account_code="703")
+    _sale(db_conn, "s1", "2025-06-10", "1210.00")
+    assert open_items.book_unpaid(db_conn, 2025, username="test").booked
+
+    with pytest.raises(ValidationError, match="invoices booked unpaid at a closing date"):
+        _change_closing(db_conn, "06-30")
+
+
 # --- the figures ---------------------------------------------------------------------------
 
 
