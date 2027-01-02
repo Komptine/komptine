@@ -118,7 +118,7 @@ once. That avoids the payment-linked engine's de-duplication key, which has no l
   number and no payment link (two unnumbered sales, one of them numbered since). A
   payment-linked unnumbered original keeps its numbered twin without a blocker: the scan
   preserves it on purpose (`design/documents-and-files.md`). One twin: the payment proves one
-  sale, so copies of it that carry two numbers or more all block until someone decides. An audited manual mark still stands.
+  sale, so copies of it that carry two numbers or more all block until someone decides. An audited manual mark still stands. A write after the scan can leave an automatic mark the duplicate rule no longer holds: the original redated, its amount, party or kind corrected, voided or marked itself (`documents.stale_duplicate_marks`, the scan's own pair rule). A paid unnumbered August sale moved to October left its numbered August copy out of Q3 (54 at 0.00, 210.00 once scanned again). Such a copy blocks the return if it is a sale of the company (`stale_duplicate`), and warns if it is a purchase (a deduction not taken can still be taken), until `komptine doc detect-dupes` runs again or a human marks it.
   The preview keeps all live sales so earlier snapshots can be compared on the same
   basis. A new year close refuses unresolved sale duplicates even with `force_warnings`.
   Already filed returns continue to supply their recorded grids.

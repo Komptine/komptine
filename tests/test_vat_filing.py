@@ -110,6 +110,22 @@ def books(db_conn):
     return b
 
 
+def test_a_stale_duplicate_mark_on_a_purchase_warns(books):
+    """An automatic mark whose original was redated since: a purchase left out is a deduction
+    not taken, which a later return can still take, so the return warns and does not block."""
+    lines = [("0.21", "100.00", "21.00", "82")]
+    original = books.doc("purchase_invoice", lines)
+    copy = books.doc("purchase_invoice", lines, duplicate_of=original)
+    books.conn.execute(
+        "UPDATE documents SET document_date = '2026-10-02' WHERE id = ?", (original,)
+    )
+    books.conn.commit()
+
+    result = prepare_return(books.conn, 2026, 3)
+    assert "stale_duplicate" not in {b.code for b in result.blockers}
+    assert [w.document_id for w in result.warnings if w.code == "stale_duplicate"] == [copy]
+
+
 @pytest.mark.parametrize("closed, effective", [(False, "2026-01-01"), (True, None)])
 def test_exemption_keeps_prior_invoice_quarters_without_a_filing(db_conn, closed, effective):
     from komptine.company import set_company
