@@ -137,6 +137,72 @@ def test_another_key_is_stored_and_audited_with_its_previous_value(client, conne
     assert {a["username"] for a in _audit(connect, "pnl_year_groups")} == {"system"}
 
 
+def test_the_start_date_goes_through_its_writer(client, connect):
+    """Its writer needs a basis and audits it; the route no longer stores it as given."""
+    bare = client.put("/company-info/constitution_date", json={"value": "2025-08-19"})
+    assert bare.status_code == 400, bare.text
+    assert "basis" in bare.json()["detail"]
+    assert _value(connect, "constitution_date") is None
+
+    done = client.put(
+        "/company-info/constitution_date", json={"value": "2025-08-19", "basis": "KBO extract"}
+    )
+    assert done.status_code == 200, done.text
+    assert _value(connect, "constitution_date") == "2025-08-19"
+    (audit,) = _audit(connect, "constitution_date")
+    assert audit["changes"]["basis"] == {"old": None, "new": "KBO extract"}
+
+    bad = client.put("/company-info/constitution_date", json={"value": "19/08/2025", "basis": "x"})
+    assert bad.status_code == 400, bad.text
+
+
+def test_the_start_date_is_refused_over_a_whole_first_annuity(client, connect):
+    """A sole proprietor's asset of the starting year keeps its pro rata share (#51)."""
+    from decimal import Decimal
+
+    from komptine.fixed_assets import add_asset
+
+    conn = connect()
+    set_company(conn, {"legal_form": "pp"}, username="setup")
+    for code, label, kind in (
+        ("240", "Mobilier", "asset"),
+        ("2409", "Amortissements", "asset"),
+        ("6302", "Dotations", "expense"),
+    ):
+        conn.execute(
+            "INSERT OR IGNORE INTO accounts (code, label, account_type) VALUES (?, ?, ?)",
+            (code, label, kind),
+        )
+    add_asset(
+        conn,
+        label="Laptop",
+        asset_account="240",
+        depreciation_account="6302",
+        accumulated_account="2409",
+        acquisition_date="2025-09-01",
+        acquisition_cost=Decimal("1200.00"),
+        useful_life_years=3,
+        full_first_year=True,
+    )
+    conn.commit()
+    conn.close()
+
+    answer = client.put(
+        "/company-info/constitution_date", json={"value": "2025-08-19", "basis": "KBO extract"}
+    )
+    assert answer.status_code == 400, answer.text
+    assert "61/88" in answer.json()["detail"]
+    assert _value(connect, "constitution_date") is None
+
+
+@pytest.mark.parametrize("key", ["vat_filing", "vat_filing_start", "vat_filing_end"])
+def test_the_vat_filing_is_written_by_its_own_routes(client, connect, key):
+    answer = client.put(f"/company-info/{key}", json={"value": "2026-Q1"})
+    assert answer.status_code == 400, answer.text
+    assert "/vat/filing-mode" in answer.json()["detail"]
+    assert _value(connect, key) is None
+
+
 def test_db_set_company_needs_who_and_goes_through_the_writer(connect):
     from komptine.cli import main
 
