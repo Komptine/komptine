@@ -2267,12 +2267,7 @@ def _blocked_match_years(conn: Connection) -> set[int]:
         for r in conn.execute(
             "SELECT year FROM year_snapshots WHERE superseded_at IS NULL"
         ).fetchall()
-    } | {
-        r["year"]
-        for r in conn.execute(
-            "SELECT year FROM annual_filings WHERE bnb_filed_at IS NOT NULL"
-        ).fetchall()
-    }
+    } | set(bnb_filed_calendar_years(conn))  # a deposit's every year, a long exercise's too
 
 
 def matchable_entities(

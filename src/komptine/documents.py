@@ -571,18 +571,21 @@ def _locked_period_check(conn: Connection) -> Callable[[str], bool]:
     scan nor a bulk void can change documents inside a locked period.
     """
     from komptine.vat import submission_is_filed
+    from komptine.year_close import biztax_filed_calendar_years, bnb_filed_calendar_years
 
     locked_years: set[int] = set()
-    for sql in (
-        "SELECT DISTINCT year FROM year_snapshots WHERE superseded_at IS NULL",
-        "SELECT DISTINCT year FROM annual_filings "
-        "WHERE bnb_filed_at IS NOT NULL OR biztax_filed_at IS NOT NULL",
-    ):
-        try:
-            for r in conn.execute(sql).fetchall():
-                locked_years.add(int(r["year"]))
-        except OperationalError:
-            pass
+    try:
+        for r in conn.execute(
+            "SELECT DISTINCT year FROM year_snapshots WHERE superseded_at IS NULL"
+        ).fetchall():
+            locked_years.add(int(r["year"]))
+    except OperationalError:
+        pass
+    try:  # a filing locks every year of its exercise, a long first exercise's earlier ones too
+        locked_years |= bnb_filed_calendar_years(conn)
+        locked_years |= biztax_filed_calendar_years(conn, filed_before=None)
+    except OperationalError:
+        pass
 
     filed_quarters: set[tuple[int, int]] = set()
     filed_months: set[tuple[int, int]] = set()
