@@ -32,6 +32,7 @@ from komptine.vat import compute_vat_return
 from komptine.year_close import (
     VAT_BEFORE_BOOKS_KEY,
     VAT_BEFORE_BOOKS_PAYMENT_SINCE,
+    VAT_REVERSE_CHARGE_ROUNDING_KEY,
     CurrentSnapshot,
     close_year,
     integrity_check,
@@ -40,6 +41,7 @@ from komptine.year_close import (
     vat_before_books_form,
     vat_before_books_forms,
     vat_before_books_in_force,
+    vat_reverse_charge_rounding_in_force,
     year_lock,
 )
 
@@ -336,6 +338,119 @@ def test_a_later_payment_leaves_each_account_of_an_earlier_one(db_conn):
     )
 
 
+def _reverse_charge_in_two_payments(conn, first: str, second: str) -> None:
+    """A reverse charge of December 2023, 35 % deductible, paid in 2024 and in 2025."""
+    _chart(conn)
+    set_vat_deductibility(
+        conn,
+        "613",
+        Decimal("0.35"),
+        effective_from="2023-01-01",
+        basis="A third of these services is deductible",
+        username="test",
+    )
+    _entry(conn, "2024-01-01", "550", "1109", "1000")
+    total = str(Decimal(first) + Decimal(second))
+    _document(conn, "rc", "2023-12-05", total, "0", grid="87", rate="0")
+    _payment(conn, "rc", "2024-03-05", f"-{first}")
+    _payment(conn, "rc", "2025-03-05", f"-{second}")
+    conn.commit()
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "whole"),
+    [("50.02", "50.29", "-13.70"), ("50.79", "50.66", "-13.84"), ("50.02", "50.02", "-13.66")],
+)
+def test_the_instalments_add_up_to_the_line_s_own_rounding(db_conn, first, second, whole):
+    """A day may need two cents from its one instalment: they are all given."""
+    _reverse_charge_in_two_payments(db_conn, first, second)
+
+    def total(*window):
+        return sum((a.deductible_vat for a in vat_expansion_atoms(db_conn, *window)), Decimal(0))
+
+    assert total() == Decimal(whole)
+    assert total("2024-01-01", "2024-12-31") + total("2025-01-01", "2025-12-31") == Decimal(whole)
+    _balanced(db_conn, "2025-12-31")
+
+
+def test_a_year_closed_by_110_keeps_its_instalment_rounding(db_conn, monkeypatch):
+    """#110 took the running total instalment by instalment: its closed years read so."""
+    _chart(db_conn)
+    add_account(db_conn, "614", "Other fees", "expense")
+    for account in ("613", "614"):
+        set_vat_deductibility(
+            db_conn,
+            account,
+            Decimal("0.35"),
+            effective_from="2023-01-01",
+            basis="A third of these services is deductible",
+            username="test",
+        )
+    _entry(db_conn, "2024-01-01", "550", "1109", "1000")
+    _document(db_conn, "rc", "2023-12-05", "40.06", "0", grid="87", rate="0")
+    db_conn.execute(
+        "INSERT INTO bank_transactions (bank_account, tx_date, booking_date, amount, "
+        "counterparty_name, bank_ref, import_batch, account_code) "
+        "VALUES ('BE', '2024-03-05', '2024-03-05', '-20.03', 'Alpha NV', 'split', 'b', '550')"
+    )
+    tx = db_conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+    create_journal_entry(
+        db_conn,
+        "2024-03-05",
+        "FIN",
+        "Alpha NV rc",
+        [
+            JournalEntryLine("613", Decimal("10.01"), Decimal("0")),
+            JournalEntryLine("614", Decimal("10.02"), Decimal("0")),
+            JournalEntryLine("550", Decimal("0"), Decimal("20.03")),
+        ],
+        bank_transaction_id=tx,
+    )
+    db_conn.execute(
+        "INSERT INTO allocations (bank_transaction_id, document_id, allocated_amount) "
+        "VALUES (?, 'rc', '20.03')",
+        (tx,),
+    )
+    _payment(db_conn, "rc", "2025-03-05", "-20.03")
+    db_conn.commit()
+    _close_as(
+        db_conn,
+        monkeypatch,
+        2024,
+        "2027-01-02T16:10:00+00:00",
+        "payment",
+        recorded="payment",
+        rounding="instalment",
+    )
+
+    def by_account(*window):
+        out: dict[str, Decimal] = {}
+        for atom in vat_expansion_atoms(db_conn, *window):
+            out[atom.account_code] = out.get(atom.account_code, Decimal(0)) + atom.deductible_vat
+        return out
+
+    assert vat_reverse_charge_rounding_in_force(db_conn) == "instalment"
+    assert by_account("2024-01-01", "2024-12-31") == {
+        "613": Decimal("-1.36"),
+        "614": Decimal("-1.38"),
+    }
+    assert integrity_check(db_conn, 2024)["is_clean"]
+
+    reopen_year(db_conn, 2024, reopened_by="test", reason="close it with the rounding by day")
+    db_conn.commit()
+    assert by_account("2024-01-01", "2024-12-31") == {
+        "613": Decimal("-1.37"),
+        "614": Decimal("-1.37"),
+    }
+    close_year(db_conn, 2024, closed_by="test", force_warnings=True)
+    db_conn.commit()
+    meta = db_conn.execute(
+        "SELECT metadata_json FROM year_snapshots WHERE year = 2024 AND superseded_at IS NULL"
+    ).fetchone()[0]
+    assert f'"{VAT_REVERSE_CHARGE_ROUNDING_KEY}":"day"' in meta.replace(" ", "")
+    assert integrity_check(db_conn, 2024)["is_clean"]
+
+
 def test_an_earlier_entry_gives_the_invoice_its_own_date_back(db_conn):
     _books_with_a_december_invoice(db_conn)
     _entry(db_conn, "2024-12-01", "550", "1109", "500")
@@ -408,22 +523,25 @@ def _cancelling_books(conn):
     conn.commit()
 
 
-def _close_as(conn, monkeypatch, year: int, closed_at: str, form: str, recorded=None) -> None:
+def _close_as(
+    conn, monkeypatch, year: int, closed_at: str, form: str, recorded=None, rounding="day"
+) -> None:
     """Close ``year`` as a release computing that VAT in ``form`` would have, at ``closed_at``.
 
     ``recorded`` is what that release wrote in the snapshot (nothing before #109; true or
-    false as #109 merged).
+    false as #109 merged, the form itself from #110). No release before this one recorded
+    its reverse-charge ``rounding``.
     """
     import komptine.year_close as year_close
 
-    forced = [{"year": year, "form": form, "rank": 0}]
+    forced = [{"year": year, "form": form, "rounding": rounding, "rank": 0}]
     monkeypatch.setattr(year_close, "vat_before_books_forms", lambda snaps: forced)
     close_year(conn, year, closed_by="test", force_warnings=True)
     monkeypatch.undo()
     conn.execute(
         "UPDATE year_snapshots SET closed_at = ?, metadata_json = "
-        "json_remove(metadata_json, '$.' || ?) WHERE year = ? AND superseded_at IS NULL",
-        (closed_at, VAT_BEFORE_BOOKS_KEY, year),
+        "json_remove(metadata_json, '$.' || ?, '$.' || ?) WHERE year = ? AND superseded_at IS NULL",
+        (closed_at, VAT_BEFORE_BOOKS_KEY, VAT_REVERSE_CHARGE_ROUNDING_KEY, year),
     )
     if recorded is not None:
         conn.execute(
