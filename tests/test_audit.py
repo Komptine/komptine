@@ -11,7 +11,7 @@ from komptine import audit
 from komptine.accounts import add_account
 from komptine.audit import run_audit
 from komptine.fx import set_rate
-from komptine.journal import JournalEntryLine, create_journal_entry
+from komptine.journal import JournalEntryLine, create_journal_entry, update_journal_entry
 from komptine.matching import book_bank_transaction
 
 
@@ -2551,6 +2551,29 @@ def test_bank_entry_amount_scoped_by_year(fx_db):
     _book_conversion(fx_db, "192.76")
 
     assert not _get_check(_fx_audit(fx_db, 2025), "Bank booking matches statement").passed
+    assert _get_check(_fx_audit(fx_db, 2024), "Bank booking matches statement").passed
+
+
+@pytest.mark.parametrize("edited", [False, True], ids=["entered", "edited"])
+@pytest.mark.parametrize("credited", ["580", "5501"], ids=["no-bank", "another-bank"])
+def test_bank_entry_amount_flags_a_booking_without_its_bank_line(fx_db, credited, edited):
+    """Without a line on 5500 the movement counts as booked and the account does not move."""
+    add_account(fx_db, "5501", "Banque EUR", "asset")
+    lines = [
+        JournalEntryLine("100", Decimal("200"), Decimal("0")),
+        JournalEntryLine(credited, Decimal("0"), Decimal("200")),
+    ]
+    if edited:
+        _book_conversion(fx_db, "200")
+        entry_id = fx_db.execute("SELECT id FROM journal_entries").fetchone()["id"]
+        update_journal_entry(fx_db, entry_id, "2025-03-11", "OD", "Edited", lines)
+    else:
+        create_journal_entry(fx_db, "2025-03-11", "OD", "Entered", lines, bank_transaction_id=1)
+    fx_db.commit()
+
+    check = _get_check(_fx_audit(fx_db, 2025), "Bank booking matches statement")
+    assert not check.passed
+    assert "5500: statement -200.00 USD vs booked 0.00" in check.details
     assert _get_check(_fx_audit(fx_db, 2024), "Bank booking matches statement").passed
 
 

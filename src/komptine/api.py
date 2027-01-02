@@ -890,6 +890,19 @@ def _enrich_doc_allocations(conn, doc_dicts: list[dict]) -> None:
             d["unallocated_amount"] = str(doc_abs - alloc)
 
 
+def _years_a_document_change_reaches(conn, doc_id: str, new_date: str | None) -> frozenset[int]:
+    """The years reading a document now, and the exercise of the date it is given.
+
+    A document moved to another date is read by that date's exercise from then on (its
+    VAT, the net-of-VAT split of its entries), and by every year after it
+    (``locked_years.hold``).
+    """
+    years = years_read_through(conn, document_ids=[doc_id])
+    if new_date and len(new_date) >= 4 and new_date[:4].isdigit():
+        years |= {exercise_of(conn, new_date)}
+    return years
+
+
 def _get_company_name() -> str:
     """Read the company name from the database, defaulting to the display name."""
     try:
@@ -901,6 +914,21 @@ def _get_company_name() -> str:
             conn.close()
     except Exception:
         return display_name()
+
+
+def _files_on_invoice_basis(conn, day: str) -> bool:
+    """Whether the quarter of ``day`` is one whose return komptine prepares (invoice basis).
+
+    That return reads a document at its own date, whatever the date of its link to an
+    entry: a link dated otherwise would put the document's VAT in the books on another
+    date, and read a dated deduction rule at another rate (``accounts.set_vat_deductibility``).
+    """
+    from komptine.vat_filing import filing_mode
+
+    if not (len(day) >= 7 and day[:4].isdigit() and day[5:7].isdigit()):
+        return False
+    mode = filing_mode(conn)
+    return mode is not None and mode.covers(int(day[:4]), (int(day[5:7]) - 1) // 3 + 1, "quarter")
 
 
 def _get_company_vat() -> str | None:
@@ -919,6 +947,18 @@ def _get_company_vat() -> str | None:
 # The two asset fields that are positions on the tax return (Cadre VI, 275U):
 # PATCH /fixed-assets routes them through their audited writers.
 _ASSET_DECISION_FIELDS = ("deduction_category", "deduction_attestation")
+
+
+#: company_info keys of komptine's VAT filing: ``vat_filing`` writes them, with its checks.
+_VAT_FILING_KEYS = frozenset({"vat_filing", "vat_filing_start", "vat_filing_end"})
+
+
+#: company_info keys with a writer of their own in ``biztax`` (checks, a basis, the
+#: locked-years hold): ``PUT /company-info/{key}`` goes through it, never around it.
+_DATED_WRITERS = {
+    "constitution_date": "save_constitution_date",
+    "constituted_before": "save_constituted_before",
+}
 
 
 def _log_audit(conn, request, action, entity_type, entity_id, changes):
@@ -1661,9 +1701,15 @@ def create_app() -> FastAPI:
         A company setting (``company.SETTING_KEYS``: the name, the numbers, the legal
         form, the address, the contact) goes through ``company.set_company``, which
         validates it and refuses a new enterprise or VAT number or model once
-        something was filed under them. Any other key is stored as
-        given, with its previous value in the audit log; ``pnl_year_groups`` (a long
-        first exercise) only for a financial year closing on 31 December.
+        something was filed under them. ``constitution_date`` and ``constituted_before``
+        go through their own writers (``biztax.save_constitution_date`` /
+        ``save_constituted_before``) and need a ``basis`` (400 without one, and for
+        what those writers refuse, such as a start date over a whole first annuity of
+        that year). The keys of komptine's VAT filing (``vat_filing``,
+        ``vat_filing_start``, ``vat_filing_end``) are refused: ``/vat/filing-mode``
+        writes them. Any other key is stored as given, with its previous value in the
+        audit log; ``pnl_year_groups`` (a long first exercise) only for a financial
+        year closing on 31 December.
         """
         from komptine.audit import log_audit
         from komptine.auth import require_authenticated_user
@@ -1680,11 +1726,33 @@ def create_app() -> FastAPI:
                         "company.set_company and cannot be overwritten directly"
                     ),
                 )
+            if key in _VAT_FILING_KEYS:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"{key} is {display_name()}'s VAT filing, written by its own routes "
+                        "with their checks: POST /vat/filing-mode, POST /vat/filing-mode/end, "
+                        "DELETE /vat/filing-mode"
+                    ),
+                )
             if key == "pnl_year_groups":
                 # It merges calendar years into one exercise.
                 require_calendar_year(conn, "a long first financial year")
             if key in SETTING_KEYS:
                 set_company(conn, {key: body.value}, username=username, basis=body.basis)
+            elif key in _DATED_WRITERS:
+                if not (body.basis or "").strip():
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"{key} needs a basis (the deed, the KBO extract), recorded with it",
+                    )
+                from komptine import biztax
+
+                writer = getattr(biztax, _DATED_WRITERS[key])
+                try:
+                    writer(conn, body.value, basis=body.basis, username=username)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
             else:
                 # A setting has no date: the figures of every year read it.
                 with hold(conn, f"Setting {key}") as conn:
@@ -3613,7 +3681,9 @@ def create_app() -> FastAPI:
                     "Body: {document_id, vat_date, allow_filed_year?, reopen_closed_year?, "
                     "reason?}. Entry must "
                     "have no bank_transaction_id. Allocated amount is auto-computed. Ceiling "
-                    "check spans both allocations and entry_document_links. A vat_date in a "
+                    "check spans both allocations and entry_document_links. For a quarter "
+                    "whose VAT return komptine prepares (invoice basis), vat_date must be the "
+                    "document's own date (400 otherwise). A vat_date in a "
                     "BNB-filed year is refused (409) unless a superuser passes "
                     "allow_filed_year=true with a reason (deliberate corrections only); one "
                     "in a closed year is refused (409) unless a superuser passes "
@@ -3621,7 +3691,9 @@ def create_app() -> FastAPI:
                     "closed year). "
                     "DELETE /journal/entries/{entry_id}/link-document/{document_id} — unlink "
                     "with {reason}, audited on the entry link and document (400 on absent or blank "
-                    "reason, 409 when the vat_date falls in a closed or BNB-filed year). "
+                    "reason, 409 when the vat_date falls in a closed or BNB-filed year, and for "
+                    "an invoice on the closing entry book-unpaid wrote for it or on an entry a "
+                    "settlement rests on: delete that entry instead, as the 409 says). "
                     "GET /journal/entries/{entry_id}/linked-documents — list linked documents."
                 ),
                 "void_document": (
@@ -4054,8 +4126,12 @@ def create_app() -> FastAPI:
                     "refuses a new enterprise or VAT number or model once something was "
                     "filed under them; financial_year_end (MM-DD) needs the basis and is "
                     "refused once data exists by exercise; pnl_year_groups (a long first "
-                    "financial year) is refused unless the year closes on 31 December; any "
-                    "other key is stored as given; audited with its previous value."
+                    "financial year) is refused unless the year closes on 31 December; "
+                    "constitution_date and constituted_before go through their biztax writers "
+                    "and need the basis (400 without it, and for what those writers refuse); "
+                    "vat_filing, vat_filing_start and vat_filing_end are refused (400): "
+                    "/vat/filing-mode writes them; any other key is stored as given; audited "
+                    "with its previous value."
                 ),
                 "api_tokens": (
                     "GET /auth/tokens?username=... — the API tokens: everyone's for a "
@@ -5967,7 +6043,9 @@ def create_app() -> FastAPI:
             with hold(
                 conn,
                 f"Changing document {doc_id}",
-                lambda: years_read_through(conn, document_ids=[doc_id]),
+                lambda: _years_a_document_change_reaches(
+                    conn, doc_id, updates.get("document_date")
+                ),
             ) as conn:
                 if updates:
                     old_values = {k: getattr(doc, k, None) for k in updates}
@@ -6573,7 +6651,9 @@ def create_app() -> FastAPI:
             with hold(
                 conn,
                 f"Changing document {doc_id}",
-                lambda: years_read_through(conn, document_ids=[doc_id]),
+                lambda: _years_a_document_change_reaches(
+                    conn, doc_id, field_updates.get("document_date")
+                ),
             ) as conn:
                 if field_updates:
                     set_clause = ", ".join(f"{k} = ?" for k in field_updates)
@@ -7799,7 +7879,9 @@ def create_app() -> FastAPI:
 
         For OD entries (no bank transaction), this creates a direct
         entry→document link with an independent vat_date that controls
-        which period the VAT falls in.
+        which period the VAT falls in. For a quarter whose return komptine
+        prepares on the invoice basis, that return reads the document at its own
+        date: the vat_date must be that date (400 otherwise).
 
         A vat_date falling in a BNB-filed year is refused (409): the link
         would recognise VAT (and the P&L net-of-VAT split) retroactively in
@@ -7845,7 +7927,7 @@ def create_app() -> FastAPI:
                 )
 
             doc = conn.execute(
-                "SELECT id, amount_incl_vat, is_void, not_invoice_or_assimilated "
+                "SELECT id, amount_incl_vat, is_void, not_invoice_or_assimilated, document_date "
                 "FROM documents WHERE id = ?",
                 (body.document_id,),
             ).fetchone()
@@ -7857,6 +7939,17 @@ def create_app() -> FastAPI:
                 raise HTTPException(
                     status_code=400,
                     detail="Document is marked as not_invoice_or_assimilated",
+                )
+            day = doc["document_date"] or ""
+            if body.vat_date != day and _files_on_invoice_basis(conn, day):
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"{display_name()} files this company's VAT on the invoice basis: "
+                        f"document {body.document_id} is deducted at its own date, {day}, "
+                        f"whatever the link says. Link it with vat_date {day}, so the books "
+                        "read it on the date, and at the rate, the return deducts it."
+                    ),
                 )
 
             existing = conn.execute(
@@ -7982,10 +8075,14 @@ def create_app() -> FastAPI:
         Refused (409) when the link's vat_date falls in a closed or BNB-filed
         year: unlinking withdraws the document's VAT from that year's figures as
         much as linking recognised it. Reopen the year first (a filed one:
-        withdraw its filing first).
+        withdraw its filing first). Refused (409) too for the link of an invoice
+        to the closing entry ``book_unpaid`` wrote for it, and to any entry booking it
+        on its trade account while a settlement or a write-down rests on it
+        (``open_items.closing_link_hold``): that entry is deleted instead, after them.
         """
         from komptine.audit import log_audit, require_audit_identity
         from komptine.auth import require_authenticated_user
+        from komptine.open_items import closing_link_hold
         from komptine.year_close import date_lock
 
         username, reason = require_audit_identity(
@@ -8008,6 +8105,9 @@ def create_app() -> FastAPI:
                     status_code=404,
                     detail="Link not found",
                 )
+            held = closing_link_hold(conn, entry_id, document_id)
+            if held:
+                raise HTTPException(status_code=409, detail=held)
             vat_date = row["vat_date"] or ""
             locked = date_lock(conn, vat_date)
             if locked:

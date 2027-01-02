@@ -255,6 +255,87 @@ def test_a_whole_first_annuity_holds_the_closing_date(db_conn):
         _change_closing(db_conn, "06-30")
 
 
+def _calendar_trade(conn):
+    """A company closing on 31 December, a customer with its rule, a sale of June 2025."""
+    from komptine.matching import add_rule
+
+    for code, label, kind in (
+        ("400", "Clients", "asset"),
+        ("290", "Créances à plus d'un an", "asset"),
+        ("440", "Fournisseurs", "liability"),
+        ("550", "Banque", "asset"),
+        ("604", "Achats", "expense"),
+        ("703", "Services", "income"),
+    ):
+        add_account(conn, code, label, kind)
+    set_company(conn, {"name": "Exemple SRL", "legal_form": "app"}, username="test")
+    conn.execute("INSERT INTO entities (name, entity_type) VALUES ('Alpha NV', 'customer')")
+    add_rule(conn, entity_id=1, account_code="703")
+    _sale(conn, "s1", "2025-06-10", "1210.00")
+
+
+def test_an_invoice_booked_unpaid_holds_the_closing_date(db_conn):
+    """Booked unpaid on 31 December 2025, a sale of June 2025 would sit in exercise 2026 under
+    a 30 June closing, with its revenue, though nothing settles it yet."""
+    from komptine import open_items
+
+    _calendar_trade(db_conn)
+    assert open_items.book_unpaid(db_conn, 2025, username="test").booked
+
+    with pytest.raises(ValidationError, match="invoices booked unpaid at a closing date"):
+        _change_closing(db_conn, "06-30")
+
+
+def test_a_closing_entry_reclassified_still_holds_the_closing_date(db_conn):
+    """Moved from 400 to 290 by hand, it is still the entry book_unpaid wrote for the sale."""
+    from komptine import open_items
+    from komptine.journal import get_journal_entry, update_journal_entry
+
+    _calendar_trade(db_conn)
+    ((_doc, entry_id),) = open_items.book_unpaid(db_conn, 2025, username="test").booked
+    entry = get_journal_entry(db_conn, entry_id)
+    update_journal_entry(
+        db_conn,
+        entry_id,
+        entry.entry_date,
+        entry.journal_code,
+        entry.description,
+        [
+            JournalEntryLine(
+                "290" if line.account_code == "400" else line.account_code,
+                line.debit,
+                line.credit,
+            )
+            for line in entry.lines
+        ],
+    )
+    db_conn.commit()
+
+    with pytest.raises(ValidationError, match="invoices booked unpaid at a closing date"):
+        _change_closing(db_conn, "06-30")
+
+
+def test_an_invoice_booked_by_hand_does_not_hold_the_closing_date(db_conn):
+    """An OD on 604 / 440 linked to its supplier invoice is an ordinary booking, not a year end."""
+    _calendar_trade(db_conn)
+    entry_id = _book(db_conn, "2025-03-10", "604", "440", "605.00")
+    db_conn.execute(
+        "INSERT INTO documents (id, composite_hash, document_type, supplier_or_customer, "
+        "document_number, document_date, amount_excl_vat, vat_amount, amount_incl_vat, "
+        "source_file, entity_id) VALUES ('p1', 'h-p1', 'purchase_invoice', 'Alpha NV', 'P1', "
+        "'2025-03-10', '605.00', '0', '605.00', 'f.pdf', 1)"
+    )
+    db_conn.execute(
+        "INSERT INTO entry_document_links (entry_id, document_id, allocated_amount, vat_date) "
+        "VALUES (?, 'p1', '605.00', '2025-03-10')",
+        (entry_id,),
+    )
+    db_conn.commit()
+
+    _change_closing(db_conn, "06-30")
+    assert load_company(db_conn)["financial_year_end"] == "06-30"
+
+
 # --- the figures ---------------------------------------------------------------------------
 
 
@@ -602,6 +683,43 @@ def test_cli_records_the_closing_date(tmp_path, monkeypatch):
     assert done.exit_code == 0 and "financial_year_end: — → 06-30" in done.output
 
 
+# --- komptine's VAT filing: quarters read by exercise -------------------------------------
+
+
+def _vat_filing_from(conn, start: str, end: str | None = None):
+    from komptine.vat_filing import enable_vat_filing, end_vat_filing
+
+    enable_vat_filing(conn, start=start, basis="komptine files", username="test")
+    if end is not None:
+        end_vat_filing(conn, from_quarter=end, basis="an accountant files", username="test")
+    conn.commit()
+
+
+def test_the_end_of_the_vat_filing_does_not_move_into_a_closed_exercise(june_db):
+    """2025-Q4 belongs to exercise 2026 (July 2025 to June 2026): its engine stays."""
+    from komptine.vat_filing import end_vat_filing
+    from komptine.year_close import close_year
+
+    _vat_filing_from(june_db, "2025-Q3", end="2026-Q1")
+    close_year(june_db, 2026, "test", force_warnings=True)
+
+    with pytest.raises(ValidationError, match="2026 is closed"):
+        end_vat_filing(june_db, from_quarter="2025-Q4", basis="moved earlier", username="test")
+    with pytest.raises(ValidationError, match="2026 is closed"):
+        end_vat_filing(june_db, from_quarter="2026-Q2", basis="moved later", username="test")
+
+
+def test_the_vat_filing_starts_after_a_closed_exercise_in_the_same_calendar_year(june_db):
+    """Exercise 2025 ends on 30 June 2025: from 2025-Q3 on, no quarter of it changes engine."""
+    from komptine.vat_filing import enable_vat_filing, filing_mode
+
+    _close_2025(june_db)
+    with pytest.raises(ValidationError, match="2025 is closed"):
+        enable_vat_filing(june_db, start="2025-Q2", basis="komptine files", username="test")
+    _vat_filing_from(june_db, "2025-Q3")
+    assert filing_mode(june_db).start == (2025, 3)
+
+
 # --- the year end of an exercise closing on 30 June ---------------------------------------
 
 
@@ -829,6 +947,13 @@ def test_a_filed_exercise_answers_for_its_document_paid_in_the_next_one(june_tra
     june_trade.execute(
         "INSERT INTO annual_filings (year, bnb_filed_at, bnb_filed_by) "
         "VALUES (2025, '2025-12-01', 'test')"
+    )
+    # Matched without the filed-year override: the filed exercise answers for nothing.
+    assert _filed_years_its_documents_answer_for(june_trade, "2025-08-01", tx) == frozenset()
+    june_trade.execute(
+        "INSERT INTO audit_log (username, action, entity_type, entity_id, changes) "
+        "VALUES ('test', 'filed_year_override', 'bank_transaction', ?, ?)",
+        (str(tx), '{"document_id": {"old": null, "new": "s1"}, "reason": "late invoice"}'),
     )
     assert _filed_years_its_documents_answer_for(june_trade, "2025-08-01", tx) == {2025}
     # Paid before 30 June, the document is of the entry's own exercise.

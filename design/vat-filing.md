@@ -34,9 +34,11 @@ The same start again changes nothing. A mode under which nothing was recorded st
 the audited `vat_filing.disable_vat_filing` (`vat disable-filing`, `DELETE /vat/filing-mode`, a
 `setup` re-run with `--no-vat-filing`, and `company.set_company` removing the VAT number or
 recording another regime). A filing, an export, a regularisation or a closed year in the
-interval prevents its removal. A dated change to an exempt regime ends filing at the
-transition quarter, preserving earlier quarters on the invoice basis even when no
-return has been exported yet. An earlier recorded end stays in place.
+interval prevents its removal. A dated change to an exempt regime ends filing from the first quarter that starts on or
+after the transition (`company._first_quarter_from`): a quarter that holds the date in its
+middle still has days under the former regime, and komptine files it (exempt from
+1 September, the third quarter's return keeps July and August). Earlier quarters stay on
+the invoice basis even when no return has been exported yet. An earlier recorded end stays in place.
 
 **The end:** once komptine filed a return, the way out is dated. The audited
 `vat_filing.end_vat_filing` (`vat end-filing --from <year>-Q<n> --basis … --username …`,
@@ -55,6 +57,14 @@ recorded. `end_vat_filing` is refused:
   reads it;
 - when a year whose quarters change engine is closed;
 - moving the end later over a return recorded outside komptine.
+
+**Which year a quarter belongs to.** A snapshot names an exercise, a quarter a calendar year.
+The closed-year refusals of the start, the end and their removal (`vat_filing._closed_year_among`)
+read each quarter by the exercises its days fall in: for a company closing on 30 June, 2025-Q4
+belongs to exercise 2026, so an end moved from 2026-Q1 to 2025-Q4 is refused once exercise 2026
+is closed, and a start in 2025-Q3 is accepted once exercise 2025 (to 30 June 2025) is closed. A
+quarter that straddles two exercises (a closing month that is not a quarter's last) is read by
+both.
 
 **Decision — one period per company.** The end can move, and `vat enable-filing --start <the
 start>` withdraws it, as long as no return of a quarter it gives back to komptine is recorded
@@ -104,7 +114,10 @@ once. That avoids the payment-linked engine's de-duplication key, which has no l
   amount and currency, two live copies with the same normalized number or a missing number block export.
   Correct the number and run `komptine doc detect-dupes` or mark the verified copy.
   If a correction leaves an automatic duplicate pointing to a different known number,
-  it also blocks export until reviewed. An audited manual mark still stands.
+  it also blocks export until reviewed, and so does a numbered copy of an original with no
+  number and no payment link (two unnumbered sales, one of them numbered since). A
+  payment-linked unnumbered original keeps its numbered twin without a blocker: the scan
+  preserves it on purpose (`design/documents-and-files.md`). An audited manual mark still stands.
   The preview keeps all live sales so earlier snapshots can be compared on the same
   basis. A new year close refuses unresolved sale duplicates even with `force_warnings`.
   Already filed returns continue to supply their recorded grids.
@@ -134,7 +147,11 @@ once. That avoids the payment-linked engine's de-duplication key, which has no l
 - Implied VAT never counts: it is not an invoice. On a sale it blocks (output VAT would go
   undeclared); on a purchase it warns (no deduction without the invoice).
 - An entry–document link's `vat_date` is ignored; a warning says so when it falls in another
-  quarter.
+  quarter. The books read the link at its `vat_date`, the 411 and a dated deduction rule
+  (`accounts.set_vat_deductibility`) with it, so for a quarter komptine prepares the link route
+  refuses (400) a `vat_date` other than the document's own date: a June invoice linked in July,
+  with 6120 at 50 % from 1 July, put 10.50 on 411 while the return deducted 21.00 (#81). Links
+  written before that rule keep their date, and the warning names them.
 - Foreign currency: the whole document at the ECB rate of its date (`exchange_rates`, art.
   26bis CTVA), never the paid fraction. A rate more than 7 days older than the document
   blocks.

@@ -126,6 +126,17 @@ on it, and the entry of a payment that settles such an invoice (`open_items.clos
 the settlement is removed first. The bank page's rebook and unbook are not held: the audit
 reports the movement whose entry no longer carries what it settles.
 
+**A closing entry keeps its invoice.** The link-document `DELETE` refuses (409) to unlink an
+invoice from the closing entry `book_unpaid` wrote for it (its `book_unpaid` audit row, whatever
+accounts the entry carries since: reclassified from 400 to 290 it still holds the revenue), settled
+or not, and from any entry that books it on its trade account while a settlement or a write-down
+rests on it (`open_items.closing_link_hold`): the entry would keep its revenue or charge on the
+trade account with no invoice, the invoice would read as not booked, and `book_unpaid` would book
+it a second time (121 of revenue becoming 242). The closing entry is deleted instead, after its
+write-down decision and its settlements; the refusal lists the steps in that order. An invoice
+booked on `400` / `440` by hand, with nothing resting on it, is unlinked as before: the link is
+its writer's.
+
 **Fee slips 281.50.** The slips are on what is paid, read from the payments' own entries. The
 payment of a fee invoice booked unpaid sits on `440` and has no fee line, so
 `fiches._settled_fees` adds it: in the year of the movement that settles it, for the fee account

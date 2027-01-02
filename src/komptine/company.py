@@ -841,6 +841,14 @@ def preserve_legacy_vat_policy(conn: Connection, *, username: str) -> None:
 
 #: What is recorded per exercise, or valued at its closing date: ``(what, query)``. Another
 #: closing date would give it to other dates.
+#: The closing entries ``open_items.book_unpaid`` wrote that still link their invoice.
+_BOOKED_UNPAID_SQL = (
+    "SELECT 1 FROM audit_log a "
+    "JOIN entry_document_links edl ON edl.document_id = a.entity_id "
+    "AND edl.entry_id = json_extract(a.changes, '$.entry_id.new') "
+    "WHERE a.action = 'book_unpaid' AND a.entity_type = 'document'"
+)
+
 _HELD_PER_EXERCISE = (
     # A reopened year keeps its superseded snapshot, under the same number.
     ("closed years (reopened ones included)", "SELECT 1 FROM year_snapshots"),
@@ -866,6 +874,11 @@ _HELD_PER_EXERCISE = (
     ),
     ("stock or provisions answered at a year end", "SELECT 1 FROM year_end_answers"),
     ("write-downs of customer invoices", "SELECT 1 FROM receivable_write_downs"),
+    # The closing entry of an invoice unpaid at the closing date is dated that day: under
+    # another closing date it would sit in another exercise, with its revenue or charge.
+    # Read from book_unpaid's own audit rows, so a closing entry whose accounts changed since
+    # still holds the date, and an invoice booked by hand on 400 / 440 does not.
+    ("invoices booked unpaid at a closing date", _BOOKED_UNPAID_SQL),
     ("invoices booked unpaid and settled", "SELECT 1 FROM open_item_settlements"),
     ("vehicles", "SELECT 1 FROM vehicles"),
     ("positions in other currencies", "SELECT 1 FROM positions WHERE is_void = 0"),
@@ -891,6 +904,20 @@ def _check_closing_change(conn: Connection, old: str | None, new: str | None) ->
             f"the closing date cannot change: {display_name()} holds {', '.join(held)}, by"
             f" exercises closing on {old or '12-31'}"
         )
+
+
+def _first_quarter_from(day: str) -> tuple[int, int]:
+    """The first calendar quarter that starts on or after ``day`` (ISO).
+
+    The quarter holding a regime change in its middle still has days under the former
+    regime, and komptine files its return: an exemption from 1 September leaves July and
+    August in the third quarter's return.
+    """
+    year, month = int(day[:4]), int(day[5:7])
+    quarter = (month - 1) // 3 + 1
+    if day[8:10] == "01" and month in (1, 4, 7, 10):
+        return year, quarter
+    return (year + 1, 1) if quarter == 4 else (year, quarter + 1)
 
 
 def set_company(
@@ -1051,7 +1078,7 @@ def set_company(
             # export. Keep the earlier quarters and never extend an existing end.
             stop = None
             if transition_anchor is not None:
-                stop = (int(transition_anchor[:4]), (int(transition_anchor[5:7]) - 1) // 3 + 1)
+                stop = _first_quarter_from(transition_anchor)
             if stop is not None and stop > active_mode.start:
                 if active_mode.end is None or stop < active_mode.end:
                     end_label = f"{stop[0]}-Q{stop[1]}"

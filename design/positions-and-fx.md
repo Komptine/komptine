@@ -174,8 +174,8 @@ are the same either way.
 **An exercise already deposited keeps its net line.** Until this rule the two were collapsed
 onto whichever side the net fell on (`net_realized_current_asset_result()`: a net gain on 752,
 a net loss on 652, an exact wash on neither), and the deposits of those years carry that one
-line. A window that lies wholly in exercises already at the BNB
-(`year_close.bnb_filed_calendar_years`) is still computed that way, by the rule for a
+line. A window that lies wholly in exercises already at the BNB, frozen before this rule
+(`year_close.old_form_years`), is still computed that way, by the rule for a
 computation changed after a deposit (`design/core-principles.md`).
 
 Écarts de conversion (**655/755**) stay netted per the CNC's opinion 152/1, which nets the
@@ -331,7 +331,8 @@ Two audit checks close the loop by reaching for the one source komptine does not
 
 - **Bank booking matches statement** (annual, error): every booked bank transaction's line on
   its own bank GL account (`bank_transactions.account_code`) must equal `bt.amount` in the
-  transaction's own currency. It isolates exactly the defective entries, with no noise on the
+  transaction's own currency. An entry without that line counts as 0: the movement is booked,
+  the account did not move. It isolates exactly the defective entries, with no noise on the
   correct ones.
 - **FX bank position coverage** (global, error): for every non-EUR `bank_accounts` row, Σ bank
   lines must equal Σ `remaining_quantity` of the open positions on that GL account. Catches

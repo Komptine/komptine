@@ -818,6 +818,16 @@ def default_year(today: date | None = None) -> int:
     return (today or date.today()).year - 1
 
 
+def holds_the_demo(folder: Path) -> bool:
+    """Whether ``folder`` is a workspace this command built: its ``.env`` names the demo
+    company and its inbox holds the demo's bank statements."""
+    env = folder / ".env"
+    if not env.is_file() or not (folder / "inbox" / "extraits.json").is_file():
+        return False
+    first = env.read_text(encoding="utf-8").splitlines()[:1]
+    return bool(first) and f"workspace of {COMPANY_NAME}," in first[0]
+
+
 def build(
     slug: str = "demo",
     *,
@@ -839,9 +849,15 @@ def build(
         )
     ws = workspace(slug, root)
     if ws.path.exists():
+        if holds_the_demo(ws.path):
+            raise ValidationError(
+                f"{ws.path} already exists and holds the demo ({COMPANY_NAME}): remove that"
+                " folder to build the demo again, or choose another name with --slug."
+            )
         raise ValidationError(
-            f"{ws.path} already exists: the demo is built in a new folder. Remove that folder "
-            "(it holds only the demo) or choose another name with --slug."
+            f"{ws.path} already exists, and it is not the demo's: it may hold a company's"
+            " books, and the demo never writes into an existing folder. Choose another name"
+            " with --slug."
         )
     year_plan = plan(year)
     constituted = _workday(date(year, 1, 2))

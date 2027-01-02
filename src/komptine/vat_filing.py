@@ -46,6 +46,7 @@ from komptine.audit import log_audit
 from komptine.branding import display_name
 from komptine.db import Connection
 from komptine.exceptions import KomptineError, ValidationError
+from komptine.exercise import load_closing
 from komptine.i18n import M_
 from komptine.locked_years import holds
 from komptine.vat import _quarter_dates, check_vat_period, check_vat_year
@@ -124,7 +125,9 @@ def parse_quarter(text: str) -> tuple[int, int]:
     match = re.fullmatch(r"(\d{4})-Q([1-4])", text.strip())
     if not match:
         raise ValidationError(f"{text!r} is not a quarter like 2026-Q3")
-    return int(match.group(1)), int(match.group(2))
+    year = int(match.group(1))
+    check_vat_year(year)  # 0000-Q1 is well formed, and no VAT year
+    return year, int(match.group(2))
 
 
 def filing_mode(conn: Connection) -> FilingMode | None:
@@ -222,12 +225,19 @@ def _filed_elsewhere_from(
 def _closed_year_among(
     conn: Connection, first: tuple[int, int], last: tuple[int, int] | None
 ) -> int | None:
-    """The first closed year among the quarters ``first`` to ``last`` (None: on), if any."""
+    """The first closed exercise among the quarters ``first`` to ``last`` (None: on), if any.
+
+    A snapshot names an exercise, a quarter a calendar year: each quarter is read by the
+    exercises its days fall in. For a company closing on 30 June, 2025-Q4 belongs to
+    exercise 2026 (2025-07-01 to 2026-06-30), and a quarter may straddle two exercises
+    when the closing month is not a quarter's last.
+    """
+    closing = load_closing(conn)
     sql = "SELECT MIN(year) AS y FROM year_snapshots WHERE superseded_at IS NULL AND year >= ?"
-    params: list[int] = [first[0]]
+    params: list[int] = [closing.year_of(_quarter_dates(*first)[0])]
     if last is not None:
         sql += " AND year <= ?"
-        params.append(last[0])
+        params.append(closing.year_of(_quarter_dates(*last)[1]))
     return conn.execute(sql, params).fetchone()["y"]
 
 
@@ -333,13 +343,10 @@ def enable_vat_filing(conn: Connection, *, start: str, basis: str, username: str
         return _withdraw_end(conn, current, basis=basis, username=username)
     _refuse_start_over_filed_returns(conn, new)
     first = new if current is None else min(new, current.start)
-    closed = conn.execute(
-        "SELECT MIN(year) AS y FROM year_snapshots WHERE superseded_at IS NULL AND year >= ?",
-        (first[0],),
-    ).fetchone()
-    if closed is not None and closed["y"] is not None:
+    closed = _closed_year_among(conn, first, None)
+    if closed is not None:
         raise ValidationError(
-            f"{closed['y']} is closed: {display_name()} can prepare the returns only from the first"
+            f"{closed} is closed: {display_name()} can prepare the returns only from the first"
             " "
             "quarter of a year that is not closed, and a closed year's quarters keep the engine"
             " they were closed with"
@@ -1217,7 +1224,23 @@ def _documents(
             )
         }
 
-    from komptine.documents import _manual_duplicate_marks, normalize_document_number
+    from komptine.documents import (
+        _linked_document_ids,
+        _manual_duplicate_marks,
+        normalize_document_number,
+    )
+
+    # Originals without a number, of the numbered sale copies: the scan preserves a
+    # payment-linked one (its numbered twin is the same sale), not an unlinked one.
+    unnumbered_originals = [
+        d["duplicate_of"]
+        for d in docs
+        if d["duplicate_of"]
+        and d["document_type"] in SALE_TYPES
+        and normalize_document_number(d["document_number"], d["id"])
+        and not normalize_document_number(d["duplicate_original_number"], d["duplicate_of"])
+    ]
+    linked_originals = _linked_document_ids(conn, sorted(set(unnumbered_originals)))
 
     counted = []
     manual_marks = None
@@ -1227,14 +1250,23 @@ def _documents(
         if d["duplicate_of"]:
             norm_doc = normalize_document_number(d["document_number"], d["id"])
             norm_orig = normalize_document_number(d["duplicate_original_number"], d["duplicate_of"])
+            # Correcting a number can invalidate a copy's automatic mark: the copy's own
+            # number against the original's, or against an original with none that no
+            # payment holds (two unnumbered sales, one of them numbered since). A
+            # deliberate, audited mark still wins.
+            contradicted = bool(norm_doc) and norm_doc != norm_orig
+            if contradicted and not norm_orig and d["duplicate_of"] in linked_originals:
+                contradicted = False  # a payment-linked original keeps its numbered twin
+            if (
+                contradicted
+                and d["document_type"] in SALE_TYPES
+                and d["addressee_entity_id"] == own_id
+            ):
+                if manual_marks is None:
+                    manual_marks = _manual_duplicate_marks(conn)
+                if manual_marks.get(d["id"]) != d["duplicate_of"]:
+                    blockers.append(_number_conflict(d["id"], d["duplicate_of"]))
             if norm_doc and norm_orig and norm_doc != norm_orig:
-                # Correcting an original's missing number can invalidate a copy's
-                # automatic mark. A deliberate, audited override still wins.
-                if d["document_type"] in SALE_TYPES and d["addressee_entity_id"] == own_id:
-                    if manual_marks is None:
-                        manual_marks = _manual_duplicate_marks(conn)
-                    if manual_marks.get(d["id"]) != d["duplicate_of"]:
-                        blockers.append(_number_conflict(d["id"], d["duplicate_of"]))
                 msg = M_(
                     "duplicate of {original} ({number} vs {original_number}): not counted",
                     original=d["duplicate_of"],

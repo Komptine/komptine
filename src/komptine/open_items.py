@@ -19,6 +19,7 @@ entry, and its VAT is expanded at read time from the document link like any othe
 
 from __future__ import annotations
 
+import json
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
@@ -222,6 +223,51 @@ def _rests_on(conn: Connection, document_id: str) -> list[str]:
         ids = ", ".join(str(s) for s in settlements)
         steps.append(f"remove its settlement {ids} (komptine year-end unsettle <id>)")
     return steps
+
+
+def _booked_unpaid_by(conn: Connection, entry_id: int, document_id: str) -> bool:
+    """Whether :func:`book_unpaid` wrote ``entry_id`` for ``document_id`` (its audit row)."""
+    for row in conn.execute(
+        "SELECT changes FROM audit_log WHERE entity_type = 'document' AND entity_id = ? "
+        "AND action = 'book_unpaid'",
+        (document_id,),
+    ).fetchall():
+        change = json.loads(row["changes"] or "{}").get("entry_id") or {}
+        if change.get("new") == entry_id:
+            return True
+    return False
+
+
+def closing_link_hold(conn: Connection, entry_id: int, document_id: str) -> str | None:
+    """Why the link between ``document_id`` and its closing entry ``entry_id`` stays, if it does.
+
+    The entry books the invoice on its trade account. Unlinked, it keeps its revenue or its
+    charge with no invoice, and the invoice reads as not booked: :func:`book_unpaid` would
+    book it a second time, and a settlement or a write-down resting on it would stand on
+    nothing. So the link stays on the entry :func:`book_unpaid` wrote for that invoice (its
+    audit row, whatever accounts the entry carries since), and on any entry booking it on a
+    trade account while something rests on it; the entry goes instead, after what rests on
+    it (:func:`booked_unpaid_hold` lists the same steps). The link of an invoice booked on a
+    trade account by hand, with nothing resting on it, is left to its writer.
+    """
+    written = _booked_unpaid_by(conn, entry_id, document_id)
+    on_trade = conn.execute(
+        _ACCRUAL_FROM + " WHERE edl.entry_id = ? AND edl.document_id = ?",
+        (entry_id, document_id),
+    ).fetchone()
+    # Written by book_unpaid, the entry keeps that identity whatever its accounts say since:
+    # reclassified from 400 to 290, it still holds the invoice's revenue.
+    if not written and on_trade is None:
+        return None
+    steps = _rests_on(conn, document_id)
+    if not steps and not written:
+        return None
+    steps.append(f"delete its closing entry {entry_id} (komptine journal delete {entry_id})")
+    return (
+        f"Entry {entry_id} books document {document_id} unpaid at a closing date: without "
+        "the link the entry keeps its amount with no invoice, and the invoice would be booked "
+        "unpaid a second time. First " + "; then ".join(steps)
+    )
 
 
 def closing_entry_hold(conn: Connection, entry_id: int) -> str | None:

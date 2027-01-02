@@ -125,6 +125,41 @@ def test_number_correction_keeps_later_payment_linked_original(books, connect, c
     _check_survivor(books, SECOND, FIRST)
 
 
+def test_a_number_given_to_the_copy_of_an_unnumbered_sale_blocks_the_return(books, connect, client):
+    """Two unnumbered sales, one marked the other's copy; the copy is given its own number."""
+    _post(books, connect, client, FIRST, None)
+    _post(books, connect, client, SECOND, None)
+    assert get_document(books, SECOND).duplicate_of == FIRST
+
+    _patch(client, SECOND, document_number="F-2")
+    result = prepare_return(books, 2026, 3)
+    assert "ambiguous_numbered_sale_duplicate" in {b.code for b in result.blockers}
+    assert result.grids["54"] == Decimal("210.00")  # still one sale until it is decided
+
+    # Scanned again, the unnumbered sale reads as a scan of F-2; numbered too, it is a sale.
+    detect_duplicates(books)
+    assert get_document(books, FIRST).duplicate_of == SECOND
+    _patch(client, FIRST, document_number="F-1")
+    result = prepare_return(books, 2026, 3)
+    assert "ambiguous_numbered_sale_duplicate" in {b.code for b in result.blockers}
+    detect_duplicates(books)
+    result = prepare_return(books, 2026, 3)
+    assert not result.blockers
+    assert result.grids["54"] == Decimal("420.00")
+
+
+def test_the_numbered_twin_of_a_paid_unnumbered_sale_blocks_nothing(books, connect, client):
+    """The scan keeps a payment-linked unnumbered original and marks its numbered twin."""
+    _post(books, connect, client, FIRST, None)
+    _pay(books, FIRST)
+    _post(books, connect, client, SECOND, "A")
+    assert get_document(books, SECOND).duplicate_of == FIRST
+
+    result = prepare_return(books, 2026, 3)
+    assert not result.blockers
+    assert result.grids["54"] == Decimal("210.00")
+
+
 def test_two_linked_copies_require_review_before_export(books, connect, client):
     _post(books, connect, client, FIRST, None)
     _post(books, connect, client, SECOND, "A")

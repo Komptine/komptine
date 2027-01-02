@@ -757,6 +757,29 @@ def connect(tmp_path, monkeypatch):
     return _connect
 
 
+@pytest.mark.parametrize("quarter", ["0000-Q1", "1900-Q4", "9999-Q2"])
+def test_a_quarter_outside_the_vat_years_is_refused(db_conn, quarter):
+    """Well formed but no VAT year: refused as such, never a crash (HTTP 500)."""
+    from komptine.vat_filing import end_vat_filing
+
+    with pytest.raises(ValidationError, match="a VAT year from"):
+        enable_vat_filing(db_conn, start=quarter, basis="test", username="t")
+    enable_vat_filing(db_conn, start="2026-Q1", basis="test", username="t")
+    with pytest.raises(ValidationError, match="a VAT year from"):
+        end_vat_filing(db_conn, from_quarter=quarter, basis="test", username="t")
+
+
+def test_the_api_answers_400_for_such_a_quarter(connect):
+    from fastapi.testclient import TestClient
+
+    from komptine.api import create_app
+
+    with TestClient(create_app()) as client:
+        answer = client.post("/vat/filing-mode", json={"start": "0000-Q1", "basis": "new"})
+    assert answer.status_code == 400, answer.text
+    assert "a VAT year from" in answer.json()["detail"]
+
+
 def test_cli(connect):
     runner = CliRunner()
     assert "filed outside Komptine" in runner.invoke(main, ["vat", "filing-mode"]).output
@@ -902,3 +925,100 @@ def test_the_loops_check_their_own_bound():
     with pytest.raises(ValidationError):
         _covered_quarters(FilingMode(start=(2026, 3), end=None), 999999, 1)
     assert _iter_quarters(2025, 4, 2026, 1) == [(2025, 4), (2026, 1)]
+
+
+# --- a link's VAT date under the invoice basis ------------------------------------------
+
+
+def test_a_link_under_the_invoice_basis_takes_the_invoices_own_date(linked_world):
+    """The return deducts an invoice at its date; the books read its link on that date too.
+
+    With 6120 deductible at 50 % from 2026-07-01, a June invoice linked to a July entry with a
+    July VAT date put 10.50 on 411 while the return of 2026-Q2 deducted 21.00.
+    """
+    from komptine.accounts import set_vat_deductibility
+    from komptine.journal import expand_entry_vat, get_journal_entry
+    from tests.test_closed_year_never_moves import document, entry
+
+    conn, client = linked_world
+    document(conn, "p1", "2026-06-20", "121.00")
+    july = entry(conn, "2026-07-05", [("6120", "121.00", "0"), ("550", "0", "121.00")])
+    # No filing mode yet: the link's date is free, as for any company whose accountant files.
+    free = client.post(
+        f"/journal/entries/{july}/link-document",
+        json={"document_id": "p1", "vat_date": "2026-07-05"},
+    )
+    assert free.status_code == 201, free.text
+    client.request(
+        "DELETE", f"/journal/entries/{july}/link-document/p1", json={"reason": "relinked"}
+    )
+
+    enable_vat_filing(conn, start="2026-Q1", basis="komptine files", username="t")
+    own = conn.execute("INSERT INTO entities (name, entity_type) VALUES ('Alpha NV', 'other')")
+    conn.execute(
+        "INSERT OR REPLACE INTO company_info (key, value) VALUES ('own_entity_id', ?)",
+        (str(own.lastrowid),),
+    )
+    conn.execute("UPDATE documents SET addressee_entity_id = ?", (own.lastrowid,))
+    set_vat_deductibility(
+        conn, "6120", Decimal("0.5"), effective_from="2026-07-01", basis="mixed use", username="t"
+    )
+    conn.commit()
+
+    refused = client.post(
+        f"/journal/entries/{july}/link-document",
+        json={"document_id": "p1", "vat_date": "2026-07-05"},
+    )
+    assert refused.status_code == 400, refused.text
+    assert "vat_date 2026-06-20" in refused.json()["detail"]
+    linked = client.post(
+        f"/journal/entries/{july}/link-document",
+        json={"document_id": "p1", "vat_date": "2026-06-20"},
+    )
+    assert linked.status_code == 201, linked.text
+    conn.commit()
+
+    expanded = expand_entry_vat(conn, get_journal_entry(conn, july))
+    on_411 = sum(
+        (ln.debit - ln.credit for ln in expanded.lines if ln.account_code.startswith("411")),
+        Decimal("0"),
+    )
+    assert on_411 == prepare_return(conn, 2026, 2).grids["59"] == Decimal("21.00")
+
+
+@pytest.fixture
+def linked_world(tmp_path, monkeypatch):
+    """The books of the closed-year tests, in a file database reached by the API."""
+    import sqlite3
+
+    from fastapi.testclient import TestClient
+
+    from komptine.accounts import add_account
+    from komptine.api import create_app
+    from komptine.db import init_db
+    from tests.synthetic import fake_iban
+
+    db_file = tmp_path / "linked.db"
+
+    def connect():
+        c = sqlite3.connect(str(db_file))
+        c.row_factory = sqlite3.Row
+        return c
+
+    conn = connect()
+    init_db(conn)
+    for code, label, kind in (("550", "Bank", "asset"), ("6120", "Supplies", "expense")):
+        if conn.execute("SELECT 1 FROM accounts WHERE code = ?", (code,)).fetchone() is None:
+            add_account(conn, code, label, kind)
+    conn.execute(
+        "INSERT INTO bank_accounts (iban, currency, account_code) VALUES (?, 'EUR', '550')",
+        (fake_iban(1),),
+    )
+    conn.execute("INSERT INTO entities (name, entity_type) VALUES ('Beta SRL', 'supplier')")
+    conn.commit()
+    monkeypatch.setenv("KOMPTINE_AUTH", "0")
+    for module in ("komptine.db", "komptine.api", "komptine.dashboard"):
+        monkeypatch.setattr(f"{module}.get_connection", connect)
+    with TestClient(create_app(), raise_server_exceptions=False) as client:
+        yield conn, client
+    conn.close()

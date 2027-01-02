@@ -247,6 +247,7 @@ def close_year(
                     "bs_presentation": BS_PRESENTATION_FILED,
                     "mixed_credit_notes": True,
                     "depreciation_as_charged": True,
+                    "rules": sorted(SNAPSHOT_RULES),
                 }
             ),
         ),
@@ -641,6 +642,92 @@ def bnb_filed_calendar_years(
     deposited without it (``vat.vat_line_rules_legacy_years``).
     """
     return _filed_calendar_years(conn, "bnb_filed_at", filed_before=filed_before)
+
+
+#: The rules a BNB-filed exercise reads in the form it was frozen with, and when each took
+#: effect on ``master`` (UTC; ``design/core-principles.md``, « A rule changed after a deposit
+#: keeps its old form »). A snapshot records the ones it was frozen with
+#: (``metadata_json["rules"]``). One from before that record is read by what it holds where
+#: it can tell (:data:`_SNAPSHOT_EVIDENCE`), else by its ``closed_at`` against these times.
+SNAPSHOT_RULES: dict[str, str] = {
+    # classes 69/79 stay out of the result (``reports._appropriation_split``)
+    "appropriation_outside_result": "2026-10-29T13:35:21+00:00",
+    # the wrong-side rule follows ``accounts.is_contra_account`` (``reports.filed_wrong_side_rule``)
+    "wrong_side_contra": "2026-10-29T13:35:21+00:00",
+    # note 6.1.3 reads the 28x9 write-downs (``bnb.compute_annual_accounts``)
+    "note_613_write_downs": "2026-10-29T13:35:21+00:00",
+    # rubric 19 inside 10/15, shown positive (``bnb._advances_as_deposited``)
+    "rubric_19_in_equity": "2026-10-29T16:22:39+00:00",
+    # rubrics 66A/66B/76A/76B follow the legal chart (``bnb._non_recurring_split``)
+    "non_recurring_legal_chart": "2026-12-24T17:40:22+00:00",
+    # realised gains and losses 752/652 shown gross (``reports._pretax_pnl``)
+    "realised_gains_gross": "2026-12-24T17:40:22+00:00",
+}
+
+
+def _pnl_codes(pnl: dict) -> set[str]:
+    return {str(row.get("account_code")) for row in pnl.get("rows") or ()}
+
+
+#: What a snapshot's own P&L says of the two rules that change it, for a snapshot frozen
+#: before it recorded its rules. ``appropriation_rows`` came with the 69/79 rule. 752 and
+#: 652 side by side are the gross form; one of them alone is the net line, or a year that
+#: had only one of them, where both forms read the same.
+_SNAPSHOT_EVIDENCE = {
+    "appropriation_outside_result": lambda pnl: "appropriation_rows" in pnl,
+    "realised_gains_gross": lambda pnl: {"752", "652"} <= _pnl_codes(pnl),
+}
+
+
+def _utc(stamp: str) -> datetime.datetime:
+    moment = datetime.datetime.fromisoformat(str(stamp).strip().replace("Z", "+00:00"))
+    return moment if moment.tzinfo else moment.replace(tzinfo=datetime.UTC)
+
+
+def _frozen_with(rule: str, row) -> bool:
+    """Whether the snapshot ``row`` was frozen with ``rule``."""
+    rules = json.loads(row["metadata_json"] or "{}").get("rules")
+    if rules is not None:
+        return rule in rules
+    evidence = _SNAPSHOT_EVIDENCE.get(rule)
+    if evidence is not None:
+        return bool(evidence(json.loads(row["pnl_json"] or "{}")))
+    if not row["closed_at"]:
+        return False
+    return _utc(row["closed_at"]) >= _utc(SNAPSHOT_RULES[rule])
+
+
+def old_form_years(conn: Connection, rule: str) -> frozenset[int]:
+    """Calendar years of the BNB-filed exercises whose snapshot was frozen without ``rule``.
+
+    Such a year keeps the form it was deposited with. One frozen with the rule keeps the
+    rule, so recording its filing moves none of its figures. A filed year with no snapshot
+    of its own reads the snapshot of its exercise (the end year of a long first exercise);
+    with no snapshot at all it keeps the old form.
+    """
+    if rule not in SNAPSHOT_RULES:
+        raise ValueError(f"unknown rule {rule!r}")
+    filed = bnb_filed_calendar_years(conn)
+    if not filed:
+        return frozenset()
+    frozen_with = {
+        int(row["year"]): _frozen_with(rule, row)
+        for row in conn.execute(
+            "SELECT year, closed_at, metadata_json, pnl_json FROM year_snapshots "
+            "WHERE superseded_at IS NULL"
+        ).fetchall()
+    }
+    from komptine.biztax import _pnl_year_group_map
+
+    groups = _pnl_year_group_map(conn)
+    old = set()
+    for year in filed:
+        with_rule = frozen_with.get(year)
+        if with_rule is None and year in groups:
+            with_rule = frozen_with.get(max(groups[year]))
+        if not with_rule:
+            old.add(year)
+    return frozenset(old)
 
 
 def biztax_filed_calendar_years(conn: Connection, *, filed_before: str | None) -> frozenset[int]:

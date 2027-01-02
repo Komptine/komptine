@@ -144,6 +144,73 @@ class DocumentHold:
         )
 
 
+def filed_year_stamp(conn: Connection, year: int) -> str | None:
+    """When the BNB filing that locks exercise ``year`` was recorded, or None if none does.
+
+    A member year of a long first exercise is filed with its end year.
+    """
+    from komptine.biztax import _pnl_year_group_map
+
+    years = sorted({year, max(_pnl_year_group_map(conn).get(year, (year,)))})
+    marks = ",".join("?" * len(years))
+    row = conn.execute(
+        f"SELECT bnb_filed_at FROM annual_filings WHERE bnb_filed_at IS NOT NULL "
+        f"AND year IN ({marks}) ORDER BY year DESC LIMIT 1",
+        years,
+    ).fetchone()
+    return None if row is None else str(row["bnb_filed_at"])
+
+
+def _second(stamp: str) -> str:
+    """A UTC timestamp to the second, in one spelling (``YYYY-MM-DD HH:MM:SS``)."""
+    return str(stamp)[:19].replace("T", " ")
+
+
+def override_matched_documents(conn: Connection, bank_tx_id: int) -> frozenset[str]:
+    """The documents the ``allow_filed_year`` override matched to ``bank_tx_id``, still in force.
+
+    That match is a superuser's audited decision (action ``filed_year_override`` on the
+    bank transaction, ``matching._match_manually``): booking its payment completes the
+    correction of the filed year it stands for. It stands for one filing: the override
+    records the exercise of the document and when that exercise's filing was recorded,
+    and answers only while the document is still dated in that exercise and that filing
+    still stands. A withdrawn and recorded again filing, or a document dated since into
+    another exercise, needs a new decision. An override recorded before it kept those
+    two answers only for a filing recorded before it. A document matched while its year
+    was open carries no decision at all.
+    """
+    rows = conn.execute(
+        "SELECT a.created_at, a.changes, d.document_date FROM audit_log a "
+        "JOIN documents d ON d.id = json_extract(a.changes, '$.document_id.new') "
+        "WHERE a.entity_type = 'bank_transaction' AND a.entity_id = ? "
+        "AND a.action = 'filed_year_override'",
+        (str(bank_tx_id),),
+    ).fetchall()
+    if not rows:
+        return frozenset()
+    closing = load_closing(conn)
+    documents = set()
+    for row in rows:
+        changes = json.loads(row["changes"] or "{}")
+        document_id = (changes.get("document_id") or {}).get("new")
+        day = row["document_date"] or ""
+        if not document_id or not day[:4].isdigit():
+            continue
+        year = closing.year_of(day)
+        stamp = filed_year_stamp(conn, year)
+        if stamp is None:
+            continue  # not filed now: nothing to answer for
+        if "filing" in changes:
+            decided = (changes.get("filed_year") or {}).get("new") == year and (
+                changes["filing"] or {}
+            ).get("new") == stamp
+        else:
+            decided = _second(row["created_at"]) >= _second(stamp)
+        if decided:
+            documents.add(str(document_id))
+    return frozenset(documents)
+
+
 def payment_document_hold(
     conn: Connection, bank_tx_id: int, entry_date: str, *, filed: bool = True
 ) -> DocumentHold | None:
@@ -158,10 +225,11 @@ def payment_document_hold(
 
     A VAT-neutral document (``vat.document_is_vat_neutral``) expands to nothing and
     holds nothing; a document of the entry's own year is left to the entry's year.
-    ``filed=False`` leaves BNB-filed years out, for the first booking of a payment:
-    a filed year cannot be reopened, its document reaches a payment of another year
-    by the ``allow_filed_year`` override, and booking that payment completes the
-    correction the override stands for.
+    ``filed=False`` leaves out, for the first booking of a payment, a BNB-filed year's
+    document that the ``allow_filed_year`` override matched to it
+    (:func:`override_matched_documents`): a filed year cannot be reopened, and booking
+    that payment completes the correction the override stands for. A document matched
+    before its year was filed holds the entry like any other.
     """
     from komptine.year_close import year_lock
 
@@ -174,6 +242,7 @@ def payment_document_hold(
         (bank_tx_id, closing.year_of(entry_date)),
     ).fetchall()
     locks: dict[int, str | None] = {}
+    overridden: frozenset[str] | None = None
     for row in rows:
         day = row["document_date"]
         if not day[:4].isdigit():
@@ -181,8 +250,13 @@ def payment_document_hold(
         year = closing.year_of(day)
         if year not in locks:
             locks[year] = year_lock(conn, year)
-        if not locks[year] or (locks[year] == "BNB-filed" and not filed):
+        if not locks[year]:
             continue
+        if locks[year] == "BNB-filed" and not filed:
+            if overridden is None:
+                overridden = override_matched_documents(conn, bank_tx_id)
+            if row["id"] in overridden:
+                continue
         if not document_is_vat_neutral(conn, row["id"]):
             return DocumentHold(bank_tx_id, row["id"], day, year, locks[year])
     return None
@@ -370,23 +444,28 @@ def _years_a_new_entry_reaches(
 def _filed_years_its_documents_answer_for(
     conn: Connection, date: str, bank_transaction_id: int | None
 ) -> frozenset[int]:
-    """The BNB-filed years a payment's documents were matched into, before the entry's own.
+    """The BNB-filed years the override matched a payment's documents into, before its own.
 
     A document of a filed year reaches a later payment by the ``allow_filed_year``
     override, and booking that payment completes the correction
     (:func:`payment_document_hold`): that year is the superuser's, and is not
-    watched. The years after it are.
+    watched. The years after it are, and so is a filed year whose document was
+    matched before the filing (:func:`override_matched_documents`).
     """
     if bank_transaction_id is None:
+        return frozenset()
+    overridden = override_matched_documents(conn, bank_transaction_id)
+    if not overridden:
         return frozenset()
     from komptine.year_close import bnb_filed_calendar_years
 
     closing = load_closing(conn)
+    marks = ",".join("?" * len(overridden))
     rows = conn.execute(
         "SELECT DISTINCT d.document_date FROM allocations a "
         "JOIN documents d ON d.id = a.document_id AND d.is_void = 0 "
-        "WHERE a.bank_transaction_id = ?",
-        (bank_transaction_id,),
+        f"WHERE a.bank_transaction_id = ? AND a.document_id IN ({marks})",
+        (bank_transaction_id, *sorted(overridden)),
     ).fetchall()
     filed = bnb_filed_calendar_years(conn)
     entry_year = closing.year_of(date)
@@ -563,7 +642,19 @@ def _check_not_held(conn: Connection, entry_id: int) -> None:
         raise ValidationError(hold)
 
 
-@holds("Changing this journal entry", years=_years_reading_entry)
+def _years_an_update_reaches(
+    conn: Connection, entry_id: int, date: str, *args, **kwargs
+) -> frozenset[int]:
+    """The years reading the entry now, and the exercise of the date it moves to.
+
+    An entry moved to another date is read by that date's exercise from then on, and
+    by every year after it: moved from 2026 into an open 2024, it reaches a closed 2025
+    through the balances 2024 carries into it.
+    """
+    return _years_reading_entry(conn, entry_id) | {exercise_of(conn, date)}
+
+
+@holds("Changing this journal entry", years=_years_an_update_reaches)
 def update_journal_entry(
     conn: Connection,
     entry_id: int,

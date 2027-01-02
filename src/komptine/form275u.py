@@ -117,6 +117,10 @@ class Form275UResult:
     lapsing: Decimal = ZERO
     #: Why this return may not be filed yet — empty when it may.
     blockers: tuple[str, ...] = ()
+    #: The small-company status recorded for the exercise (art. 1:24 CSA), ``None``
+    #: while it is not: a block the relevé reserves to small companies is never
+    #: offered to a company recorded as not small (:func:`grid_placement`).
+    small_company: bool | None = None
 
     @property
     def total_investment_value(self) -> Decimal:
@@ -319,7 +323,7 @@ def compute_275u(conn: Connection, year: int, *, tax_return=None) -> Form275URes
     when the caller already holds it (the BizTax fill sheet does) — it is the
     most expensive computation komptine has, so it is passed, never redone.
     """
-    from komptine.biztax import compute_tax_return, exercise_for_year
+    from komptine.biztax import compute_tax_return, exercise_for_year, load_small_company
     from komptine.exercise import require_calendar_year
 
     require_corporate(conn)
@@ -377,6 +381,7 @@ def compute_275u(conn: Connection, year: int, *, tax_return=None) -> Form275URes
         stock=vi.stock,
         lapsing=lapsing,
         blockers=tuple(check_emittable(conn, year, vi)),
+        small_company=load_small_company(conn, year),
     )
 
 
@@ -560,6 +565,8 @@ class GridPlacement:
     deduction_row: str
     #: The thematic blocks also ask « Nombre d'investissements » per column.
     counts_investments: bool = False
+    #: A block the relevé reserves to small companies (its heading says so).
+    small_companies_only: bool = False
 
 
 _BEFORE_2025 = M_(
@@ -600,6 +607,7 @@ _GRID_EI2026: dict[tuple[bool, str], GridPlacement] = {
         ),
         "(g1)",
         "(h1)",
+        small_companies_only=True,
     ),
     (False, "digital"): GridPlacement(
         _block(_BEFORE_2025, _ONE_OFF, _BY_SMALL),
@@ -609,6 +617,7 @@ _GRID_EI2026: dict[tuple[bool, str], GridPlacement] = {
         ),
         "(g1)",
         "(h1)",
+        small_companies_only=True,
     ),
     (False, "energy"): GridPlacement(
         _block(_BEFORE_2025, _ONE_OFF, _BY_ALL),
@@ -630,12 +639,14 @@ _GRID_EI2026: dict[tuple[bool, str], GridPlacement] = {
         ),
         "(a)",
         "(b)",
+        small_companies_only=True,
     ),
     (True, "digital"): GridPlacement(
         _block(_FROM_2025, _ONE_OFF, _BASIC_SMALL),
         M_("Digital fixed assets", fr="Immobilisations numériques"),
         "(a)",
         "(b)",
+        small_companies_only=True,
     ),
     (True, "energy"): GridPlacement(
         _block(
@@ -654,6 +665,7 @@ _GRID_EI2026: dict[tuple[bool, str], GridPlacement] = {
         "(c)",
         "(d)",
         counts_investments=True,
+        small_companies_only=True,
     ),
     (True, "patent"): GridPlacement(
         _block(_FROM_2025, _ONE_OFF, M_("Technology deduction", fr="Déduction technologique")),
@@ -664,16 +676,24 @@ _GRID_EI2026: dict[tuple[bool, str], GridPlacement] = {
 }
 
 
-def grid_placement(column: Column275U, assessment_year: int) -> GridPlacement | None:
+def grid_placement(
+    column: Column275U, assessment_year: int, *, small_company: bool | None = None
+) -> GridPlacement | None:
     """Where ``column`` is typed on the relevé of ``assessment_year``.
 
     ``None`` when komptine does not know the cell: a relevé older than EI 2026
-    (never checked here) or a column the EI 2026 grid has no mapping for. The
-    caller reports that rather than guessing a cell.
+    (never checked here), a column the EI 2026 grid has no mapping for, or a block
+    the relevé reserves to small companies for a company recorded as not small
+    (``small_company=False``): its thematic deduction is at its own rate, and the
+    block of the other companies is not mapped here. The caller reports that rather
+    than guessing a cell.
     """
     if assessment_year < REFORM_LAYOUT_FROM_AY:
         return None
-    return _GRID_EI2026.get((column.reformed, column.column))
+    placement = _GRID_EI2026.get((column.reformed, column.column))
+    if placement is not None and placement.small_companies_only and small_company is False:
+        return None
+    return placement
 
 
 _ONE_OFF_AND_SPREAD = M_(

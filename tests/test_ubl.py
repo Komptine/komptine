@@ -847,6 +847,37 @@ def _sale(**overrides) -> bytes:
     return _bis3(**arguments)
 
 
+def test_a_sale_and_a_purchase_with_one_number_and_date_are_both_read(batch_env):
+    """Beta SRL bills the company 2026-001 on the day the company bills Beta SRL 2026-001."""
+    factory, store = batch_env
+    _the_company(factory, vat=f"BE{OWN_KBO}")
+    purchase = _bis3(seller=BETA, buyer=ALPHA, doc_id="2026-001", date="2026-08-15")
+    sale = _sale(doc_id="2026-001", date="2026-08-15")
+    _register(factory, store, "a" * 32, purchase, "purchase.xml")
+    _register(factory, store, "b" * 32, sale, "sale.xml")
+    _register(
+        factory,
+        store,
+        "c" * 32,
+        sale.replace(b"</Invoice>", b"<!-- copy --></Invoice>"),
+        "sale-copy.xml",
+    )
+
+    res = import_ubl_batch(factory, dry_run=False)
+
+    status = {o.filename: o.status for o in res.outcomes}
+    assert status["purchase.xml"] == "created"
+    assert sorted((status["sale.xml"], status["sale-copy.xml"])) == ["created", "duplicate"]
+    c = factory()
+    kinds = sorted(r["document_type"] for r in c.execute("SELECT document_type FROM documents"))
+    c.close()
+    assert kinds == ["purchase_invoice", "sale_invoice"]
+    # Read again, both are already in the books.
+    _register(factory, store, "d" * 32, purchase + b" ", "purchase-again.xml")
+    again = import_ubl_batch(factory, dry_run=True)
+    assert [o.status for o in again.outcomes if o.filename == "purchase-again.xml"] == ["duplicate"]
+
+
 _EFFF_LINES = (("60.00", "12.60", "21", "S"), ("40.00", "8.40", "21", "S"))
 
 

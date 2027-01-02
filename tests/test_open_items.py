@@ -20,6 +20,7 @@ from komptine.fiches import compute_fiches
 from komptine.implied_vat import set_implied_vat
 from komptine.journal import (
     JournalEntryLine,
+    create_journal_entry,
     delete_entry_by_hand,
     delete_journal_entry,
     update_journal_entry,
@@ -41,6 +42,10 @@ WHO = "agent"
 @pytest.fixture
 def books(db_conn):
     """A company with one customer and one supplier, each with its booking rule."""
+    return _trade(db_conn)
+
+
+def _trade(db_conn):
     for code, label, kind in (
         ("400", "Customers", "asset"),
         ("409", "Write-downs on customers", "asset"),
@@ -677,6 +682,141 @@ def test_an_invoice_booked_unpaid_is_not_voided_or_excluded_until_undone(books):
     assert void_document(books, "s1", reason="sent twice", username=WHO)
 
 
+def test_the_link_of_a_closing_entry_stays_while_the_entry_does(books):
+    """Unlinked, the entry keeps its revenue with no invoice, and the invoice is unpaid again."""
+    _doc(books, "s1", "sale_invoice", CUSTOMER, "2025-12-10", "1000.00")
+    open_items.book_unpaid(books, YEAR, username=WHO)
+    (item,) = open_items.open_items(books)
+    (entry_id,) = item.entry_ids
+
+    held = open_items.closing_link_hold(books, entry_id, "s1")
+    assert held.endswith(
+        f"First delete its closing entry {entry_id} (komptine journal delete {entry_id})"
+    )
+
+    tx = _tx(books, "2026-01-10", "400.00", CUSTOMER)
+    open_items.settle(books, tx, "s1", username=WHO)
+    (settlement,) = open_items.list_settlements(books, "s1")
+    held = open_items.closing_link_hold(books, entry_id, "s1")
+    assert f"remove its settlement {settlement['id']}" in held
+    assert held.index("settlement") < held.index("delete its closing entry")
+
+
+def test_an_invoice_booked_by_hand_is_unlinked_until_something_rests_on_it(books):
+    """An OD on 6120 / 440 linked to its invoice: the link is its writer's, until a settlement."""
+    _doc(books, "p1", "purchase_invoice", SUPPLIER, "2025-11-10", "121.00")
+    entry_id = create_journal_entry(
+        books,
+        "2025-11-20",
+        "OD",
+        "Supplier invoice P1",
+        [
+            JournalEntryLine("6120", Decimal("121.00"), Decimal("0")),
+            JournalEntryLine("440", Decimal("0"), Decimal("121.00")),
+        ],
+    )
+    books.execute(
+        "INSERT INTO entry_document_links (entry_id, document_id, allocated_amount, vat_date) "
+        "VALUES (?, 'p1', '121.00', '2025-11-10')",
+        (entry_id,),
+    )
+    books.commit()
+    assert open_items.closing_link_hold(books, entry_id, "p1") is None
+
+    tx = _tx(books, "2025-12-15", "-121.00", SUPPLIER)
+    open_items.settle(books, tx, "p1", username=WHO)
+    assert "remove its settlement" in open_items.closing_link_hold(books, entry_id, "p1")
+
+
+@pytest.fixture
+def served_books(tmp_path, monkeypatch):
+    """The books of ``books`` in a file database, reached by the API too."""
+    import sqlite3
+
+    from fastapi.testclient import TestClient
+
+    from komptine.api import create_app
+    from komptine.db import init_db
+
+    db_file = tmp_path / "books.db"
+
+    def connect():
+        conn = sqlite3.connect(str(db_file))
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    conn = connect()
+    init_db(conn)
+    _trade(conn)
+    monkeypatch.setenv("KOMPTINE_AUTH", "0")
+    for module in ("komptine.db", "komptine.api", "komptine.dashboard"):
+        monkeypatch.setattr(f"{module}.get_connection", connect)
+    with TestClient(create_app(), raise_server_exceptions=False) as client:
+        yield conn, client
+    conn.close()
+
+
+def test_the_api_keeps_a_settled_invoice_on_its_closing_entry(served_books):
+    """Unlinked, the invoice would be booked unpaid again: 121 of revenue twice."""
+    conn, client = served_books
+    _doc(conn, "s1", "sale_invoice", CUSTOMER, "2025-11-10", "121.00")
+    ((_doc_booked, entry_id),) = open_items.book_unpaid(conn, YEAR, username=WHO).booked
+    tx = _tx(conn, "2026-01-15", "121.00", CUSTOMER)
+    open_items.settle(conn, tx, "s1", username=WHO)
+    conn.commit()
+
+    answer = client.request(
+        "DELETE",
+        f"/journal/entries/{entry_id}/link-document/s1",
+        json={"reason": "wrong document"},
+    )
+    assert answer.status_code == 409, answer.text
+    assert "remove its settlement" in answer.json()["detail"]
+    conn.commit()  # end this connection's read, to see what the route left
+    assert (
+        conn.execute(
+            "SELECT COUNT(*) FROM entry_document_links WHERE entry_id = ?", (entry_id,)
+        ).fetchone()[0]
+        == 1
+    )
+    assert open_items.book_unpaid(conn, YEAR, username=WHO).booked == []
+
+
+def test_a_closing_entry_reclassified_keeps_its_invoice(served_books):
+    """Moved from 400 to 290 by hand, the entry book_unpaid wrote still holds the revenue."""
+    conn, client = served_books
+    add_account(conn, "290", "Receivables after one year", "asset")
+    _doc(conn, "s1", "sale_invoice", CUSTOMER, "2025-06-10", "121.00")
+    ((_booked, entry_id),) = open_items.book_unpaid(conn, YEAR, username=WHO).booked
+    conn.commit()
+    raw = client.get(f"/journal/entries/{entry_id}?raw=true").json()
+    lines = [
+        {
+            "account_code": "290" if line["account_code"] == "400" else line["account_code"],
+            "debit": line["debit"],
+            "credit": line["credit"],
+        }
+        for line in raw["lines"]
+    ]
+    moved = client.put(
+        f"/journal/entries/{entry_id}",
+        json={
+            "date": raw["entry_date"],
+            "journal_code": raw["journal_code"],
+            "description": raw["description"],
+            "lines": lines,
+        },
+    )
+    assert moved.status_code == 200, moved.text
+
+    answer = client.request(
+        "DELETE", f"/journal/entries/{entry_id}/link-document/s1", json={"reason": "moved"}
+    )
+    assert answer.status_code == 409, answer.text
+    conn.commit()
+    assert open_items.book_unpaid(conn, YEAR, username=WHO).booked == []
+
+
 def test_a_voided_or_excluded_invoice_is_no_open_item(books):
     _doc(books, "s1", "sale_invoice", CUSTOMER, "2025-12-10", "1000.00")
     _doc(books, "s2", "sale_invoice", CUSTOMER, "2025-12-11", "700.00")
@@ -1006,6 +1146,21 @@ def test_a_fee_booked_unpaid_is_in_the_slips_of_the_year_it_is_paid(books):
     (slip,) = paid_year.unresolved  # no identity confirmed for the payee yet
     assert (slip.name, slip.amount_eur, slip.accounts) == ("Beta SRL", Decimal("500.00"), ["6150"])
     assert slip.payments == 1
+
+
+def test_a_fee_credit_note_settled_later_takes_its_vat_out_of_the_slip(books):
+    """605.00 paid (500.00 + VAT), a credit note of 121.00 (100.00 + VAT) refunded: 400.00."""
+    add_account(books, "6150", "Fees", "expense")
+    _doc(books, "p1", "purchase_invoice", SUPPLIER, "2025-12-20", "605.00")
+    _doc(books, "c1", "credit_note_purchase_reversal", SUPPLIER, "2025-12-22", "121.00")
+    open_items.book_unpaid(books, YEAR, username=WHO, accounts={"p1": "6150", "c1": "6150"})
+    paid = _tx(books, "2026-01-15", "-605.00", SUPPLIER)
+    open_items.settle(books, paid, "p1", username=WHO)
+    refund = _tx(books, "2026-01-20", "121.00", SUPPLIER)
+    open_items.settle(books, refund, "c1", username=WHO)
+
+    (slip,) = compute_fiches(books, 2026).unresolved
+    assert slip.amount_eur == Decimal("400.00")
 
 
 def test_a_fee_closed_without_a_payment_is_named_to_the_human(books):

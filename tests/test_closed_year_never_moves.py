@@ -62,6 +62,7 @@ from komptine.matching import (
     update_rule,
 )
 from komptine.positions import create_position, void_position
+from komptine.reports import profit_and_loss
 from komptine.vat_filing import add_regularisation, delete_regularisation, enable_vat_filing
 from komptine.year_close import (
     close_year,
@@ -69,6 +70,8 @@ from komptine.year_close import (
     integrity_check,
     locked_years,
     mark_bnb_filed,
+    reopen_year,
+    withdraw_bnb_filing,
     year_lock,
 )
 from tests.synthetic import fake_iban
@@ -847,6 +850,118 @@ def test_a_sale_date_does_not_carry_another_field_into_the_closed_year(world):
     assert integrity_check(conn, 2024)["is_clean"]
 
 
+# --- recording the deposit -------------------------------------------------------------------
+
+
+def ruled_2024(conn):
+    """2024 with sales, realised gains and losses (752/652) and an appropriation (133/792)."""
+    for code, label, kind in (
+        ("133", "Available reserves", "equity"),
+        ("792", "Withdrawal from reserves", "income"),
+        ("752", "Gains on current assets", "income"),
+        ("652", "Losses on current assets", "expense"),
+    ):
+        if conn.execute("SELECT 1 FROM accounts WHERE code = ?", (code,)).fetchone() is None:
+            add_account(conn, code, label, kind)
+    conn.commit()
+    entry(conn, "2024-03-01", [("550", "1720.00", "0"), ("7000", "0", "1720.00")])
+    entry(conn, "2024-05-01", [("550", "300.00", "0"), ("752", "0", "300.00")])
+    entry(conn, "2024-06-01", [("652", "100.00", "0"), ("550", "0", "100.00")])
+    entry(conn, "2024-12-31", [("133", "140.00", "0"), ("792", "0", "140.00")])
+
+
+def result_2024(conn):
+    pnl = profit_and_loss(conn, "2024-01-01", "2024-12-31")
+    return pnl.result_before_tax, pnl.total_income
+
+
+def test_recording_the_deposit_moves_no_figure_of_the_year_deposited(world):
+    """Closed with today's rules, deposited with them: the filing changes nothing."""
+    conn, _, _ = world
+    ruled_2024(conn)
+    before = result_2024(conn)
+    close(conn)
+
+    mark_bnb_filed(conn, 2024, WHO)
+    assert integrity_check(conn, 2024)["is_clean"]
+    assert result_2024(conn) == before == (Decimal("1920.00"), Decimal("2020.00"))
+
+
+def frozen_before_the_rules(conn, closed_at, *, appropriation=False, gross=False):
+    """The snapshot as a version that did not record its rules would have left it.
+
+    ``appropriation``: its P&L already kept 69/79 apart (``appropriation_rows``); ``gross``:
+    it already showed 752 and 652 side by side. Otherwise the older forms.
+    """
+    row = conn.execute("SELECT pnl_json FROM year_snapshots WHERE year = 2024").fetchone()
+    pnl = json.loads(row["pnl_json"])
+    if not appropriation:
+        pnl.pop("appropriation_rows", None)
+    if not gross:
+        realised = [r for r in pnl["rows"] if r["account_code"] in ("752", "652")]
+        net = sum(
+            (
+                Decimal(str(r["amount"])) * (1 if r["account_code"] == "752" else -1)
+                for r in realised
+            ),
+            Decimal("0"),
+        )
+        pnl["rows"] = [r for r in pnl["rows"] if r["account_code"] not in ("752", "652")]
+        pnl["rows"].append({"account_code": "752", "account_label": "net", "amount": str(net)})
+    conn.execute(
+        "UPDATE year_snapshots SET closed_at = ?, metadata_json = ?, pnl_json = ? "
+        "WHERE year = 2024",
+        (
+            closed_at,
+            json.dumps({"bs_presentation": "filed", "mixed_credit_notes": True}),
+            json.dumps(pnl),
+        ),
+    )
+    conn.commit()
+
+
+def test_a_year_frozen_before_the_rules_keeps_their_old_form_once_deposited(world):
+    """792 stays in the result and 752/652 are netted, as such a year was deposited."""
+    conn, _, _ = world
+    ruled_2024(conn)
+    close(conn)
+    frozen_before_the_rules(conn, "2026-10-01T09:00:00+00:00")
+
+    mark_bnb_filed(conn, 2024, WHO)
+    # 1,720 + 300 - 100 + 140: the withdrawal in the result; income 1,720 + 200 net + 140.
+    assert result_2024(conn) == (Decimal("2060.00"), Decimal("2060.00"))
+
+
+def test_a_snapshot_without_its_rules_is_read_by_what_it_holds(world):
+    """Its P&L kept 69/79 apart and netted 752/652: that is how the year keeps reading."""
+    conn, _, _ = world
+    ruled_2024(conn)
+    close(conn)
+    frozen_before_the_rules(conn, "2026-12-24T19:00:00+00:00", appropriation=True)
+
+    mark_bnb_filed(conn, 2024, WHO)
+    assert result_2024(conn) == (Decimal("1920.00"), Decimal("1920.00"))
+
+
+def test_a_snapshot_without_its_rules_is_read_by_the_second_a_rule_took_effect(world):
+    """#12 reached master at 17:40:22 UTC on 24 December 2026: a close at noon was without it."""
+    from komptine.year_close import old_form_years
+
+    conn, _, _ = world
+    ruled_2024(conn)
+    close(conn)
+    mark_bnb_filed(conn, 2024, WHO)
+
+    frozen_before_the_rules(conn, "2026-12-24T12:00:00+00:00", appropriation=True, gross=True)
+    assert 2024 in old_form_years(conn, "non_recurring_legal_chart")
+    frozen_before_the_rules(conn, "2026-12-24T17:40:22+00:00", appropriation=True, gross=True)
+    assert 2024 not in old_form_years(conn, "non_recurring_legal_chart")
+    # A rule the snapshot's own P&L shows is read there, whatever the hour.
+    assert 2024 not in old_form_years(conn, "realised_gains_gross")
+    frozen_before_the_rules(conn, "2026-12-24T18:00:00+00:00", appropriation=True)
+    assert 2024 in old_form_years(conn, "realised_gains_gross")
+
+
 # --- what a year carries into the next ----------------------------------------------------
 
 
@@ -914,6 +1029,106 @@ def test_a_filed_year_correction_goes_through_while_no_later_year_is_locked(worl
     assert "grid_59" in moved  # the superuser's decision: the deposited year now deducts it
 
 
+def an_override_of_2024_then_a_filed_2025(conn, client):
+    """The override corrects filed 2024; then 2024 is withdrawn, the invoice redated into
+    2025, and 2025 closed and filed. Returns the payment, still unbooked."""
+    profitable_2024(conn)
+    close(conn)
+    mark_bnb_filed(conn, 2024, WHO)
+    document(conn, "late", "2024-12-15", "121.00")
+    payment = movement(conn, "2026-01-15", "-121.00")
+    manual_match(conn, payment, "late", allow_filed_year=True, username=WHO, reason="late invoice")
+    conn.commit()
+    withdraw_bnb_filing(conn, 2024, WHO)
+    reopen_year(conn, 2024, reopened_by=WHO, reason="the invoice is of December 2025")
+    conn.commit()
+    moved = client.patch("/documents/late", json={"document_date": "2025-12-15"})
+    assert moved.status_code == 200, moved.text
+    conn.commit()
+    close(conn, 2025)
+    mark_bnb_filed(conn, 2025, WHO)
+    return payment
+
+
+def test_an_override_answers_for_its_own_filing_only(world):
+    """Granted for filed 2024, it does not answer for filed 2025."""
+    conn, client, _ = world
+    payment = an_override_of_2024_then_a_filed_2025(conn, client)
+
+    refused(
+        conn,
+        lambda: book_bank_transaction(conn, payment, "6120"),
+        says="BNB-filed year 2025 reads that document's VAT",
+        year=2025,
+    )
+
+
+def test_an_override_recorded_before_its_filing_was_named_answers_for_none_after(world):
+    """An override row without its filing answers only for a filing recorded before it."""
+    conn, client, _ = world
+    payment = an_override_of_2024_then_a_filed_2025(conn, client)
+    (row,) = conn.execute("SELECT id, changes FROM audit_log WHERE action = 'filed_year_override'")
+    older = {
+        k: v for k, v in json.loads(row["changes"]).items() if k not in ("filed_year", "filing")
+    }
+    # Recorded, as such a row was, before today's filing of 2025.
+    conn.execute(
+        "UPDATE audit_log SET changes = ?, created_at = '2026-06-01 10:00:00' WHERE id = ?",
+        (json.dumps(older), row["id"]),
+    )
+    conn.commit()
+
+    refused(
+        conn,
+        lambda: book_bank_transaction(conn, payment, "6120"),
+        says="BNB-filed year 2025 reads that document's VAT",
+        year=2025,
+    )
+
+
+def test_a_payment_matched_before_the_filing_is_not_booked_into_the_filed_year(world):
+    """No override was asked for: 2024 was open when the invoice met its payment."""
+    conn, _, _ = world
+    profitable_2024(conn)
+    document(conn, "late", "2024-12-15", "121.00")
+    payment = movement(conn, "2025-01-15", "-121.00")
+    manual_match(conn, payment, "late", username=WHO)
+    conn.commit()
+    close(conn)
+    mark_bnb_filed(conn, 2024, WHO)
+
+    with pytest.raises(KomptineError, match="BNB-filed year 2024 reads that document's VAT"):
+        book_bank_transaction(conn, payment, "6120")
+    conn.rollback()
+    assert integrity_check(conn, 2024)["is_clean"]
+    assert (
+        conn.execute(
+            "SELECT 1 FROM journal_entries WHERE bank_transaction_id = ?", (payment,)
+        ).fetchone()
+        is None
+    )
+
+
+def test_the_override_of_one_document_does_not_answer_for_another(world):
+    """Two invoices of the filed year on one payment: only the one the override matched."""
+    conn, _, _ = world
+    profitable_2024(conn)
+    document(conn, "early", "2024-12-10", "121.00")
+    document(conn, "late", "2024-12-15", "121.00")
+    payment = movement(conn, "2025-01-15", "-242.00")
+    manual_match(conn, payment, "early", username=WHO)
+    conn.commit()
+    close(conn)
+    mark_bnb_filed(conn, 2024, WHO)
+    manual_match(conn, payment, "late", allow_filed_year=True, username=WHO, reason="late invoice")
+    conn.commit()
+
+    with pytest.raises(KomptineError, match="pays document early"):
+        book_bank_transaction(conn, payment, "6120")
+    conn.rollback()
+    assert integrity_check(conn, 2024)["is_clean"]
+
+
 def test_an_entry_dated_before_the_closed_year_is_refused(world):
     """2023 was never closed here, and every balance of 2024 starts from it."""
     conn, _, _ = world
@@ -943,6 +1158,76 @@ def test_a_document_of_an_earlier_open_year_is_refused_where_it_moves_the_closed
         conn.execute("SELECT COUNT(*) FROM allocations WHERE document_id = 'old'").fetchone()[0]
         == 0
     )
+
+
+def a_closed_year_after_an_open_one(conn):
+    """2025 closed, 2024 never closed here: 2024's balances still open 2025."""
+    paid(conn, "p25", "2025-04-01", "2025-04-10")
+    close(conn, 2025)
+
+
+def test_an_entry_moved_into_an_earlier_open_year_is_refused(world):
+    """Both dates are open; the closed year between them is read through 2024's balances."""
+    conn, _, _ = world
+    a_closed_year_after_an_open_one(conn)
+    entry_id = entry(conn, "2026-03-01", [("6120", "100.00", "0"), ("550", "0", "100.00")])
+
+    refused(
+        conn,
+        lambda: update_journal_entry(
+            conn,
+            entry_id,
+            "2024-03-01",
+            "OD",
+            "Beta SRL",
+            [
+                JournalEntryLine("6120", Decimal("100.00"), Decimal("0")),
+                JournalEntryLine("550", Decimal("0"), Decimal("100.00")),
+            ],
+        ),
+        says="Changing this journal entry " + NEXT,
+        year=2025,
+    )
+    day = conn.execute("SELECT entry_date FROM journal_entries WHERE id = ?", (entry_id,))
+    assert day.fetchone()[0] == "2026-03-01"
+
+
+def test_an_entry_moved_within_the_open_years_goes_through(world):
+    conn, _, _ = world
+    a_closed_year_after_an_open_one(conn)
+    entry_id = entry(conn, "2026-03-01", [("6120", "100.00", "0"), ("550", "0", "100.00")])
+
+    goes_through(
+        conn,
+        lambda: update_journal_entry(
+            conn,
+            entry_id,
+            "2027-03-01",
+            "OD",
+            "Beta SRL",
+            [
+                JournalEntryLine("6120", Decimal("100.00"), Decimal("0")),
+                JournalEntryLine("550", Decimal("0"), Decimal("100.00")),
+            ],
+        ),
+        year=2025,
+    )
+
+
+def test_a_document_moved_into_an_earlier_open_year_is_refused(world):
+    """Its VAT and the net of its payment's entry would land in 2024, and carry into 2025."""
+    conn, client, _ = world
+    a_closed_year_after_an_open_one(conn)
+    paid(conn, "p26", "2026-02-01", "2026-02-10")
+
+    answer_refused(
+        conn,
+        client.patch("/documents/p26", json={"document_date": "2024-12-15"}),
+        says="Changing document p26 " + NEXT,
+        year=2025,
+    )
+    day = conn.execute("SELECT document_date FROM documents WHERE id = 'p26'").fetchone()[0]
+    assert day == "2026-02-01"
 
 
 # --- what was there before the first closed year -----------------------------------------
