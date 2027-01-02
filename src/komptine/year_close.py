@@ -1248,6 +1248,47 @@ def _accrual_to_make(
     return amounts, _ACCRUAL_ACCOUNT[(amounts.moved > 0, direction)]
 
 
+def _check_accrual_free(
+    conn: Connection, bank_transaction_id: int, direction: str, pnl_account: str
+) -> None:
+    """Refuse a second accrual of the same lines, and one on the payment of an open item.
+
+    One accrual per movement, direction and P&L account: each moves the lines of its
+    account and the VAT that comes off them, so a second one on the same account would
+    move them twice, and one on another account moves what the first one leaves (the
+    other invoices of a grouped payment, the fee of a payout).
+
+    A movement that settles an invoice booked unpaid is booked on its trade account:
+    the invoice is in the year of its closing entry already, and there is no cost or
+    income on the movement to move.
+    """
+    existing = conn.execute(
+        "SELECT id FROM accruals WHERE bank_transaction_id = ? AND direction = ? "
+        "AND pnl_account = ?",
+        (bank_transaction_id, direction, pnl_account),
+    ).fetchone()
+    if existing:
+        raise KomptineError(
+            f"An accrual already exists for bank transaction {bank_transaction_id} "
+            f"with direction '{direction}' on {pnl_account} (accrual id={existing['id']})"
+        )
+    settled = [
+        r["document_id"]
+        for r in conn.execute(
+            "SELECT document_id FROM open_item_settlements WHERE bank_transaction_id = ? "
+            "ORDER BY id",
+            (bank_transaction_id,),
+        ).fetchall()
+    ]
+    if settled:
+        raise KomptineError(
+            f"Bank transaction {bank_transaction_id} settles {', '.join(settled)}, booked"
+            " unpaid at a closing date: that invoice is in the year of its closing entry"
+            " already, and the movement is booked on its trade account. There is nothing"
+            " on it to accrue"
+        )
+
+
 def preview_accrual(
     conn: Connection,
     bank_transaction_id: int,
@@ -1270,21 +1311,12 @@ def preview_accrual(
     if tx is None:
         raise KomptineError(f"Bank transaction {bank_transaction_id} not found")
 
-    existing = conn.execute(
-        "SELECT id FROM accruals WHERE bank_transaction_id = ? AND direction = ?",
-        (bank_transaction_id, direction),
-    ).fetchone()
-    if existing:
-        raise KomptineError(
-            f"An accrual already exists for bank transaction {bank_transaction_id} "
-            f"with direction '{direction}' (accrual id={existing['id']})"
-        )
-
     closing = load_closing(conn)
     tx_year = closing.year_of(tx["tx_date"])
 
     if pnl_account is None:
         pnl_account, _ = _resolve_pnl_account(conn, bank_transaction_id)
+    _check_accrual_free(conn, bank_transaction_id, direction, pnl_account)
 
     amounts, accrual_account = _accrual_to_make(
         conn, closing, bank_transaction_id, pnl_account, direction, percentage
@@ -1367,18 +1399,9 @@ def create_accrual(
     check_year_closed(conn, tx_year)
     check_year_closed(conn, target_year)
 
-    existing = conn.execute(
-        "SELECT id FROM accruals WHERE bank_transaction_id = ? AND direction = ?",
-        (bank_transaction_id, direction),
-    ).fetchone()
-    if existing:
-        raise KomptineError(
-            f"An accrual already exists for bank transaction {bank_transaction_id} "
-            f"with direction '{direction}' (accrual id={existing['id']})"
-        )
-
     if pnl_account is None:
         pnl_account, _ = _resolve_pnl_account(conn, bank_transaction_id)
+    _check_accrual_free(conn, bank_transaction_id, direction, pnl_account)
 
     acct = conn.execute(
         "SELECT code FROM accounts WHERE code = ? AND is_active = 1",
@@ -1567,12 +1590,20 @@ def accrual_drift_audit(conn: Connection, year: int) -> list[dict]:
     other exercise. Once one of its years is BNB-filed it cannot be made again: it
     keeps that amount, and passes.
 
+    A backward accrual also answers, at the closing date it ends on, for the invoices
+    of that exercise its payment pays on the account it moves
+    (``open_items.AccrualCover``). One whose payment also pays such an invoice on an
+    account no accrual of the payment moves is reported too, with ``error`` saying
+    which: that part of the invoice sits in the next exercise, and
+    ``open_items.unpaid_at_closing`` lists it as unpaid.
+
     Returns one entry per drifted accrual (empty list when all are consistent),
     scoped to accruals whose source or target year matches *year*. An accrual
     whose bank entry has gone missing is reported with ``error`` set.
     """
     drifted: list[dict] = []
     closing = load_closing(conn)
+    gaps: dict[int, list] = {}
     for a in list_accruals(conn, year):
         base = {
             "id": a["id"],
@@ -1604,6 +1635,26 @@ def accrual_drift_audit(conn: Connection, year: int) -> list[dict]:
                 }
             )
             continue
+        for gap in _coverage_gaps(conn, closing, a, gaps):
+            drifted.append(
+                {
+                    **base,
+                    "current_net_base": None,
+                    "expected_amount": None,
+                    "delta": None,
+                    "error": M_(
+                        "movement {tx} pays {document}, of the exercise closing on"
+                        " {closing}: {amount} of it stays in the next exercise on {accounts},"
+                        " which no accrual of the movement moves. Accrue {accounts} too, or"
+                        " delete this accrual",
+                        tx=gap.bank_transaction_id,
+                        document=gap.document_number,
+                        closing=a["target_date"],
+                        amount=f"{gap.left:.2f}",
+                        accounts=", ".join(gap.left_on) or "—",
+                    ),
+                }
+            )
         stored = Decimal(a["amount"])
         posted_as_cost = a["accrual_account"] == _ACCRUAL_ACCOUNT[(True, a["direction"])]
         expected = amounts.moved if posted_as_cost else -amounts.moved
@@ -1622,6 +1673,30 @@ def accrual_drift_audit(conn: Connection, year: int) -> list[dict]:
             }
         )
     return drifted
+
+
+def _coverage_gaps(conn: Connection, closing: Closing, accrual: dict, cache: dict) -> list:
+    """The invoices ``accrual`` leaves uncovered at the closing date it ends on, if any.
+
+    A forward accrual ends on the first day of an exercise, and a backward one at the
+    end of a stub year of a long exercise ends on no closing date: neither answers an
+    unpaid list. An exercise BNB-filed takes no accrual any more: what it was filed
+    with passes, as the amount of an older accrual does. ``cache`` keeps each year's
+    gaps for the other accruals.
+    """
+    from komptine.biztax import exercise_for_year
+    from komptine.open_items import accrual_gaps
+
+    if accrual["direction"] != "backward":
+        return []
+    year = closing.year_of(accrual["target_date"])
+    if accrual["target_date"] != closing.end(year) or exercise_for_year(conn, year)[-1] != year:
+        return []
+    if year in bnb_filed_calendar_years(conn):
+        return []
+    if year not in cache:
+        cache[year] = accrual_gaps(conn, year)
+    return [gap for gap in cache[year] if accrual["id"] in gap.accruals]
 
 
 def delete_accrual(conn: Connection, accrual_id: int, *, username: str, reason: str) -> dict:

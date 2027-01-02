@@ -12,7 +12,7 @@ from decimal import Decimal
 
 import pytest
 
-from komptine import open_items
+from komptine import doctor, open_items
 from komptine.accounts import add_account
 from komptine.documents import dedup_void, set_not_invoice_or_assimilated, void_document
 from komptine.exceptions import KomptineError, ValidationError
@@ -20,6 +20,7 @@ from komptine.fiches import compute_fiches
 from komptine.implied_vat import set_implied_vat
 from komptine.journal import (
     JournalEntryLine,
+    create_journal_entry,
     delete_entry_by_hand,
     delete_journal_entry,
     update_journal_entry,
@@ -32,9 +33,14 @@ from komptine.matching import (
     find_match_candidates,
     manual_match,
 )
-from komptine.reports import profit_and_loss
+from komptine.reports import filed_balance_sheet, profit_and_loss, trial_balance
 from komptine.vat import compute_vat_return
-from komptine.year_close import create_accrual, delete_accrual
+from komptine.year_close import (
+    accrual_drift_audit,
+    create_accrual,
+    delete_accrual,
+    preview_accrual,
+)
 
 YEAR = 2025
 WHO = "agent"
@@ -492,11 +498,11 @@ def test_a_later_payment_that_pays_other_documents_too_is_left_to_the_human(book
 ACCRUED = {"username": WHO, "reason": "the period the invoice covers"}
 
 
-def _accrual(conn, tx, direction, percentage="100"):
+def _accrual(conn, tx, direction, percentage="100", account=None):
     for code, kind in (("490", "asset"), ("491", "asset"), ("492", "liability")):
         if conn.execute("SELECT 1 FROM accounts WHERE code = ?", (code,)).fetchone() is None:
             add_account(conn, code, code, kind)
-    return create_accrual(conn, tx, direction, Decimal(percentage), **ACCRUED)["id"]
+    return create_accrual(conn, tx, direction, Decimal(percentage), account, **ACCRUED)["id"]
 
 
 def _costs(conn, *years):
@@ -577,6 +583,219 @@ def test_a_payment_with_an_accrual_does_not_settle(books):
     delete_accrual(books, accrual, **ACCRUED)
     open_items.settle(books, tx, "p1", username=WHO)
     assert _costs(books, 2025, 2026) == [Decimal("1000"), Decimal("0")]
+
+
+def test_a_payment_that_settles_an_invoice_booked_unpaid_takes_no_accrual(books):
+    """Converted by book-unpaid, the payment sits on 440: its invoice's cost is in the year
+    already, and an accrual made afterwards would have nothing of it to move."""
+    (tx,) = _paid_later(books, "1210.00")
+    assert open_items.book_unpaid(books, YEAR, username=WHO).settled == [
+        (tx, "d1", Decimal("1210.00"))
+    ]
+
+    with pytest.raises(KomptineError, match="settles d1"):
+        _accrual(books, tx, "backward")
+    with pytest.raises(KomptineError, match="settles d1"):
+        preview_accrual(books, tx, "backward", Decimal("100"))
+    assert books.execute("SELECT COUNT(*) FROM accruals").fetchone()[0] == 0
+    assert open_items.book_unpaid(books, YEAR, username=WHO).booked == []
+    assert _costs(books, 2025, 2026) == [Decimal("1000"), Decimal("0")]
+
+
+# ---------------------------------------------------------------------------
+# One later payment of several invoices: an accrual covers the account it moves
+# ---------------------------------------------------------------------------
+
+
+def _grouped(conn, *invoices, day="2026-01-10", order=None):
+    """One payment of next year for invoices of December, each booked on its own account.
+
+    ``invoices`` are ``(document id, account, amount paid)``, the invoice of that amount
+    unless it exists already; the entry has one line per account. ``order`` is the order
+    of the matches (each takes what the movement has left, at most its invoice's).
+    """
+    for n, (doc_id, _account, gross) in enumerate(invoices):
+        if conn.execute("SELECT 1 FROM documents WHERE id = ?", (doc_id,)).fetchone() is None:
+            _doc(conn, doc_id, "purchase_invoice", SUPPLIER, f"2025-12-{10 + n}", gross)
+    on: dict[str, Decimal] = {}
+    for _doc_id, account, gross in invoices:
+        on[account] = on.get(account, Decimal("0")) + Decimal(gross)
+    total = sum(on.values(), Decimal("0"))
+    tx = _tx(conn, day, str(-total), SUPPLIER)
+    lines = [JournalEntryLine(code, amount, Decimal("0")) for code, amount in on.items()]
+    create_journal_entry(
+        conn,
+        day,
+        "FIN",
+        "Beta SRL",
+        [*lines, JournalEntryLine("550", Decimal("0"), total)],
+        bank_transaction_id=tx,
+    )
+    for doc_id in order or [doc_id for doc_id, _a, _g in invoices]:
+        manual_match(conn, tx, doc_id, username=WHO)
+    conn.commit()
+    return tx
+
+
+def _drift(conn, year):
+    return [(d["id"], str(d["error"] or "")) for d in accrual_drift_audit(conn, year)]
+
+
+def _balanced(conn):
+    """The trial balance of each year foots and the balance sheet balances at its end."""
+    for year in (2025, 2026):
+        rows = trial_balance(conn, f"{year}-01-01", f"{year}-12-31")
+        debit = sum((r.closing_debit for r in rows), Decimal("0"))
+        assert debit == sum((r.closing_credit for r in rows), Decimal("0"))
+        sheet = filed_balance_sheet(conn, f"{year}-12-31")
+        assert sheet.total_assets == sheet.total_liabilities_equity
+
+
+def _vat_receivable(conn, day):
+    rows = filed_balance_sheet(conn, day).assets
+    return sum((r.balance for r in rows if r.account_code == "411"), Decimal("0"))
+
+
+def test_an_accrual_covers_the_invoices_on_the_account_it_moves(books):
+    """A of 1,000 + 210 on 6120 and B of 500 + 105 on 6110, one payment of January: the
+    accrual of 6120 brings A into December, and nothing of B."""
+    tx = _grouped(books, ("a", "6120", "1210.00"), ("b", "6110", "605.00"))
+    accrual = _accrual(books, tx, "backward", account="6120")
+    assert _costs(books, 2025, 2026) == [Decimal("895"), Decimal("605")]
+
+    (left,) = open_items.unpaid_at_closing(books, YEAR)
+    assert (left.document_id, left.unpaid) == ("b", Decimal("605.00"))
+    assert f"(movement {tx}) carries accrual {accrual}" in left.blocker
+    assert "605.00 of this invoice stays in the next exercise on 6110" in left.blocker
+    assert [doc.document_id for doc in doctor._unpaid_at_closing(books, YEAR)] == ["b"]
+    result = open_items.book_unpaid(books, YEAR, username=WHO)
+    assert (result.booked, [doc.document_id for doc in result.left]) == ([], ["b"])
+    ((flagged, why),) = _drift(books, YEAR)
+    assert flagged == accrual
+    assert (
+        f"movement {tx} pays B" in why and "605.00 of it stays in the next exercise on 6110" in why
+    )
+
+    # Closed, the year is still reported: it can be reopened. BNB-filed, it cannot move.
+    _close(books, YEAR)
+    assert [flagged for flagged, _why in _drift(books, YEAR)] == [accrual]
+    books.execute(
+        "INSERT INTO annual_filings (year, bnb_filed_at) VALUES (?, '2026-07-01')", (YEAR,)
+    )
+    assert _drift(books, YEAR) == []
+    books.execute("DELETE FROM annual_filings")
+    books.execute("DELETE FROM year_snapshots")
+    books.commit()
+
+    # The way out: 6110 accrued too. 6120 once more is refused: it would move A twice.
+    with pytest.raises(KomptineError, match="already exists"):
+        _accrual(books, tx, "backward", account="6120")
+    assert preview_accrual(books, tx, "backward", Decimal("100"), "6110")["deferred_amount"] == (
+        "605.00"
+    )
+    _accrual(books, tx, "backward", account="6110")
+
+    assert open_items.unpaid_at_closing(books, YEAR) == []
+    assert _drift(books, YEAR) == _drift(books, 2026) == []
+    for _ in range(2):
+        result = open_items.book_unpaid(books, YEAR, username=WHO)
+        assert result.booked == result.settled == result.left == []
+    assert _costs(books, 2025, 2026) == [Decimal("1500"), Decimal("0")]
+    assert _vat_receivable(books, "2025-12-31") == Decimal("315.00")
+    _balanced(books)
+
+
+def test_a_partial_accrual_covers_every_invoice_on_its_account(books):
+    """Three invoices, two of them on 6120 accrued at 50 %: the percentage says which year
+    the cost is for, and the accrual is the answer for both at the closing date."""
+    tx = _grouped(books, ("a", "6120", "1210.00"), ("c", "6120", "363.00"), ("b", "6110", "605.00"))
+    _accrual(books, tx, "backward", "50", account="6120")
+
+    assert [doc.document_id for doc in open_items.unpaid_at_closing(books, YEAR)] == ["b"]
+
+    _accrual(books, tx, "backward", account="6110")
+    assert open_items.unpaid_at_closing(books, YEAR) == []
+    for _ in range(2):
+        assert open_items.book_unpaid(books, YEAR, username=WHO).booked == []
+    assert _costs(books, 2025, 2026) == [Decimal("650") + Decimal("500"), Decimal("650")]
+    assert _drift(books, YEAR) == []
+    _balanced(books)
+
+
+def test_an_invoice_paid_by_a_grouped_payment_and_another_one(books):
+    """A paid half by the payment of January, with B, and half in February. The amounts
+    bind neither invoice to a line of January: each is spread over both accounts, and
+    one accrual covers half of each. komptine asks; both accounts accrued, it books the
+    rest of A and settles February's payment with it."""
+    _doc(books, "a", "purchase_invoice", SUPPLIER, "2025-12-10", "1210.00")
+    january = _grouped(books, ("a", "6120", "605.00"), ("b", "6110", "605.00"), order=["b", "a"])
+    february = _tx(books, "2026-02-10", "-605.00", SUPPLIER)
+    book_bank_transaction(books, february, "6120")
+    manual_match(books, february, "a", username=WHO)
+    books.commit()
+    first = _accrual(books, january, "backward", account="6120")
+
+    unpaid = {doc.document_id: doc for doc in open_items.unpaid_at_closing(books, YEAR)}
+    assert sorted(unpaid) == ["a", "b"]
+    assert all(f"carries accrual {first}" in doc.blocker for doc in unpaid.values())
+    assert unpaid["b"].unpaid == Decimal("302.50")
+    assert open_items.book_unpaid(books, YEAR, username=WHO).booked == []
+
+    _accrual(books, january, "backward", account="6110")
+    (rest,) = open_items.unpaid_at_closing(books, YEAR)
+    assert (rest.document_id, rest.unpaid, rest.blocker) == ("a", Decimal("605.00"), None)
+    result = open_items.book_unpaid(books, YEAR, username=WHO)
+    assert result.settled == [(february, "a", Decimal("605.00"))]
+    assert open_items.book_unpaid(books, YEAR, username=WHO).booked == []
+    assert _costs(books, 2025, 2026) == [Decimal("1500"), Decimal("0")]
+    assert _drift(books, YEAR) == []
+    _balanced(books)
+
+
+def test_an_accrued_payment_of_part_of_an_invoice(books):
+    """Half of the invoice paid in January, accrued: book-unpaid books the other half, which
+    February's payment then settles. Run again, it changes nothing."""
+    (tx,) = _paid_later(books, "605.00")
+    _accrual(books, tx, "backward")
+
+    for run in range(2):
+        result = open_items.book_unpaid(books, YEAR, username=WHO)
+        booked = [(doc.document_id, doc.unpaid) for doc, _entry in result.booked]
+        assert booked == ([("d1", Decimal("605.00"))] if run == 0 else [])
+    february = _tx(books, "2026-02-10", "-605.00", SUPPLIER)
+    open_items.settle(books, february, "d1", username=WHO)
+    assert _costs(books, 2025, 2026) == [Decimal("1000"), Decimal("0")]
+    _balanced(books)
+
+
+def test_a_payout_whose_fee_alone_is_accrued_leaves_the_sale_unpaid(books):
+    """A sale of December paid out in January, net of the platform's fee: the fee's accrual
+    brings none of the sale into the year."""
+    add_account(books, "6560", "Fees", "expense")
+    _doc(books, "s1", "sale_invoice", CUSTOMER, "2025-12-17", "121.00")
+    tx = _tx(books, "2026-01-10", "118.00", CUSTOMER)
+    lines = [
+        JournalEntryLine("550", Decimal("118.00"), Decimal("0")),
+        JournalEntryLine("6560", Decimal("3.00"), Decimal("0")),
+        JournalEntryLine("703", Decimal("0"), Decimal("121.00")),
+    ]
+    create_journal_entry(books, "2026-01-10", "FIN", "Alpha NV", lines, bank_transaction_id=tx)
+    manual_match(books, tx, "s1", username=WHO)
+    books.commit()
+    fee = _accrual(books, tx, "backward", account="6560")
+
+    (sale,) = open_items.unpaid_at_closing(books, YEAR)
+    assert sale.document_id == "s1" and sale.unpaid > Decimal("100")
+    assert f"carries accrual {fee}" in sale.blocker and "on 703" in sale.blocker
+    assert open_items.book_unpaid(books, YEAR, username=WHO).booked == []
+    assert [flagged for flagged, _why in _drift(books, YEAR)] == [fee]
+
+    _accrual(books, tx, "backward", account="703")
+    assert _drift(books, YEAR) == []
+    assert all(
+        "carries accrual" not in (doc.blocker or "")
+        for doc in open_items.unpaid_at_closing(books, YEAR)
+    )
 
 
 # ---------------------------------------------------------------------------

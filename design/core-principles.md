@@ -127,6 +127,8 @@ An invoice of 1,000 + 210 VAT, dated 17 December and paid on 10 January, accrued
 
 The sides follow what the payment puts on the account, not the sign of the bank movement: the fee held back on a payout is a cost, though money comes in.
 
+**An accrual is one P&L account of one movement.** It moves that account's lines and the VAT that comes off them, nothing else, so a movement booked on several accounts takes one accrual per account it moves (one per movement, direction and `pnl_account`; the same account twice would move it twice). At the closing date it ends on, a backward accrual covers the invoices of its payment only for their share on its account, as the VAT expansion apportions them; the rest stays on the unpaid list and fails the drift audit until its account is accrued too (`design/year-end.md`).
+
 **Why the amount is frozen, not re-derived:** Accruals can't be read-time-derived like VAT expansion — they are posted entries feeding closed-year snapshots and the audit trail. So the amount is snapshotted at creation. The consequence is a *drift* risk: if a document is matched or unmatched on an accrued transaction afterward, the bank entry's net (read-time) moves but the accrual (frozen) does not.
 
 **Rule:** Do not auto-recompute accrual entries. Instead, `accrual_drift_audit()` (`GET /accruals/audit?year=YYYY`, surfaced as a panel on `/year-end`) flags any accrual whose stored amount is not the one it would get now. The fix is always to delete and recreate the accrual, which takes the amount again.

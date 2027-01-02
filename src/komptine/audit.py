@@ -2354,7 +2354,10 @@ def _check_accrual_drift(conn: Connection, year: int | None = None) -> AuditChec
         "bank entry's own P&L line is VAT-expanded at read time. Matching or unmatching a "
         "document on an accrued transaction — or rebooking it to another account — leaves "
         "the frozen amount stale, so the deferred cost no longer equals the cost it defers. "
-        "Recreating the accrual clears the drift."
+        "Recreating the accrual clears the drift. A backward accrual also stands, at the "
+        "closing date, for the invoices of that exercise its payment pays on the account it "
+        "moves: one whose payment also pays such an invoice on another account is reported "
+        "until that account is accrued too."
     )
     check = functools.partial(
         AuditCheck, M_("Accrual drift"), severity="warning", description=desc, scope="annual"

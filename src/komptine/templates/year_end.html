@@ -144,7 +144,7 @@
       ⚠ {{ _("{n} accrual(s) drifted from the underlying transaction", n=accrual_drift|length) }}
     </div>
     <p style="color:var(--ink-2);font-size:12px;margin:0 0 10px">
-      {{ _("The deferred amount is frozen at creation time and no longer fits the bank transaction: a document was matched or unmatched since, or the accrual left out VAT already taken off in the other year. Delete and recreate each flagged accrual to realign it.") }}
+      {{ _("The deferred amount is frozen at creation time and no longer fits the bank transaction: a document was matched or unmatched since, or the accrual left out VAT already taken off in the other year. Delete and recreate each flagged accrual to realign it. An accrual whose payment also pays an invoice of the year on another account is flagged too: accrue that account as well.") }}
     </p>
     <table class="ledger-table" style="font-size:12px">
       <thead>

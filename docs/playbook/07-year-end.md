@@ -53,7 +53,10 @@ the calculation.
     or income to the year with an accrual (`POST /accruals`). The invoice then counts as booked
     in the year;
   - a later payment with an accrual to another year: delete that accrual first
-    (`DELETE /accruals/{id}`).
+    (`DELETE /accruals/{id}`);
+  - a later payment of several invoices on several accounts, accrued on some of them: the
+    accrual covers the invoices on the accounts it moves. Accrue the other accounts of that
+    movement too (`POST /accruals` with their `pnl_account`, one each), or delete the accrual.
 
   The entry of a year-end answer, and a closing entry that a settlement or a write-down rests
   on, are never deleted or rewritten by hand: withdraw or record the answer again, and its

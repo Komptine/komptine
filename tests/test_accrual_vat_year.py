@@ -198,6 +198,28 @@ def test_an_account_moves_its_own_vat_only(books):
     assert _costs(books, 2024, 2025) == [D("375") - D("52.50"), D("375") + D("302.50")]
 
 
+def test_each_account_of_the_payment_takes_its_own_accrual(books):
+    """The same invoice, three quarters on 613 and a quarter on 6560, all of it December's:
+    accrued on 613 alone, the quarter on 6560 stays in January, and the drift audit names
+    it until 6560 is accrued too. Each moves its own lines: nothing moves twice."""
+    gross = _invoice(books, "doc", DECEMBER[0])
+    tx_id = _payment(books, DECEMBER[1], ("613", "907.50"), ("6560", "302.50"))
+    _match(books, tx_id, "doc", gross)
+    first = create_accrual(books, tx_id, "backward", D("100"), "613", **WHO)
+
+    (drift,) = accrual_drift_audit(books, 2024)
+    assert (drift["id"], drift["expected_amount"]) == (first["id"], None)
+    assert "302.50 of it stays in the next exercise on 6560" in drift["error"]
+    with pytest.raises(KomptineError, match="already exists"):
+        create_accrual(books, tx_id, "backward", D("50"), "613", **WHO)
+
+    second = create_accrual(books, tx_id, "backward", D("100"), "6560", **WHO)
+
+    assert (D(first["amount"]), D(second["amount"])) == (D("907.50"), D("302.50"))
+    assert _costs(books, 2024, 2025) == [D("1000"), D("0")]
+    assert accrual_drift_audit(books, 2024) == accrual_drift_audit(books, 2025) == []
+
+
 def test_the_preview_names_the_vat_of_the_other_year(books):
     tx_id = _paid_invoice(books, *DECEMBER)
 

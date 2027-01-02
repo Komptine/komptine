@@ -3985,10 +3985,16 @@ def create_app() -> FastAPI:
                     "the NET (VAT-expanded) P&L impact to the adjacent year, with the "
                     "VAT that year already took off when the invoice is dated there. "
                     "?dry_run=true previews net_base, vat_other_year and deferred_amount. "
+                    "One per bank TX, direction and pnl_account: a TX booked on several "
+                    "accounts names pnl_account, one accrual each (a backward one covers "
+                    "the invoices of its TX at the closing date only for their share on "
+                    "its account). Refused on a TX that settles an invoice booked unpaid. "
                     "GET /accruals?year=YYYY — list accruals for a year. "
                     "GET /accruals/audit?year=YYYY — flag accruals whose frozen "
                     "deferred amount is no longer the one the bank TX calls for "
-                    "(e.g. a document was matched/unmatched after creation); "
+                    "(e.g. a document was matched/unmatched after creation), and "
+                    "backward ones whose TX also pays an invoice of that exercise on an "
+                    "account no accrual of the TX moves (error set: accrue it too); "
                     "recreate the flagged accrual to fix. "
                     "DELETE /accruals/{id} — delete an accrual and its journal entries. "
                     "Body: {reason} (mandatory, audited with both entries)."
@@ -4735,6 +4741,11 @@ def create_app() -> FastAPI:
         NET P&L impact to the adjacent year, with the VAT that year already took
         off when the invoice is dated there (``vat_other_year`` in the preview):
         the payment's year keeps exactly its own share.
+
+        One accrual per bank transaction, direction and ``pnl_account``: a
+        transaction booked on several accounts names ``pnl_account``, one
+        accrual each. Refused on a transaction that settles an invoice booked
+        unpaid (it is booked on the trade account).
         """
         from komptine.year_close import create_accrual, preview_accrual
 
@@ -4806,6 +4817,9 @@ def create_app() -> FastAPI:
         Accruals freeze the amount they move at creation time; if a
         document is later matched/unmatched on the underlying bank transaction,
         the frozen amount no longer matches. Recreate the flagged accrual to fix.
+        A backward accrual whose bank transaction also pays an invoice of that
+        exercise on an account no accrual of the transaction moves is flagged
+        too, with ``error`` saying which: accrue that account as well.
         """
         from komptine.year_close import accrual_drift_audit
 
