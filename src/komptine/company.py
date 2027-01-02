@@ -893,6 +893,20 @@ def _check_closing_change(conn: Connection, old: str | None, new: str | None) ->
         )
 
 
+def _first_quarter_from(day: str) -> tuple[int, int]:
+    """The first calendar quarter that starts on or after ``day`` (ISO).
+
+    The quarter holding a regime change in its middle still has days under the former
+    regime, and komptine files its return: an exemption from 1 September leaves July and
+    August in the third quarter's return.
+    """
+    year, month = int(day[:4]), int(day[5:7])
+    quarter = (month - 1) // 3 + 1
+    if day[8:10] == "01" and month in (1, 4, 7, 10):
+        return year, quarter
+    return (year + 1, 1) if quarter == 4 else (year, quarter + 1)
+
+
 def set_company(
     conn: Connection,
     changes: dict[str, str | None],
@@ -1051,7 +1065,7 @@ def set_company(
             # export. Keep the earlier quarters and never extend an existing end.
             stop = None
             if transition_anchor is not None:
-                stop = (int(transition_anchor[:4]), (int(transition_anchor[5:7]) - 1) // 3 + 1)
+                stop = _first_quarter_from(transition_anchor)
             if stop is not None and stop > active_mode.start:
                 if active_mode.end is None or stop < active_mode.end:
                     end_label = f"{stop[0]}-Q{stop[1]}"

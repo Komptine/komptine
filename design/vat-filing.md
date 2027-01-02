@@ -34,9 +34,11 @@ The same start again changes nothing. A mode under which nothing was recorded st
 the audited `vat_filing.disable_vat_filing` (`vat disable-filing`, `DELETE /vat/filing-mode`, a
 `setup` re-run with `--no-vat-filing`, and `company.set_company` removing the VAT number or
 recording another regime). A filing, an export, a regularisation or a closed year in the
-interval prevents its removal. A dated change to an exempt regime ends filing at the
-transition quarter, preserving earlier quarters on the invoice basis even when no
-return has been exported yet. An earlier recorded end stays in place.
+interval prevents its removal. A dated change to an exempt regime ends filing from the first quarter that starts on or
+after the transition (`company._first_quarter_from`): a quarter that holds the date in its
+middle still has days under the former regime, and komptine files it (exempt from
+1 September, the third quarter's return keeps July and August). Earlier quarters stay on
+the invoice basis even when no return has been exported yet. An earlier recorded end stays in place.
 
 **The end:** once komptine filed a return, the way out is dated. The audited
 `vat_filing.end_vat_filing` (`vat end-filing --from <year>-Q<n> --basis … --username …`,

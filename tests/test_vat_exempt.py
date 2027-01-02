@@ -958,6 +958,51 @@ def test_put_company_info_refuses_direct_overwrite_of_vat_deductibility_history(
     assert after == before
 
 
+def test_an_exemption_within_a_quarter_keeps_that_quarter_in_the_filing(db_conn):
+    """Exempt from 1 September: July and August were taxable, so komptine files Q3, and an
+    unpaid sale of August stays in its return."""
+    from komptine.vat import compute_vat_return
+    from komptine.vat_filing import enable_vat_filing, filing_mode
+
+    set_company(
+        db_conn,
+        {
+            "name": "Exemple Exempt SRL",
+            "vat_number": f"BE{ENTERPRISE}",
+            "vat_regime": "quarterly",
+            "legal_form": "SRL",
+        },
+        username="agent",
+    )
+    enable_vat_filing(db_conn, start="2026-Q1", basis="quarterly filer", username="agent")
+    own = db_conn.execute("SELECT value FROM company_info WHERE key = 'own_entity_id'").fetchone()
+    db_conn.execute(
+        "INSERT INTO documents (id, composite_hash, document_type, supplier_or_customer, "
+        "document_number, document_date, amount_excl_vat, vat_amount, amount_incl_vat, "
+        "source_file, addressee_entity_id) VALUES ('s-aug', 'h-s-aug', 'sale_invoice', "
+        "'Beta SRL', 'F-8', '2026-08-10', '100.00', '21.00', '121.00', 'f.pdf', ?)",
+        (int(own["value"]),),
+    )
+    db_conn.execute(
+        "INSERT INTO document_vat_lines (document_id, vat_rate, base_amount, vat_amount, "
+        "vat_grid_code) VALUES ('s-aug', '21', '100.00', '21.00', '03')"
+    )
+    db_conn.commit()
+    assert compute_vat_return(db_conn, 2026, 3, "quarter").grids["54"] == Decimal("21.00")
+
+    changed = set_company(
+        db_conn,
+        {"vat_regime": "exempt"},
+        username="agent",
+        effective_from="2026-09-01",
+        basis="art. 44 activity only, from 1 September",
+    )
+    db_conn.commit()
+    assert changed["vat_filing_end"] == (None, "2026-Q4")
+    assert filing_mode(db_conn).end_label == "2026-Q4"
+    assert compute_vat_return(db_conn, 2026, 3, "quarter").grids["54"] == Decimal("21.00")
+
+
 def test_mid_year_regime_change_after_q1_filing_takes_effect_april_1(db_conn):
     """High 3: filing Q1 2026 locks only through 2026-03-31, allowing an exempt/franchise
     transition from 2026-04-01 (both explicit effective_from='2026-04-01' and auto-anchored)
