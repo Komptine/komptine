@@ -358,7 +358,7 @@
   {% elif r.pool %}
   <div class="et-writeoff et-writeoff-due" style="margin-bottom:10px">
     {% if r.pool.unresolved_total -%}
-    {{ _("<strong>Time bar {year} — to book: {total} €</strong> ({n} documents · chargeability {chargeable_year}) — deductible <strong>{deductible} €</strong> (6403) · DNA <strong>{dna} €</strong> (6404), of which {unresolved} € with no booked nature → DNA as a precaution", year=r.expiry_year, total=r.pool.total | euros, n=r.pool.documents | length, chargeable_year=r.expiry_year - 3, deductible=r.pool.deductible_total | euros, dna=r.pool.dna_total | euros, unresolved=r.pool.unresolved_total | euros) }}
+    {{ _("<strong>Time bar {year} — to book: {total} €</strong> ({n} documents · chargeability {chargeable_year}) — deductible <strong>{deductible} €</strong> (6403) · DNA <strong>{dna} €</strong> (6404), of which {unresolved} € the books cannot split (no booked nature, or a part of the other sign) → DNA as a precaution, unless <code>komptine vat set-lost-rate</code> records a rate", year=r.expiry_year, total=r.pool.total | euros, n=r.pool.documents | length, chargeable_year=r.expiry_year - 3, deductible=r.pool.deductible_total | euros, dna=r.pool.dna_total | euros, unresolved=r.pool.unresolved_total | euros) }}
     {%- else -%}
     {{ _("<strong>Time bar {year} — to book: {total} €</strong> ({n} documents · chargeability {chargeable_year}) — deductible <strong>{deductible} €</strong> (6403) · DNA <strong>{dna} €</strong> (6404)", year=r.expiry_year, total=r.pool.total | euros, n=r.pool.documents | length, chargeable_year=r.expiry_year - 3, deductible=r.pool.deductible_total | euros, dna=r.pool.dna_total | euros) }}
     {%- endif %}

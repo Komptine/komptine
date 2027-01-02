@@ -3562,7 +3562,7 @@ class TestVatWriteOffDashboard:
         assert "140.00" in resp.text  # pool total
         assert "100.00" in resp.text  # deductible slice (6403)
         assert "40.00" in resp.text  # DNA slice (6404), incl. the unresolved doc
-        assert "with no booked nature" in resp.text
+        assert "the books cannot split (no booked nature" in resp.text
         assert 'action="/dashboard/vat/write-off"' in resp.text
 
     def test_booking_requires_a_basis(self, vwo_client):

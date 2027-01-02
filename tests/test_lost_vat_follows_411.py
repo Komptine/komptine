@@ -12,6 +12,7 @@ from komptine.vat import (
     document_deduction_details,
     lost_vat_breakdown,
     post_vat_write_off,
+    set_lost_vat_rate_override,
     vat_timebar_states,
 )
 from tests.test_vat_filing import _od, _paid
@@ -152,3 +153,120 @@ def test_a_whole_ledger_and_one_invoice_read_the_same_vat(books):
     assert set(report) == set(ids)
     details = document_deduction_details(books, ids[:1], today=OPEN)
     assert details[ids[0]]["doc"] == report[ids[0]]
+
+
+def _booked(conn, doc_id, doc_type, lines, paid_by, tx=1):
+    """A document and its entry: ``lines`` = [(account, base, VAT)] as the document states
+    them, each account booked on the side its amount says."""
+    base = sum(Decimal(b) for _, b, _ in lines)
+    vat = sum(Decimal(v) for _, _, v in lines)
+    conn.execute(
+        "INSERT INTO documents (id, composite_hash, document_type, supplier_or_customer, "
+        "document_number, document_date, amount_excl_vat, vat_amount, amount_incl_vat, "
+        "source_file) VALUES (?, ?, ?, 'Acme', ?, '2021-05-10', ?, ?, ?, 'f.pdf')",
+        (doc_id, "ch-" + doc_id, doc_type, "N-" + doc_id, str(base), str(vat), str(base + vat)),
+    )
+    for _, line_base, line_vat in lines:
+        conn.execute(
+            "INSERT INTO document_vat_lines (document_id, vat_rate, base_amount, vat_amount, "
+            "vat_grid_code) VALUES (?, '0.21', ?, ?, '82')",
+            (doc_id, line_base, line_vat),
+        )
+    # A credit note's positive line is credited, its negative line charged.
+    sign = -1 if doc_type == "credit_note_purchase_reversal" else 1
+    booked = [(account, sign * (Decimal(b) + Decimal(v))) for account, b, v in lines]
+    net = sum(amount for _, amount in booked)
+    legs = [(a, str(max(x, 0)), str(max(-x, 0))) for a, x in booked]
+    if paid_by == "bank":
+        conn.execute(
+            "INSERT INTO bank_transactions (id, bank_account, tx_date, booking_date, amount,"
+            " counterparty_name, bank_ref, import_batch, account_code)"
+            " VALUES (?, 'BE00', '2021-05-12', '2021-05-12', ?, 'X', ?, 'b', '550')",
+            (tx, str(-net), f"R{tx}"),
+        )
+        legs.append(("550", str(max(-net, 0)), str(max(net, 0))))
+        entry = _entry(conn, "FIN", legs, bank_transaction_id=tx)
+        conn.execute(
+            "INSERT INTO allocations (bank_transaction_id, document_id, allocated_amount,"
+            " journal_entry_id) VALUES (?, ?, ?, ?)",
+            (tx, doc_id, str(abs(net)), entry),
+        )
+    else:
+        legs.append(("489", str(max(-net, 0)), str(max(net, 0))))
+        _od(conn, "2021-05-12", legs, doc_id, str(abs(net)))
+
+
+def _entry(conn, journal, legs, **kwargs):
+    from komptine.journal import JournalEntryLine, create_journal_entry
+
+    lines = [JournalEntryLine(a, Decimal(d), Decimal(c)) for a, d, c in legs]
+    return create_journal_entry(conn, "2021-05-12", journal, "pay", lines, **kwargs)
+
+
+def _mixed_credit_note(conn, paid_by):
+    """Credits 200 + 42 of a hire car, charges 100 + 21 of an ordinary cost.
+
+    411 holds 21.00 on 613 and 35 % of −42.00 on 6145: 6.30 in all.
+    """
+    lines = [("6145", "200.00", "42.00"), ("613", "-100.00", "-21.00")]
+    _booked(conn, "mixed", "credit_note_purchase_reversal", lines, paid_by)
+
+
+@pytest.mark.parametrize("paid_by", ["bank", "director"])
+def test_a_charge_and_a_reversal_keep_their_signs(books, paid_by):
+    """By account, 21.00 is deductible and −14.70 × 50 %: 13.65 on 6403, −7.35 on 6404.
+
+    A blend of the two accounts' weights would post 5.00 and 1.30. A part of the other
+    sign is not posted: the document waits for a rate decision, DNA as a precaution.
+    """
+    _mixed_credit_note(books, paid_by)
+    lost = _lost(books)
+    assert lost.vat_amount == Decimal("6.30")
+    assert (lost.resolved, lost.deductible, lost.dna) == (False, Decimal(0), Decimal("6.30"))
+    # What the books say stays in sight, for the decision and for BizTax.
+    assert lost.accounts == ("613", "6145")
+
+    posted = post_vat_write_off(books, EXPIRY, username="t", basis="closed", today=TODAY)
+    assert (posted.deductible_amount, posted.dna_amount) == (Decimal(0), Decimal("6.30"))
+    assert posted.breakdown[0]["resolved"] is False
+
+
+def test_a_rate_decision_settles_a_charge_and_a_reversal(books):
+    _mixed_credit_note(books, "bank")
+    set_lost_vat_rate_override(
+        books, "mixed", rate="1", username="t", basis="the credit on the hire car outweighs"
+    )
+    lost = _lost(books)
+    assert (lost.resolved, lost.deductible, lost.dna) == (True, Decimal("6.30"), Decimal(0))
+    posted = post_vat_write_off(books, EXPIRY, username="t", basis="closed", today=TODAY)
+    assert (posted.deductible_amount, posted.dna_amount) == (Decimal("6.30"), Decimal(0))
+
+
+@pytest.mark.parametrize("paid_by", ["bank", "director"])
+def test_two_charges_post_by_account(books, paid_by):
+    """21.00 on 613 and 14.70 on 6145: 21.00 + 7.35 deductible, 7.35 not."""
+    lines = [("613", "100.00", "21.00"), ("6145", "200.00", "42.00")]
+    _booked(books, "two", "purchase_invoice", lines, paid_by)
+    lost = _lost(books)
+    assert (lost.resolved, lost.deductible, lost.dna) == (True, Decimal("28.35"), Decimal("7.35"))
+    posted = post_vat_write_off(books, EXPIRY, username="t", basis="closed", today=TODAY)
+    assert (posted.amount, posted.deductible_amount, posted.dna_amount) == (
+        Decimal("35.70"),
+        Decimal("28.35"),
+        Decimal("7.35"),
+    )
+
+
+def test_a_credit_note_nets_at_its_own_rate(books):
+    """An invoice of a hire car and its credit note: 73.50 − 14.70, half of it deductible."""
+    _booked(books, "car", "purchase_invoice", [("6145", "1000.00", "210.00")], "bank")
+    lines = [("6145", "200.00", "42.00")]
+    _booked(books, "refund", "credit_note_purchase_reversal", lines, "bank", tx=2)
+    pool = lost_vat_breakdown(books, today=TODAY)[EXPIRY]
+    splits = {d.document_id: (d.resolved, d.deductible, d.dna) for d in pool.documents}
+    assert splits == {
+        "car": (True, Decimal("36.75"), Decimal("36.75")),
+        "refund": (True, Decimal("-7.35"), Decimal("-7.35")),
+    }
+    posted = post_vat_write_off(books, EXPIRY, username="t", basis="closed", today=TODAY)
+    assert (posted.deductible_amount, posted.dna_amount) == (Decimal("29.40"), Decimal("29.40"))

@@ -2801,7 +2801,9 @@ def vat_set_lost_rate(
     """Record the deduction regime of a document's lost VAT (accessory principle).
 
     For pièces in BNB-filed years, whose booked nature can never be derived
-    from a matching — the recorded rate replaces the split's full-DNA default.
+    from a matching, and for a document whose accounts give a part of the other
+    sign (a charge and a reversal on 411) — the recorded rate replaces the
+    split's full-DNA default.
     """
     from komptine.vat import set_lost_vat_rate_override
 

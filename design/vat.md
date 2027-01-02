@@ -535,6 +535,11 @@ resolved **at posting time** and encoded in the entry itself:
   split entry binds the document to ITS lines. It rates each account — vehicle
   CO2 override for the document's own year, else the `DNA_INCOME_DEDUCTIBILITY`
   prefix, else fully deductible;
+- the deductible part is the sum of each account's amount on 411 at its own
+  rate, **signs kept**: a reversal takes back what its account gave. Weighed by
+  their absolute amounts and blended into one rate, a credit note that charges
+  21.00 on an ordinary cost and reverses 14.70 of a hire car's would lose its
+  6.30 as 5.00 deductible and 1.30 DNA, where its accounts say 13.65 and −7.35;
 - only class 2 and 6 accounts say what was bought, as for the VAT return
   (`vat_filing._states_the_purchase`). A supplier (440), a deposit (406) or the
   director's current account (489) says how the document was paid. Weighed as a
@@ -548,7 +553,14 @@ resolved **at posting time** and encoded in the entry itself:
   the DNA slice in full — the cautious default: the books do not show the
   expense's nature, and its deduction is the taxpayer's to substantiate
   (art. 49 CIR92) — and is flagged `resolved=False` on the page. Deleting
-  and re-posting after the document gets matched upgrades it.
+  and re-posting after the document gets matched upgrades it;
+- so does a document whose accounts give a part of the other sign, as the
+  credit note above (−7.35 of DNA on 6.30 lost). No entry posts a negative
+  part — `post_vat_write_off` refuses a negative slice — and a pool where other
+  documents hide it would file it in BizTax as a negative DNA. The books show
+  the nature but cannot settle the split: a rate decision does (below). A credit
+  note on one nature keeps its rate, its two parts both negative, and nets in
+  its pool.
 
 The per-document breakdown that produced the split is frozen into
 `breakdown_json`, so the entry stays explainable years later even if the
@@ -584,12 +596,15 @@ document:
 Presence-only documents (never allocated) stay out whatever their state —
 VAT is never tallied from the mere presence of a document.
 
-### A rate decision replaces the full-DNA default where matching is forever barred
+### A rate decision replaces the full-DNA default where the books cannot settle the split
 
 The split's designed upgrade path — match the document, read its booked
 lines — is permanently unavailable for a pièce dated in a **BNB-filed
 year**: closed-year attach requires VAT-neutral documents, cross-year
 allocation trips the filed-year guard, and either would move filed figures.
+Nor can a matching settle a document whose accounts give a part of the other
+sign (above): its nature is known, but no rate between 0 and 1 reproduces its
+split, and which rate stands for it is a judgment.
 For those, `lost_vat_rate_overrides` records the income-deductibility rate
 as a per-document decision (`set_lost_vat_rate_override` /
 `clear_lost_vat_rate_override`, CLI `komptine vat set-lost-rate` /

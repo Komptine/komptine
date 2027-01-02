@@ -3258,11 +3258,13 @@ class LostVatDocumentSplit:
     document_date: str | None
     supplier_or_customer: str | None
     vat_amount: Decimal
-    accounts: tuple[str, ...]  # underlying expense accounts, weight order
-    rate: Decimal  # blended income-deductibility applied
+    accounts: tuple[str, ...]  # underlying expense accounts, largest amount first
+    rate: Decimal  # income-deductibility applied: the accounts' own, or a decision
     deductible: Decimal
     dna: Decimal
-    resolved: bool  # False = no booked nature found → conservative full DNA
+    # False = the books give no split (no booked nature, or a part of the other
+    # sign) → conservative full DNA, until a rate decision.
+    resolved: bool
 
 
 @dataclass(frozen=True)
@@ -3535,7 +3537,9 @@ def set_lost_vat_rate_override(
     payment (closed-year attach requires VAT-neutral documents; cross-year
     allocation trips the filed-year guard), so its nature is underivable and
     the prudent full-DNA default would cost the ISoc deduction for lack of a
-    link.  The decision states the rate instead (1 = fully deductible → 6403,
+    link.  Nor can the nature settle a document whose accounts give a part of
+    the other sign (:func:`lost_vat_breakdown`).  The decision states the rate
+    instead (1 = fully deductible → 6403,
     0 = full DNA → 6404), with a mandatory ``basis``; it is final and wins
     over a derived nature.  Refused while the document's expiry year carries a
     booked write-off (delete it first).  Returns False without writing when
@@ -3665,7 +3669,9 @@ def lost_vat_breakdown(
     Per document the VAT on 411 splits over the accounts it was booked on, into
     a deductible and a DNA part by each account's income-deductibility (vehicle
     CO2 override for the document's own year, else the DNA prefix, else fully
-    deductible). When no entry says what is on 411, the accounts come from its
+    deductible): the deductible part is the sum of each account's amount on 411
+    at its own rate, signs kept, so a reversal takes back what its account
+    gave. When no entry says what is on 411, the accounts come from its
     allocations (bank path) and entry_document_links (OD path), weighted by
     :func:`komptine.journal.split_entry_document_weights` so a split entry binds
     the document to ITS lines instead of all of them.
@@ -3677,10 +3683,13 @@ def lost_vat_breakdown(
     carry no expense line) cannot demonstrate its accessory's regime, so it
     goes to the DNA slice in full — the cautious default: no deduction for a
     nature the books do not show — and is flagged ``resolved=False`` so the
-    page can list it.  A recorded
+    page can list it.  So does a document whose accounts give a part of the
+    other sign (a credit note that charges 21.00 on 411 and reverses 14.70 of
+    a hire car's: 13.65 deductible, −7.35 DNA): no entry posts a negative part,
+    and the nature cannot settle it.  A recorded
     per-document rate decision (``lost_vat_rate_overrides`` — for pièces in
-    BNB-filed years, which can never be matched) replaces both paths and is
-    final.
+    BNB-filed years, which can never be matched, and for those) replaces both
+    paths and is final.
 
     ``report`` passes a :func:`vat_timebar_states` already read at ``today``.
     """
@@ -3739,65 +3748,49 @@ def lost_vat_breakdown(
         doc_year = d.chargeability_year
         if doc_year not in vehicle_cache:
             vehicle_cache[doc_year] = vehicle_income_deductibility_overrides(conn, doc_year)
+        # Signed: a charge and a reversal on 411 keep their signs.
         by_acct = {
-            acct: abs(amount)
+            acct: amount
             for acct, amount in d.deductible_by_account
             if amount and _states_the_purchase(acct)
         } or acct_weight.get(d.document_id, {})
         total_w = sum(by_acct.values(), Decimal("0"))
         override = rate_overrides.get(d.document_id)
+        # (rate applied, deductible part), None while the books give no split.
+        split_by: tuple[Decimal, Decimal] | None = None
         if override is not None:
             # A recorded rate decision is final (mirrors recoverable_vat_override):
             # a pièce in a BNB-filed year can never be matched, so its nature is
             # underivable and the decision states it instead.
-            blended = Decimal(str(override["rate"]))
-            deductible = (d.vat_amount * blended).quantize(Decimal("0.01"))
-            split = LostVatDocumentSplit(
-                document_id=d.document_id,
-                document_date=d.document_date,
-                supplier_or_customer=d.supplier_or_customer,
-                vat_amount=d.vat_amount,
-                accounts=tuple(sorted(by_acct, key=lambda a: -by_acct[a])),
-                rate=blended.quantize(Decimal("0.0001")),
-                deductible=deductible,
-                dna=d.vat_amount - deductible,
-                resolved=True,
+            rate = Decimal(str(override["rate"]))
+            split_by = (rate, d.vat_amount * rate)
+        elif total_w:
+            # Each account's amount at its own rate. VAT on 411 outside class 2 and 6
+            # (a deposit) follows them pro rata.
+            at_rate = sum(
+                (
+                    w * _income_deductibility(acct, vehicle_cache[doc_year], income_overrides)
+                    for acct, w in by_acct.items()
+                ),
+                Decimal("0"),
             )
-        elif total_w > 0:
-            blended = (
-                sum(
-                    (
-                        w * _income_deductibility(acct, vehicle_cache[doc_year], income_overrides)
-                        for acct, w in by_acct.items()
-                    ),
-                    Decimal("0"),
-                )
-                / total_w
-            )
-            deductible = (d.vat_amount * blended).quantize(Decimal("0.01"))
-            split = LostVatDocumentSplit(
-                document_id=d.document_id,
-                document_date=d.document_date,
-                supplier_or_customer=d.supplier_or_customer,
-                vat_amount=d.vat_amount,
-                accounts=tuple(sorted(by_acct, key=lambda a: -by_acct[a])),
-                rate=blended.quantize(Decimal("0.0001")),
-                deductible=deductible,
-                dna=d.vat_amount - deductible,
-                resolved=True,
-            )
-        else:
-            split = LostVatDocumentSplit(
-                document_id=d.document_id,
-                document_date=d.document_date,
-                supplier_or_customer=d.supplier_or_customer,
-                vat_amount=d.vat_amount,
-                accounts=(),
-                rate=Decimal("0"),
-                deductible=Decimal("0"),
-                dna=d.vat_amount,
-                resolved=False,
-            )
+            # A part of the other sign (21.00 − 14.70 on 411: 13.65 and −7.35) is no
+            # split an entry can post. Unresolved, it waits for a rate decision.
+            if Decimal("0") <= at_rate / total_w <= Decimal("1"):
+                split_by = (at_rate / total_w, d.vat_amount * at_rate / total_w)
+        rate, deductible = split_by or (Decimal("0"), Decimal("0"))
+        deductible = deductible.quantize(Decimal("0.01"))
+        split = LostVatDocumentSplit(
+            document_id=d.document_id,
+            document_date=d.document_date,
+            supplier_or_customer=d.supplier_or_customer,
+            vat_amount=d.vat_amount,
+            accounts=tuple(sorted(by_acct, key=lambda a: -abs(by_acct[a]))),
+            rate=rate.quantize(Decimal("0.0001")),
+            deductible=deductible,
+            dna=d.vat_amount - deductible,
+            resolved=split_by is not None,
+        )
         pools.setdefault(expiry_year, []).append(split)
         deadlines[expiry_year] = d.deadline
 
