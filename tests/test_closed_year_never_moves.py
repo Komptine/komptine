@@ -70,6 +70,7 @@ from komptine.year_close import (
     integrity_check,
     locked_years,
     mark_bnb_filed,
+    old_form_years,
     year_lock,
 )
 from tests.synthetic import fake_iban
@@ -841,11 +842,35 @@ def test_recording_the_deposit_moves_no_figure_of_the_year_deposited(world):
     assert result_2024(conn) == before == (Decimal("1920.00"), Decimal("2020.00"))
 
 
-def frozen_before_the_rules(conn, closed_at):
-    """The snapshot as a version that did not record its rules would have left it."""
+def frozen_before_the_rules(conn, closed_at, *, appropriation=False, gross=False):
+    """The snapshot as a version that did not record its rules would have left it.
+
+    ``appropriation``: its P&L already kept 69/79 apart (``appropriation_rows``); ``gross``:
+    it already showed 752 and 652 side by side. Otherwise the older forms.
+    """
+    row = conn.execute("SELECT pnl_json FROM year_snapshots WHERE year = 2024").fetchone()
+    pnl = json.loads(row["pnl_json"])
+    if not appropriation:
+        pnl.pop("appropriation_rows", None)
+    if not gross:
+        realised = [r for r in pnl["rows"] if r["account_code"] in ("752", "652")]
+        net = sum(
+            (
+                Decimal(str(r["amount"])) * (1 if r["account_code"] == "752" else -1)
+                for r in realised
+            ),
+            Decimal("0"),
+        )
+        pnl["rows"] = [r for r in pnl["rows"] if r["account_code"] not in ("752", "652")]
+        pnl["rows"].append({"account_code": "752", "account_label": "net", "amount": str(net)})
     conn.execute(
-        "UPDATE year_snapshots SET closed_at = ?, metadata_json = ? WHERE year = 2024",
-        (closed_at, json.dumps({"bs_presentation": "filed", "mixed_credit_notes": True})),
+        "UPDATE year_snapshots SET closed_at = ?, metadata_json = ?, pnl_json = ? "
+        "WHERE year = 2024",
+        (
+            closed_at,
+            json.dumps({"bs_presentation": "filed", "mixed_credit_notes": True}),
+            json.dumps(pnl),
+        ),
     )
     conn.commit()
 
@@ -862,15 +887,32 @@ def test_a_year_frozen_before_the_rules_keeps_their_old_form_once_deposited(worl
     assert result_2024(conn) == (Decimal("2060.00"), Decimal("2060.00"))
 
 
-def test_a_snapshot_without_its_rules_is_read_by_its_closing_day(world):
-    """Closed on 2026-11-15: 69/79 out of the result already, 752/652 not gross yet."""
+def test_a_snapshot_without_its_rules_is_read_by_what_it_holds(world):
+    """Its P&L kept 69/79 apart and netted 752/652: that is how the year keeps reading."""
     conn, _, _ = world
     ruled_2024(conn)
     close(conn)
-    frozen_before_the_rules(conn, "2026-11-15T09:00:00+00:00")
+    frozen_before_the_rules(conn, "2026-12-24T19:00:00+00:00", appropriation=True)
 
     mark_bnb_filed(conn, 2024, WHO)
     assert result_2024(conn) == (Decimal("1920.00"), Decimal("1920.00"))
+
+
+def test_a_snapshot_without_its_rules_is_read_by_the_second_a_rule_took_effect(world):
+    """#12 reached master at 17:40:22 UTC on 24 December 2026: a close at noon was without it."""
+    conn, _, _ = world
+    ruled_2024(conn)
+    close(conn)
+    mark_bnb_filed(conn, 2024, WHO)
+
+    frozen_before_the_rules(conn, "2026-12-24T12:00:00+00:00", appropriation=True, gross=True)
+    assert 2024 in old_form_years(conn, "non_recurring_legal_chart")
+    frozen_before_the_rules(conn, "2026-12-24T17:40:22+00:00", appropriation=True, gross=True)
+    assert 2024 not in old_form_years(conn, "non_recurring_legal_chart")
+    # A rule the snapshot's own P&L shows is read there, whatever the hour.
+    assert 2024 not in old_form_years(conn, "realised_gains_gross")
+    frozen_before_the_rules(conn, "2026-12-24T18:00:00+00:00", appropriation=True)
+    assert 2024 in old_form_years(conn, "realised_gains_gross")
 
 
 # --- what a year carries into the next ----------------------------------------------------
