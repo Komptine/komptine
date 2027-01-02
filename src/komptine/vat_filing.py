@@ -125,7 +125,9 @@ def parse_quarter(text: str) -> tuple[int, int]:
     match = re.fullmatch(r"(\d{4})-Q([1-4])", text.strip())
     if not match:
         raise ValidationError(f"{text!r} is not a quarter like 2026-Q3")
-    return int(match.group(1)), int(match.group(2))
+    year = int(match.group(1))
+    check_vat_year(year)  # 0000-Q1 is well formed, and no VAT year
+    return year, int(match.group(2))
 
 
 def filing_mode(conn: Connection) -> FilingMode | None:
