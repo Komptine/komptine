@@ -702,16 +702,17 @@ def test_the_link_of_a_closing_entry_stays_while_the_entry_does(books):
     assert held.index("settlement") < held.index("delete its closing entry")
 
 
-def test_the_link_of_any_other_entry_is_no_closing_link(books):
+def test_an_invoice_booked_by_hand_is_unlinked_until_something_rests_on_it(books):
+    """An OD on 6120 / 440 linked to its invoice: the link is its writer's, until a settlement."""
     _doc(books, "p1", "purchase_invoice", SUPPLIER, "2025-11-10", "121.00")
     entry_id = create_journal_entry(
         books,
         "2025-11-20",
         "OD",
-        "by hand",
+        "Supplier invoice P1",
         [
             JournalEntryLine("6120", Decimal("121.00"), Decimal("0")),
-            JournalEntryLine("550", Decimal("0"), Decimal("121.00")),
+            JournalEntryLine("440", Decimal("0"), Decimal("121.00")),
         ],
     )
     books.execute(
@@ -719,7 +720,12 @@ def test_the_link_of_any_other_entry_is_no_closing_link(books):
         "VALUES (?, 'p1', '121.00', '2025-11-10')",
         (entry_id,),
     )
+    books.commit()
     assert open_items.closing_link_hold(books, entry_id, "p1") is None
+
+    tx = _tx(books, "2025-12-15", "-121.00", SUPPLIER)
+    open_items.settle(books, tx, "p1", username=WHO)
+    assert "remove its settlement" in open_items.closing_link_hold(books, entry_id, "p1")
 
 
 @pytest.fixture
