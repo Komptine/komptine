@@ -244,19 +244,23 @@ def closing_link_hold(conn: Connection, entry_id: int, document_id: str) -> str 
     The entry books the invoice on its trade account. Unlinked, it keeps its revenue or its
     charge with no invoice, and the invoice reads as not booked: :func:`book_unpaid` would
     book it a second time, and a settlement or a write-down resting on it would stand on
-    nothing. So the link stays on the entry :func:`book_unpaid` wrote for that invoice, and
-    on any such entry while something rests on it; the entry goes instead, after what rests
-    on it (:func:`booked_unpaid_hold` lists the same steps). The link of an invoice booked on
-    a trade account by hand, with nothing resting on it, is left to its writer.
+    nothing. So the link stays on the entry :func:`book_unpaid` wrote for that invoice (its
+    audit row, whatever accounts the entry carries since), and on any entry booking it on a
+    trade account while something rests on it; the entry goes instead, after what rests on
+    it (:func:`booked_unpaid_hold` lists the same steps). The link of an invoice booked on a
+    trade account by hand, with nothing resting on it, is left to its writer.
     """
-    row = conn.execute(
+    written = _booked_unpaid_by(conn, entry_id, document_id)
+    on_trade = conn.execute(
         _ACCRUAL_FROM + " WHERE edl.entry_id = ? AND edl.document_id = ?",
         (entry_id, document_id),
     ).fetchone()
-    if row is None:
+    # Written by book_unpaid, the entry keeps that identity whatever its accounts say since:
+    # reclassified from 400 to 290, it still holds the invoice's revenue.
+    if not written and on_trade is None:
         return None
     steps = _rests_on(conn, document_id)
-    if not steps and not _booked_unpaid_by(conn, entry_id, document_id):
+    if not steps and not written:
         return None
     steps.append(f"delete its closing entry {entry_id} (komptine journal delete {entry_id})")
     return (
