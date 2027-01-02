@@ -757,27 +757,38 @@ SNAPSHOT_RULES: dict[str, str] = {
 }
 
 
-def _realised_gross(pnl: dict) -> bool | None:
+def _realised_gross(pnl: dict, trial_balance: list) -> bool | None:
     """Whether a snapshot's P&L shows 752/652 in the gross form; None when it cannot tell.
 
     752 and 652 side by side are the gross form. So is a line below zero: the net form
     puts the net on the side of its sign and never leaves one (a reversal of 90 on 652
-    reads -90 on 652 gross, +90 on 752 net). One positive line alone, or none, is the net
-    line or a year that had only one of them: both forms read that year the same, but not
-    a long exercise whose window nets its years together (:func:`old_form_years`).
+    reads -90 on 652 gross, +90 on 752 net). The frozen trial balance is always gross:
+    where both accounts moved in the year and the P&L shows one line or none, it was
+    netted (300.00 on 752 and 100.00 on 652 read 200.00 on 752). One of them alone is the
+    net line or a year that had only one of them: both forms read that year the same, but
+    not a long exercise whose window nets its years together (:func:`old_form_years`).
     """
     rows = [r for r in pnl.get("rows") or () if str(r.get("account_code")) in ("752", "652")]
     if {"752", "652"} <= {str(r["account_code"]) for r in rows}:
         return True
     if any(Decimal(str(r.get("amount") or "0")) < 0 for r in rows):
         return True
+    moved = {
+        str(r.get("account_code"))
+        for r in trial_balance
+        if str(r.get("account_code")) in ("752", "652")
+        and Decimal(str(r.get("period_debit") or "0"))
+        != Decimal(str(r.get("period_credit") or "0"))
+    }
+    if moved == {"752", "652"}:
+        return False
     return None
 
 
 #: What a snapshot's own P&L says of the two rules that change it, for a snapshot frozen
 #: before it recorded its rules. ``appropriation_rows`` came with the 69/79 rule.
 _SNAPSHOT_EVIDENCE = {
-    "appropriation_outside_result": lambda pnl: "appropriation_rows" in pnl,
+    "appropriation_outside_result": lambda pnl, _trial_balance: "appropriation_rows" in pnl,
     "realised_gains_gross": _realised_gross,
 }
 
@@ -801,7 +812,9 @@ def _frozen_with(rule: str, row) -> bool | None:
         return rule in rules
     evidence = _SNAPSHOT_EVIDENCE.get(rule)
     if evidence is not None:
-        return evidence(json.loads(row["pnl_json"] or "{}"))
+        return evidence(
+            json.loads(row["pnl_json"] or "{}"), json.loads(row["trial_balance_json"] or "[]")
+        )
     return _closed_after(rule, row)
 
 
@@ -826,8 +839,8 @@ def old_form_years(conn: Connection, rule: str) -> frozenset[int]:
     snapshots = {
         int(row["year"]): row
         for row in conn.execute(
-            "SELECT year, closed_at, metadata_json, pnl_json FROM year_snapshots "
-            "WHERE superseded_at IS NULL"
+            "SELECT year, closed_at, metadata_json, pnl_json, trial_balance_json"
+            " FROM year_snapshots WHERE superseded_at IS NULL"
         ).fetchall()
     }
     frozen_with = {year: _frozen_with(rule, row) for year, row in snapshots.items()}
