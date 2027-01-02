@@ -1250,18 +1250,21 @@ calendar year any more. E.g. a diesel of 60 g/km in a first exercise from 1 Octo
 **A return filed without that rule keeps a rate per calendar year.** Before it each
 calendar year of a long first exercise took its own year's rate. An ISoc return records
 the rules it is computed with when it is marked filed (`annual_filings.biztax_rules`,
-`year_close.BIZTAX_RULES`, written by `mark_biztax_filed`). The return being computed
-decides the form, never the return of a year it reads: `vehicles.car_rate_year(conn, year,
-read_by=…)` gives the year a rate is read by, `period_start_year` when the return of
-`read_by` holds `car_rate_by_period`, the year itself when it was filed without it
-(`year_close.biztax_old_form_years`). A year's own costs are read by their year; a
-disposal's ratio reads the earlier years' depreciation by the disposal's year; the lost
-VAT of a document by the write-off's year. So a filed return's figures depend on its own
-record alone: withdrawing and filing an earlier year again, or an earlier year whose
-return is open, moves none of them. Every return recorded before the record is in the
-old form, whatever its date: a date says when a return was marked filed, not which
-computation it came from (a return marked filed on 5 January 2027 by an earlier version
-keeps its 1,100). `period_start_year` itself is the calendar's fact, whatever form a
+`year_close.BIZTAX_RULES`, written by `mark_biztax_filed`). A year is read in the form of
+its own filed return once that return is filed, and otherwise in the form of the return
+being computed: `vehicles.car_rate_year(conn, year, read_by=…)` gives the year a rate is
+read by — `period_start_year`, or the year itself when the return whose form applies
+(`form_year`) was filed without `car_rate_by_period` (`year_close.biztax_old_form_years`).
+A year's own costs are read by their year; a disposal's ratio reads the earlier years'
+depreciation as their filed returns accepted it (art. 66 §1 CIR92: the depreciation
+fiscally accepted), and by the disposal's year those not filed; the lost VAT of a document
+by the write-off's year unless the document's year is filed. A filed return's figures are
+then judged by the filed-return judge (`design/core-principles.md`, « A filed ISoc return
+is judged by its own figures »): a withdrawal or a filing that would make another filed
+return read differently is refused, the later returns withdrawn first. Every return
+recorded before the record is in the old form, whatever its date: a date says when a
+return was marked filed, not which computation it came from (a return marked filed on 5
+January 2027 by an earlier version keeps its 1,100). `period_start_year` itself is the calendar's fact, whatever form a
 return keeps: it says whether the law's question on a car ordered from 2026 is open
 (point 6).
 
@@ -1269,8 +1272,12 @@ Withdrawn, a return reads the rules in force, so one filed without them computes
 provision: for a deposited exercise that is a move of its deposited accounts, and of
 every balance sheet after it. `withdraw_biztax_filing` is judged like any write on a
 locked year (`locked_years.hold`) and refused until the deposited provision is recorded
-(`filed_provision`, which may be recorded while the return is filed: the accounts read
-it, the return never does). Filed again, the return takes the rules; the deposit keeps
+(`filed_provision`, which may be recorded while the return is filed: the filed-return
+judge lets through only the provision it was filed with, the 670 being on its 1080 and
+1240 too). And a later filed return that reads the year (its losses carried in, a
+disposal's ratio) refuses the withdrawal or the filing until it is withdrawn itself: the
+way out is to record the deposits, withdraw the returns from the latest, and file them
+again from the earliest. Filed again, a return takes the rules; the deposit keeps
 its provision, and the difference is the catch-up of the first exercise not deposited
 (`reports._filed_provision_catchup`, « The 670/450 tax provision »). A deposited exercise
 whose return was never filed gets the rules on the upgrade itself: its fill sheet blocks
@@ -1292,7 +1299,10 @@ an amount: a diesel at 75 % and an electric car at 100 % on 4,000 add back 500, 
 an average rounded to 88 % (480); a 2,000 benefit on the diesel then leaves 0 on 1205, not
 −20. A benefit over the whole of a car's costs cancels their add-back as rounded, never a
 cent more (`benefit_base_reduction(…, added_back=…)`): 2,000.15 at 90 % adds back 200.01,
-where 10 % of the benefit is 200.02. A return filed without the rule
+where 10 % of the benefit is 200.02 — the car's own depreciation included, whether or not it
+has an account mapped. Each category (fuel, other costs) is capped by its own add-back: a
+fuel refund takes no part of the benefit and stays on 1205, and the maintenance still
+takes its share. A return filed without the rule
 `car_costs_shared_by_car` keeps the rounded average.
 
 **3. Plug-in hybrids are their own type.** `fuel_type` has
@@ -1358,7 +1368,9 @@ same exercise is already flagged) — a loss with the 1205 correction, a gain in
 « to handle by hand » review, a sale at book value not at all (nothing to limit). The lost
 VAT of a document booked on that car's costs stays unresolved, DNA in full, and blocks
 the write-off's exercise until `komptine vat set-lost-rate` records its rate
-(`design/vat.md`). The cars the check reads are those with costs as the corporate tax
+(`design/vat.md`); and while that exercise's return is open, a write-off whose booked
+split no longer matches today's (the order date or the CO2 corrected since) blocks too,
+until it is booked again or the rate is recorded. The cars the check reads are those with costs as the corporate tax
 reads them, in euros: a refund in another currency cancels only what it is worth.
 Nothing is recorded yet to lift the blocker on the car's own costs and disposal: a
 decision that records the rate accepted for that car in that period, with its basis, and

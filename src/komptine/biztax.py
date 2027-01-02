@@ -4262,26 +4262,24 @@ def load_biztax_filing_data(conn: Connection, year: int, section: str) -> dict |
     return None
 
 
-def _years_a_filing_section_reaches(
+def _years_a_filing_section_answers_for(
     conn: Connection, year: int, section: str, *args, **kwargs
-) -> set[int] | None:
-    """Every locked year; for the deposited provision, every one but the year it names.
+) -> set[int]:
+    """For the deposited provision, the year it names: its accounts are not judged.
 
     ``filed_provision`` states what the deposit of ``year`` carried, where the
     snapshot holds what was computed at the close: it is the one decision meant to
-    move its own year. The difference it leaves goes to the first exercise not
-    filed, which is judged like any other year.
+    move its own year's accounts. The difference it leaves goes to the first exercise
+    not filed, which is judged like any other year. The year's filed ISoc return is
+    judged all the same (``locked_years.hold``): the provision is its 670 too, on 1080
+    and 1240, so only the provision it was filed with can be recorded while it is filed.
     """
-    if section != FILED_PROVISION_SECTION:
-        return None
-    from komptine.year_close import locked_years
-
-    return set(locked_years(conn)) - {year}
+    return {year} if section == FILED_PROVISION_SECTION else set()
 
 
 @holds(
     "Recording this tax decision",
-    years=_years_a_filing_section_reaches,
+    exempt=_years_a_filing_section_answers_for,
     filed_way_out=FILED_PROVISION_WAY_OUT,
 )
 def save_biztax_filing_data(
@@ -4358,10 +4356,10 @@ def save_biztax_filing_data(
         # write choke point instead.  Raises ValueError on junk.
         _advance_payments_from_data(data)
     if section != FILED_PROVISION_SECTION:
-        # The deposited provision is read by the accounts alone, never by the return
-        # (reports.profit_and_loss): recorded while the return is filed, it moves none of
-        # the return's figures, and it is what lets that return be withdrawn without
-        # moving the deposited accounts (year_close.withdraw_biztax_filing).
+        # The deposited provision may be recorded while the return is filed: it is what
+        # lets that return be withdrawn without moving the deposited accounts
+        # (year_close.withdraw_biztax_filing). It is judged like any write instead: the
+        # filed return refuses a provision it was not filed with (locked_years.hold).
         check_biztax_not_filed(conn, year)
     conn.execute(
         "INSERT INTO biztax_filing_data (year, section_key, data, updated_at) "

@@ -1107,12 +1107,53 @@ def _lost_vat_rate_blockers(conn, exercise: tuple[int, ...], blockers: list[str]
     :func:`_vehicle_rate_blockers`, so the document is added back in full by prudence and
     marked (``open_vehicle_rate`` in the frozen breakdown) until its rate is recorded
     (``lost_vat_rate_overrides``). A breakdown frozen before the mark holds none.
-    """
-    from komptine.vat import load_vat_write_offs
 
+    While the exercise's return is open, the split booked is also read again against
+    today's (``vat.lost_vat_breakdown``): a rate that changed since the posting — a car's
+    order date or CO2 corrected, a mapping, a recorded rate — would otherwise stay declared
+    as booked. A document whose add-back differs blocks until the write-off is booked again.
+    """
+    import datetime
+
+    from komptine.vat import load_vat_write_offs, lost_vat_breakdown
+    from komptine.year_close import is_biztax_filed
+
+    open_return = not is_biztax_filed(conn, exercise[-1])
     for write_off in load_vat_write_offs(conn).values():
         if write_off.expiry_year not in exercise:
             continue
+        if open_return:
+            # The day after the window closed: the pool as the posting saw it, by its date.
+            pool = lost_vat_breakdown(
+                conn, today=datetime.date(write_off.expiry_year + 1, 1, 1)
+            ).get(write_off.expiry_year)
+            today = {d.document_id: d.dna for d in (pool.documents if pool else ())}
+            for item in write_off.breakdown:
+                booked = Decimal(str(item["dna"]))
+                now = today.get(item["document_id"])
+                if now is None or now == booked:
+                    continue  # a document out of the pool is the VAT page's own warning
+                blockers.append(
+                    M_(
+                        "Time-barred VAT written off in {year}: document {document} was booked"
+                        " with {booked} added back, where its split today adds back {now} (the"
+                        " rate of its costs changed since: a car's order date or CO2, a"
+                        " mapping, a recorded rate). Before filing, delete the write-off and"
+                        " book it again, or record the document's rate (komptine vat"
+                        ' set-lost-rate {document} --rate <0..1> --basis "<why>").',
+                        fr="TVA forclose passée en perte en {year} : la pièce {document} a été"
+                        " comptabilisée avec {booked} repris, là où sa répartition reprend"
+                        " aujourd'hui {now} (le taux de ses frais a changé depuis : date de"
+                        " commande ou CO2 d'une voiture, affectation, taux enregistré). Avant le"
+                        " dépôt, supprimer la perte et la passer à nouveau, ou enregistrer le"
+                        " taux de la pièce (komptine vat set-lost-rate {document} --rate <0..1>"
+                        ' --basis "<why>").',
+                        year=write_off.expiry_year,
+                        document=item["document_id"],
+                        booked=biztax_amount(booked),
+                        now=biztax_amount(now),
+                    )
+                )
         for item in write_off.breakdown:
             if not item.get("open_vehicle_rate"):  # absent from an older breakdown
                 continue

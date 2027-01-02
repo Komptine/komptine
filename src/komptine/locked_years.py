@@ -11,7 +11,16 @@ and after a write, what differs between a locked year and its snapshot, and undo
 the write when it added or changed a difference. A write that only removes
 differences passes: it brings the year back to its snapshot.
 
-It costs two integrity checks for each year it watches, so a writer on a busy path
+A filed ISoc return is judged too, by its own figures: a deposited year whose provision
+is recorded (``filed_provision``) keeps its accounts whatever its tax computation does, so
+the snapshot cannot see its return change. For each exercise among the watched years whose
+return is filed, the official codes of its fill sheet are read before and after the write
+(:func:`_return_figures`), and a write that moves one is undone and refused the same way,
+with the way out: withdraw that return first, the later returns before the earlier ones.
+A return the write itself withdrew is no longer filed, and is not judged.
+
+It costs two integrity checks for each year it watches, and two fill sheets for each filed
+return among them, so a writer on a busy path
 names the years its rows can reach (:func:`years_read_through`): the hold then runs
 only when one of them, or a later year, is locked. A year's balances open the next:
 what reaches a year reaches every locked year after it. A writer of a setting watches
@@ -28,7 +37,7 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 
 from komptine.branding import display_name
-from komptine.db import Connection
+from komptine.db import Connection, OperationalError
 from komptine.exceptions import KomptineError, ValidationError
 from komptine.exercise import load_closing
 
@@ -234,6 +243,94 @@ def _watched(
     return {year: lock for year, lock in within.items() if year not in spared}
 
 
+#: The way out of a refusal to move a filed ISoc return.
+RETURN_WAY_OUT = (
+    "Withdraw that return first (POST /fiscal-periods/biztax/mark-unfiled), the later returns"
+    " before the earlier ones, and file it again once the change is made."
+)
+
+
+def _filed_returns(conn: Connection) -> frozenset[int]:
+    """The end years of the exercises whose ISoc return is filed (``annual_filings``)."""
+    try:
+        rows = conn.execute(
+            "SELECT year FROM annual_filings WHERE biztax_filed_at IS NOT NULL"
+        ).fetchall()
+    except OperationalError:  # a hand-built schema without the table files nothing
+        return frozenset()
+    return frozenset(int(r["year"]) for r in rows)
+
+
+def _return_figures(conn: Connection, year: int) -> dict:
+    """What the filed return of the exercise ending in ``year`` declares: each official
+    code of its fill sheet, by tab, with its amount, its opening amount and its answer.
+
+    The fill sheet and not the fiscal computation alone: the computation gives the tax, but
+    not the codes its figures are declared on (1205 or 1239 for one DNA, the reserves by
+    account, the 275U columns), and it leaves out the provision, which a recorded
+    ``filed_provision`` moves on 1080 and 1240 without moving the tax.
+    """
+    from komptine.biztax_fillsheet import compute_fill_sheet
+
+    sheet = compute_fill_sheet(conn, year, linked_conn=None)
+    return {
+        (section.tab, line.code): (line.amount, line.start, line.answer)
+        for section in sheet.sections
+        for line in section.lines
+    }
+
+
+def _returns_now(conn: Connection, years: frozenset[int], action: str) -> dict[int, dict]:
+    """The figures of each filed return among ``years``, before the write.
+
+    A return whose fill sheet cannot be computed now cannot be judged: it is left out and
+    logged, as the accounting judge leaves out a year it cannot compare.
+    """
+    before = {}
+    for year in sorted(_filed_returns(conn) & years):
+        try:
+            before[year] = _return_figures(conn, year)
+        except (ValueError, KomptineError) as exc:
+            logger.warning(
+                "%s: the filed ISoc return of %s cannot be read (%s); not judged", action, year, exc
+            )
+    return before
+
+
+def _judge_returns(conn: Connection, before: dict[int, dict], action: str) -> None:
+    still_filed = _filed_returns(conn)
+    for year, was in sorted(before.items()):
+        if year not in still_filed:
+            continue  # withdrawn by this write: an open return moves freely
+        try:
+            now = _return_figures(conn, year)
+        except (ValueError, KomptineError) as exc:
+            raise ValidationError(
+                f"{action} would leave the filed ISoc return of {year} with figures that cannot"
+                f" be computed ({exc}). {RETURN_WAY_OUT}"
+            ) from exc
+        moved = [key for key in sorted(set(was) | set(now)) if was.get(key) != now.get(key)]
+        if not moved:
+            continue
+        tab, code = moved[0]
+        filed, computed = (_shown(was.get(moved[0])), _shown(now.get(moved[0])))
+        more = f" ({len(moved) - 1} more codes move with it)" if len(moved) > 1 else ""
+        raise ValidationError(
+            f"{action} would change the filed ISoc return of {year}: code {code} ({tab}) would"
+            f" read {computed} where the return was filed with {filed}{more}. {RETURN_WAY_OUT}"
+        )
+
+
+def _shown(figure: tuple | None) -> str:
+    """A code's figure in a refusal: its amount, or its answer, or nothing."""
+    if figure is None:
+        return "nothing"
+    amount, start, answer = figure
+    if amount is not None:
+        return str(amount) if start is None else f"{amount} (start {start})"
+    return str(answer) if answer is not None else "nothing"
+
+
 @contextmanager
 def hold(
     conn: Connection,
@@ -280,17 +377,22 @@ def hold(
         yield conn
         return
     watched = _watched(locked, years, exempt)
-    if outer is not None and outer.judges(frozenset(watched)):
+    # A filed return is judged by its own figures, exempt or not: the exemption is the
+    # caller's answer for a year's accounts, not for the return filed from them.
+    returns = frozenset(_watched(locked, years, ()))
+    if outer is not None and outer.judges(frozenset(watched) | returns):
         yield conn
         return
     before = _judged_now(conn, watched, action) if watched else {}
-    if not before:
+    returns_before = _returns_now(conn, returns, action) if returns else {}
+    if not before and not returns_before:
         yield conn
         return
 
     savepoint = f"locked_years_{next(_SAVEPOINTS)}"
     conn.execute(f"SAVEPOINT {savepoint}")
-    held = _Held(conn, frozenset(watched), every=frozenset(watched) == frozenset(locked))
+    everything = frozenset(watched) == frozenset(locked)  # the accounts of every locked year
+    held = _Held(conn, frozenset(watched) | returns, every=everything)
     try:
         yield held
         if held._rolled_back:
@@ -299,6 +401,7 @@ def hold(
                 f"{display_name()} cannot tell what it left in a closed year. Nothing was kept."
             )
         _judge(conn, before, action, filed_way_out)
+        _judge_returns(conn, returns_before, action)
     except BaseException:
         if held._rolled_back:
             conn.rollback()
