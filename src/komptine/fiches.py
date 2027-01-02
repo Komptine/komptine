@@ -1003,7 +1003,9 @@ def compute_fiches(
         )
         bucket["invoices"].update(invoices)
         if contribution < 0 and invoices:
-            bucket["refunds"].append((tx["tx_date"], contribution, tx["currency"], invoices))
+            bucket["refunds"].append(
+                (tx["tx_date"], contribution, abs(tx["amount"]), tx["currency"], invoices)
+            )
         bucket["accounts"].update(code for code, _ in fee_legs)
         if entity_id is not None:
             bucket["entity_ids"].add(entity_id)
@@ -1041,7 +1043,13 @@ def compute_fiches(
         bucket["invoices"].add(fee["invoice"])
         if contribution < 0:
             bucket["refunds"].append(
-                (fee["tx_date"], contribution, fee["currency"], {fee["invoice"]: -contribution})
+                (
+                    fee["tx_date"],
+                    contribution,
+                    -contribution,
+                    fee["currency"],
+                    {fee["invoice"]: -contribution},
+                )
             )
         bucket["accounts"].update(fee["accounts"])
         if entity_id is not None:
@@ -1061,10 +1069,10 @@ def compute_fiches(
             reversed_dates[r["id"]] = r["document_date"] or ""
 
     # --- supporting evidence: invoices on file + establishment country ------
-    invoice_counts: dict[int, int] = {}
+    year_invoices: dict[int, set[str]] = {}
     doc_countries: dict[int, str] = {}
     doc_rows = conn.execute(
-        "SELECT entity_id, document_type, document_date, supplier_country_code "
+        "SELECT id, entity_id, document_type, document_date, supplier_country_code "
         "FROM documents WHERE is_void = 0 AND not_invoice_or_assimilated = 0 "
         "AND entity_id IS NOT NULL AND document_type IN (?, ?) "
         "ORDER BY document_date",
@@ -1072,7 +1080,7 @@ def compute_fiches(
     ).fetchall()
     for r in doc_rows:
         if r["document_date"][:4] == str(year):
-            invoice_counts[r["entity_id"]] = invoice_counts.get(r["entity_id"], 0) + 1
+            year_invoices.setdefault(r["entity_id"], set()).add(r["id"])
         if r["supplier_country_code"]:
             doc_countries[r["entity_id"]] = r["supplier_country_code"]  # latest wins
 
@@ -1147,11 +1155,14 @@ def compute_fiches(
                     break
 
         invoice_count = len(bucket["invoices"])  # the invoices its payments settle
-        on_file = sum(invoice_counts.get(eid, 0) for eid in group)
+        # The year's invoices on file, one by one: an invoice of another year that a payment
+        # of this one settles (a refund of a 2024 credit note) is not one of them.
+        on_file_ids = set().union(*(year_invoices.get(eid, set()) for eid in group))
+        on_file = len(on_file_ids)
 
         # A refund of a supply of an earlier year: that year's slip is the one to check,
         # for the part of the refund allocated to its invoices.
-        for tx_date, contribution, ccy, docs in bucket["refunds"]:
+        for tx_date, contribution, refunded, ccy, docs in bucket["refunds"]:
             by_year: dict[int, list[str]] = {}
             for d in sorted(docs):
                 day = reversed_dates.get(d, "")
@@ -1164,8 +1175,13 @@ def compute_fiches(
                     for y, ids in sorted(by_year.items())
                 )
                 which = "that year" if len(by_year) == 1 else "each of those years"
+                # The bank refund is what its invoices were allocated; its fee part, what
+                # the slips count (a refund also of other costs is not all fees).
+                total = refunded.quantize(Decimal("0.01"))
+                fees = (-contribution).quantize(Decimal("0.01"))
+                part = f" ({fees} {ccy} of it on fee accounts)" if fees != total else ""
                 result.warnings.append(
-                    f"{name}: {-contribution} {ccy} refunded on {tx_date} reverses {parts}: "
+                    f"{name}: {total} {ccy} refunded on {tx_date}{part} reverses {parts}: "
                     f"check the slip of {which}"
                 )
 
@@ -1194,7 +1210,7 @@ def compute_fiches(
             )
             continue
         if override is None and country in EEA_COUNTRIES and reportable_eur and on_file:
-            unlinked = on_file - invoice_count
+            unlinked = len(on_file_ids - bucket["invoices"])
             if unlinked > 0:
                 result.warnings.append(
                     f"{name}: {unlinked} invoice(s) of {year} on file are linked to no payment "

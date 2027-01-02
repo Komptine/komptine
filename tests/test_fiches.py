@@ -578,6 +578,42 @@ def test_a_refund_over_two_earlier_years_names_each_year_with_its_share(fdb):
     assert f"300.00 EUR on doc24 of {YEAR - 1}" in warning
 
 
+def test_a_refund_partly_of_fees_names_the_bank_refund_and_its_fee_part(fdb):
+    """500.00 back on a 2024 invoice, 300.00 of it on a fee account and 200.00 on another
+    cost: the warning gives both, and the 500.00 allocated to the invoice."""
+    _nl_payee(fdb, 1, "Mixed Refund BV")
+    _invoice(fdb, 1, f"{YEAR - 1}-06-01", "doc24", excl="1000")
+    back = _tx(
+        fdb,
+        f"{YEAR}-02-05",
+        "500",
+        1,
+        "613910",
+        extra_legs=[("613910", Decimal("200")), ("616000", Decimal("-200"))],
+    )
+    _allocate(fdb, back, "doc24", "500")
+    fdb.commit()
+
+    (warning,) = [w for w in compute_fiches(fdb, YEAR).warnings if "reverses" in w]
+    assert "500.00 EUR refunded" in warning and "300.00 EUR of it on fee accounts" in warning
+    assert f"500.00 EUR on doc24 of {YEAR - 1}" in warning
+
+
+def test_an_earlier_refund_does_not_hide_an_invoice_of_the_year_left_unmatched(fdb):
+    """A 600.00 invoice of the year matched to nothing, its payment made without the link:
+    a refund linked to a 2024 invoice is no invoice of this year, the warning stays."""
+    _nl_payee(fdb, 1, "Unmatched BV")
+    _invoice(fdb, 1, f"{YEAR}-03-01", "doc25", excl="600")
+    _tx(fdb, f"{YEAR}-03-10", "-600", 1, "613910")
+    _invoice(fdb, 1, f"{YEAR - 1}-06-01", "doc24", excl="1000")
+    back = _tx(fdb, f"{YEAR}-02-05", "500", 1, "613910")
+    _allocate(fdb, back, "doc24", "500")
+    fdb.commit()
+
+    warnings = compute_fiches(fdb, YEAR).warnings
+    assert any(f"1 invoice(s) of {YEAR} on file are linked to no payment" in w for w in warnings)
+
+
 def test_dispense_override_and_country_from_identity(fdb):
     _entity(fdb, 1, "Forced Dispense Ltd")  # non-EEA but override=1
     _entity(fdb, 2, "Forced Fiche BV")  # EEA + invoice but override=0
