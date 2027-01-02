@@ -916,6 +916,21 @@ def _get_company_name() -> str:
         return display_name()
 
 
+def _files_on_invoice_basis(conn, day: str) -> bool:
+    """Whether the quarter of ``day`` is one whose return komptine prepares (invoice basis).
+
+    That return reads a document at its own date, whatever the date of its link to an
+    entry: a link dated otherwise would put the document's VAT in the books on another
+    date, and read a dated deduction rule at another rate (``accounts.set_vat_deductibility``).
+    """
+    from komptine.vat_filing import filing_mode
+
+    if not (len(day) >= 7 and day[:4].isdigit() and day[5:7].isdigit()):
+        return False
+    mode = filing_mode(conn)
+    return mode is not None and mode.covers(int(day[:4]), (int(day[5:7]) - 1) // 3 + 1, "quarter")
+
+
 def _get_company_vat() -> str | None:
     """Return the own company's VAT number from company_info, or None."""
     try:
@@ -3662,7 +3677,9 @@ def create_app() -> FastAPI:
                     "Body: {document_id, vat_date, allow_filed_year?, reopen_closed_year?, "
                     "reason?}. Entry must "
                     "have no bank_transaction_id. Allocated amount is auto-computed. Ceiling "
-                    "check spans both allocations and entry_document_links. A vat_date in a "
+                    "check spans both allocations and entry_document_links. For a quarter "
+                    "whose VAT return komptine prepares (invoice basis), vat_date must be the "
+                    "document's own date (400 otherwise). A vat_date in a "
                     "BNB-filed year is refused (409) unless a superuser passes "
                     "allow_filed_year=true with a reason (deliberate corrections only); one "
                     "in a closed year is refused (409) unless a superuser passes "
@@ -7858,7 +7875,9 @@ def create_app() -> FastAPI:
 
         For OD entries (no bank transaction), this creates a direct
         entry→document link with an independent vat_date that controls
-        which period the VAT falls in.
+        which period the VAT falls in. For a quarter whose return komptine
+        prepares on the invoice basis, that return reads the document at its own
+        date: the vat_date must be that date (400 otherwise).
 
         A vat_date falling in a BNB-filed year is refused (409): the link
         would recognise VAT (and the P&L net-of-VAT split) retroactively in
@@ -7904,7 +7923,7 @@ def create_app() -> FastAPI:
                 )
 
             doc = conn.execute(
-                "SELECT id, amount_incl_vat, is_void, not_invoice_or_assimilated "
+                "SELECT id, amount_incl_vat, is_void, not_invoice_or_assimilated, document_date "
                 "FROM documents WHERE id = ?",
                 (body.document_id,),
             ).fetchone()
@@ -7916,6 +7935,17 @@ def create_app() -> FastAPI:
                 raise HTTPException(
                     status_code=400,
                     detail="Document is marked as not_invoice_or_assimilated",
+                )
+            day = doc["document_date"] or ""
+            if body.vat_date != day and _files_on_invoice_basis(conn, day):
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"{display_name()} files this company's VAT on the invoice basis: "
+                        f"document {body.document_id} is deducted at its own date, {day}, "
+                        f"whatever the link says. Link it with vat_date {day}, so the books "
+                        "read it on the date, and at the rate, the return deducts it."
+                    ),
                 )
 
             existing = conn.execute(
