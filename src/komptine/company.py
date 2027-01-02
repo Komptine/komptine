@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from komptine.branding import display_name
 from komptine.db import Connection, OperationalError
 from komptine.exceptions import ValidationError
+from komptine.open_items import _ACCRUAL_SQL
 
 
 @dataclass(frozen=True)
@@ -866,6 +867,9 @@ _HELD_PER_EXERCISE = (
     ),
     ("stock or provisions answered at a year end", "SELECT 1 FROM year_end_answers"),
     ("write-downs of customer invoices", "SELECT 1 FROM receivable_write_downs"),
+    # The closing entry of an invoice unpaid at the closing date is dated that day: under
+    # another closing date it would sit in another exercise, with its revenue or charge.
+    ("invoices booked unpaid at a closing date", _ACCRUAL_SQL),
     ("invoices booked unpaid and settled", "SELECT 1 FROM open_item_settlements"),
     ("vehicles", "SELECT 1 FROM vehicles"),
     ("positions in other currencies", "SELECT 1 FROM positions WHERE is_void = 0"),
