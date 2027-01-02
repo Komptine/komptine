@@ -17,6 +17,7 @@ from komptine.accounts import add_account
 from komptine.exceptions import ValidationError
 from komptine.journal import (
     JournalEntryLine,
+    create_journal_entry,
     delete_journal_entry,
     get_journal_entry,
     payment_document_hold,
@@ -38,14 +39,29 @@ SUPPLIER = 1
 
 @pytest.fixture
 def books(db_conn):
-    """A supplier, a bank account, two accounts deductible in full and a restaurant one."""
+    """A supplier, a bank account, two accounts deductible in full and a restaurant one.
+
+    The books open on 1 January 2024, so December's invoice is dated in a year of the
+    books: one dated before them is counted with its payment (``journal.vat_books_start``).
+    """
     for code, label, kind in (
+        ("100", "Capital", "equity"),
         ("550", "Bank", "asset"),
         ("6110", "Maintenance", "expense"),
         ("6120", "Supplies", "expense"),
         ("6130", "Restaurant", "expense"),
     ):
         add_account(db_conn, code, label, kind)
+    create_journal_entry(
+        db_conn,
+        "2024-01-01",
+        "OUV",
+        "Opening",
+        [
+            JournalEntryLine("550", Decimal("1000"), Decimal("0")),
+            JournalEntryLine("100", Decimal("0"), Decimal("1000")),
+        ],
+    )
     db_conn.execute(
         "INSERT INTO bank_accounts (iban, currency, account_code) VALUES ('BE-TEST', 'EUR', '550')"
     )

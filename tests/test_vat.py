@@ -679,6 +679,17 @@ def test_vat_expansion_adjustments_accrual_uses_document_date(db_conn):
     add_account(db_conn, "550", "Banque", "asset")
     add_account(db_conn, "411", "TVA à récupérer", "asset")
     add_account(db_conn, "6110", "Services", "expense")
+    # 2024 is a year of the books: an invoice dated before them is counted with its payment.
+    create_journal_entry(
+        db_conn,
+        "2024-01-02",
+        "OD",
+        "2024",
+        [
+            JournalEntryLine("6110", Decimal("1"), Decimal("0")),
+            JournalEntryLine("550", Decimal("0"), Decimal("1")),
+        ],
+    )
     _add_purchase(
         db_conn,
         doc_id="straddle3",

@@ -637,6 +637,9 @@ def test_computed_vat_detail_carries_document_identity(report_db):
     """Document-centric columns are filled from the pièce linked on the atom."""
     from komptine.reports import computed_vat_detail
 
+    # p0 makes 2024 a year of the books: an invoice dated before them is counted with
+    # its payment.
+    _book_purchase_for_vat(report_db, "p0", "2024-02-01", Decimal("10"), Decimal("0"))
     _book_purchase_for_vat(
         report_db,
         "p1",

@@ -16,6 +16,7 @@ import pytest
 
 from komptine.accounts import add_account, set_vat_deductibility
 from komptine.audit import _check_balance_sheet_equation, _check_ledger_trial_balance_consistency
+from komptine.company import set_company
 from komptine.exceptions import ValidationError
 from komptine.journal import (
     JournalEntryLine,
@@ -136,6 +137,22 @@ def test_the_vat_is_counted_on_the_day_of_the_payment(db_conn):
     early = balance_sheet(db_conn, "2025-01-05")
     assert early.total_assets == early.total_liabilities_equity == Decimal("10000.00")
     assert _row(early.assets, "411") is None
+
+
+def test_before_the_books_follows_the_closing_date(db_conn):
+    """Closing on 30 June, books from 1 July 2025: June's invoice is of the exercise before."""
+    set_company(db_conn, {"financial_year_end": "06-30"}, username="test", basis="art. 10")
+    _chart(db_conn)
+    _entry(db_conn, "2025-07-01", "550", "1109", "10000")
+    _paid_invoice(db_conn, "june", "2025-06-20", "2025-07-10", "1000", "210")
+    _paid_invoice(db_conn, "july", "2025-07-03", "2025-08-05", "100", "21")
+    db_conn.commit()
+
+    assert vat_books_start(db_conn) == "2025-07-01"
+    dates = {a.document_id: a.recognition_date for a in vat_expansion_atoms(db_conn)}
+    assert dates == {"june": "2025-07-10", "july": "2025-07-03"}
+    bs = balance_sheet(db_conn, "2026-06-30")
+    assert bs.total_assets == bs.total_liabilities_equity == Decimal("8900.00")
 
 
 def test_the_vat_return_keeps_the_invoice_quarter(db_conn):
