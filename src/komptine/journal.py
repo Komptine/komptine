@@ -227,7 +227,9 @@ def payment_document_hold(
     or BNB-filed the entry is not written, rewritten or deleted.
 
     A VAT-neutral document (``vat.document_is_vat_neutral``) expands to nothing and
-    holds nothing; a document of the entry's own year is left to the entry's year.
+    holds nothing; a document of the entry's own year is left to the entry's year, and
+    so is one dated before the books, whose VAT is counted on the entry's date
+    (:func:`vat_books_start`).
     ``filed=False`` leaves out, for the first booking of a payment, a BNB-filed year's
     document that the ``allow_filed_year`` override matched to it
     (:func:`override_matched_documents`): a filed year cannot be reopened, and booking
@@ -246,9 +248,10 @@ def payment_document_hold(
     ).fetchall()
     locks: dict[int, str | None] = {}
     overridden: frozenset[str] | None = None
+    books = vat_books_start(conn) if rows else None
     for row in rows:
         day = row["document_date"]
-        if not day[:4].isdigit():
+        if not day[:4].isdigit() or (books is not None and day < books):
             continue
         year = closing.year_of(day)
         if year not in locks:
@@ -1765,7 +1768,8 @@ class VatExpansionAtom:
     deductibility cap.  ``recognition_date`` is the accrual date the aggregate
     keys the atom on: the document date (direct allocations), the target
     entry's date (implied VAT) or the link's ``vat_date``
-    (entry_document_links).  ``entry_date`` is the gross line's own posting
+    (entry_document_links), and the entry's date where that date is before the
+    books (:func:`vat_books_start`).  ``entry_date`` is the gross line's own posting
     date — when the two fall in different report windows the ledger shows the
     atom as a standalone adjustment row instead of netting it into the line.
     """
@@ -1891,6 +1895,25 @@ def vat_expansion_atoms(
     )
 
 
+def vat_books_start(conn: Connection) -> str | None:
+    """The first day of the books' first exercise, or None for books with no entry.
+
+    The books count their years from the exercise of their first entry
+    (``reports.balance_sheet``). A document dated before that day (an invoice to the
+    company in formation, a supplier's last invoice before the opening) has no year of
+    the books to hold its VAT, while the 411 balance would hold it: the balance sheet
+    was out by that VAT. Its VAT is counted on the date of the entry that pays or links
+    it, with the cost it is taken off (:func:`_vat_expansion_rows`). The VAT return
+    still dates it by the invoice. No closed year can hold the earlier form: a year
+    closes only on a balanced balance sheet (``year_close``'s readiness checks).
+    """
+    first = conn.execute("SELECT MIN(entry_date) AS d FROM journal_entries").fetchone()["d"]
+    if first is None:
+        return None
+    closing = load_closing(conn)
+    return closing.start(closing.year_of(first))
+
+
 def _vat_expansion_rows(
     conn: Connection,
     from_date: str | None,
@@ -1926,6 +1949,11 @@ def _vat_expansion_rows(
     # deliberate — it makes the periodic VAT return accrual-correct — but it
     # means sub-annual (and year-boundary) account reports will not internally
     # reconcile (gross-vs-VAT period skew). Accepted trade-off.
+    #
+    # A date before the books has no year of the books to be counted in
+    # (:func:`vat_books_start`): that VAT is counted on the date of the entry
+    # that pays or links the document. The rules (the account's deductibility,
+    # the company's VAT status) still read the document's own date, ``rule_date``.
     def _date_clause(date_col: str) -> tuple[str, list]:
         clause = ""
         p: list = []
@@ -1937,9 +1965,17 @@ def _vat_expansion_rows(
             p.append(to_date)
         return clause, p
 
-    direct_clause, direct_params = _date_clause("d.document_date")
+    direct_day = (
+        "CASE WHEN d.document_date < (SELECT start FROM books) "
+        "THEN je.entry_date ELSE d.document_date END"
+    )
+    edl_day = (
+        "CASE WHEN edl.vat_date < (SELECT start FROM books) "
+        "THEN je.entry_date ELSE edl.vat_date END"
+    )
+    direct_clause, direct_params = _date_clause(direct_day)
     implied_clause, implied_params = _date_clause("je.entry_date")
-    edl_clause, edl_params = _date_clause("edl.vat_date")
+    edl_clause, edl_params = _date_clause(edl_day)
 
     # Exclude payroll entity bank TXs: their payments bundle wages (no VAT)
     # with service fees into account 62. VAT is handled via the wage breakdown.
@@ -1977,12 +2013,13 @@ def _vat_expansion_rows(
     bank_owner_clause = _bank_owner_filter_sql(owner, doc_alias="d")
     od_account_clause = _od_expandable_account_sql(conn, owner, doc_alias="d")
     return conn.execute(
-        "SELECT line_id, entry_id, entry_date, recognition_date, implied_entry, document_id, "
-        "dvl_id, account_code, base_amount, vat_amount, vat_grid_code, debit, credit, "
+        "WITH books(start) AS (SELECT ?) "
+        "SELECT line_id, entry_id, entry_date, recognition_date, rule_date, implied_entry, "
+        "document_id, dvl_id, account_code, base_amount, vat_amount, vat_grid_code, debit, credit, "
         "document_type, "
         "account_type, allocated_amount, amount_incl_vat, vat_rate FROM ("
         "SELECT jel.id AS line_id, je.id AS entry_id, je.entry_date AS entry_date, "
-        "d.document_date AS recognition_date, NULL AS implied_entry, "
+        f"{direct_day} AS recognition_date, d.document_date AS rule_date, NULL AS implied_entry, "
         "d.id AS document_id, dvl.id AS dvl_id, jel.account_code, dvl.base_amount, dvl.vat_amount, "
         "dvl.vat_grid_code, jel.debit, jel.credit, "
         "d.document_type, acc.account_type, "
@@ -1999,7 +2036,7 @@ def _vat_expansion_rows(
         f"{bank_owner_clause}{direct_payroll}"
         "UNION ALL "
         "SELECT jel.id AS line_id, je.id AS entry_id, je.entry_date AS entry_date, "
-        "je.entry_date AS recognition_date, je.id AS implied_entry, "
+        "je.entry_date AS recognition_date, je.entry_date AS rule_date, je.id AS implied_entry, "
         "d.id AS document_id, dvl.id AS dvl_id, jel.account_code, dvl.base_amount, dvl.vat_amount, "
         "dvl.vat_grid_code, jel.debit, jel.credit, "
         "d.document_type, acc.account_type, "
@@ -2018,7 +2055,7 @@ def _vat_expansion_rows(
         f"{bank_owner_clause}{implied_payroll}"
         "UNION ALL "
         "SELECT jel.id AS line_id, je.id AS entry_id, je.entry_date AS entry_date, "
-        "edl.vat_date AS recognition_date, NULL AS implied_entry, "
+        f"{edl_day} AS recognition_date, edl.vat_date AS rule_date, NULL AS implied_entry, "
         "d.id AS document_id, dvl.id AS dvl_id, jel.account_code, dvl.base_amount, dvl.vat_amount, "
         "dvl.vat_grid_code, jel.debit, jel.credit, "
         "d.document_type, acc.account_type, "
@@ -2032,7 +2069,8 @@ def _vat_expansion_rows(
         f"{base_where}{edl_clause} "
         f"AND {od_account_clause}"
         ")",
-        base_params
+        [vat_books_start(conn)]
+        + base_params
         + direct_params
         + direct_payroll_params
         + base_params
@@ -2068,16 +2106,14 @@ def _vat_expansion_atoms(
     selected = set(entry_ids or [])
     if selected and (not policy.always_deductible or vat_overrides):
         lines = {
-            (row["dvl_id"], row["recognition_date"])
+            (row["dvl_id"], row["rule_date"])
             for row in rows
             if row["implied_entry"] is None
             and row["document_type"] in _PURCHASE_TYPES
             and row["vat_grid_code"] in AUTOLIQUIDATION_GRIDS
             and (
-                not policy.deductible_on(row["recognition_date"])
-                or has_dated_vat_decision(
-                    row["account_code"], vat_overrides, row["recognition_date"]
-                )
+                not policy.deductible_on(row["rule_date"])
+                or has_dated_vat_decision(row["account_code"], vat_overrides, row["rule_date"])
             )
         }
         # Use the same cent allocation as a full report even when the caller
@@ -2095,7 +2131,7 @@ def _vat_expansion_atoms(
             extra = [
                 r
                 for r in siblings
-                if r["entry_id"] not in selected and (r["dvl_id"], r["recognition_date"]) in lines
+                if r["entry_id"] not in selected and (r["dvl_id"], r["rule_date"]) in lines
             ]
             for batch in _batched(sorted({r["entry_id"] for r in extra})):
                 weights.update(_split_entry_document_weights(conn, batch, owner_account=owner))
@@ -2170,13 +2206,15 @@ def _vat_expansion_atoms(
         if weight == _ZERO:
             continue
         is_purchase = row["document_type"] in _PURCHASE_TYPES
-        company_deductible = policy.deductible_on(row["recognition_date"])
+        # The rules read the document's own date, even where its VAT is counted on
+        # the entry's (a document dated before the books, :func:`vat_books_start`).
+        company_deductible = policy.deductible_on(row["rule_date"])
 
         deductibility = (
             resolve_vat_deductibility(
                 acct,
                 vat_overrides,
-                on_date=row["recognition_date"],
+                on_date=row["rule_date"],
                 company_deductible=company_deductible,
             )
             if is_purchase
@@ -2191,11 +2229,11 @@ def _vat_expansion_atoms(
             and deductibility < _ONE
             and (
                 not company_deductible
-                or has_dated_vat_decision(acct, vat_overrides, row["recognition_date"])
+                or has_dated_vat_decision(acct, vat_overrides, row["rule_date"])
             )
         ):
             raw_base = signed_base * proportion * weight
-            key = (row["dvl_id"], row["recognition_date"], row["implied_entry"], deductibility)
+            key = (row["dvl_id"], row["rule_date"], row["implied_entry"], deductibility)
             rc_groups.setdefault(key, []).append((row, raw_base))
             continue
 
