@@ -153,8 +153,30 @@ def test_the_run_prints_its_commands_and_leaves_no_token(built, books):
 
 def test_an_existing_workspace_is_refused(built):
     result, _ = built
-    with pytest.raises(ValidationError, match="already exists"):
+    with pytest.raises(ValidationError, match="holds the demo") as refused:
         demo.build("demo", year=YEAR, root=result.workspace.path.parent, say=lambda line: None)
+    assert "remove that folder" in str(refused.value)
+
+
+def test_a_company_folder_is_never_called_the_demo(tmp_path):
+    """The name asked for is a company's workspace: the refusal never says to remove it."""
+    from komptine.workspace import create_workspace
+    from tests.synthetic import valid_vat
+
+    create_workspace(
+        "alpha-nv",
+        company_name="Alpha NV",
+        legal_form="app",
+        vat_number=valid_vat(21),
+        enterprise_number=None,
+        username="owner",
+        root=tmp_path,
+        vat_regime="quarterly",
+    )
+    with pytest.raises(ValidationError, match="not the demo's") as refused:
+        demo.build("alpha-nv", year=YEAR, root=tmp_path, say=lambda line: None)
+    assert "remove" not in str(refused.value).lower()
+    assert (tmp_path / "alpha-nv" / ".env").is_file()
 
 
 def test_a_year_that_is_not_over_is_refused(tmp_path):
