@@ -2843,6 +2843,7 @@ def dashboard_vat_reclamation(
         window_status,
     )
     from komptine.vat_claim_dossier import DossierUnavailableError, load_dossier
+    from komptine.year_close import date_lock
 
     _require_superuser(request)
     conn = _conn(request)
@@ -2955,11 +2956,26 @@ def dashboard_vat_reclamation(
         # lost pool that has already been written off.
         booked_write_offs = load_vat_write_offs(conn)
         pools = lost_vat_breakdown(conn, today=today, report=timebar)
+        # A write-off of a closed year cannot be cancelled (its entry cannot be
+        # deleted): what differs is corrected in the open year.
+        booked_dates = {
+            row["id"]: row["entry_date"]
+            for row in conn.execute(
+                "SELECT id, entry_date FROM journal_entries "
+                "WHERE id IN (SELECT value FROM json_each(?))",
+                (json.dumps([w.entry_id for w in booked_write_offs.values()]),),
+            )
+        }
         ctx["vat_write_off_rows"] = [
             {
                 "expiry_year": y,
                 "pool": pools.get(y),
                 "booked": booked_write_offs.get(y),
+                "lock": (
+                    date_lock(conn, booked_dates[booked_write_offs[y].entry_id])
+                    if y in booked_write_offs
+                    else None
+                ),
             }
             for y in sorted(set(pools) | set(booked_write_offs))
         ]

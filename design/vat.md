@@ -568,7 +568,11 @@ matching state has moved on; the page warns when the recomputed pool
 diverges from the booked amount, also when nothing is left to lose. Journals
 imported since can move documents into or out of state D, and a write-off
 booked before the rule above may hold VAT that was never on 411. Its entry is
-never changed by itself: cancel it and book again what is left.
+never changed by itself. In an open year, cancel it and book again what is
+left, if anything is. In a closed year its entry cannot be deleted
+(`delete_vat_write_off` meets the year guard of `delete_journal_entry`): the
+page offers no cancellation and says that the difference is corrected in the
+open year.
 
 ### The pool is two-tier: certainty is automatic, judgment is recorded
 

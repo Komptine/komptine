@@ -342,9 +342,16 @@
       {{ _("basis: {basis} · by {user} · {date}", basis=r.booked.basis, user=r.booked.created_by, date=r.booked.created_at) }}
       {% set due = r.pool.total if r.pool else 0 %}
       {% if due != r.booked.amount %}
-      <br><strong style="color:var(--warn,#92400e)">⚠️ {{ _("the pool recomputed today ({amount} €) differs from the booked amount — documents have moved since, or VAT that was not on 411 was written off; cancel the entry and book again what is left.", amount=due | euros) }}</strong>
+      <br><strong style="color:var(--warn,#92400e)">⚠️ {% if r.lock -%}
+        {{ _("the pool recomputed today ({amount} €) differs from the booked amount — documents have moved since, or VAT that was not on 411 was written off. Year {year} is closed: the entry stays as booked, and the difference is corrected in the open year.", amount=due | euros, year=r.lock[0]) }}
+      {%- elif due -%}
+        {{ _("the pool recomputed today ({amount} €) differs from the booked amount — documents have moved since, or VAT that was not on 411 was written off; cancel the entry and book again what is left.", amount=due | euros) }}
+      {%- else -%}
+        {{ _("nothing is left to write off today — documents have moved since, or VAT that was not on 411 was written off; cancel the entry.") }}
+      {%- endif %}</strong>
       {% endif %}
     </div>
+    {% if not r.lock %}
     <form method="post" action="/dashboard/vat/write-off/delete"
           style="margin-top:8px;display:flex;gap:8px;align-items:center">
       <input type="hidden" name="expiry_year" value="{{ r.expiry_year }}">
@@ -354,6 +361,7 @@
               onclick="return confirm({{ _("Cancel the {year} write-off and delete entry #{entry_id}?", year=r.expiry_year, entry_id=r.booked.entry_id) | tojson | forceescape }})">
         {{ _("Cancel the entry") }}</button>
     </form>
+    {% endif %}
   </div>
   {% elif r.pool %}
   <div class="et-writeoff et-writeoff-due" style="margin-bottom:10px">
