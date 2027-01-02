@@ -2043,7 +2043,12 @@ def prepare_return(
     placed += sources
     quarter_docs = [d for d in docs.counted if _quarter_of(d["document_date"]) == (year, quarter)]
     _warn_links_out_of_quarter(conn, quarter_docs, year, quarter, warnings)
-    _block_links_read_at_another_rate(conn, quarter_docs, blockers)
+    # Every purchase this return declares something of: its own quarter's, a late one of a
+    # filed quarter, a correction of one declared before (the filed quarters keep theirs).
+    declares = {d["id"] for d in quarter_docs} | set(late) | set(changes)
+    _block_links_read_at_another_rate(
+        conn, [d for d in docs.counted if d["id"] in declares], blockers
+    )
     _flag_implied_vat(conn, start, end, blockers, warnings)
     if quarter == 4:
         _client_listing_issues(conn, mode, year, blockers, warnings)
@@ -2985,7 +2990,8 @@ def _block_links_read_at_another_rate(conn, counted, blockers) -> None:
     differ from it afterwards: the invoice redated, read again, or the link written before
     komptine prepared the return. Where the two dates give another rate on an account the
     entry books, the two would disagree: the return waits for the link to be made again
-    with the invoice's date. Where the rate is the same, nothing moves.
+    with the invoice's date. Where the rate is the same, nothing moves. ``counted`` is every
+    document the return declares something of, a late one and a correction included.
     """
     purchases = {
         d["id"]: d["document_date"] for d in counted if d["document_type"] in PURCHASE_TYPES

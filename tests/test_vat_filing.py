@@ -1044,6 +1044,101 @@ def test_a_link_made_before_the_filing_mode_blocks_the_return(linked_world):
     assert blocker.document_id == "p1" and "2026-06-20" in str(blocker.message)
 
 
+def _file_quarter(conn, quarter, filed_on, refund=None):
+    """Export 2026-Q``quarter``, then record its filing from that very file."""
+    import hashlib
+
+    from komptine.vat_filing import export_return, record_filing
+    from tests.synthetic import valid_vat
+
+    for key, value in (
+        ("name", "Exemple SRL"),
+        ("vat_number", valid_vat(1)),
+        ("address_street", "Rue de l'Exemple 1"),
+        ("address_postal", "1000"),
+        ("address_city", "Bruxelles"),
+        ("address_country", "BE"),
+        ("contact_email", "compta@example.org"),
+        ("contact_phone", "+32 2 000 00 00"),
+    ):
+        conn.execute("INSERT OR REPLACE INTO company_info (key, value) VALUES (?, ?)", (key, value))
+    xml, _ = export_return(
+        conn,
+        2026,
+        quarter,
+        refund=refund,
+        client_listing_nihil=None,
+        username="t",
+        today=datetime.date.fromisoformat(filed_on),
+    )
+    digest = hashlib.sha256(xml).hexdigest()
+    conn.execute("UPDATE vat_exports SET exported_at = ?", (f"{filed_on} 08:00:00",))
+    record_filing(
+        conn,
+        2026,
+        quarter,
+        xml_sha256=digest,
+        filed_on=filed_on,
+        reference=None,
+        username="t",
+        today=datetime.date.fromisoformat(filed_on),
+    )
+    conn.commit()
+
+
+def test_a_late_invoice_redated_after_its_link_blocks_the_next_return(linked_world):
+    """Q2 filed; linked on 5 July at 50 %, then dated 20 June (100 %): Q3 declares it late,
+    at its own date's rate, while the books deduct half."""
+    conn, client = linked_world
+    enable_vat_filing(conn, start="2026-Q1", basis="komptine files", username="t")
+    july = _a_july_rule_and_a_purchase(conn, "2026-07-05")
+    _file_quarter(conn, 1, "2026-04-20")
+    _file_quarter(conn, 2, "2026-07-20")
+    q2 = dict(prepare_return(conn, 2026, 2).grids)
+    linked = client.post(
+        f"/journal/entries/{july}/link-document",
+        json={"document_id": "p1", "vat_date": "2026-07-05"},
+    )
+    assert linked.status_code == 201, linked.text
+    moved = client.patch("/documents/p1", json={"document_date": "2026-06-20"})
+    assert moved.status_code == 200, moved.text
+    conn.commit()
+
+    result = prepare_return(conn, 2026, 3)
+    assert result.late_documents == ["p1"]
+    (blocker,) = [b for b in result.blockers if b.code == "link_vat_rate"]
+    assert blocker.document_id == "p1" and "2026-06-20" in str(blocker.message)
+    assert prepare_return(conn, 2026, 2).grids == q2  # the filed quarter keeps its figures
+
+
+def test_a_correction_of_a_purchase_linked_at_another_rate_blocks_the_next_return(linked_world):
+    """Declared in the filed Q2 at its own date; its link now reads 5 July (50 %) and its VAT
+    was corrected: the grid 62 correction would deduct at 100 %, the books at half."""
+    conn, client = linked_world
+    enable_vat_filing(conn, start="2026-Q1", basis="komptine files", username="t")
+    july = _a_july_rule_and_a_purchase(conn, "2026-06-20")
+    linked = client.post(
+        f"/journal/entries/{july}/link-document",
+        json={"document_id": "p1", "vat_date": "2026-06-20"},
+    )
+    assert linked.status_code == 201, linked.text
+    _file_quarter(conn, 1, "2026-04-20")
+    _file_quarter(conn, 2, "2026-07-20", refund=False)
+    # A link the check did not see when Q2 was filed (written by an older version).
+    conn.execute("UPDATE entry_document_links SET vat_date = '2026-07-05'")
+    conn.execute(
+        "UPDATE document_vat_lines SET base_amount = '200.00', vat_amount = '42.00'"
+        " WHERE document_id = 'p1'"
+    )
+    conn.execute("UPDATE documents SET amount_incl_vat = '242.00' WHERE id = 'p1'")
+    conn.commit()
+
+    result = prepare_return(conn, 2026, 3)
+    assert "p1" in result.corrections
+    (blocker,) = [b for b in result.blockers if b.code == "link_vat_rate"]
+    assert blocker.document_id == "p1"
+
+
 def test_a_link_at_another_date_with_the_same_rate_only_warns(linked_world):
     conn, client = linked_world
     july = _a_july_rule_and_a_purchase(conn, "2026-07-02")
