@@ -64,6 +64,7 @@ from komptine.matching import (
 )
 from komptine.positions import create_position, void_position
 from komptine.reports import profit_and_loss
+from komptine.vat import compute_vat_return
 from komptine.vat_filing import add_regularisation, delete_regularisation, enable_vat_filing
 from komptine.year_close import (
     close_year,
@@ -1689,6 +1690,54 @@ def test_every_year_of_a_deposited_long_exercise_reads_as_filed(world):
     conn.execute("INSERT INTO closed_year_correction_active (token) VALUES ('t')")
     assert locked_years(conn) == {2023: "BNB-filed", 2024: "BNB-filed"}
     conn.rollback()
+
+
+def a_long_exercise_deposited_on_its_last_year(conn):
+    """2023 and 2024 are one exercise, the books start in 2024, and only 2024 is closed.
+
+    The deposit is recorded under 2024, whose snapshot holds the exercise's result and
+    balance sheet but only 2024's VAT quarters; 2023 has no snapshot of its own.
+    """
+    conn.execute(
+        "INSERT INTO company_info (key, value) VALUES ('pnl_year_groups', '[[2023, 2024]]')"
+    )
+    conn.commit()
+    profitable_2024(conn)
+    close(conn)
+    mark_bnb_filed(conn, 2024, WHO)
+    conn.commit()
+
+
+def test_an_invoice_of_a_deposited_long_exercise_s_first_year_is_not_matched(world):
+    """Its VAT reads in the fourth quarter of 2023, a year of the deposit."""
+    conn, _, _ = world
+    a_long_exercise_deposited_on_its_last_year(conn)
+    document(conn, "dec", "2023-12-15", "121.00")
+    payment = movement(conn, "2025-01-10", "-121.00")
+    book_bank_transaction(conn, payment, "6120")
+    conn.commit()
+
+    refused(
+        conn,
+        lambda: manual_match(conn, payment, "dec", username=WHO),
+        says="in BNB-filed year 2023",
+    )
+    assert compute_vat_return(conn, 2023, 4).grids["59"] == 0
+
+
+def test_a_document_moved_into_a_deposited_long_exercise_s_first_year_is_refused(world):
+    """No snapshot of 2023 holds its quarters: they must read the same after the write."""
+    conn, client, _ = world
+    a_long_exercise_deposited_on_its_last_year(conn)
+    paid(conn, "jan", "2025-01-05", "2025-01-10")
+
+    answer_refused(
+        conn,
+        client.patch("/documents/jan", json={"document_date": "2023-12-15"}),
+        says="would change BNB-filed year 2023: grid 59 of the VAT return 2023 Q4",
+    )
+    day = conn.execute("SELECT document_date FROM documents WHERE id = 'jan'").fetchone()[0]
+    assert day == "2025-01-05"
 
 
 # --- the invoice basis: a document is read for its date alone ------------------------------
