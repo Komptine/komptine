@@ -307,14 +307,42 @@ def _figure(section: str, key: str) -> str:
     return f"{section.replace('_', ' ')} {key}"
 
 
-def refuse_unless_as_frozen(conn: Connection, action: str) -> None:
-    """Refuse (``ValidationError``) when a locked year no longer reads as its snapshot.
+def frozen_differences(conn: Connection) -> dict[int, dict]:
+    """What differs now between each locked year and its snapshot, where it can be read.
+
+    The ``before`` of :func:`refuse_unless_as_frozen`; a year whose figures cannot be
+    computed now is left out.
+    """
+    from komptine.year_close import locked_years
+
+    snapshots = {
+        row[0]
+        for row in conn.execute(
+            "SELECT year FROM year_snapshots WHERE superseded_at IS NULL"
+        ).fetchall()
+    }
+    before = {}
+    for year in sorted(locked_years(conn)):
+        if year in snapshots:
+            try:
+                before[year] = _differences(conn, year)
+            except KomptineError:
+                continue
+    return before
+
+
+def refuse_unless_as_frozen(
+    conn: Connection, action: str, *, before: dict[int, dict] | None = None
+) -> None:
+    """Refuse (``ValidationError``) when a locked year no longer reads as it did.
 
     :func:`hold` compares a year before and after a write, and leaves out a year whose
     figures cannot be computed before it: refusing every write for it would refuse the one
-    that repairs it. Such a repair is judged here instead, once written, against the
-    snapshot itself: every closed or deposited year with a snapshot must be clean, its
-    waived differences apart (``year_close.integrity_check``). A locked year with no snapshot
+    that repairs it. Such a repair is judged here instead, once written. A year whose
+    figures were read before (``before``, :func:`frozen_differences`) must differ from its
+    snapshot as it did then, no more: a difference already there holds nothing up. Any
+    other year with a snapshot must be clean, its waived differences apart
+    (``year_close.integrity_check``). A locked year with no snapshot
     of its own (a year of a long exercise deposited with its last, a deposit recorded for a
     year never closed here) has nothing that shows what it was filed with: one that holds any
     books refuses, since the repair could move it unseen (a 2023 sale of a 2023–2024
@@ -350,15 +378,31 @@ def refuse_unless_as_frozen(conn: Connection, action: str) -> None:
                 )
             continue
         try:
-            diffs = integrity_check(conn, year)["diffs"]
+            if before is not None and year in before:
+                now = _differences(conn, year)
+                was = before[year]
+                keys = sorted((k for k, v in now.items() if was.get(k) != v), key=_telling_first)
+                moved = [
+                    {
+                        "section": k[0],
+                        "account_or_grid": k[1],
+                        "computed_value": now[k][0],
+                        "snapshot_value": now[k][1],
+                    }
+                    for k in keys
+                ]
+            else:
+                moved = sorted(
+                    integrity_check(conn, year)["diffs"],
+                    key=lambda d: _telling_first((d["section"], d["account_or_grid"])),
+                )
         except KomptineError as exc:
             raise ValidationError(
                 f"{action} would leave {lock} year {year} with figures that cannot be "
                 f"computed ({exc}). {_way_out(lock, year, None)}"
             ) from exc
-        if not diffs:
+        if not moved:
             continue
-        moved = sorted(diffs, key=lambda d: _telling_first((d["section"], d["account_or_grid"])))
         first = moved[0]
         more = f" ({len(moved) - 1} more figures move with it)" if len(moved) > 1 else ""
         raise ValidationError(
