@@ -2045,10 +2045,19 @@ def prepare_return(
     _warn_links_out_of_quarter(conn, quarter_docs, year, quarter, warnings)
     # Every purchase this return declares something of: its own quarter's, a late one of a
     # filed quarter, a correction of one declared before (the filed quarters keep theirs).
+    # A correction's document is read by its id: dated since before the first quarter
+    # komptine prepares, it is out of the documents read above, and its link still counts.
     declares = {d["id"] for d in quarter_docs} | set(late) | set(changes)
-    _block_links_read_at_another_rate(
-        conn, [d for d in docs.counted if d["id"] in declares], blockers
-    )
+    declared_docs = [d for d in docs.counted if d["id"] in declares]
+    elsewhere = sorted(declares - {d["id"] for d in declared_docs})
+    if elsewhere:
+        marks = ",".join("?" * len(elsewhere))
+        declared_docs += conn.execute(
+            "SELECT id, document_type, document_date FROM documents"
+            f" WHERE id IN ({marks}) AND is_void = 0 AND not_invoice_or_assimilated = 0",
+            elsewhere,
+        ).fetchall()
+    _block_links_read_at_another_rate(conn, declared_docs, blockers)
     _flag_implied_vat(conn, start, end, blockers, warnings)
     if quarter == 4:
         _client_listing_issues(conn, mode, year, blockers, warnings)
@@ -2990,8 +2999,9 @@ def _block_links_read_at_another_rate(conn, counted, blockers) -> None:
     differ from it afterwards: the invoice redated, read again, or the link written before
     komptine prepared the return. Where the two dates give another rate on an account the
     entry books, the two would disagree: the return waits for the link to be made again
-    with the invoice's date. Where the rate is the same, nothing moves. ``counted`` is every
-    document the return declares something of, a late one and a correction included.
+    with the invoice's date. Where the rate is the same, nothing moves, and so it is for a
+    VAT-neutral document (``vat.document_is_vat_neutral``). ``counted`` is every document the
+    return declares something of, a late one and a correction included, wherever it is dated.
     """
     purchases = {
         d["id"]: d["document_date"] for d in counted if d["document_type"] in PURCHASE_TYPES
@@ -3004,15 +3014,21 @@ def _block_links_read_at_another_rate(conn, counted, blockers) -> None:
         f"WHERE document_id IN ({marks}) ORDER BY id",
         list(purchases),
     ).fetchall()
-    links = [r for r in links if r["vat_date"] and r["vat_date"] != purchases[r["document_id"]]]
-    if not links:
-        return
     from komptine.journal import expansion_document_shares
     from komptine.vat import (
+        document_is_vat_neutral,
         load_company_vat_policy,
         load_vat_deductibility_overrides,
         resolve_vat_deductibility,
     )
+
+    links = [r for r in links if r["vat_date"] and r["vat_date"] != purchases[r["document_id"]]]
+    # Only lines outside the return at 0 VAT: no rate moves anything (a reverse charge is not
+    # neutral, its VAT due is derived from its base).
+    neutral = {d for d in {r["document_id"] for r in links} if document_is_vat_neutral(conn, d)}
+    links = [r for r in links if r["document_id"] not in neutral]
+    if not links:
+        return
 
     policy = load_company_vat_policy(conn)
     overrides = load_vat_deductibility_overrides(conn, policy=policy)

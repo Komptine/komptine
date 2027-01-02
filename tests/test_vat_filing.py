@@ -1139,6 +1139,55 @@ def test_a_correction_of_a_purchase_linked_at_another_rate_blocks_the_next_retur
     assert blocker.document_id == "p1"
 
 
+def test_a_filed_invoice_redated_before_the_first_prepared_quarter_blocks(linked_world):
+    """komptine prepares from Q3: filed there at 50 % (July), then dated 20 June (100 %),
+    before its first quarter. Q4 reverses the 10.50 while the books keep it on 411."""
+    conn, client = linked_world
+    enable_vat_filing(conn, start="2026-Q3", basis="komptine files", username="t")
+    july = _a_july_rule_and_a_purchase(conn, "2026-07-05")
+    linked = client.post(
+        f"/journal/entries/{july}/link-document",
+        json={"document_id": "p1", "vat_date": "2026-07-05"},
+    )
+    assert linked.status_code == 201, linked.text
+    _file_quarter(conn, 3, "2026-10-20", refund=False)
+    moved = client.patch("/documents/p1", json={"document_date": "2026-06-20"})
+    assert moved.status_code == 200, moved.text
+    conn.commit()
+
+    result = prepare_return(conn, 2026, 4)
+    assert "p1" in result.corrections
+    (blocker,) = [b for b in result.blockers if b.code == "link_vat_rate"]
+    assert blocker.document_id == "p1" and "2026-06-20" in str(blocker.message)
+
+
+@pytest.mark.parametrize(
+    "grid, blocks", [("OTHER", False), ("87", True)], ids=["vat-neutral", "reverse-charge"]
+)
+def test_a_vat_neutral_purchase_never_blocks_on_its_link_rate(linked_world, grid, blocks):
+    """Only lines outside the return at 0 VAT: no rate can move it. A reverse charge (0 %
+    stored, the VAT due derived) is not neutral and is still checked."""
+    conn, client = linked_world
+    enable_vat_filing(conn, start="2026-Q1", basis="komptine files", username="t")
+    july = _a_july_rule_and_a_purchase(conn, "2026-07-05")
+    conn.execute(
+        "UPDATE document_vat_lines SET vat_rate = '0', base_amount = '121.00', vat_amount = '0',"
+        " vat_grid_code = ? WHERE document_id = 'p1'",
+        (grid,),
+    )
+    conn.commit()
+    linked = client.post(
+        f"/journal/entries/{july}/link-document",
+        json={"document_id": "p1", "vat_date": "2026-07-05"},
+    )
+    assert linked.status_code == 201, linked.text
+    moved = client.patch("/documents/p1", json={"document_date": "2026-06-20"})
+    assert moved.status_code == 200, moved.text
+    conn.commit()
+
+    assert _blocked_by_the_rate(conn, 2) is blocks
+
+
 def test_a_link_at_another_date_with_the_same_rate_only_warns(linked_world):
     conn, client = linked_world
     july = _a_july_rule_and_a_purchase(conn, "2026-07-02")
