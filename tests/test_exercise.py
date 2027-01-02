@@ -315,6 +315,61 @@ def test_a_closing_entry_reclassified_still_holds_the_closing_date(db_conn):
         _change_closing(db_conn, "06-30")
 
 
+def test_an_entry_id_given_again_does_not_carry_the_closing_entry_s_identity(db_conn):
+    """The closing entry deleted, SQLite gives its id to the next entry: a manual booking of
+    the same invoice there is an ordinary booking, and holds nothing."""
+    from komptine import open_items
+    from komptine.journal import delete_journal_entry
+
+    _calendar_trade(db_conn)
+    ((_doc, closing_entry),) = open_items.book_unpaid(db_conn, 2025, username="test").booked
+    delete_journal_entry(db_conn, closing_entry, "booked by hand instead", deleted_by="test")
+    db_conn.commit()
+    manual = _book(db_conn, "2025-06-10", "400", "703", "1210.00")
+    assert manual == closing_entry  # the id is given again
+    db_conn.execute(
+        "INSERT INTO entry_document_links (entry_id, document_id, allocated_amount, vat_date) "
+        "VALUES (?, 's1', '1210.00', '2025-06-10')",
+        (manual,),
+    )
+    db_conn.commit()
+
+    assert open_items.closing_link_hold(db_conn, manual, "s1") is None
+    _change_closing(db_conn, "06-30")
+    assert load_company(db_conn)["financial_year_end"] == "06-30"
+
+
+def test_the_origin_of_the_closing_links_written_before_it_is_recorded(db_conn):
+    """migrations/508: a closing link of book_unpaid gets its origin, a link made later on a
+    reused entry id does not."""
+    from komptine import open_items
+    from komptine.db import apply_migration, shipped_path
+
+    _calendar_trade(db_conn)
+    ((_doc, closing_entry),) = open_items.book_unpaid(db_conn, 2025, username="test").booked
+    db_conn.execute("UPDATE entry_document_links SET origin = NULL")
+    db_conn.execute(
+        "UPDATE audit_log SET created_at = '2026-01-05 10:00:00' WHERE action = 'book_unpaid'"
+    )
+    db_conn.execute("UPDATE entry_document_links SET created_at = '2026-01-05 10:00:00'")
+    _sale(db_conn, "s2", "2025-07-10", "300.00")
+    later = _book(db_conn, "2025-07-10", "400", "703", "300.00")
+    db_conn.execute(
+        "INSERT INTO entry_document_links (entry_id, document_id, allocated_amount, vat_date, "
+        "created_at) VALUES (?, 's2', '300.00', '2025-07-10', '2026-02-01 09:00:00')",
+        (later,),
+    )
+    db_conn.commit()
+
+    sql = (shipped_path("migrations") / "508_entry_link_origin.sql").read_text(encoding="utf-8")
+    apply_migration(db_conn, "508_entry_link_origin.sql", sql)
+    origins = dict(
+        db_conn.execute("SELECT document_id, origin FROM entry_document_links").fetchall()
+    )
+    assert origins == {"s1": "book_unpaid", "s2": None}
+    assert closing_entry != later
+
+
 def test_an_invoice_booked_by_hand_does_not_hold_the_closing_date(db_conn):
     """An OD on 604 / 440 linked to its supplier invoice is an ordinary booking, not a year end."""
     _calendar_trade(db_conn)

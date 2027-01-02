@@ -19,7 +19,6 @@ entry, and its VAT is expanded at read time from the document link like any othe
 
 from __future__ import annotations
 
-import json
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
@@ -226,16 +225,19 @@ def _rests_on(conn: Connection, document_id: str) -> list[str]:
 
 
 def _booked_unpaid_by(conn: Connection, entry_id: int, document_id: str) -> bool:
-    """Whether :func:`book_unpaid` wrote ``entry_id`` for ``document_id`` (its audit row)."""
-    for row in conn.execute(
-        "SELECT changes FROM audit_log WHERE entity_type = 'document' AND entity_id = ? "
-        "AND action = 'book_unpaid'",
-        (document_id,),
-    ).fetchall():
-        change = json.loads(row["changes"] or "{}").get("entry_id") or {}
-        if change.get("new") == entry_id:
-            return True
-    return False
+    """Whether :func:`book_unpaid` wrote the link of ``document_id`` to ``entry_id``.
+
+    Read from the link itself (``entry_document_links.origin``), which is deleted with its
+    entry: an entry id SQLite gives again after a deletion starts without it.
+    """
+    return (
+        conn.execute(
+            "SELECT 1 FROM entry_document_links WHERE entry_id = ? AND document_id = ? "
+            "AND origin = 'book_unpaid'",
+            (entry_id, document_id),
+        ).fetchone()
+        is not None
+    )
 
 
 def closing_link_hold(conn: Connection, entry_id: int, document_id: str) -> str | None:
@@ -846,7 +848,8 @@ def book_unpaid(
             )
             conn.execute(
                 "INSERT INTO entry_document_links "
-                "(entry_id, document_id, allocated_amount, vat_date) VALUES (?, ?, ?, ?)",
+                "(entry_id, document_id, allocated_amount, vat_date, origin) "
+                "VALUES (?, ?, ?, ?, 'book_unpaid')",
                 (entry_id, doc.document_id, str(doc.unpaid), doc.document_date),
             )
             log_audit(

@@ -170,6 +170,9 @@ CREATE TABLE IF NOT EXISTS entry_document_links (
     allocated_amount TEXT NOT NULL,
     vat_date TEXT NOT NULL,
     created_at TEXT DEFAULT (datetime('now')),
+    -- 'book_unpaid' for the closing entry of an invoice booked unpaid, NULL otherwise
+    -- (migrations/508_entry_link_origin.sql)
+    origin TEXT,
     UNIQUE(entry_id, document_id)
 );
 

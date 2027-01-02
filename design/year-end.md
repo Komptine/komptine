@@ -127,7 +127,7 @@ the settlement is removed first. The bank page's rebook and unbook are not held:
 reports the movement whose entry no longer carries what it settles.
 
 **A closing entry keeps its invoice.** The link-document `DELETE` refuses (409) to unlink an
-invoice from the closing entry `book_unpaid` wrote for it (its `book_unpaid` audit row, whatever
+invoice from the closing entry `book_unpaid` wrote for it (`entry_document_links.origin`, whatever
 accounts the entry carries since: reclassified from 400 to 290 it still holds the revenue), settled
 or not, and from any entry that books it on its trade account while a settlement or a write-down
 rests on it (`open_items.closing_link_hold`): the entry would keep its revenue or charge on the
