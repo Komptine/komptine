@@ -976,10 +976,10 @@ def compute_vehicle_dna(conn: Connection, year: int) -> VehicleDna:
     from komptine.journal import vat_expansion_adjustments
 
     takers = year_account_vehicles(conn, year)
-    start_year = period_start_year(conn, year)
 
     from_date = f"{year}-01-01"
     to_date = f"{year}-12-31"
+    start_year = period_start_year(conn, year)
 
     acct_list = sorted(takers)
     ph = ",".join("?" for _ in acct_list)
