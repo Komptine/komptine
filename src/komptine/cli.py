@@ -2045,6 +2045,41 @@ def vat_end_filing(ctx: click.Context, from_quarter: str, basis: str, username: 
     click.echo(_mode_text(mode))
 
 
+@vat.command("repair-filing")
+@click.option("--start", required=True, help="First quarter komptine prepares, e.g. 2026-Q1.")
+@click.option(
+    "--end", default=None, help="First quarter filed outside komptine again, if there is one."
+)
+@click.option("--basis", required=True, help="Who files the returns, from when.")
+@click.option("--username", required=True, help="Who decides (audited).")
+@click.pass_context
+def vat_repair_filing(
+    ctx: click.Context, start: str, end: str | None, basis: str, username: str
+) -> None:
+    """Replace the stored quarters of komptine's VAT filing when they no longer read.
+
+    A quarter stored before komptine checked its year (1900-Q4), or a value written as given
+    through the company-info route, leaves the filing mode unreadable, and the other filing
+    commands read it first. This one is refused while the mode reads, and checks the new
+    quarters on their own: a VAT year each, the quarters komptine exported, filed or
+    regularised still its own, no return filed outside komptine among them, no closed year
+    among the quarters whose engine changes. Audited with the values it replaces.
+    """
+    from komptine.exceptions import ValidationError
+    from komptine.vat_filing import repair_vat_filing
+
+    conn = _get_conn(ctx)
+    try:
+        try:
+            mode = repair_vat_filing(conn, start=start, end=end, basis=basis, username=username)
+        except ValidationError as exc:
+            raise click.ClickException(str(exc)) from exc
+        conn.commit()
+    finally:
+        conn.close()
+    click.echo(_mode_text(mode))
+
+
 @vat.command("disable-filing")
 @click.option("--basis", required=True, help="Why komptine stops (who files from now on).")
 @click.option("--username", required=True, help="Who decides (audited).")

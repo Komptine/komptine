@@ -214,3 +214,52 @@ def test_db_set_company_needs_who_and_goes_through_the_writer(connect):
     done = CliRunner().invoke(main, ["db", "set-company", "Exemple Bis SRL", "--username", "marie"])
     assert done.exit_code == 0, done.output
     assert _value(connect, "name") == "Exemple Bis SRL"
+
+
+def _store_as_given(connect, key: str, value: str) -> None:
+    """What the route did before it went through the key's writer: stored as given."""
+    conn = connect()
+    conn.execute("INSERT OR REPLACE INTO company_info (key, value) VALUES (?, ?)", (key, value))
+    conn.commit()
+    conn.close()
+
+
+def test_a_start_date_stored_as_given_is_corrected_through_the_route(client, connect):
+    """« 19/08/2025 », stored before the route used the writer: the loader refuses it, and
+    the writer read it first, so nothing could correct it. It now reads the value as it is
+    written for its audit, and checks the replacement on its own."""
+    from komptine.biztax import load_constitution_date
+
+    _store_as_given(connect, "constitution_date", "19/08/2025")
+    conn = connect()
+    with pytest.raises(ValueError, match="not an ISO date"):
+        load_constitution_date(conn)
+    conn.close()
+
+    done = client.put(
+        "/company-info/constitution_date", json={"value": "2025-08-19", "basis": "KBO extract"}
+    )
+    assert done.status_code == 200, done.text
+    conn = connect()
+    assert load_constitution_date(conn) == "2025-08-19"
+    conn.close()
+    (audit,) = _audit(connect, "constitution_date")
+    assert audit["changes"]["value"] == {"old": "19/08/2025", "new": "2025-08-19"}
+
+
+def test_a_bound_stored_as_given_is_replaced_by_its_writer_or_the_exact_date(client, connect):
+    """« 2024 » is no date: it bounds nothing, and either writer replaces it."""
+    _store_as_given(connect, "constituted_before", "2024")
+    done = client.put(
+        "/company-info/constituted_before", json={"value": "2024-01-01", "basis": "KBO extract"}
+    )
+    assert done.status_code == 200, done.text
+    assert _value(connect, "constituted_before") == "2024-01-01"
+
+    _store_as_given(connect, "constituted_before", "2024")
+    done = client.put(
+        "/company-info/constitution_date", json={"value": "2025-08-19", "basis": "the deed"}
+    )
+    assert done.status_code == 200, done.text
+    assert _value(connect, "constituted_before") is None
+    assert _value(connect, "constitution_date") == "2025-08-19"
