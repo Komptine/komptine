@@ -71,8 +71,12 @@ meant cannot be read, and it may have replaced the one a closed year was compute
 from 2024-Q1, its start overwritten since; repaired to 2025-Q1, its unpaid May sale left 2024-Q2).
 So once the repair is written, every closed or deposited exercise is read against its snapshot,
 waived differences apart (`locked_years.refuse_unless_as_frozen`: `locked_years.hold` leaves out a
-year it cannot compute before a write, as this one), and a repair that moves one is undone. The
-audit row keeps the values it replaced.
+year it cannot compute before a write, as this one), and a repair that moves one is undone. A locked
+year with no snapshot of its own (the earlier year of a long exercise deposited with its last)
+shows nothing it was filed with: while it holds any books the repair is refused, and the way out is
+the deposit withdrawn, the repair made, the year closed and the exercise filed again. The setting,
+that check and the audit row, which keeps the values replaced, are one write: any failure undoes
+all of it.
 
 **Which year a quarter belongs to.** A snapshot names an exercise, a quarter a calendar year.
 A year of a long first exercise counts as closed once the exercise is deposited, though only its

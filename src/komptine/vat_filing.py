@@ -665,27 +665,28 @@ def repair_vat_filing(
                 (_quarter_label(new_end),),
             )
         refuse_unless_as_frozen(conn, "Repairing the VAT filing mode")
+        log_audit(
+            conn,
+            username,
+            "repair",
+            "company_info",
+            "vat_filing",
+            {
+                "vat_filing_start": {"old": stored.get("vat_filing_start"), "new": label},
+                "vat_filing_end": {
+                    "old": stored.get("vat_filing_end"),
+                    "new": None if new_end is None else _quarter_label(new_end),
+                },
+                "unreadable": {"old": problem, "new": None},
+                "basis": {"old": None, "new": basis.strip()},
+            },
+        )
     except BaseException:
         conn.execute("ROLLBACK TO repair_vat_filing")
         conn.execute("RELEASE repair_vat_filing")
         raise
-    conn.execute("RELEASE repair_vat_filing")
-    log_audit(
-        conn,
-        username,
-        "repair",
-        "company_info",
-        "vat_filing",
-        {
-            "vat_filing_start": {"old": stored.get("vat_filing_start"), "new": label},
-            "vat_filing_end": {
-                "old": stored.get("vat_filing_end"),
-                "new": None if new_end is None else _quarter_label(new_end),
-            },
-            "unreadable": {"old": problem, "new": None},
-            "basis": {"old": None, "new": basis.strip()},
-        },
-    )
+    # Not released here: a savepoint that opened the transaction commits when released, and
+    # committing is the caller's. Its commit (or rollback) ends it with the rest.
     return FilingMode(start=new_start, end=new_end)
 
 
