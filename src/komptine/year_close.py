@@ -154,6 +154,12 @@ VAT_BEFORE_BOOKS_PAYMENT_SINCE = "2027-01-02T14:30:51+00:00"
 
 _RECORDED_FORMS = {True: "first_day", False: "document"}
 
+#: The metadata key of how a snapshot rounded a reverse charge dated before the books and
+#: paid on several days (``journal._reverse_charge_shares``): ``"day"``, the running total
+#: day by day. A snapshot that counted that VAT on the payment's date without this record
+#: was frozen by #110, which took it instalment by instalment: ``"instalment"``.
+VAT_REVERSE_CHARGE_ROUNDING_KEY = "reverse_charge_rounding"
+
 
 @dataclass(frozen=True)
 class CurrentSnapshot:
@@ -199,6 +205,18 @@ def vat_before_books_form(snapshot: CurrentSnapshot) -> str:
     return "document"
 
 
+def vat_reverse_charge_rounding(snapshot: CurrentSnapshot) -> str:
+    """How a snapshot rounded a reverse charge dated before the books, paid on several days.
+
+    Only the payment's date puts such a line's instalments on different days: under
+    another form every instalment has one day, and the two roundings read alike.
+    """
+    recorded = snapshot.metadata.get(VAT_REVERSE_CHARGE_ROUNDING_KEY)
+    if recorded is not None:
+        return str(recorded)
+    return "instalment" if vat_before_books_form(snapshot) == "payment" else "day"
+
+
 def vat_before_books_forms(snapshots: list[CurrentSnapshot]) -> list[dict]:
     """Each current snapshot's year and form, oldest close first (``rank``).
 
@@ -208,7 +226,12 @@ def vat_before_books_forms(snapshots: list[CurrentSnapshot]) -> list[dict]:
     floor = datetime.datetime.min.replace(tzinfo=datetime.UTC)
     ordered = sorted(snapshots, key=lambda s: (_closed_moment(s) or floor, s.year))
     return [
-        {"year": s.year, "form": vat_before_books_form(s), "rank": rank}
+        {
+            "year": s.year,
+            "form": vat_before_books_form(s),
+            "rounding": vat_reverse_charge_rounding(s),
+            "rank": rank,
+        }
         for rank, s in enumerate(ordered)
     ]
 
@@ -236,6 +259,19 @@ def vat_before_books_in_force(
     first_year = exercise_of(conn, first)
     forms = [f for f in vat_before_books_forms(snapshots) if f["year"] >= first_year]
     return forms[-1]["form"] if forms else "payment"
+
+
+def vat_reverse_charge_rounding_in_force(
+    conn: Connection, *, snapshots: list[CurrentSnapshot] | None = None
+) -> str:
+    """The rounding the books read, by the rule of :func:`vat_before_books_in_force`."""
+    snapshots = current_snapshots(conn) if snapshots is None else snapshots
+    first = conn.execute("SELECT MIN(entry_date) AS d FROM journal_entries").fetchone()["d"]
+    if not snapshots or first is None:
+        return "day"
+    first_year = exercise_of(conn, first)
+    forms = [f for f in vat_before_books_forms(snapshots) if f["year"] >= first_year]
+    return forms[-1]["rounding"] if forms else "day"
 
 
 def legacy_credit_note_years(
@@ -345,6 +381,7 @@ def close_year(
                     "mixed_credit_notes": True,
                     # The form these figures were computed with.
                     VAT_BEFORE_BOOKS_KEY: vat_before_books_in_force(conn),
+                    VAT_REVERSE_CHARGE_ROUNDING_KEY: vat_reverse_charge_rounding_in_force(conn),
                     "rules": sorted(SNAPSHOT_RULES),
                 }
             ),
