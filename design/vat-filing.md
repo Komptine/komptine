@@ -134,7 +134,11 @@ once. That avoids the payment-linked engine's de-duplication key, which has no l
 - Implied VAT never counts: it is not an invoice. On a sale it blocks (output VAT would go
   undeclared); on a purchase it warns (no deduction without the invoice).
 - An entry–document link's `vat_date` is ignored; a warning says so when it falls in another
-  quarter.
+  quarter. The books read the link at its `vat_date`, the 411 and a dated deduction rule
+  (`accounts.set_vat_deductibility`) with it, so for a quarter komptine prepares the link route
+  refuses (400) a `vat_date` other than the document's own date: a June invoice linked in July,
+  with 6120 at 50 % from 1 July, put 10.50 on 411 while the return deducted 21.00 (#81). Links
+  written before that rule keep their date, and the warning names them.
 - Foreign currency: the whole document at the ECB rate of its date (`exchange_rates`, art.
   26bis CTVA), never the paid fraction. A rate more than 7 days older than the document
   blocks.
