@@ -34,7 +34,6 @@ from komptine.fixed_assets import add_asset, set_disposal_proceeds, update_asset
 from komptine.reports import dna_report, profit_and_loss
 from komptine.tax_advice import tax_facts
 from komptine.vehicles import (
-    CAR_RATE_BY_PERIOD_SINCE,
     add_expense_account,
     add_vehicle,
     compute_vehicle_dna,
@@ -44,6 +43,13 @@ from komptine.vehicles import (
     vehicle_disposals,
     vehicle_income_deductibility_overrides,
     zero_rate_to_review,
+)
+from komptine.year_close import (
+    BIZTAX_RULES,
+    close_year,
+    integrity_check,
+    mark_biztax_filed,
+    withdraw_biztax_filing,
 )
 from tests.dbtemplate import apply_schema
 from tests.test_exercise import _book
@@ -286,6 +292,11 @@ def _added_back(conn, year: int) -> Decimal:
     return row.non_deductible_amount
 
 
+def _recorded_rules(conn, year: int):
+    row = conn.execute("SELECT biztax_rules FROM annual_filings WHERE year = ?", (year,)).fetchone()
+    return None if row["biztax_rules"] is None else json.loads(row["biztax_rules"])
+
+
 def test_a_return_filed_before_the_rule_keeps_a_rate_per_calendar_year(db_conn):
     _long_first_year(db_conn, 2024, 2025)
     _file(db_conn, 2025, bnb="2026-06-30", biztax="2026-09-30")
@@ -295,11 +306,53 @@ def test_a_return_filed_before_the_rule_keeps_a_rate_per_calendar_year(db_conn):
     assert _added_back(db_conn, 2025) == Decimal("1100.00")
 
 
-def test_a_return_filed_from_the_rule_on_has_it(db_conn):
+def test_a_return_recorded_without_its_rules_keeps_its_form_whatever_its_date(db_conn):
+    """Marked filed by a version that recorded no rules, even after this one was written:
+    its date says nothing of the computation it was filed with (review of #107)."""
     _long_first_year(db_conn, 2024, 2025)
-    _file(db_conn, 2025, bnb="2026-06-30", biztax=CAR_RATE_BY_PERIOD_SINCE)
+    _file(db_conn, 2025, bnb="2026-06-30", biztax="2027-01-05T09:00:00+00:00")
+
+    assert _added_back(db_conn, 2025) == Decimal("1100.00")
+
+
+def test_a_return_marked_filed_records_the_rules_it_was_computed_with(db_conn):
+    _long_first_year(db_conn, 2024, 2025)
+    _file(db_conn, 2025, bnb="2026-06-30")
+
+    mark_biztax_filed(db_conn, 2025, "t", reference="BIZTAX")
+
+    assert _recorded_rules(db_conn, 2025) == sorted(BIZTAX_RULES)
+    assert "car_rate_by_period" in BIZTAX_RULES
+    assert _added_back(db_conn, 2025) == Decimal("500.00")
+
+
+def test_withdrawn_and_filed_again_a_return_takes_the_rules_in_force(db_conn):
+    _long_first_year(db_conn, 2024, 2025)
+    _file(db_conn, 2025, bnb="2026-06-30", biztax="2026-09-30T09:00:00+00:00")
+    assert _added_back(db_conn, 2025) == Decimal("1100.00")
+
+    withdraw_biztax_filing(db_conn, 2025, "t")
+    assert _recorded_rules(db_conn, 2025) is None
+    assert _added_back(db_conn, 2025) == Decimal("500.00")
+    mark_biztax_filed(db_conn, 2025, "t", reference="BIZTAX bis")
 
     assert _added_back(db_conn, 2025) == Decimal("500.00")
+
+
+def test_a_return_filed_without_the_rule_keeps_its_snapshot_clean(db_conn):
+    """Closed, deposited and filed by a version without the rule (frozen here in the old
+    form), its return marked filed on 5 January 2027: read again, nothing moves."""
+    _long_first_year(db_conn, 2024, 2025)
+    _file(db_conn, 2025, biztax="2026-09-30T09:00:00+00:00")  # freezes the old form
+    close_year(db_conn, 2024, force_warnings=True)
+    close_year(db_conn, 2025, force_warnings=True)
+    db_conn.execute(
+        "UPDATE annual_filings SET bnb_filed_at = '2027-01-04T09:00:00+00:00',"
+        " biztax_filed_at = '2027-01-05T09:00:00+00:00' WHERE year = 2025"
+    )
+    db_conn.commit()
+
+    assert integrity_check(db_conn, 2025)["is_clean"]
 
 
 def test_a_deposited_provision_stays_and_the_difference_goes_to_the_next_exercise(db_conn):
@@ -402,3 +455,130 @@ def test_an_electric_car_or_one_without_costs_is_not_flagged(db_conn, fuel_type,
 
     assert zero_rate_to_review(db_conn, 2026) == ()
     assert _rate_blockers(db_conn, 2026) == []
+
+
+def test_a_foreign_currency_refund_does_not_hide_the_question(db_conn):
+    """1,000 of costs in euros and a refund of USD 1,000 worth 920: 80 is added back, so the
+    car is still flagged, and its vehicle detail reads the same 80 (review of #107)."""
+    from komptine.fx import set_rate
+    from komptine.journal import JournalEntryLine, create_journal_entry
+    from komptine.positions import create_position
+
+    _long_first_year(db_conn, 2025, 2026)
+    add_account(db_conn, "5502", "Banque USD", "asset")
+    car = _ordered_in_2026(db_conn, cost="1000")
+    set_rate(db_conn, "USD", "EUR", "2025-12-31", Decimal("0.90"), "test")
+    set_rate(db_conn, "USD", "EUR", "2026-12-31", Decimal("0.92"), "test")
+    usd = Decimal("1000")
+    refund = create_journal_entry(
+        db_conn,
+        "2026-06-01",
+        "FIN",
+        "refund",
+        [
+            JournalEntryLine(
+                "5502", usd, Decimal("0"), original_currency="USD", original_amount=usd
+            ),
+            JournalEntryLine(
+                "6142", Decimal("0"), usd, original_currency="USD", original_amount=usd
+            ),
+        ],
+    )
+    create_position(
+        db_conn,
+        "5502",
+        "USD",
+        "2026-06-01",
+        usd,
+        Decimal("0.92"),
+        "mark_to_market",
+        journal_entry_id=refund,
+    )
+    db_conn.commit()
+
+    (row,) = [r for r in compute_cadre_iii(db_conn, 2026).rows if r.account_code == "6142"]
+    assert row.non_deductible_amount == Decimal("80.00")
+    (detail,) = [r for r in compute_vehicle_dna(db_conn, 2026).rows if r.vehicle_id == car]
+    assert detail.expense_amount == Decimal("80.00")
+    assert [v.id for v in zero_rate_to_review(db_conn, 2026)] == [car]
+    assert len(_rate_blockers(db_conn, 2026)) == 1
+
+
+def _sold_in_2027(conn) -> tuple[str, int]:
+    """The car ordered in 2026, the company's own asset: bought 1 April 2026 for 30,000
+    over five years, sold on 30 June 2027 for 20,000."""
+    car = add_vehicle(
+        conn,
+        description="Voiture commandée en 2026",
+        fuel_type="diesel",
+        co2_gkm=60,
+        acquisition_date="2026-04-01",
+        order_date="2026-03-10",
+    )
+    asset_id = add_asset(
+        conn, "Voiture commandée en 2026", "241", "6302", "2419", "2026-04-01", "30000", 5
+    )
+    set_asset_vehicle(conn, asset_id, car, username="t", reason="the car itself")
+    update_asset(conn, asset_id, disposal_date="2027-06-30")
+    set_disposal_proceeds(conn, asset_id, "20000", basis="la convention de vente", username="t")
+    _book(conn, "2027-07-01", "550", "700", "1000")
+    conn.commit()
+    return car, asset_id
+
+
+def test_a_later_disposal_carries_the_question_into_its_exercise(db_conn):
+    """The 2026 depreciation was accepted at the 0 % still to be decided: the 2027 disposal
+    limits its loss by that ratio, so its exercise is flagged too (review of #107)."""
+    _long_first_year(db_conn, 2025, 2026)
+    _sold_in_2027(db_conn)
+
+    (sale,) = vehicle_disposals(db_conn, 2027).computed
+    assert sale.open_rate_years == (2026,)
+    assert sale.non_deductible_loss == -sale.result  # the 0 %, still computed
+    (blocker,) = _rate_blockers(db_conn, 2027)
+    assert "Voiture commandée en 2026" in blocker and "2025" in blocker
+    assert "2027-06-30" in blocker
+    diagnosis = diagnose(db_conn, 2027, today=datetime.date(2028, 3, 1), linked_conn=None)
+    (year_end,) = [s for s in diagnosis.steps if s.step == "07"]
+    assert any(f.message == f"BizTax fill sheet: {blocker}" for f in year_end.findings)
+
+
+def test_a_disposal_in_the_exercise_of_the_question_is_flagged_once(db_conn):
+    _long_first_year(db_conn, 2025, 2026)
+    car, asset_id = _sold_in_2027(db_conn)
+    update_asset(db_conn, asset_id, disposal_date="2026-11-30")
+
+    (sale,) = vehicle_disposals(db_conn, 2026).computed
+    assert sale.open_rate_years == (2026,)
+    assert len(_rate_blockers(db_conn, 2026)) == 1
+    assert [v.id for v in zero_rate_to_review(db_conn, 2026)] == [car]
+
+
+def test_a_deposited_provision_is_named_until_it_is_recorded(db_conn):
+    """Deposited with the provision of a rate per calendar year, its return still open: the
+    fill sheet names the provision the snapshot holds until it is recorded (review of #107)."""
+    _long_first_year(db_conn, 2024, 2025)
+    _book(db_conn, "2026-03-01", "550", "700", "1000")
+    _file(db_conn, 2025, biztax="2026-09-30T09:00:00+00:00")  # freezes the old form
+    close_year(db_conn, 2024, force_warnings=True)
+    close_year(db_conn, 2025, force_warnings=True)
+    deposited = compute_fiscal_tax(db_conn, 2025).total_with_majoration
+    db_conn.execute(
+        "UPDATE annual_filings SET bnb_filed_at = '2026-06-30', biztax_filed_at = NULL"
+        " WHERE year = 2025"
+    )
+    db_conn.commit()
+    computed = compute_fiscal_tax(db_conn, 2025).total_with_majoration
+    assert computed < deposited
+
+    (blocker,) = [
+        b for b in compute_fill_sheet(db_conn, 2025).blockers if "set-filed-provision" in b
+    ]
+    assert f"--amount {deposited}" in blocker
+    assert tax_facts(db_conn, 2025, linked_conn=None)["final"] is False
+
+    save_filed_provision(db_conn, 2025, amount=deposited, basis="dépôt BNB de l'exercice 2025")
+    db_conn.commit()
+    assert not [b for b in compute_fill_sheet(db_conn, 2025).blockers if "set-filed-provision" in b]
+    assert profit_and_loss(db_conn, "2024-01-01", "2025-12-31").tax_provision == deposited
+    assert profit_and_loss(db_conn, "2026-01-01", "2026-12-31").tax_catchup == computed - deposited
