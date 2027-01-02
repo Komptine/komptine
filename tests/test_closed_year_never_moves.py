@@ -1518,6 +1518,26 @@ def test_komptine_s_vat_filing_may_not_end_within_a_deposited_long_exercise(worl
     assert filing_mode(conn).end == (2024, 1)
 
 
+@pytest.mark.parametrize("groups", ["[]", "[[2022, 2023, 2024]]"])
+def test_a_deposited_long_exercise_keeps_its_years(world, groups):
+    """Taking 2023 out of the deposit, or adding 2022, changes the deposited accounts."""
+    conn, client, _ = world
+    document(conn, "s23", "2023-06-01", "363.00", grid="03", kind="sale_invoice")
+    receipt = movement(conn, "2023-06-10", "363.00")
+    manual_match(conn, receipt, "s23", username=WHO)
+    book_bank_transaction(conn, receipt, "7000")
+    conn.commit()
+    a_long_exercise_deposited_on_its_last_year(conn)
+
+    answer_refused(
+        conn,
+        client.put("/company-info/pnl_year_groups", json={"value": groups}),
+        says="would change the years of the exercise deposited under 2024 (2023-2024)",
+    )
+    value = conn.execute("SELECT value FROM company_info WHERE key = 'pnl_year_groups'")
+    assert value.fetchone()[0] == "[[2023, 2024]]"
+
+
 # --- the invoice basis: a document is read for its date alone ------------------------------
 
 QUARTER = "would change closed year 2024: grid"

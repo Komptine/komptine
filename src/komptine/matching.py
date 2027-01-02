@@ -1763,7 +1763,7 @@ def filter_blocked_year_results(
             doc_date = ctx.doc_dates.get(c.document_id)
             tx_year = ctx.closing.year_of(tx_date.isoformat())
             doc_year = ctx.closing.year_of(doc_date.isoformat()) if doc_date is not None else None
-            if tx_year in closed_years:
+            if tx_year in blocked_years:  # a year of a deposited exercise has no snapshot
                 sr.warnings.append(
                     {
                         "text": (
