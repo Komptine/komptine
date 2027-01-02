@@ -373,6 +373,137 @@ def test_the_instalments_add_up_to_the_line_s_own_rounding(db_conn, first, secon
     _balanced(db_conn, "2025-12-31")
 
 
+#: A close while #106 was on ``master``: payment date, nothing recorded.
+CLOSED_BY_106 = "2027-01-02T15:00:00+00:00"
+
+
+def _written_at(conn, moment: str) -> None:
+    """Date every allocation and entry written so far at ``moment``, as the books record it."""
+    conn.execute("UPDATE allocations SET created_at = ?", (moment,))
+    conn.execute("UPDATE journal_entries SET created_at = ?", (moment,))
+
+
+def _split_reverse_charge(conn, deductible: str = "0.35") -> None:
+    """A reverse charge of 40.06 dated before the books, paid 20.03 on 5 March 2024 over
+    613 and 614."""
+    _chart(conn)
+    add_account(conn, "614", "Other fees", "expense")
+    for account in ("613", "614"):
+        set_vat_deductibility(
+            conn,
+            account,
+            Decimal(deductible),
+            effective_from="2023-01-01",
+            basis="A third of these services is deductible",
+            username="test",
+        )
+    _entry(conn, "2024-01-01", "550", "1109", "1000")
+    _document(conn, "rc", "2023-12-05", "40.06", "0", grid="87", rate="0")
+    conn.execute(
+        "INSERT INTO bank_transactions (bank_account, tx_date, booking_date, amount, "
+        "counterparty_name, bank_ref, import_batch, account_code) "
+        "VALUES ('BE', '2024-03-05', '2024-03-05', '-20.03', 'Alpha NV', 'split', 'b', '550')"
+    )
+    tx = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+    create_journal_entry(
+        conn,
+        "2024-03-05",
+        "FIN",
+        "Alpha NV rc",
+        [
+            JournalEntryLine("613", Decimal("10.01"), Decimal("0")),
+            JournalEntryLine("614", Decimal("10.02"), Decimal("0")),
+            JournalEntryLine("550", Decimal("0"), Decimal("20.03")),
+        ],
+        bank_transaction_id=tx,
+    )
+    conn.execute(
+        "INSERT INTO allocations (bank_transaction_id, document_id, allocated_amount) "
+        "VALUES (?, 'rc', '20.03')",
+        (tx,),
+    )
+
+
+def _by_account(conn, *window) -> dict[str, Decimal]:
+    out: dict[str, Decimal] = {}
+    for atom in vat_expansion_atoms(conn, *window):
+        out[atom.account_code] = out.get(atom.account_code, Decimal(0)) + atom.deductible_vat
+    return out
+
+
+def test_a_year_closed_by_110_before_the_next_instalment_keeps_its_accounts(db_conn, monkeypatch):
+    """#110 closed 2024 with its one instalment: the 2025 one, written after, moves nothing."""
+    _split_reverse_charge(db_conn)
+    _written_at(db_conn, "2027-01-02 16:00:00")
+    db_conn.commit()
+    _close_as(
+        db_conn,
+        monkeypatch,
+        2024,
+        "2027-01-02T16:10:00+00:00",
+        "payment",
+        recorded="payment",
+        rounding="instalment",
+    )
+    frozen = _by_account(db_conn, "2024-01-01", "2024-12-31")
+    assert frozen == {"613": Decimal("-1.37"), "614": Decimal("-1.37")}
+
+    _payment(db_conn, "rc", "2025-03-05", "-20.03")
+    db_conn.execute(
+        "UPDATE allocations SET created_at = '2027-01-02 17:00:00' "
+        "WHERE created_at != '2027-01-02 16:00:00'"
+    )
+    db_conn.commit()
+    assert _by_account(db_conn, "2024-01-01", "2024-12-31") == frozen
+    assert sum(_by_account(db_conn, "2024-01-01", "2025-12-31").values()) == Decimal("-5.47")
+    assert integrity_check(db_conn, 2024)["is_clean"]
+
+
+def test_a_year_closed_by_106_keeps_its_own_rounding(db_conn, monkeypatch):
+    """#106 rounded each year's instalments on their own, over 613 and 614 alike."""
+    _split_reverse_charge(db_conn)
+    _payment(db_conn, "rc", "2025-03-05", "-20.03")
+    db_conn.commit()
+    _close_as(db_conn, monkeypatch, 2024, CLOSED_BY_106, "payment", rounding="year")
+
+    forms = vat_before_books_forms(current_snapshots(db_conn))
+    assert [(f["year"], f["rounding"]) for f in forms] == [(2024, "year")]
+    assert _by_account(db_conn, "2024-01-01", "2024-12-31") == {
+        "613": Decimal("-1.37"),
+        "614": Decimal("-1.37"),
+    }
+    assert integrity_check(db_conn, 2024)["is_clean"]
+
+
+def test_a_later_year_takes_the_cent_a_year_closed_by_106_left(db_conn, monkeypatch):
+    """Two instalments of 32.50 at no deduction: #106 froze 6.82 in each year, as 6.825
+    rounds; the line's total is 13.65, so the year after them takes 0.01 back."""
+    _chart(db_conn)
+    set_vat_deductibility(
+        db_conn,
+        "613",
+        Decimal("0"),
+        effective_from="2023-01-01",
+        basis="None of these services is deductible",
+        username="test",
+    )
+    _entry(db_conn, "2024-01-01", "550", "1109", "1000")
+    _document(db_conn, "rc", "2023-12-05", "97.50", "0", grid="87", rate="0")
+    _payment(db_conn, "rc", "2024-03-05", "-32.50")
+    _payment(db_conn, "rc", "2025-03-05", "-32.50")
+    db_conn.commit()
+    _close_as(db_conn, monkeypatch, 2024, CLOSED_BY_106, "payment", rounding="year")
+    _close_as(db_conn, monkeypatch, 2025, CLOSED_BY_106, "payment", rounding="year")
+    assert sum(_by_account(db_conn, "2025-01-01", "2025-12-31").values()) == Decimal("-6.82")
+    assert integrity_check(db_conn, 2025)["is_clean"]
+
+    _payment(db_conn, "rc", "2026-03-05", "-32.50")
+    db_conn.commit()
+    assert sum(_by_account(db_conn, "2025-01-01", "2025-12-31").values()) == Decimal("-6.82")
+    assert sum(_by_account(db_conn, "2026-01-01", "2026-12-31").values()) == Decimal("-6.84")
+    assert sum(_by_account(db_conn, "2024-01-01", "2026-12-31").values()) == Decimal("-20.48")
+
+
 def test_a_year_closed_by_110_keeps_its_instalment_rounding(db_conn, monkeypatch):
     """#110 took the running total instalment by instalment: its closed years read so."""
     _chart(db_conn)
@@ -412,6 +543,7 @@ def test_a_year_closed_by_110_keeps_its_instalment_rounding(db_conn, monkeypatch
         (tx,),
     )
     _payment(db_conn, "rc", "2025-03-05", "-20.03")
+    _written_at(db_conn, "2027-01-02 16:00:00")
     db_conn.commit()
     _close_as(
         db_conn,
@@ -601,7 +733,7 @@ def _close_as(
     """
     import komptine.year_close as year_close
 
-    forced = [{"year": year, "form": form, "rounding": rounding, "rank": 0}]
+    forced = [{"year": year, "form": form, "rounding": rounding, "closed_at": None, "rank": 0}]
     monkeypatch.setattr(year_close, "vat_before_books_forms", lambda snaps: forced)
     close_year(conn, year, closed_by="test", force_warnings=True)
     monkeypatch.undo()

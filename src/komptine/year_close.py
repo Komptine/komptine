@@ -208,13 +208,24 @@ def vat_before_books_form(snapshot: CurrentSnapshot) -> str:
 def vat_reverse_charge_rounding(snapshot: CurrentSnapshot) -> str:
     """How a snapshot rounded a reverse charge dated before the books, paid on several days.
 
-    Only the payment's date puts such a line's instalments on different days: under
-    another form every instalment has one day, and the two roundings read alike.
+    Recorded from this release on: ``"day"``. Before it, the release tells. #110
+    recorded the payment's date and rounded the line instalment by instalment:
+    ``"instalment"``. #106 recorded nothing, counted that VAT on the payment's date and
+    rounded each year's instalments on their own: ``"year"``. Only the payment's date
+    puts such a line's instalments on different days: under another form every
+    instalment has one day, and the roundings read alike.
     """
     recorded = snapshot.metadata.get(VAT_REVERSE_CHARGE_ROUNDING_KEY)
     if recorded is not None:
         return str(recorded)
-    return "instalment" if vat_before_books_form(snapshot) == "payment" else "day"
+    if snapshot.metadata.get(VAT_BEFORE_BOOKS_KEY) == "payment":
+        return "instalment"
+    return "year" if vat_before_books_form(snapshot) == "payment" else "day"
+
+
+def _closed_iso(snapshot: CurrentSnapshot) -> str | None:
+    closed = _closed_moment(snapshot)
+    return closed.isoformat() if closed else None
 
 
 def vat_before_books_forms(snapshots: list[CurrentSnapshot]) -> list[dict]:
@@ -230,6 +241,7 @@ def vat_before_books_forms(snapshots: list[CurrentSnapshot]) -> list[dict]:
             "year": s.year,
             "form": vat_before_books_form(s),
             "rounding": vat_reverse_charge_rounding(s),
+            "closed_at": _closed_iso(s),
             "rank": rank,
         }
         for rank, s in enumerate(ordered)
