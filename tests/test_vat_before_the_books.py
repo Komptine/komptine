@@ -3,14 +3,15 @@
 The books count their years from the exercise of their first entry. An invoice dated
 before that day and paid inside it used to put its VAT in 411 while no year of the
 books held it in its result: every balance sheet was out by that VAT. It is now counted
-on the books' first day, in the first year; the VAT return and the deduction rules
-still read the invoice's own date. A snapshot frozen before the rule keeps the earlier
-form in every year.
+on the date of the payment, with its cost; the VAT return and the deduction rules still
+read the invoice's own date. A snapshot that counted it at the document's date keeps
+that form in every year.
 """
 
 from __future__ import annotations
 
 import contextlib
+import json
 from decimal import Decimal
 
 import pytest
@@ -19,7 +20,6 @@ from komptine.accounts import add_account, set_vat_deductibility
 from komptine.audit import _check_balance_sheet_equation, _check_ledger_trial_balance_consistency
 from komptine.company import set_company
 from komptine.exceptions import KomptineError, ValidationError
-from komptine.exercise import Closing
 from komptine.journal import (
     JournalEntryLine,
     create_journal_entry,
@@ -31,11 +31,15 @@ from komptine.reports import balance_sheet, profit_and_loss
 from komptine.vat import compute_vat_return
 from komptine.year_close import (
     VAT_BEFORE_BOOKS_KEY,
+    VAT_BEFORE_BOOKS_PAYMENT_SINCE,
+    CurrentSnapshot,
     close_year,
     integrity_check,
     post_closed_year_correction,
     reopen_year,
-    vat_before_books_in_books,
+    vat_before_books_form,
+    vat_before_books_forms,
+    vat_before_books_in_force,
     year_lock,
 )
 
@@ -151,25 +155,15 @@ def test_the_balance_sheet_balances_and_the_first_year_bears_the_cost(db_conn):
     assert _check_ledger_trial_balance_consistency(db_conn).passed
 
 
-def test_the_vat_is_counted_on_the_books_first_day(db_conn):
+def test_the_vat_is_counted_on_the_day_of_the_payment(db_conn):
     _books_with_a_december_invoice(db_conn)
 
     assert vat_books_start(db_conn) == "2025-01-01"
     [atom] = vat_expansion_atoms(db_conn)
-    assert atom.recognition_date == "2025-01-01"
-    # From that day, as any VAT counted before its payment's entry (design/vat.md).
-    assert _balanced(db_conn, "2025-01-05") == Decimal("10210.00")
-    assert _row(balance_sheet(db_conn, "2025-01-05").assets, "411").balance == Decimal("210.00")
-
-
-@pytest.mark.parametrize("month", range(1, 13))
-def test_the_query_reads_the_same_first_day(db_conn, month):
-    closing = Closing(month)
-    for day in ("2024-01-01", "2024-06-30", "2024-07-01", "2024-12-31", "2025-02-28"):
-        sql = db_conn.execute(f"SELECT {closing.sql_start('d')} FROM (SELECT ? AS d)", (day,))
-        assert sql.fetchone()[0] == closing.start(closing.year_of(day)), (month, day)
-    empty = db_conn.execute(f"SELECT {closing.sql_start('d')} FROM (SELECT NULL AS d)")
-    assert empty.fetchone()[0] is None
+    assert atom.recognition_date == "2025-01-10"
+    # Before the payment, neither the cost nor its VAT is in the books.
+    assert _balanced(db_conn, "2025-01-05") == Decimal("10000.00")
+    assert _row(balance_sheet(db_conn, "2025-01-05").assets, "411") is None
 
 
 def test_before_the_books_follows_the_closing_date(db_conn):
@@ -183,7 +177,7 @@ def test_before_the_books_follows_the_closing_date(db_conn):
 
     assert vat_books_start(db_conn) == "2025-07-01"
     dates = {a.document_id: a.recognition_date for a in vat_expansion_atoms(db_conn)}
-    assert dates == {"june": "2025-07-01", "july": "2025-07-03"}
+    assert dates == {"june": "2025-07-10", "july": "2025-07-03"}
     assert _balanced(db_conn, "2026-06-30") == Decimal("8900.00")
 
 
@@ -224,21 +218,27 @@ def test_an_invoice_of_the_books_keeps_its_own_date(db_conn):
     _balanced(db_conn, "2025-12-31")
 
 
-def test_a_payment_in_a_later_year_still_counts_on_the_first_day(db_conn):
+def test_a_payment_in_a_later_year_carries_the_vat_into_that_year(db_conn):
     _chart(db_conn)
     _entry(db_conn, "2025-01-01", "550", "1109", "10000")
     _paid_invoice(db_conn, "old", "2024-11-05", "2026-03-02", "1000", "210")
     db_conn.commit()
 
-    assert _balanced(db_conn, "2025-12-31") == Decimal("10210.00")
+    assert _balanced(db_conn, "2025-12-31") == Decimal("10000.00")
+    assert _row(balance_sheet(db_conn, "2025-12-31").assets, "411") is None
     assert _balanced(db_conn, "2026-12-31") == Decimal("9000.00")
     first = profit_and_loss(db_conn, "2025-01-01", "2025-12-31").result_before_tax
     second = profit_and_loss(db_conn, "2026-01-01", "2026-12-31").result_before_tax
-    assert (first, second) == (Decimal("210.00"), Decimal("-1210.00"))
+    assert (first, second) == (Decimal("0"), Decimal("-1000.00"))
 
 
 def test_instalments_in_two_years_share_one_rounding(db_conn):
-    """A reverse charge 35 % deductible, paid in 2024 and 2025: one decision, not two."""
+    """A reverse charge 35 % deductible, paid in 2024 and 2025: one decision, not two.
+
+    Each instalment takes what it adds to the rounded running total, in the order of its
+    payment: the two years add up to the invoice's 13.66, and the second payment leaves
+    the first year's share as it was.
+    """
     _chart(db_conn)
     set_vat_deductibility(
         db_conn,
@@ -251,15 +251,23 @@ def test_instalments_in_two_years_share_one_rounding(db_conn):
     _entry(db_conn, "2024-01-01", "550", "1109", "1000")
     _document(db_conn, "rc", "2023-12-05", "100.04", "0", grid="87", rate="0")
     _payment(db_conn, "rc", "2024-03-05", "-50.02")
-    _payment(db_conn, "rc", "2025-03-05", "-50.02")
     db_conn.commit()
 
     def total(*window):
         return sum((a.deductible_vat for a in vat_expansion_atoms(db_conn, *window)), Decimal(0))
 
-    whole = total()
-    assert whole == Decimal("-13.66")
-    assert total("2024-01-01", "2024-12-31") + total("2025-01-01", "2025-12-31") == whole
+    assert total("2024-01-01", "2024-12-31") == Decimal("-6.82")
+    second = _payment(db_conn, "rc", "2025-03-05", "-50.02")
+    db_conn.commit()
+    first_year, second_year = total("2024-01-01", "2024-12-31"), total("2025-01-01", "2025-12-31")
+    assert (first_year, second_year) == (Decimal("-6.82"), Decimal("-6.84"))
+    assert total() == first_year + second_year == Decimal("-13.66")
+    entry = db_conn.execute(
+        "SELECT id FROM journal_entries WHERE bank_transaction_id = ?", (second,)
+    ).fetchone()[0]
+    assert sum(a.deductible_vat for a in vat_expansion_atoms(db_conn, entry_id=entry)) == Decimal(
+        "-6.84"
+    )
     _balanced(db_conn, "2024-12-31")
     _balanced(db_conn, "2025-12-31")
 
@@ -321,29 +329,52 @@ def _lines(conn, year: int) -> dict[str, Decimal]:
     return {r.account_code: r.amount for r in pnl.rows if r.account_code in ("613", "7000")}
 
 
-def test_a_snapshot_frozen_before_the_rule_keeps_the_earlier_form(db_conn, monkeypatch):
+def _cancelling_books(conn):
     """A purchase and a sale before the books, whose VAT cancels out in 411.
 
-    Without the rule their VAT stays outside every year of the books, so 2024 balances
-    and closes with the purchase's gross cost. The rule moves both into 2024: the same
-    total, other lines. A snapshot frozen without it keeps that form, in every year,
-    until its year is reopened.
+    At the document's date their VAT stays outside every year of the books, so 2024
+    balances with the purchase's gross cost; on the payments' dates the purchase's VAT
+    comes into 2024 and the sale's into 2025: other figures, the same balance.
     """
-    _chart(db_conn)
-    _entry(db_conn, "2024-01-01", "550", "1109", "10000")
-    _paid_invoice(db_conn, "buy", "2023-12-10", "2024-02-10", "1000", "210")
-    _document(db_conn, "sell", "2023-12-12", "1000", "210", kind="sale_invoice", grid="03")
-    _payment(db_conn, "sell", "2025-02-10", "1210", account="7000")
-    db_conn.commit()
-    # Closed as a release without the rule would have closed it.
+    _chart(conn)
+    _entry(conn, "2024-01-01", "550", "1109", "10000")
+    _paid_invoice(conn, "buy", "2023-12-10", "2024-02-10", "1000", "210")
+    _document(conn, "sell", "2023-12-12", "1000", "210", kind="sale_invoice", grid="03")
+    _payment(conn, "sell", "2025-02-10", "1210", account="7000")
+    conn.commit()
+
+
+def _close_as(conn, monkeypatch, year: int, closed_at: str, form: str, recorded=None) -> None:
+    """Close ``year`` as a release computing that VAT in ``form`` would have, at ``closed_at``.
+
+    ``recorded`` is what that release wrote in the snapshot (nothing before #109; true or
+    false as #109 merged).
+    """
     import komptine.year_close as year_close
 
-    monkeypatch.setattr(year_close, "vat_before_books_in_books", lambda conn, **_: False)
-    close_year(db_conn, 2024, closed_by="test", force_warnings=True)
-    db_conn.commit()
+    forced = [{"year": year, "form": form, "rank": 0}]
+    monkeypatch.setattr(year_close, "vat_before_books_forms", lambda snaps: forced)
+    close_year(conn, year, closed_by="test", force_warnings=True)
     monkeypatch.undo()
+    conn.execute(
+        "UPDATE year_snapshots SET closed_at = ?, metadata_json = "
+        "json_remove(metadata_json, '$.' || ?) WHERE year = ? AND superseded_at IS NULL",
+        (closed_at, VAT_BEFORE_BOOKS_KEY, year),
+    )
+    if recorded is not None:
+        conn.execute(
+            "UPDATE year_snapshots SET metadata_json = json_set(metadata_json, '$.' || ?, json(?))"
+            " WHERE year = ? AND superseded_at IS NULL",
+            (VAT_BEFORE_BOOKS_KEY, json.dumps(recorded), year),
+        )
+    conn.commit()
 
-    assert not vat_before_books_in_books(db_conn)
+
+def test_a_snapshot_closed_before_the_payment_date_keeps_the_document_date(db_conn, monkeypatch):
+    _cancelling_books(db_conn)
+    _close_as(db_conn, monkeypatch, 2024, "2026-03-01T10:00:00+00:00", "document")
+
+    assert vat_before_books_in_force(db_conn) == "document"
     assert {a.recognition_date for a in vat_expansion_atoms(db_conn)} == {
         "2023-12-10",
         "2023-12-12",
@@ -352,18 +383,98 @@ def test_a_snapshot_frozen_before_the_rule_keeps_the_earlier_form(db_conn, monke
     assert _lines(db_conn, 2024) == {"613": Decimal("1210.00")}
     assert integrity_check(db_conn, 2024)["is_clean"]
 
-    reopen_year(db_conn, 2024, reopened_by="test", reason="close it with the rule")
+    reopen_year(db_conn, 2024, reopened_by="test", reason="close it with the payment's date")
     db_conn.commit()
-    assert vat_before_books_in_books(db_conn)
-    assert _balanced(db_conn, "2024-12-31") == Decimal("8790.00")
-    assert _lines(db_conn, 2024) == {"613": Decimal("1000.00"), "7000": Decimal("-210.00")}
+    assert vat_before_books_in_force(db_conn) == "payment"
+    assert _balanced(db_conn, "2024-12-31") == Decimal("9000.00")
+    assert _lines(db_conn, 2024) == {"613": Decimal("1000.00")}
     close_year(db_conn, 2024, closed_by="test", force_warnings=True)
     db_conn.commit()
     meta = db_conn.execute(
         "SELECT metadata_json FROM year_snapshots WHERE year = 2024 AND superseded_at IS NULL"
     ).fetchone()[0]
-    assert f'"{VAT_BEFORE_BOOKS_KEY}": true' in meta
+    assert f'"{VAT_BEFORE_BOOKS_KEY}":"payment"' in meta.replace(" ", "")
     assert integrity_check(db_conn, 2024)["is_clean"]
+
+
+def test_a_snapshot_closed_with_the_payment_date_keeps_it(db_conn, monkeypatch):
+    """Closed once #106 reached master, with nothing recorded: read by its time."""
+    _cancelling_books(db_conn)
+    _close_as(db_conn, monkeypatch, 2024, "2027-01-02T15:00:00+00:00", "payment")
+
+    assert vat_before_books_in_force(db_conn) == "payment"
+    assert _balanced(db_conn, "2024-12-31") == Decimal("9000.00")
+    assert integrity_check(db_conn, 2024)["is_clean"]
+
+
+def test_a_snapshot_closed_in_the_second_the_payment_date_came_keeps_the_document_date(
+    db_conn, monkeypatch
+):
+    _cancelling_books(db_conn)
+    same_second = VAT_BEFORE_BOOKS_PAYMENT_SINCE.replace("+00:00", ".600+00:00")
+    _close_as(db_conn, monkeypatch, 2024, same_second, "document")
+
+    assert vat_before_books_in_force(db_conn) == "document"
+    assert integrity_check(db_conn, 2024)["is_clean"]
+
+
+def test_a_snapshot_closed_as_109_merged_keeps_the_books_first_day(db_conn, monkeypatch):
+    """#109 merged with the books' first day and recorded it as true."""
+    _chart(db_conn)
+    _entry(db_conn, "2025-01-01", "550", "1109", "10000")
+    _paid_invoice(db_conn, "old", "2024-11-05", "2026-03-02", "1000", "210")
+    db_conn.commit()
+    _close_as(db_conn, monkeypatch, 2025, "2027-01-02T16:00:00+00:00", "first_day", recorded=True)
+
+    assert vat_before_books_in_force(db_conn) == "first_day"
+    [atom] = vat_expansion_atoms(db_conn)
+    assert atom.recognition_date == "2025-01-01"
+    # The VAT slice in 2025, its cost with the 2026 payment, as frozen.
+    assert _balanced(db_conn, "2025-12-31") == Decimal("10210.00")
+    assert integrity_check(db_conn, 2025)["is_clean"]
+
+
+def test_the_recorded_forms_read_as_written():
+    def form(recorded):
+        return vat_before_books_form(CurrentSnapshot(2025, {VAT_BEFORE_BOOKS_KEY: recorded}, None))
+
+    assert [form(v) for v in (True, False, "payment", "document")] == [
+        "first_day",
+        "document",
+        "payment",
+        "document",
+    ]
+
+
+def test_the_last_close_decides_between_two_forms(db_conn):
+    _books_with_a_december_invoice(db_conn)
+    early = CurrentSnapshot(2025, {}, "2026-02-01T00:00:00+00:00")
+    late = CurrentSnapshot(2026, {VAT_BEFORE_BOOKS_KEY: "payment"}, "2027-02-01T00:00:00+00:00")
+    assert vat_before_books_in_force(db_conn, snapshots=[early, late]) == "payment"
+    early_late = CurrentSnapshot(
+        2025, {VAT_BEFORE_BOOKS_KEY: "document"}, "2027-03-01T00:00:00+00:00"
+    )
+    assert vat_before_books_in_force(db_conn, snapshots=[early_late, late]) == "document"
+    assert [f["form"] for f in vat_before_books_forms([late, early_late])] == [
+        "payment",
+        "document",
+    ]
+
+
+def test_a_snapshot_of_a_year_before_the_books_decides_nothing(db_conn):
+    """An empty year closed long ago, before the books' first entry."""
+    _books_with_a_december_invoice(db_conn)
+    db_conn.execute(
+        "INSERT INTO year_snapshots (year, closed_at, balance_sheet_json, pnl_json, "
+        "trial_balance_json, vat_snapshots_json, metadata_json) "
+        "VALUES (2023, '2024-02-01T00:00:00+00:00', '{}', '{}', '[]', '[]', '{}')"
+    )
+    db_conn.commit()
+
+    assert vat_before_books_in_force(db_conn) == "payment"
+    [atom] = vat_expansion_atoms(db_conn)
+    assert atom.recognition_date == "2025-01-10"
+    assert _balanced(db_conn, "2025-12-31") == Decimal("9000.00")
 
 
 def test_a_locked_year_before_the_books_still_holds_its_payment(db_conn):

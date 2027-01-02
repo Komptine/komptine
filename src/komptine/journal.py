@@ -1765,8 +1765,8 @@ class VatExpansionAtom:
     deductibility cap.  ``recognition_date`` is the accrual date the aggregate
     keys the atom on: the document date (direct allocations), the target
     entry's date (implied VAT) or the link's ``vat_date``
-    (entry_document_links), and the books' first day where that date is before
-    them (:func:`vat_books_start`).  ``entry_date`` is the gross line's own posting
+    (entry_document_links), and the entry's own date where that date is before
+    the books (:func:`vat_books_start`).  ``entry_date`` is the gross line's own posting
     date — when the two fall in different report windows the ledger shows the
     atom as a standalone adjustment row instead of netting it into the line.
     """
@@ -1899,10 +1899,11 @@ def vat_books_start(conn: Connection) -> str | None:
     (``reports.balance_sheet``). A document dated before that day (an invoice to the
     company in formation, a supplier's last invoice before the opening) has no year of
     the books to hold its VAT, while the 411 balance would hold it: the balance sheet
-    was out by that VAT. Its VAT is counted on this day, in the first year
-    (:func:`_vat_expansion_rows`, which computes the same day in its query); the VAT
-    return still dates it by the invoice. While a current snapshot was frozen with the
-    earlier form, every year keeps it (``year_close.vat_before_books_in_books``).
+    was out by that VAT. Its VAT is counted on the date of the entry that pays or links
+    it, with the cost it is taken off (:func:`_vat_expansion_rows`, which reads the same
+    first exercise in its query); the VAT return still dates it by the invoice. While
+    the current snapshots of the books counted it otherwise (the document's date, or the
+    books' first day), every year keeps their form (``year_close.vat_before_books_in_force``).
     """
     first = conn.execute("SELECT MIN(entry_date) AS d FROM journal_entries").fetchone()["d"]
     if first is None:
@@ -1920,13 +1921,16 @@ def _vat_expansion_rows(
     *,
     vat_line_ids: list[int] | None = None,
     owner_account: str | None | object = _UNSET,
-    before_books: Closing | None = None,
+    closing: Closing | None = None,
+    before_books_forms: list[dict] | None = None,
 ) -> list[Row]:
     """Fetch the selected postings or the instalments of selected invoices.
 
-    ``before_books`` is the company's closing date when the VAT of a document dated
-    before the books is counted on their first day (:func:`vat_books_start`); None
-    keeps the earlier form, the document's own date.
+    ``closing`` is the company's closing date, which dates the books' first exercise
+    (:func:`vat_books_start`); without it a date before the books is kept as it is.
+    ``before_books_forms`` are the current snapshots' forms
+    (``year_close.vat_before_books_forms``), from which the query takes the one in
+    force (``year_close.vat_before_books_in_force``).
     """
     base_where = "WHERE 1=1"
     base_params = entry_ids or vat_line_ids or []
@@ -1954,10 +1958,10 @@ def _vat_expansion_rows(
     # reconcile (gross-vs-VAT period skew). Accepted trade-off.
     #
     # A date before the books has no year of the books to be counted in
-    # (:func:`vat_books_start`): that VAT is counted on the books' first day, the
-    # same day for every instalment of the invoice. The rules (the account's
+    # (:func:`vat_books_start`): that VAT is counted on the date of the entry that
+    # pays or links the document, with its cost. The rules (the account's
     # deductibility, the company's VAT status) still read the document's own date,
-    # ``rule_date``.
+    # ``rule_date``, and so does the rounding of a reverse charge's instalments.
     def _date_clause(date_col: str) -> tuple[str, list]:
         clause = ""
         p: list = []
@@ -1969,20 +1973,28 @@ def _vat_expansion_rows(
             p.append(to_date)
         return clause, p
 
-    # vat_books_start's day, computed in this query rather than read apart.
+    # vat_books_start's exercise and year_close.vat_before_books_in_force, read in
+    # this query rather than apart.
+    first_year = closing.sql_year("MIN(entry_date)") if closing else "NULL"
+    start = closing.sql_start("MIN(entry_date)") if closing else "NULL"
     books_sql = (
-        f"SELECT {before_books.sql_start('MIN(entry_date)')} AS start FROM journal_entries"
-        if before_books is not None
-        else "SELECT NULL AS start"
+        "SELECT f.first_year, f.start, COALESCE((SELECT json_extract(j.value, '$.form') "
+        "FROM json_each(?) j WHERE json_extract(j.value, '$.year') >= f.first_year "
+        "ORDER BY json_extract(j.value, '$.rank') DESC LIMIT 1), 'payment') AS form "
+        f"FROM (SELECT {first_year} AS first_year, {start} AS start FROM journal_entries) f"
     )
-    direct_day = (
-        "CASE WHEN d.document_date < (SELECT start FROM books) "
-        "THEN (SELECT start FROM books) ELSE d.document_date END"
-    )
-    edl_day = (
-        "CASE WHEN edl.vat_date < (SELECT start FROM books) "
-        "THEN (SELECT start FROM books) ELSE edl.vat_date END"
-    )
+    year_of = closing.sql_year if closing else (lambda column: "NULL")
+
+    def _moved(column: str) -> str:
+        return (
+            f"CASE WHEN {year_of(column)} < (SELECT first_year FROM books) "
+            "THEN CASE (SELECT form FROM books) WHEN 'payment' THEN je.entry_date "
+            f"WHEN 'first_day' THEN (SELECT start FROM books) ELSE {column} END "
+            f"ELSE {column} END"
+        )
+
+    direct_day = _moved("d.document_date")
+    edl_day = _moved("edl.vat_date")
     direct_clause, direct_params = _date_clause(direct_day)
     implied_clause, implied_params = _date_clause("je.entry_date")
     edl_clause, edl_params = _date_clause(edl_day)
@@ -2079,7 +2091,8 @@ def _vat_expansion_rows(
         f"{base_where}{edl_clause} "
         f"AND {od_account_clause}"
         ")",
-        base_params
+        [json.dumps(before_books_forms or [])]
+        + base_params
         + direct_params
         + direct_payroll_params
         + base_params
@@ -2088,6 +2101,71 @@ def _vat_expansion_rows(
         + base_params
         + edl_params,
     ).fetchall()
+
+
+def _atom_row_key(row) -> tuple:
+    """What tells one resolver row from another: the posting, the document and its line."""
+    return (
+        row["entry_id"],
+        row["line_id"],
+        row["document_id"],
+        row["dvl_id"],
+        row["implied_entry"],
+    )
+
+
+def _shared_reverse_charge(items: list, rate: Decimal) -> list[Decimal]:
+    """The unrecovered self-assessed VAT of instalments counted on one day, in ``items`` order.
+
+    One rounding decision for the VAT line: the total is rounded once and its cents go
+    to the instalments the rounding shorted most. Sorts ``items`` in place: the input
+    order can differ between a full scan and a selected entry.
+    """
+    items.sort(key=lambda item: (item[0]["entry_id"], item[0]["line_id"]))
+    cent = Decimal("0.01")
+    total_base = sum((b.quantize(cent) for _r, b in items), _ZERO)
+    due = (total_base * Decimal("0.21")).quantize(cent)
+    target_vat = due - (due * rate).quantize(cent)
+    exact_vats = [b * Decimal("0.21") * (_ONE - rate) for _r, b in items]
+    rounded_vats = [v.quantize(cent) for v in exact_vats]
+    diff_cents = int((target_vat - sum(rounded_vats, _ZERO)) * 100)
+    if diff_cents != 0:
+        step = cent if diff_cents > 0 else -cent
+        order = sorted(
+            range(len(items)),
+            key=lambda i: (
+                (exact_vats[i] - rounded_vats[i], -i)
+                if diff_cents > 0
+                else (rounded_vats[i] - exact_vats[i], -i)
+            ),
+            reverse=True,
+        )
+        for idx in order[: abs(diff_cents)]:
+            rounded_vats[idx] += step
+    return rounded_vats
+
+
+def _cumulative_reverse_charge(items: list, rate: Decimal) -> list[Decimal]:
+    """The same for instalments counted on different days, in ``items`` order.
+
+    Each instalment, in the order of its day, takes what it adds to the rounded total
+    of the instalments up to it. Every report window then reads the same shares, they
+    add up to the line's single rounding, and a later instalment never changes an
+    earlier one, which a closed year may hold. Sorts ``items`` in place.
+    """
+    items.sort(
+        key=lambda item: (item[0]["recognition_date"], item[0]["entry_id"], item[0]["line_id"])
+    )
+    cent = Decimal("0.01")
+    shares: list[Decimal] = []
+    running = done = _ZERO
+    for _row, base in items:
+        running += base.quantize(cent)
+        due = (running * Decimal("0.21")).quantize(cent)
+        target = due - (due * rate).quantize(cent)
+        shares.append(target - done)
+        done = target
+    return shares
 
 
 def _vat_expansion_atoms(
@@ -2100,26 +2178,20 @@ def _vat_expansion_atoms(
     policy=None,
 ) -> list[VatExpansionAtom]:
     from komptine.year_close import (
-        current_snapshot_metadata,
+        current_snapshots,
         legacy_credit_note_years,
-        vat_before_books_in_books,
+        vat_before_books_forms,
     )
 
     if policy is None:
         policy = load_company_vat_policy(conn)
     owner = policy.owner_account
     # One read of the snapshots answers both rules they keep an earlier form of.
-    snapshots = current_snapshot_metadata(conn)
+    snapshots = current_snapshots(conn)
     closing = load_closing(conn)
-    before_books = closing if vat_before_books_in_books(conn, metadata=snapshots) else None
+    dated = {"closing": closing, "before_books_forms": vat_before_books_forms(snapshots)}
     rows = _vat_expansion_rows(
-        conn,
-        from_date,
-        to_date,
-        exclude_ouv,
-        entry_ids,
-        owner_account=owner,
-        before_books=before_books,
+        conn, from_date, to_date, exclude_ouv, entry_ids, owner_account=owner, **dated
     )
     if not rows:
         return []
@@ -2131,7 +2203,7 @@ def _vat_expansion_atoms(
     selected = set(entry_ids or [])
     if selected and (not policy.always_deductible or vat_overrides):
         lines = {
-            (row["dvl_id"], row["recognition_date"])
+            (row["dvl_id"], row["rule_date"])
             for row in rows
             if row["implied_entry"] is None
             and row["document_type"] in _PURCHASE_TYPES
@@ -2152,18 +2224,55 @@ def _vat_expansion_atoms(
                 None,
                 vat_line_ids=line_ids,
                 owner_account=owner,
-                before_books=before_books,
+                **dated,
             )
             extra = [
                 r
                 for r in siblings
-                if r["entry_id"] not in selected and (r["dvl_id"], r["recognition_date"]) in lines
+                if r["entry_id"] not in selected and (r["dvl_id"], r["rule_date"]) in lines
             ]
             for batch in _batched(sorted({r["entry_id"] for r in extra})):
                 weights.update(_split_entry_document_weights(conn, batch, owner_account=owner))
             rows.extend(extra)
 
-    legacy_years = legacy_credit_note_years(conn, metadata=snapshots)
+    # A reverse charge dated before the books is counted on each instalment's payment
+    # date, so its instalments can fall in different report windows. Their rounding is
+    # decided over all of them, whatever the window (below): the others are read too,
+    # for that decision only.
+    seen = {_atom_row_key(r) for r in rows}
+    moved = sorted(
+        {
+            r["dvl_id"]
+            for r in rows
+            if r["implied_entry"] is None
+            and r["recognition_date"] != r["rule_date"]
+            and r["document_type"] in _PURCHASE_TYPES
+            and r["vat_grid_code"] in AUTOLIQUIDATION_GRIDS
+        }
+    )
+    context: set[tuple] = set()
+    for line_ids in _batched(moved, _ID_BATCH // 3):
+        others = [
+            r
+            for r in _vat_expansion_rows(
+                conn,
+                None,
+                None,
+                exclude_ouv,
+                None,
+                vat_line_ids=line_ids,
+                owner_account=owner,
+                **dated,
+            )
+            if _atom_row_key(r) not in seen
+        ]
+        for batch in _batched(sorted({r["entry_id"] for r in others})):
+            weights.update(_split_entry_document_weights(conn, batch, owner_account=owner))
+        context.update(_atom_row_key(r) for r in others)
+        seen.update(_atom_row_key(r) for r in others)
+        rows.extend(others)
+
+    legacy_years = legacy_credit_note_years(conn, snapshots=snapshots)
     # Mixed credit notes (positive credited subtotals + negative charged subtotals)
     # on a gross split entry (lines on both sides, e.g. Dr 600 121.00 for goods and
     # Cr 416 150.00 for a returned deposit) attribute each subtotal strictly to the
@@ -2256,9 +2365,11 @@ def _vat_expansion_atoms(
             )
         ):
             raw_base = signed_base * proportion * weight
-            key = (row["dvl_id"], row["recognition_date"], row["implied_entry"], deductibility)
+            key = (row["dvl_id"], row["rule_date"], row["implied_entry"], deductibility)
             rc_groups.setdefault(key, []).append((row, raw_base))
             continue
+        if context and _atom_row_key(row) in context:
+            continue  # read for a reverse charge's rounding only
 
         vat = (signed_vat * proportion * weight).quantize(Decimal("0.01"))
         deductible_vat = (vat * deductibility).quantize(Decimal("0.01"))
@@ -2289,30 +2400,14 @@ def _vat_expansion_atoms(
         )
 
     for (_line, _day, _implied, rate), items in rc_groups.items():
-        # The input order can differ between a full scan and a selected entry.
-        items.sort(key=lambda item: (item[0]["entry_id"], item[0]["line_id"]))
-        cent = Decimal("0.01")
-        total_base = sum((b.quantize(cent) for _r, b in items), _ZERO)
-        due = (total_base * Decimal("0.21")).quantize(cent)
-        target_vat = due - (due * rate).quantize(cent)
-        exact_vats = [b * Decimal("0.21") * (_ONE - rate) for _r, b in items]
-        rounded_vats = [v.quantize(cent) for v in exact_vats]
-        diff_cents = int((target_vat - sum(rounded_vats, _ZERO)) * 100)
-        if diff_cents != 0:
-            step = cent if diff_cents > 0 else -cent
-            order = sorted(
-                range(len(items)),
-                key=lambda i: (
-                    (exact_vats[i] - rounded_vats[i], -i)
-                    if diff_cents > 0
-                    else (rounded_vats[i] - exact_vats[i], -i)
-                ),
-                reverse=True,
-            )
-            for idx in order[: abs(diff_cents)]:
-                rounded_vats[idx] += step
+        if len({row["recognition_date"] for row, _b in items}) > 1:
+            rounded_vats = _cumulative_reverse_charge(items, rate)
+        else:
+            rounded_vats = _shared_reverse_charge(items, rate)
         for (row, _raw_base), rc_vat_due in zip(items, rounded_vats, strict=True):
             if rc_vat_due == _ZERO or (selected and row["entry_id"] not in selected):
+                continue
+            if context and _atom_row_key(row) in context:
                 continue
             debit = Decimal(row["debit"])
             is_debit = debit > _ZERO
@@ -2332,7 +2427,6 @@ def _vat_expansion_atoms(
                     line_gross=debit if is_debit else Decimal(row["credit"]),
                 )
             )
-
     # The fixed-asset register's recoverable_vat_override governs its own
     # booking lines (see _register_override_lines): the stated figure replaces
     # the computed netting — 0 drops the line's atoms entirely, a positive
