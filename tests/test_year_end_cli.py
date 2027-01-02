@@ -12,7 +12,8 @@ from click.testing import CliRunner
 from komptine import doctor, open_items, year_end
 from komptine.accounts import add_account
 from komptine.audit import run_audit
-from komptine.matching import add_rule, auto_book_bank_to_account
+from komptine.matching import add_rule, auto_book_bank_to_account, manual_match
+from komptine.year_close import create_accrual
 from tests.test_open_items import _doc, _tx
 
 WHO = ("--username", "agent")
@@ -255,6 +256,20 @@ def test_the_doctor_asks_the_closing_questions_until_they_are_answered(books):
 
     assert doctor._unpaid_at_closing(books, 2025) == []
     assert doctor._year_end_answers(books, 2025) == []
+
+
+def test_the_doctor_takes_an_accrual_for_an_answer(books):
+    _doc(books, "s1", "sale_invoice", 1, "2025-12-10", "5445.00")
+    tx = _tx(books, "2026-01-15", "5445.00", 1)
+    auto_book_bank_to_account(books, year=2026)
+    manual_match(books, tx, "s1", username="agent")
+    add_account(books, "491", "Accrued income", "asset")
+    books.commit()
+    assert [d.document_id for d in doctor._unpaid_at_closing(books, 2025)] == ["s1"]
+
+    create_accrual(books, tx, "backward", Decimal("100"), username="agent", reason="a sale of 2025")
+
+    assert doctor._unpaid_at_closing(books, 2025) == []
 
 
 def test_a_closed_year_is_asked_nothing(books):

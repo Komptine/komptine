@@ -39,6 +39,37 @@ in an open year too, and before anything is unmatched: a settlement never carrie
 the link would be left reading nothing. The match stays, and the cost or income is moved to the
 year with an accrual.
 
+**A payment whose accrual brings it into the exercise is not converted.** The accrual's entry on
+the closing date already holds the exercise's share of what that payment pays
+(`design/core-principles.md`), and a closing entry on top would count it twice. So
+`unpaid_at_closing` takes what the payment pays as covered, whatever the percentage:
+`book_unpaid` books the rest of the invoice, if any, and the doctor asks nothing more. The balance
+sheet then shows what the accrual moved, on 492 (491 for a sale), and nothing on the trade account.
+
+An accrual moves the lines of **its P&L account** only, so it covers each invoice of the payment
+for the share of it those lines carry, as the VAT expansion apportions it
+(`open_items.AccrualCover`, from `journal.expansion_document_shares`). A payment booked on one
+account is covered in full. One January payment of two December invoices, A on 6120 (1,000 +
+210) and B on 6110 (500 + 105), accrued on 6120 alone, covers A and none of B: B stays on the
+list, with the reason, and is never booked unpaid or converted (the accrual holds the movement).
+The way out is a second accrual on the same movement for 6110 (one accrual per movement,
+direction **and P&L account**): each moves its own lines and the VAT that comes off them, so
+nothing moves twice, and the first exercise holds 1,500 and the next 0. The fee of a payout,
+accrued alone, likewise covers nothing of the sale. Where the amounts bind no invoice to a line
+(the apportionment then spreads each invoice over the lines pro rata), an accrual of one line
+covers a part of each: each stays on the list until every line is accrued, or the accrual is
+deleted. The same gap fails the « Accrual drift » audit on that accrual
+(`year_close.accrual_drift_audit`), which a payment covered in full never does.
+
+Converting only B's share into a settlement is not done: a movement either pays documents on the
+result or settles open items (`settle`), and a trade-account line on an entry that carries
+matches would take its share of their VAT. A movement that settles an invoice booked unpaid takes
+no accrual either: it sits on the trade account, and its invoice is in the year already.
+
+An accrual that leads to another exercise covers nothing here, and it takes its amount off the
+payment's entry on the result. Until it is deleted, `book_unpaid` leaves the invoice with that
+reason, and `settle` refuses the movement.
+
 A payment that pays two invoices unpaid at the closing date is converted for both or for
 neither: a settled movement carries no match, so it cannot stay matched to the one and settle
 the other. When only one of them is booked in the run (the other not named, or blocked), both

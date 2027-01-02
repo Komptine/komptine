@@ -144,7 +144,7 @@
       ⚠ {{ _("{n} accrual(s) drifted from the underlying transaction", n=accrual_drift|length) }}
     </div>
     <p style="color:var(--ink-2);font-size:12px;margin:0 0 10px">
-      {{ _("The deferred amount is frozen at creation time, but the bank transaction's net P&L base has since changed (a document was matched or unmatched). Delete and recreate each flagged accrual to realign it.") }}
+      {{ _("The deferred amount is frozen at creation time and no longer fits the bank transaction: a document was matched or unmatched since, or the accrual left out VAT already taken off in the other year. Delete and recreate each flagged accrual to realign it. An accrual whose payment also pays an invoice of the year on another account is flagged too: accrue that account as well.") }}
     </p>
     <table class="ledger-table" style="font-size:12px">
       <thead>
@@ -692,6 +692,7 @@ var T = {
   direction: {{ _("Direction: {direction}", direction="{direction}") | tojson }},
   percentage: {{ _("Percentage: {percentage}%", percentage="{percentage}") | tojson }},
   deferredAmount: {{ _("Deferred amount: {amount}", amount="{amount}") | tojson }},
+  vatOtherYear: {{ _("of which VAT already taken off in the other year: {amount}", amount="{amount}") | tojson }},
   pnlAccount: {{ _("P&L account: {account}", account="{account}") | tojson }},
   accrualAccount: {{ _("Accrual account: {account}", account="{account}") | tojson }},
   sourceEntry: {{ _("Source entry: {date}", date="{date}") | tojson }},
@@ -863,6 +864,7 @@ function createAccrual() {
       fillMsg(T.txDate, {date: p.tx_date}) + '  ' + fillMsg(T.amount, {amount: p.tx_amount}) + '\n' +
       fillMsg(T.direction, {direction: p.direction}) + '  ' + fillMsg(T.percentage, {percentage: p.percentage}) + '\n' +
       fillMsg(T.deferredAmount, {amount: p.deferred_amount}) + '\n' +
+      (Number(p.vat_other_year) ? '  ' + fillMsg(T.vatOtherYear, {amount: p.vat_other_year}) + '\n' : '') +
       fillMsg(T.pnlAccount, {account: p.pnl_account}) + '\n' +
       fillMsg(T.accrualAccount, {account: p.accrual_account}) + '\n' +
       fillMsg(T.sourceEntry, {date: p.source_date}) + '\n' +

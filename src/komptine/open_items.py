@@ -34,6 +34,7 @@ RECEIVABLE = "400"
 PAYABLE = "440"
 _CENT = Decimal("0.01")
 _ZERO = Decimal("0")
+_ONE = Decimal("1")
 
 #: document type -> (its trade account, the side an invoice of that type puts on it)
 _SIDES = {
@@ -400,6 +401,129 @@ def _booked_account(conn: Connection, bank_tx_id: int) -> str | None:
     return codes[0] if len(codes) == 1 else ", ".join(codes)
 
 
+@dataclass(frozen=True)
+class AccrualCover:
+    """What the accruals of a later payment into the closing date cover of one invoice.
+
+    An accrual moves the lines of its P&L account, and the VAT that comes off them
+    (``year_close._accrual_amounts``). It covers each invoice of the payment for the
+    share of it those lines carry, as the VAT expansion apportions it
+    (``journal.expansion_document_shares``): a payment booked on one account is
+    covered in full, one of several invoices on several accounts only where an
+    accrual moves their account. The percentage plays no part: it says which year
+    the cost is for, and the accrual is the closing date's answer for that share
+    either way. Booked unpaid on top, its cost and its VAT would count twice.
+    """
+
+    bank_transaction_id: int
+    document_id: str
+    document_number: str
+    #: The accruals of the payment that end on the closing date, and their accounts.
+    accruals: tuple[int, ...]
+    moved: tuple[str, ...]
+    #: What the match leaves in the next exercise, and the accounts it is on there.
+    left: Decimal
+    left_on: tuple[str, ...]
+
+    @property
+    def reason(self) -> str:
+        """Why the invoice stays on the unpaid list, and the two ways out."""
+        ids = ", ".join(str(i) for i in self.accruals)
+        on = ", ".join(self.left_on)
+        return (
+            f"its payment (movement {self.bank_transaction_id}) carries accrual {ids}, which"
+            f" moves {', '.join(self.moved)} only: {self.left} of this invoice stays in the"
+            f" next exercise{f' on {on}' if on else ''}. Accrue {on or 'its account'} too"
+            f" (POST /accruals, one per pnl_account), or delete accrual {ids}"
+        )
+
+
+def _accrual_covers(
+    conn: Connection, start: str, closing: str
+) -> dict[tuple[int, str], AccrualCover]:
+    """``(movement, document)`` → the cover of each match of an invoice of the exercise
+    to a later payment that an accrual brings into it (the accrual's entry on the
+    closing date)."""
+    from komptine.journal import expansion_document_shares
+
+    accrued: dict[int, tuple[list[int], set[str]]] = {}
+    for r in conn.execute(
+        "SELECT a.id, a.bank_transaction_id, a.pnl_account FROM accruals a "
+        "JOIN journal_entries je ON je.id = a.entry_id_target WHERE je.entry_date = ? "
+        "ORDER BY a.id",
+        (closing,),
+    ).fetchall():
+        ids, accounts = accrued.setdefault(r["bank_transaction_id"], ([], set()))
+        ids.append(r["id"])
+        accounts.add(r["pnl_account"])
+    if not accrued:
+        return {}
+    marks = ",".join("?" * len(accrued))
+    entries = {
+        r["bank_transaction_id"]: r["id"]
+        for r in conn.execute(
+            f"SELECT id, bank_transaction_id FROM journal_entries "
+            f"WHERE bank_transaction_id IN ({marks})",
+            list(accrued),
+        ).fetchall()
+    }
+    shares = expansion_document_shares(conn, list(entries.values()))
+    types = ",".join("?" * len(DOCUMENT_TYPES))
+    covers = {}
+    for a in conn.execute(
+        "SELECT a.bank_transaction_id, a.document_id, a.allocated_amount, d.document_number "
+        "FROM allocations a JOIN documents d ON d.id = a.document_id "
+        "JOIN bank_transactions bt ON bt.id = a.bank_transaction_id "
+        f"WHERE {_LIVE} AND d.document_type IN ({types}) "
+        "AND d.document_date >= ? AND d.document_date <= ? AND bt.tx_date > ? "
+        f"AND a.bank_transaction_id IN ({marks}) ORDER BY a.id",
+        (*DOCUMENT_TYPES, start, closing, closing, *accrued),
+    ).fetchall():
+        tx, doc = a["bank_transaction_id"], a["document_id"]
+        ids, moved = accrued[tx]
+        parts = shares.get((entries[tx], doc)) if tx in entries else None
+        if parts is None:
+            # On no line the VAT expansion reads: no accrual moved any of it.
+            share_left = _ONE
+            on = [code for code, _dr, _cr in _booked_lines(conn, tx)]
+        else:
+            share_left = sum((share for share, code in parts if code not in moved), _ZERO)
+            on = [code for _share, code in parts]
+        covers[(tx, doc)] = AccrualCover(
+            bank_transaction_id=tx,
+            document_id=doc,
+            document_number=a["document_number"],
+            accruals=tuple(ids),
+            moved=tuple(sorted(moved)),
+            left=(_money(a["allocated_amount"]) * share_left).quantize(_CENT),
+            left_on=tuple(code for code in dict.fromkeys(on) if code not in moved),
+        )
+    return covers
+
+
+def accrual_gaps(conn: Connection, year: int) -> list[AccrualCover]:
+    """The invoices of the exercise ending in ``year`` that a later payment pays partly
+    outside the accounts its accruals into the closing date move.
+
+    :func:`unpaid_at_closing` leaves each of them on the list with that reason;
+    ``year_close.accrual_drift_audit`` reports it on the accruals.
+    """
+    start, closing = closing_span(conn, year)
+    return [c for c in _accrual_covers(conn, start, closing).values() if c.left >= _CENT]
+
+
+def _accrual_hold(conn: Connection, bank_tx_id: int) -> str | None:
+    """What to undo before the entry of ``bank_tx_id`` leaves the result, if it carries an accrual.
+
+    The accrual takes its amount off that entry: moved to a trade account, the
+    entry would leave the accrual to count the cost or the income a second time.
+    """
+    row = conn.execute(
+        "SELECT id FROM accruals WHERE bank_transaction_id = ? ORDER BY id", (bank_tx_id,)
+    ).fetchone()
+    return None if row is None else f"carries accrual {row['id']}: delete that accrual first"
+
+
 def _payment_blocker(
     conn: Connection,
     bank_tx_id: int,
@@ -424,6 +548,9 @@ def _payment_blocker(
     protected = _entry_protected_reason(conn, bank_tx_id)
     if protected:
         return f"the entry of its payment (movement {bank_tx_id}) is {protected}"
+    accrual = _accrual_hold(conn, bank_tx_id)
+    if accrual:
+        return f"its payment (movement {bank_tx_id}) {accrual}"
     if conn.execute(
         "SELECT 1 FROM fixed_assets WHERE bank_transaction_id = ? AND is_void = 0", (bank_tx_id,)
     ).fetchone():
@@ -493,7 +620,11 @@ def unpaid_at_closing(
     An invoice or credit note dated in the exercise counts for what no payment made
     by the closing date and no entry covers. A payment made after the closing date
     does not pay it at that date, even when it is already matched: those are listed
-    in ``later_payments`` and :func:`book_unpaid` turns them into settlements.
+    in ``later_payments`` and :func:`book_unpaid` turns them into settlements. Except
+    a payment whose accrual brings its cost or income into this exercise: the entry
+    of the accrual, on the closing date, covers what it pays on the account it moves
+    (:class:`AccrualCover`). What it pays on another account stays a later payment,
+    and the invoice stays on the list with that reason.
     ``accounts`` maps a document id to the account its closing entry takes, where
     komptine finds none itself or the caller knows better.
     """
@@ -522,6 +653,8 @@ def unpaid_at_closing(
     )
     paid: dict[str, Decimal] = defaultdict(Decimal)
     later: dict[str, list[LaterPayment]] = defaultdict(list)
+    covers = _accrual_covers(conn, start, closing)
+    gaps: dict[str, list[AccrualCover]] = defaultdict(list)
     for a in conn.execute(
         "SELECT a.id, a.document_id, a.bank_transaction_id, a.allocated_amount, bt.tx_date "
         "FROM allocations a JOIN bank_transactions bt ON bt.id = a.bank_transaction_id "
@@ -531,10 +664,19 @@ def unpaid_at_closing(
         amount = _money(a["allocated_amount"])
         if a["tx_date"] <= closing:
             paid[a["document_id"]] += amount
-        else:
-            later[a["document_id"]].append(
-                LaterPayment(a["id"], a["bank_transaction_id"], a["tx_date"], amount)
-            )
+            continue
+        cover = covers.get((a["bank_transaction_id"], a["document_id"]))
+        if cover is not None:
+            # The accrual's entry on the closing date holds what it covers; the rest of
+            # the match stays a later payment that cannot be converted (the accrual).
+            paid[a["document_id"]] += amount - cover.left
+            if cover.left < _CENT:
+                continue
+            gaps[a["document_id"]].append(cover)
+            amount = cover.left
+        later[a["document_id"]].append(
+            LaterPayment(a["id"], a["bank_transaction_id"], a["tx_date"], amount)
+        )
     for link in conn.execute(
         f"SELECT document_id, allocated_amount FROM entry_document_links "
         f"WHERE document_id IN ({in_span})",
@@ -632,6 +774,10 @@ def unpaid_at_closing(
                 f"in {d['currency']}: a non-EUR amount is valued from the position register,"
                 " book it by hand"
             )
+        elif gaps[d["id"]]:
+            # Never silently covered, never converted: the human accrues the rest or
+            # takes the accrual back.
+            blocker = gaps[d["id"]][0].reason
         elif unpreserved_split_blocker is not None:
             blocker = unpreserved_split_blocker
         elif account is None:
@@ -1084,6 +1230,9 @@ def settle(
                 f"Bank transaction {bank_tx_id}: its entry is {protected}; it cannot move to"
                 f" {item.account_code}"
             )
+        accrual = _accrual_hold(conn, bank_tx_id)
+        if accrual:
+            raise ValidationError(f"Bank transaction {bank_tx_id} {accrual}")
         if conn.execute(
             "SELECT 1 FROM fixed_assets WHERE bank_transaction_id = ? AND is_void = 0",
             (bank_tx_id,),
