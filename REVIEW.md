@@ -15,7 +15,7 @@ request after the one that makes it.
 - Read `CLAUDE.md` (binding rules) and, for the area touched, the reference file it points to
   (`design/schema.md`, `design/modules.md`, `design/api-surface.md`, the `design/*.md` topic).
 - Review the diff (`gh pr diff`), not the whole repository. Read surrounding code when a change
-  depends on it.
+  depends on it. A defect fix depends on every caller of the rule it names: read them.
 
 ## What to check, most important first
 
@@ -42,6 +42,10 @@ pattern cannot:
   `vat_expansion_atoms` resolver) hold.
 - Filed years stay as filed: no change that silently moves the figures of a BNB- or
   BizTax-filed year.
+- A defect fix holds the rule, not only the example (`CONTRIBUTING.md`, « Fixing a defect »):
+  its description names the rule, the ways into it and the existing databases it examined. Try
+  another way in and an older database yourself. A description that answers none of it is a
+  finding.
 
 ### 3. Data safety (blocking)
 
@@ -67,6 +71,25 @@ unauthenticated route that reads or writes data, no shell or SQL built from user
 
 One subject per pull request; the simplest change that works; code that reads like its
 surroundings. Say so, briefly — it does not block.
+
+## One thorough review
+
+The aim is one thorough review, one correction and one verification
+(`CONTRIBUTING.md`, « Fixing a defect », is the author's half).
+
+- **The first review is the whole review.** Look for everything then: the other ways into the
+  rule, the databases that already exist, the pull requests open on the same rule. Give every
+  finding at once, not a few per round.
+- **A finding can be replayed**: the steps, and the figures before and after, on synthetic
+  data.
+- **Each finding says what it is**: the defect the pull request set out to fix, a regression
+  it introduces, or a defect that was there before. The last goes to an issue and does not
+  block, unless the fix is unsafe without it.
+- **Say what approval takes**: the conditions the correction must meet.
+- **A later round verifies the answers.** It does not widen the scope without a material
+  reason (a filed year's figure moves, data is lost, client data appears), and says so when it
+  does.
+- **`À approuver`** once those conditions are met and no material regression remains.
 
 ## How to comment
 

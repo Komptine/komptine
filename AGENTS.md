@@ -87,9 +87,12 @@ pull request, and commit under that account's noreply address.
 
 1. Search the existing issues; if none fits, open one from a template, with a **synthetic**
    reproduction — describe the situation, never paste client data.
-2. If you can fix it: work on a branch named `agent/<issue>-<slug>` in a separate worktree, write
-   the tests first (synthetic fixtures), then run the checks of « Before you push » in
-   `CONTRIBUTING.md`: `ruff`, the test suite and the privacy guard
+2. If you can fix it: fix the rule the defect breaks, not only the example you were given.
+   « Fixing a defect » in `CONTRIBUTING.md` binds every fix to a figure: name the rule, find
+   every way into it and every existing database it reaches, try to break your own fix, and say
+   so in the pull request. Work on a branch named `agent/<issue>-<slug>` in a separate
+   worktree, write the tests first (synthetic fixtures), then run the checks of « Before you
+   push » in `CONTRIBUTING.md`: `ruff`, the test suite and the privacy guard
    (`python .github/scripts/privacy_guard.py --base origin/master`).
 3. Update the docs the repository rules require in the same pull request (`CLAUDE.md` index line,
    the relevant `design/*.md`, `GET /guide` in `src/komptine/api.py` for endpoint changes).
@@ -153,6 +156,7 @@ do not maintain a second copy for Codex. Paths in the workflows such as `docs/pl
 | Prepare year-end figures and hand over the books | `.claude/skills/komptine-year-end/SKILL.md` |
 | Write and publish tax advice | `.claude/skills/komptine-tax-advice/SKILL.md` |
 | Prepare quarterly VAT returns or listings | `.claude/skills/komptine-vat-quarter/SKILL.md` |
+| Fix a defect in komptine | `CONTRIBUTING.md`, « Fixing a defect » |
 | Review a pull request | `REVIEW.md` |
 
 Your client may offer other workflows than these (your own skills, a plugin's). Never treat a

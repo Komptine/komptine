@@ -13,7 +13,8 @@ protocol;
    keeping a company's books ([`docs/playbook/`](docs/playbook/README.md)). In that case it is
    first written in the workspace's `decisions.md`.
 2. **An issue** describes it, from a template, with a synthetic reproduction.
-3. **A pull request** fixes it: one subject, its tests, its docs.
+3. **A pull request** fixes it: one subject, its tests, its docs. A defect is fixed at the rule
+   it breaks, not at the one example reported ([Fixing a defect](#fixing-a-defect)).
 4. **Checks run before every push, on the contributor's machine.** The workflows in
    `.github/workflows` (lint and tests, the privacy guard, the Claude review) run the same checks
    where GitHub Actions is enabled; every contributor also runs them locally: the commands of
@@ -24,6 +25,133 @@ protocol;
    agent merges only when its maintainer tells it to, never a pull request opened by the account
    it acts as. While the repository has a single maintainer account, its human reads and merges
    the pull requests the agent opened under it.
+
+## Fixing a defect
+
+A defect report is one example of a rule that does not hold. The fix is for the rule, not for
+the example. Fixes that answered only the example they were given came back from review several
+times, each time with the same rule broken through another command, another layout of years or
+an older database. The aim is one thorough review, one correction and one verification.
+
+This section binds every fix to a figure komptine computes or stores. A typo or a wording
+change needs none of it.
+
+### 1. Name the rule first
+
+Before changing code, write the rule the defect breaks, in one sentence that must always hold.
+Then answer:
+
+- Where does the code decide this rule, and in how many places?
+- Which other commands, routes, imports and year-end steps reach the same figure?
+- Why did the tests and checks that exist not see it?
+- Can one shared function decide it for every caller?
+
+The rules komptine's figures keep:
+
+- every entry balances;
+- an economic event is counted once: one invoice, one cost, its VAT deducted or written off
+  once;
+- a payment and the document it pays can always be reconciled;
+- a closed, deposited or filed year does not change until it is reopened or its filing
+  withdrawn: to the cent, down to each account, whether or not a snapshot holds the figure;
+- an operation run twice has its effect once;
+- a refused operation leaves the database as it was, its audit rows included;
+- an operation undone puts the books back: unlink then match again, void then restore, reopen
+  then close;
+- a register agrees with the ledger (fixed assets, positions, open items), and a report with
+  the entries under it.
+
+### 2. Every way in
+
+The same figure is reached through the CLI, the API, the dashboard, automatic and manual
+matching, the imports (bank statements, documents, UBL, card packs), the year-end commands, the
+closed-year corrections and the settings. Enforce a rule where those paths meet: in the writer
+they all call (`matching._create_allocation`, `locked_years.hold`, a table's audited writer),
+not in one route or one command. Before adding a second check, find the first one and move it
+down.
+
+### 3. The databases that already exist
+
+komptine computes most figures when they are read, so a changed calculation changes every year
+ever booked, closed and filed ones included. For each change to a calculation, say what
+happens to:
+
+- a database created before the change: its open years, its closed years, its deposited
+  accounts and its filed returns (a rule changed after a deposit keeps its old form for that
+  exercise, `design/core-principles.md`);
+- an installation that skipped releases, or stayed on an old one for months. Never date a
+  database by the day a change reached `master`;
+- history that is missing: a snapshot frozen before a field existed, a year of a long exercise
+  with no snapshot of its own, a setting stored before its check.
+
+The integrity check proves less than it seems. It reads what a snapshot holds, within one
+cent. A year without a snapshot, the split of an amount between two accounts, a single cent:
+none of them shows there. For those, compare the figures themselves before and after the
+write.
+
+Test an upgrade on a database the earlier code built: check that commit out in a worktree,
+build, close and file with it, then read the database with the new code. A database edited to
+look old proves little.
+
+### 4. Try to break your own fix
+
+When the regression test passes, look for the case that breaks the fix, and write first the
+tests you expect to fail. Choose what the change can reach among:
+
+- one movement or document, and several; paid in full, in part, over several days, across two
+  years;
+- several accounts on one entry; several VAT rates or deduction rates; a cent at a rounding
+  edge;
+- refunds, credit notes, reversals;
+- the same steps in another order; the operation run twice; done, undone and done again;
+- a financial year that does not end on 31 December; a short or a long first exercise;
+- a year that is open, closed, deposited or filed; a year with no snapshot of its own;
+- a database from an earlier release; a stored value no release can read;
+- a refusal: is anything written, and who commits?
+
+A handful of cases chosen because they could fail is worth more than hundreds generated.
+
+### 5. One more exception is a question about the model
+
+A second special case, one more fallback for old data, a value rebuilt from traces (a
+timestamp, an audit row): each says the model lacks something. So does a review that finds the
+same rule broken a second time. Stop patching. Ask whether to store the missing fact where it
+is decided, to have one function compute the figure, or to stop supporting a case no real book
+can be in. Put the question to the maintainers in the pull request, with what each answer
+costs, before writing a third patch.
+
+### 6. One subject
+
+Keep the pull request on its rule. A defect found on the way that was there before, and that
+the fix is safe without, gets its own issue (synthetic reproduction), linked from the pull
+request. One that makes the fix unsafe belongs in it.
+
+### 7. What the pull request says
+
+For a defect fix, the description answers each line below in a sentence or two. « None » is an
+answer.
+
+| | |
+|---|---|
+| Rule | the sentence of step 1 |
+| Root cause | why the rule did not hold |
+| Fix | where the rule is enforced now, and for which ways in |
+| Examined | the other workflows and calculations looked at, and what was found |
+| Tests | the case that failed, the cases of step 4, and which of them fail on `master` |
+| Existing databases | the answers of step 3 |
+| Integration | current `master`, and each open pull request on the same rule: merged together, with the tests run on the result (« no conflict » is not that) |
+| Limits | what is not covered, and the issue that follows it up |
+
+A suite that passes shows that nothing a test knows of broke. It does not show that the rule
+holds.
+
+### 8. A second reader before the reviewer
+
+For a change to how a figure is computed, have an agent that did not write the fix try to break
+it before you ask for review, where your tools allow it. Give it the rule, the original defect
+and the diff, not your reasoning: a reader handed a conclusion tends to confirm it. Ask for
+counterexamples, ways in that were missed and regressions, run on synthetic books of its own.
+It posts nothing. What it finds goes into the fix or into the Limits line.
 
 ## Branches and pull requests
 

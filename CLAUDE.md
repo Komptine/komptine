@@ -283,9 +283,9 @@ Remote (libsql/Turso). Needs `TURSO_DATABASE_URL` + `TURSO_AUTH_TOKEN`. Credenti
 
 ## Working conventions
 - Add migrations for schema changes; don't edit DB state manually in code paths. Keep SQL explicit and readable. A migration is recorded by its file name: never rename one.
-- **Migrations run against every company's database: never hard-code a per-database autoincrement id (`entity_id`, `tx_id`, `position_id`, …) in a seed.** Reference a natural key (entity name, PCMN account `code`, VAT number) or `INSERT…SELECT` from existing rows; company-specific seed data doesn't belong in a shared migration. Enforced by `tests/test_migrations_no_hardcoded_ids.py` (a seed that names one company's rows would reach every company's database).
+- **Migrations run against every company's database: never hard-code a per-database autoincrement id (`entity_id`, `tx_id`, `position_id`, …) in a seed.** Reference a natural key (entity name, PCMN account `code`, VAT number) or `INSERT…SELECT` from existing rows; company-specific seed data doesn't belong in a shared migration. Enforced by `tests/test_migrations_no_hardcoded_ids.py`.
 - Preserve backward compatibility for import workflows unless a migration path is provided.
-- Close issues when demonstrably fixed/processed. When done, push a branch and open a pull request — never push to master and never merge your own PR (see `AGENTS.md`). Run `CONTRIBUTING.md`'s « Before you push » locally and say in the PR what ran.
+- Close issues when demonstrably fixed/processed. When done, push a branch and open a pull request — never push to master and never merge your own PR (see `AGENTS.md`). Run `CONTRIBUTING.md`'s « Before you push » locally and say in the PR what ran. A defect is fixed at the rule it breaks (its « Fixing a defect »).
 - In a GitHub worktree: pull from master first, and run tests with `PYTHONPATH=src python -m pytest` from the worktree dir. **Never run `pip install -e .` from a worktree**: the shared `.venv`'s editable install must keep pointing at the main checkout — why, and how to check and restore it: `CONTRIBUTING.md`.
 
 ## Maintaining this file and the reference docs
