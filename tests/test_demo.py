@@ -204,6 +204,30 @@ def test_a_company_named_like_the_demo_is_never_called_the_demo(tmp_path):
     assert not (tmp_path / "alpha-conseil" / demo.DEMO_MARKER).exists()
 
 
+@pytest.mark.parametrize("text", ["", "notes for the demo on Friday\n"])
+def test_a_file_named_like_the_marker_is_no_marker(tmp_path, text):
+    """A company's folder with a « .demo » of its own (empty, or notes): the marker is
+    read by what it says, and the refusal never says to remove the folder."""
+    from komptine.workspace import create_workspace
+    from tests.synthetic import valid_vat
+
+    create_workspace(
+        "alpha-nv",
+        company_name="Alpha NV",
+        legal_form="app",
+        vat_number=valid_vat(21),
+        enterprise_number=None,
+        username="owner",
+        root=tmp_path,
+        vat_regime="quarterly",
+    )
+    (tmp_path / "alpha-nv" / demo.DEMO_MARKER).write_text(text, encoding="utf-8")
+
+    with pytest.raises(ValidationError, match="not the demo's") as refused:
+        demo.build("alpha-nv", year=YEAR, root=tmp_path, say=lambda line: None)
+    assert "remove" not in str(refused.value).lower()
+
+
 def test_a_year_that_is_not_over_is_refused(tmp_path):
     with pytest.raises(ValidationError, match="is not over"):
         demo.build("demo", year=date.today().year, root=tmp_path, say=lambda line: None)

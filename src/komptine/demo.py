@@ -820,17 +820,30 @@ def default_year(today: date | None = None) -> int:
 
 #: The file :func:`build` writes into the demo's workspace first, saying whose it is.
 DEMO_MARKER = ".demo"
+#: How that file starts. A file of that name that says anything else is not the demo's.
+DEMO_MARKER_TEXT = (
+    f"Built by `komptine demo`: {COMPANY_NAME} is an invented company, and this folder"
+    " holds its books of "
+)
 
 
 def holds_the_demo(folder: Path) -> bool:
-    """Whether ``folder`` is a workspace this command built: it holds :data:`DEMO_MARKER`.
+    """Whether ``folder`` is a workspace this command built: :data:`DEMO_MARKER` says so.
 
-    Only the marker tells. A company may bear the demo company's name and keep a statement
-    file at the same place (even an empty one): its folder was told to be removed. A demo
-    built before the marker is called a company's folder too, and the refusal then asks for
-    another name, which never costs a company its books.
+    Only the marker tells, and only by what it says (:data:`DEMO_MARKER_TEXT`). A company
+    may bear the demo company's name and keep a statement file at the same place (even an
+    empty one), or a file named like the marker for another reason (an empty ``.demo``):
+    its folder was told to be removed. A demo built before the marker is called a
+    company's folder too, and the refusal then asks for another name, which never costs a
+    company its books.
     """
-    return (folder / DEMO_MARKER).is_file()
+    marker = folder / DEMO_MARKER
+    if not marker.is_file():
+        return False
+    try:
+        return marker.read_text(encoding="utf-8").startswith(DEMO_MARKER_TEXT)
+    except (OSError, UnicodeDecodeError):
+        return False
 
 
 def build(
@@ -886,8 +899,7 @@ def build(
         vat_start=f"{year}-Q1",
     )
     (ws.path / DEMO_MARKER).write_text(
-        f"Built by `komptine demo`: {COMPANY_NAME} is an invented company, and this folder"
-        f" holds its books of {year} and nothing else. Removing the folder removes the demo.\n",
+        f"{DEMO_MARKER_TEXT}{year} and nothing else. Removing the folder removes the demo.\n",
         encoding="utf-8",
     )
     inbox = write_inbox(ws.path / "inbox", year_plan)
