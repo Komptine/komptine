@@ -439,7 +439,9 @@ def _check_bank_entry_amount_consistency(conn: Connection, year: int | None = No
     where the EUR translation is written onto a line the ledger tags as USD
     (such an entry leaves a phantom balance on the bank account). An entry
     without a line on that account books 0 there: the movement counts as
-    booked, and the account does not move.
+    booked, and the account does not move. That is checked apart from the
+    cent of rounding a line may carry: a movement of 0.01 booked without its
+    line was within it, and passed.
     """
     desc = M_(
         "Compares every booked bank transaction's amount against the journal "
@@ -464,7 +466,7 @@ def _check_bank_entry_amount_consistency(conn: Connection, year: int | None = No
         "  AND jel.account_code = bt.account_code "
         f"WHERE bt.account_code IS NOT NULL{yc} "
         "GROUP BY je.id "
-        "HAVING ABS(leg - amount) > 0.01 "
+        "HAVING ABS(leg - amount) > 0.01 OR (COUNT(jel.id) = 0 AND amount != 0) "
         "ORDER BY ABS(leg - amount) DESC",
         yp,
     ).fetchall()

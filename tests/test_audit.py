@@ -2577,6 +2577,48 @@ def test_bank_entry_amount_flags_a_booking_without_its_bank_line(fx_db, credited
     assert _get_check(_fx_audit(fx_db, 2024), "Bank booking matches statement").passed
 
 
+@pytest.mark.parametrize("amount", ["-0.01", "0.01"])
+def test_bank_entry_amount_flags_a_missing_bank_line_of_one_cent(fx_db, amount):
+    """The rounding tolerance is for a line that is there: a one-cent movement booked
+    without its bank line was within it, and passed."""
+    fx_db.execute("UPDATE bank_transactions SET amount = ? WHERE id = 1", (amount,))
+    create_journal_entry(
+        fx_db,
+        "2025-03-11",
+        "OD",
+        "Entered",
+        [
+            JournalEntryLine("100", Decimal("0.01"), Decimal("0")),
+            JournalEntryLine("580", Decimal("0"), Decimal("0.01")),
+        ],
+        bank_transaction_id=1,
+    )
+    fx_db.commit()
+
+    check = _get_check(_fx_audit(fx_db, 2025), "Bank booking matches statement")
+    assert not check.passed
+    assert f"5500: statement {Decimal(amount):.2f} USD vs booked 0.00" in check.details
+
+
+def test_bank_entry_amount_needs_no_line_for_a_movement_of_nothing(fx_db):
+    """A movement of 0.00 moves no account: a booking without the bank line books it."""
+    fx_db.execute("UPDATE bank_transactions SET amount = '0' WHERE id = 1")
+    create_journal_entry(
+        fx_db,
+        "2025-03-11",
+        "OD",
+        "Entered",
+        [
+            JournalEntryLine("100", Decimal("1.00"), Decimal("0")),
+            JournalEntryLine("580", Decimal("0"), Decimal("1.00")),
+        ],
+        bank_transaction_id=1,
+    )
+    fx_db.commit()
+
+    assert _get_check(_fx_audit(fx_db, 2025), "Bank booking matches statement").passed
+
+
 # ---------------------------------------------------------------------------
 # FX bank account ↔ position coverage
 # ---------------------------------------------------------------------------
