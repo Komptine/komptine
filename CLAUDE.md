@@ -241,7 +241,7 @@ Cross-cutting API rules:
 ## Important Implementation Facts
 - Journal voiding = hard delete with snapshot into `entry_deletions`. Documents soft-voided via `is_void`; no cascading deletes. `void_document`/`dedup_void` require `username` and audit-log every void with its reason (action `void`).
 - `Decimal` for money, stored as TEXT. A SQL money sum is `db.sql_money_sum` (exact cents), never `SUM(CAST(x AS REAL))` — but not for native non-EUR quantities (8 decimals); see `design/core-principles.md`.
-- **Classes 69/79 are the appropriation, not the result**: out of the P&L rows/totals, the ISoc base and 9904/9905 (`PnlReport.appropriation_rows`). A computation rule changed after a deposit keeps its old form for BNB-filed exercises (`year_close.bnb_filed_calendar_years`) — see `design/core-principles.md`.
+- **Classes 69/79 are the appropriation, not the result**: out of the P&L rows/totals, the ISoc base and 9904/9905 (`PnlReport.appropriation_rows`). A rule changed after a deposit keeps its old form for BNB-filed exercises frozen without it (`year_close.old_form_years`) — see `design/core-principles.md`.
 - Matching is idempotent. Manual match auto-computes `min(remaining_bank, remaining_doc)`. New allocations link to the existing entry without rebooking; the FA register is synced if the entry targets class 2.
 - Bank import is atomic (parse fully before any DB write).
 - VAT expansion + position values are read-time only — never posted. B/S non-EUR = `all_position_carrying()` (signed) and raises on an uncovered non-EUR balance (`coverage_check()`); I/S non-EUR = `position_pnl_breakdown()`. Paired positions void/close together.
