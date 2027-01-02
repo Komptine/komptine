@@ -757,18 +757,21 @@ SNAPSHOT_RULES: dict[str, str] = {
 }
 
 
-def _realised_gross(pnl: dict) -> bool:
-    """Whether a snapshot's P&L shows 752/652 in the gross form.
+def _realised_gross(pnl: dict) -> bool | None:
+    """Whether a snapshot's P&L shows 752/652 in the gross form; None when it cannot tell.
 
     752 and 652 side by side are the gross form. So is a line below zero: the net form
     puts the net on the side of its sign and never leaves one (a reversal of 90 on 652
-    reads -90 on 652 gross, +90 on 752 net). One positive line alone is the net line, or a
-    year that had only one of them, where both forms read the same.
+    reads -90 on 652 gross, +90 on 752 net). One positive line alone, or none, is the net
+    line or a year that had only one of them: both forms read that year the same, but not
+    a long exercise whose window nets its years together (:func:`old_form_years`).
     """
     rows = [r for r in pnl.get("rows") or () if str(r.get("account_code")) in ("752", "652")]
     if {"752", "652"} <= {str(r["account_code"]) for r in rows}:
         return True
-    return any(Decimal(str(r.get("amount") or "0")) < 0 for r in rows)
+    if any(Decimal(str(r.get("amount") or "0")) < 0 for r in rows):
+        return True
+    return None
 
 
 #: What a snapshot's own P&L says of the two rules that change it, for a snapshot frozen
@@ -784,47 +787,61 @@ def _utc(stamp: str) -> datetime.datetime:
     return moment if moment.tzinfo else moment.replace(tzinfo=datetime.UTC)
 
 
-def _frozen_with(rule: str, row) -> bool:
-    """Whether the snapshot ``row`` was frozen with ``rule``."""
+def _closed_after(rule: str, row) -> bool:
+    """Whether the snapshot ``row`` was closed once ``rule`` was on ``master``."""
+    if not row["closed_at"]:
+        return False
+    return _utc(row["closed_at"]) >= _utc(SNAPSHOT_RULES[rule])
+
+
+def _frozen_with(rule: str, row) -> bool | None:
+    """Whether the snapshot ``row`` was frozen with ``rule``; None when its P&L cannot tell."""
     rules = json.loads(row["metadata_json"] or "{}").get("rules")
     if rules is not None:
         return rule in rules
     evidence = _SNAPSHOT_EVIDENCE.get(rule)
     if evidence is not None:
-        return bool(evidence(json.loads(row["pnl_json"] or "{}")))
-    if not row["closed_at"]:
-        return False
-    return _utc(row["closed_at"]) >= _utc(SNAPSHOT_RULES[rule])
+        return evidence(json.loads(row["pnl_json"] or "{}"))
+    return _closed_after(rule, row)
 
 
 def old_form_years(conn: Connection, rule: str) -> frozenset[int]:
     """Calendar years of the BNB-filed exercises whose snapshot was frozen without ``rule``.
 
     Such a year keeps the form it was deposited with. One frozen with the rule keeps the
-    rule, so recording its filing moves none of its figures. A filed year with no snapshot
-    of its own reads the snapshot of its exercise (the end year of a long first exercise);
-    with no snapshot at all it keeps the old form.
+    rule, so recording its filing moves none of its figures. A year its own snapshot
+    cannot tell (none, or a P&L both forms read the same) is read from its exercise: the
+    other years of a long first exercise, the latest first, then, where none can tell
+    either, the time the latest of them was closed. One deposit holds the whole exercise,
+    and its window nets the years together: 300.00 on 752 in 2023 and 100.00 on 652 in
+    2024 read 200.00 / 0.00 in the net form, whichever form each year alone reads. A
+    single-year exercise its snapshot cannot tell reads the same either way; with no
+    snapshot at all it keeps the old form.
     """
     if rule not in SNAPSHOT_RULES:
         raise ValueError(f"unknown rule {rule!r}")
     filed = bnb_filed_calendar_years(conn)
     if not filed:
         return frozenset()
-    frozen_with = {
-        int(row["year"]): _frozen_with(rule, row)
+    snapshots = {
+        int(row["year"]): row
         for row in conn.execute(
             "SELECT year, closed_at, metadata_json, pnl_json FROM year_snapshots "
             "WHERE superseded_at IS NULL"
         ).fetchall()
     }
+    frozen_with = {year: _frozen_with(rule, row) for year, row in snapshots.items()}
     from komptine.biztax import _pnl_year_group_map
 
     groups = _pnl_year_group_map(conn)
     old = set()
     for year in filed:
         with_rule = frozen_with.get(year)
-        if with_rule is None and year in groups:
-            with_rule = frozen_with.get(max(groups[year]))
+        if with_rule is None:
+            members = sorted((y for y in groups.get(year, (year,)) if y in snapshots), reverse=True)
+            with_rule = next((frozen_with[y] for y in members if frozen_with[y] is not None), None)
+            if with_rule is None and len(groups.get(year, (year,))) > 1 and members:
+                with_rule = _closed_after(rule, snapshots[members[0]])
         if not with_rule:
             old.add(year)
     return frozenset(old)
