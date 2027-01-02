@@ -35,13 +35,18 @@ from komptine.year_close import (
     VAT_REVERSE_CHARGE_ROUNDING_KEY,
     CurrentSnapshot,
     close_year,
+    create_integrity_waiver,
     current_snapshots,
     integrity_check,
     post_closed_year_correction,
+    readiness_check,
     reopen_year,
+    settle_vat_before_books_form,
+    vat_before_books_conflicts,
     vat_before_books_form,
     vat_before_books_forms,
     vat_before_books_in_force,
+    vat_before_books_unsettled,
     year_lock,
 )
 
@@ -465,6 +470,10 @@ def test_a_year_closed_by_106_keeps_its_own_rounding(db_conn, monkeypatch):
     _payment(db_conn, "rc", "2025-03-05", "-20.03")
     db_conn.commit()
     _close_as(db_conn, monkeypatch, 2024, CLOSED_BY_106, "payment", rounding="year")
+    assert vat_before_books_unsettled(db_conn) == [2024]  # #106 recorded nothing
+    assert settle_vat_before_books_form(db_conn, 2024, username="test") == "payment"
+    db_conn.commit()
+    assert _form_of(db_conn, 2024) == "payment"
 
     forms = vat_before_books_forms(current_snapshots(db_conn))
     assert [(f["year"], f["rounding"]) for f in forms] == [(2024, "year")]
@@ -492,8 +501,21 @@ def test_a_later_year_takes_the_cent_a_year_closed_by_106_left(db_conn, monkeypa
     _payment(db_conn, "rc", "2024-03-05", "-32.50")
     _payment(db_conn, "rc", "2025-03-05", "-32.50")
     db_conn.commit()
-    _close_as(db_conn, monkeypatch, 2024, CLOSED_BY_106, "payment", rounding="year")
+    _close_as(db_conn, monkeypatch, 2024, CLOSED_BY_106, "payment", recorded="payment")
     _close_as(db_conn, monkeypatch, 2025, CLOSED_BY_106, "payment", rounding="year")
+    db_conn.execute(  # #106 recorded nothing, and closed 2025 with 2024 as it was
+        "UPDATE year_snapshots SET metadata_json = json_remove(metadata_json, '$.' || ?)",
+        (VAT_BEFORE_BOOKS_KEY,),
+    )
+    db_conn.commit()
+    assert settle_vat_before_books_form(db_conn, 2025, username="test") == "payment"
+    db_conn.commit()
+    assert [
+        (f["year"], f["rounding"]) for f in vat_before_books_forms(current_snapshots(db_conn))
+    ] == [
+        (2024, "year"),
+        (2025, "year"),
+    ]
     assert sum(_by_account(db_conn, "2025-01-01", "2025-12-31").values()) == Decimal("-6.82")
     assert integrity_check(db_conn, 2025)["is_clean"]
 
@@ -502,6 +524,67 @@ def test_a_later_year_takes_the_cent_a_year_closed_by_106_left(db_conn, monkeypa
     assert sum(_by_account(db_conn, "2025-01-01", "2025-12-31").values()) == Decimal("-6.82")
     assert sum(_by_account(db_conn, "2026-01-01", "2026-12-31").values()) == Decimal("-6.84")
     assert sum(_by_account(db_conn, "2024-01-01", "2026-12-31").values()) == Decimal("-20.48")
+
+
+def test_three_split_reverse_charges_closed_by_106_are_settled_with_its_rounding(
+    db_conn, monkeypatch
+):
+    """Three lines each paid over 613 and 614 in 2024, then in 2025: #106 froze 1.37 and
+    1.37 on each, three cents from #110's rounding on each account, more than the
+    integrity check lets pass. Settled, the year keeps #106's rounding and reads clean."""
+    _split_reverse_charge(db_conn)
+    for n in (2, 3):
+        _document(db_conn, f"rc{n}", "2023-12-05", "40.06", "0", grid="87", rate="0")
+        db_conn.execute(
+            "INSERT INTO bank_transactions (bank_account, tx_date, booking_date, amount, "
+            "counterparty_name, bank_ref, import_batch, account_code) VALUES "
+            "('BE', '2024-03-05', '2024-03-05', '-20.03', 'Alpha NV', ?, 'b', '550')",
+            (f"split{n}",),
+        )
+        tx = db_conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        create_journal_entry(
+            db_conn,
+            "2024-03-05",
+            "FIN",
+            "Alpha NV rc",
+            [
+                JournalEntryLine("613", Decimal("10.01"), Decimal("0")),
+                JournalEntryLine("614", Decimal("10.02"), Decimal("0")),
+                JournalEntryLine("550", Decimal("0"), Decimal("20.03")),
+            ],
+            bank_transaction_id=tx,
+        )
+        db_conn.execute(
+            "INSERT INTO allocations (bank_transaction_id, document_id, allocated_amount) "
+            "VALUES (?, ?, '20.03')",
+            (tx, f"rc{n}"),
+        )
+    for doc in ("rc", "rc2", "rc3"):
+        _payment(db_conn, doc, "2025-03-05", "-20.03")
+    _written_at(db_conn, "2027-01-02 14:50:00")  # all in the books when #106 closed 2024
+    db_conn.commit()
+    _close_as(db_conn, monkeypatch, 2024, CLOSED_BY_106, "payment", rounding="year")
+    assert vat_before_books_unsettled(db_conn) == [2024]
+
+    assert settle_vat_before_books_form(db_conn, 2024, username="test") == "payment"
+    db_conn.commit()
+    assert _by_account(db_conn, "2024-01-01", "2024-12-31") == {
+        "613": Decimal("-4.11"),
+        "614": Decimal("-4.11"),
+    }
+    assert integrity_check(db_conn, 2024)["is_clean"]
+
+
+def test_a_settlement_rolled_back_by_its_caller_records_nothing(db_conn, monkeypatch):
+    _cancelling_books(db_conn)
+    _close_as(db_conn, monkeypatch, 2024, CLOSED_BY_106, "payment")
+    assert settle_vat_before_books_form(db_conn, 2024, username="test") == "payment"
+    db_conn.rollback()
+    assert _form_of(db_conn, 2024) is None
+    audited = db_conn.execute(
+        "SELECT COUNT(*) FROM audit_log WHERE action = 'set_vat_before_books_form'"
+    ).fetchone()[0]
+    assert audited == 0
 
 
 def test_a_year_closed_by_110_keeps_its_instalment_rounding(db_conn, monkeypatch):
@@ -778,14 +861,258 @@ def test_a_snapshot_closed_before_the_payment_date_keeps_the_document_date(db_co
     assert integrity_check(db_conn, 2024)["is_clean"]
 
 
-def test_a_snapshot_closed_with_the_payment_date_keeps_it(db_conn, monkeypatch):
-    """Closed once #106 reached master, with nothing recorded: read by its time."""
-    _cancelling_books(db_conn)
-    _close_as(db_conn, monkeypatch, 2024, "2027-01-02T15:00:00+00:00", "payment")
+AFTER_106 = "2027-01-02T16:00:00+00:00"
 
+
+def test_an_older_release_closing_after_106_reads_as_the_document_date(db_conn, monkeypatch):
+    """Closed with the release before #106 after #106 reached master, nothing recorded.
+
+    The close time cannot tell which release froze it: it reads as the document's date,
+    the form every release had before #106, and is listed until its figures settle it.
+    """
+    _cancelling_books(db_conn)
+    _close_as(db_conn, monkeypatch, 2024, AFTER_106, "document")
+
+    assert vat_before_books_in_force(db_conn) == "document"
+    assert _balanced(db_conn, "2024-12-31") == Decimal("8790.00")
+    assert integrity_check(db_conn, 2024)["is_clean"]
+    assert vat_before_books_unsettled(db_conn) == [2024]
+    assert settle_vat_before_books_form(db_conn, 2024, username="test") == "document"
+    db_conn.commit()
+    assert vat_before_books_unsettled(db_conn) == []
+    assert integrity_check(db_conn, 2024)["is_clean"]
+
+
+def test_a_snapshot_closed_by_106_is_settled_from_its_figures(db_conn, monkeypatch):
+    """#106 counted that VAT on the payment's date and recorded nothing."""
+    _cancelling_books(db_conn)
+    _close_as(db_conn, monkeypatch, 2024, AFTER_106, "payment")
+
+    assert not integrity_check(db_conn, 2024)["is_clean"]  # read as the document's date
+    assert vat_before_books_unsettled(db_conn) == [2024]
+    assert settle_vat_before_books_form(db_conn, 2024, username="test") == "payment"
+    db_conn.commit()
     assert vat_before_books_in_force(db_conn) == "payment"
     assert _balanced(db_conn, "2024-12-31") == Decimal("9000.00")
     assert integrity_check(db_conn, 2024)["is_clean"]
+    audit = db_conn.execute(
+        "SELECT username, changes FROM audit_log WHERE action = 'set_vat_before_books_form'"
+    ).fetchone()
+    assert audit["username"] == "test" and '"payment"' in audit["changes"]
+
+
+def test_a_year_that_reads_alike_in_both_forms_decides_nothing(db_conn, monkeypatch):
+    """2026 after both payments: the purchase's and the sale's VAT cancel out in its figures."""
+    _cancelling_books(db_conn)
+    _entry(db_conn, "2026-03-01", "550", "1109", "100")
+    db_conn.commit()
+    _close_as(db_conn, monkeypatch, 2026, AFTER_106, "payment")
+
+    assert settle_vat_before_books_form(db_conn, 2026, username="test") == "any"
+    db_conn.commit()
+    assert (
+        vat_before_books_forms([CurrentSnapshot(2026, {VAT_BEFORE_BOOKS_KEY: "any"}, AFTER_106)])
+        == []
+    )
+
+
+def test_a_stated_form_needs_its_basis_and_a_recorded_one_stays(db_conn, monkeypatch):
+    _cancelling_books(db_conn)
+    _close_as(db_conn, monkeypatch, 2024, AFTER_106, "payment")
+
+    with pytest.raises(ValidationError, match="reason"):
+        settle_vat_before_books_form(db_conn, 2024, username="test", form="payment")
+    settle_vat_before_books_form(
+        db_conn, 2024, username="test", form="payment", basis="closed with #106 on that day"
+    )
+    db_conn.commit()
+    with pytest.raises(ValidationError, match="already records"):
+        settle_vat_before_books_form(db_conn, 2024, username="test")
+
+
+def _form_of(conn, year):
+    meta = conn.execute(
+        "SELECT metadata_json FROM year_snapshots WHERE year = ? AND superseded_at IS NULL",
+        (year,),
+    ).fetchone()[0]
+    return json.loads(meta or "{}").get(VAT_BEFORE_BOOKS_KEY)
+
+
+def test_a_later_snapshot_that_holds_none_of_that_vat_stops_deciding(db_conn, monkeypatch):
+    """2024 closed before #106, 2026 closed by #110: settling 2024 settles 2026 too."""
+    _cancelling_books(db_conn)
+    _close_as(db_conn, monkeypatch, 2024, "2026-03-01T10:00:00+00:00", "document")
+    _entry(db_conn, "2026-03-01", "550", "1109", "100")
+    db_conn.commit()
+    _close_as(db_conn, monkeypatch, 2026, AFTER_106, "payment", recorded="payment")
+
+    assert vat_before_books_conflicts(db_conn) == [(2024, "document"), (2026, "payment")]
+    assert not integrity_check(db_conn, 2024)["is_clean"]  # read as 2026's form
+    assert settle_vat_before_books_form(db_conn, 2024, username="test") == "document"
+    db_conn.commit()
+    assert (_form_of(db_conn, 2024), _form_of(db_conn, 2026)) == ("document", "any")
+    assert vat_before_books_conflicts(db_conn) == []
+    assert integrity_check(db_conn, 2024)["is_clean"]
+    assert integrity_check(db_conn, 2026)["is_clean"]
+    errors = [str(e["name"]) for e in readiness_check(db_conn, 2027)["errors"]]
+    assert not any("form to settle" in name for name in errors)
+
+
+def test_two_snapshots_that_cannot_both_hold_stay_unsettled(db_conn, monkeypatch):
+    """2026 holds a purchase before the books paid in 2026: it needs the payment's date."""
+    _cancelling_books(db_conn)
+    _paid_invoice(db_conn, "buy2", "2023-12-20", "2026-02-10", "1000", "210")
+    _document(db_conn, "sell2", "2023-12-21", "1000", "210", kind="sale_invoice", grid="03")
+    _payment(db_conn, "sell2", "2027-02-10", "1210", account="7000")
+    db_conn.commit()
+    _close_as(db_conn, monkeypatch, 2024, "2026-03-01T10:00:00+00:00", "document")
+    _close_as(db_conn, monkeypatch, 2026, AFTER_106, "payment", recorded="payment")
+
+    assert vat_before_books_conflicts(db_conn) == [(2024, "document"), (2026, "payment")]
+    with pytest.raises(ValidationError, match="cannot both hold"):
+        settle_vat_before_books_form(db_conn, 2024, username="test")
+    db_conn.rollback()
+    assert (_form_of(db_conn, 2024), _form_of(db_conn, 2026)) == (None, "payment")
+    assert vat_before_books_conflicts(db_conn) != []
+
+
+def _form_errors(conn, year: int) -> list[str]:
+    return [
+        str(e["name"])
+        for e in readiness_check(conn, year)["errors"]
+        if "form to settle" in str(e["name"])
+    ]
+
+
+def test_two_snapshots_closed_by_106_are_settled_together(db_conn, monkeypatch):
+    """2024 and 2025 both closed by #106 on the payment's date: settling one settles both."""
+    _cancelling_books(db_conn)
+    _close_as(db_conn, monkeypatch, 2024, AFTER_106, "payment", recorded="payment")
+    _close_as(db_conn, monkeypatch, 2025, AFTER_106, "payment", recorded="payment")
+    db_conn.execute(  # #106 recorded no form, and closed 2025 with 2024 as it was
+        "UPDATE year_snapshots SET metadata_json = json_remove(metadata_json, '$.' || ?)",
+        (VAT_BEFORE_BOOKS_KEY,),
+    )
+    db_conn.commit()
+    assert vat_before_books_unsettled(db_conn) == [2024, 2025]
+    assert not integrity_check(db_conn, 2024)["is_clean"]
+    assert not integrity_check(db_conn, 2025)["is_clean"]
+
+    assert settle_vat_before_books_form(db_conn, 2025, username="test") == "payment"
+    db_conn.commit()
+    assert (_form_of(db_conn, 2024), _form_of(db_conn, 2025)) == ("payment", "payment")
+    assert vat_before_books_unsettled(db_conn) == []
+    assert integrity_check(db_conn, 2024)["is_clean"]
+    assert integrity_check(db_conn, 2025)["is_clean"]
+    assert _form_errors(db_conn, 2026) == []
+
+
+def test_a_year_whose_form_is_known_is_not_settled(db_conn, monkeypatch):
+    """Closed before #106 on the document's date: stating the payment's date is refused."""
+    _cancelling_books(db_conn)
+    _close_as(db_conn, monkeypatch, 2024, "2026-06-01T10:00:00+00:00", "document")
+    assert vat_before_books_unsettled(db_conn) == []
+    with pytest.raises(ValidationError, match="no form of the VAT .* to settle"):
+        settle_vat_before_books_form(
+            db_conn, 2024, username="test", form="payment", basis="closed on the payment's date"
+        )
+    db_conn.rollback()
+    assert _form_of(db_conn, 2024) is None
+    assert integrity_check(db_conn, 2024)["is_clean"]
+
+
+def test_a_stated_form_the_figures_contradict_is_refused(db_conn, monkeypatch):
+    _cancelling_books(db_conn)
+    _close_as(db_conn, monkeypatch, 2024, AFTER_106, "payment")
+    with pytest.raises(ValidationError, match="they decide"):
+        settle_vat_before_books_form(
+            db_conn, 2024, username="test", form="document", basis="closed as the old release"
+        )
+    db_conn.rollback()
+    assert _form_of(db_conn, 2024) is None
+
+
+def test_a_waived_difference_still_tells_the_form(db_conn, monkeypatch):
+    """An older release closed 2024 on the document's date after #106, and the differences
+    the payment's date showed were waived: they still tell, and the document's date is
+    recorded, not « any »."""
+    _cancelling_books(db_conn)
+    _close_as(db_conn, monkeypatch, 2024, AFTER_106, "document")
+    db_conn.execute(
+        "UPDATE year_snapshots SET metadata_json = json_set(metadata_json, '$.' || ?, 'payment')"
+        " WHERE year = 2024",
+        (VAT_BEFORE_BOOKS_KEY,),
+    )
+    diffs = integrity_check(db_conn, 2024)["diffs"]
+    assert diffs
+    for d in diffs:
+        create_integrity_waiver(
+            db_conn,
+            2024,
+            d["section"],
+            d["account_or_grid"],
+            str(d["snapshot_value"]),
+            str(d["computed_value"]),
+            str(d["delta"]),
+            "accepted",
+            "read on the payment's date",
+            "test",
+            _commit=False,
+        )
+    db_conn.execute(
+        "UPDATE year_snapshots SET metadata_json = json_remove(metadata_json, '$.' || ?)"
+        " WHERE year = 2024",
+        (VAT_BEFORE_BOOKS_KEY,),
+    )
+    db_conn.commit()
+    assert vat_before_books_unsettled(db_conn) == [2024]
+    assert settle_vat_before_books_form(db_conn, 2024, username="test") == "document"
+
+
+def test_a_document_that_holds_no_vat_leaves_nothing_to_settle(db_conn, monkeypatch):
+    """A fee outside the return and a receipt that is no invoice, both before the books."""
+    _chart(db_conn)
+    _entry(db_conn, "2024-01-01", "550", "1109", "10000")
+    _document(db_conn, "fee", "2023-12-20", "100", "0", grid="OTHER", rate="0")
+    _payment(db_conn, "fee", "2024-02-10", "-100")
+    _paid_invoice(db_conn, "receipt", "2023-12-21", "2024-02-11", "100", "21")
+    db_conn.execute("UPDATE documents SET not_invoice_or_assimilated = 1 WHERE id = 'receipt'")
+    db_conn.commit()
+    _close_as(db_conn, monkeypatch, 2024, AFTER_106, "payment")
+    assert vat_before_books_unsettled(db_conn) == []
+    assert _form_errors(db_conn, 2025) == []
+
+
+def test_the_command_settles_a_year(db_conn, monkeypatch):
+    from click.testing import CliRunner
+
+    from komptine.cli import main
+
+    _cancelling_books(db_conn)
+    _close_as(db_conn, monkeypatch, 2024, AFTER_106, "payment")
+
+    class Kept:  # the command closes its connection: the fixture's must stay open
+        def __getattr__(self, name):
+            return getattr(db_conn, name)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("komptine.cli.get_connection", lambda *a, **k: Kept())
+    run = CliRunner().invoke(main, ["year-end", "vat-before-books", "2024", "--username", "test"])
+    assert run.exit_code == 0, run.output
+    assert "payment" in run.output
+    assert vat_before_books_unsettled(db_conn) == []
+
+
+def test_a_year_does_not_close_while_a_form_is_unsettled(db_conn, monkeypatch):
+    _cancelling_books(db_conn)
+    _close_as(db_conn, monkeypatch, 2024, AFTER_106, "document")
+
+    errors = [e["name"] for e in readiness_check(db_conn, 2025)["errors"]]
+    assert any("form to settle" in str(name) for name in errors)
+    with pytest.raises(KomptineError, match="form to settle"):
+        close_year(db_conn, 2025, closed_by="test", force_warnings=True)
 
 
 def test_a_snapshot_closed_in_the_second_the_payment_date_came_keeps_the_document_date(

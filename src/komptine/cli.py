@@ -7455,6 +7455,42 @@ def year_end_settle_without_payment(
         conn.close()
 
 
+@year_end.command("vat-before-books")
+@click.argument("year", type=int)
+@click.option(
+    "--form",
+    type=click.Choice(["document", "payment"]),
+    default=None,
+    help="The form the year was closed with, when its figures cannot tell.",
+)
+@click.option("--basis", default=None, help="Why, with --form (audited).")
+@click.option("--username", required=True, help="Who records it (audited).")
+@click.pass_context
+def year_end_vat_before_books(
+    ctx: click.Context, year: int, form: str | None, basis: str | None, username: str
+) -> None:
+    """Record how YEAR's snapshot counted the VAT of a document dated before the books.
+
+    Without --form the snapshot's own figures decide, computed in each form; the audit
+    check « VAT before the books: form to settle » lists the years to record.
+    """
+    from komptine.exceptions import KomptineError
+    from komptine.year_close import settle_vat_before_books_form
+
+    conn = _get_conn(ctx)
+    try:
+        try:
+            recorded = settle_vat_before_books_form(
+                conn, year, username=username, form=form, basis=basis
+            )
+            conn.commit()
+        except (KomptineError, ValueError) as exc:
+            raise click.ClickException(str(exc)) from exc
+        click.echo(f"Snapshot {year}: the VAT of a document dated before the books, {recorded}")
+    finally:
+        conn.close()
+
+
 @year_end.command("unsettle")
 @click.argument("settlement_id", type=int)
 @click.option("--reason", required=True, help="Why the settlement was wrong.")

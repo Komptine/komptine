@@ -1316,6 +1316,7 @@ def test_annual_checks_have_annual_scope(clean_db):
         "Document dates plausible",
         "Derived component symmetry",
         "Sub-cent journal amounts",
+        "VAT before the books: form to settle",
         "Entity backfill needed",
         "Entity VAT grid consistency",
         "B/S single-currency",

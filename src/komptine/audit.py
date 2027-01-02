@@ -3571,6 +3571,48 @@ def _check_document_dates_plausible(conn: Connection) -> AuditCheck:
     )
 
 
+def _check_vat_before_books_form(conn: Connection) -> AuditCheck:
+    """A snapshot whose form of the VAT of a document dated before the books is not known.
+
+    The releases before #109 recorded no form. One closed after #106 reached ``master``
+    may hold that VAT on the payment's date or at the document's, and its close time
+    cannot tell; until its form is settled from its own figures
+    (``year_close.settle_vat_before_books_form``), it reads as the document's date, and
+    may read with differences. Snapshots whose forms disagree are listed too: the books
+    read one form, and the others read with differences. Only where such a document is
+    in the books.
+    """
+    from komptine.year_close import vat_before_books_conflicts, vat_before_books_unsettled
+
+    desc = M_(
+        "Lists the years whose snapshot does not record how it counted the VAT of a "
+        "document dated before the books, closed when more than one form existed. "
+        "The form is read from the snapshot's own figures once settled."
+    )
+    check = functools.partial(
+        AuditCheck,
+        M_("VAT before the books: form to settle"),
+        severity="error",
+        description=desc,
+        scope="global",
+    )
+    years = sorted(
+        set(vat_before_books_unsettled(conn)) | {y for y, _f in vat_before_books_conflicts(conn)}
+    )
+    if not years:
+        return check(passed=True, details=M_("Every snapshot's form is known"))
+    listed = ", ".join(str(y) for y in years)
+    return check(
+        passed=False,
+        details=M_(
+            "Snapshot {years}: settle it with `komptine year-end vat-before-books YEAR "
+            "--username NAME`",
+            years=listed,
+        ),
+        years=[str(y) for y in years],
+    )
+
+
 def _check_sub_cent_journal_amounts(conn: Connection) -> AuditCheck:
     """Every EUR journal amount must be a whole number of cents.
 
@@ -4429,6 +4471,7 @@ def run_audit(
         ("document_dates", lambda: _check_document_dates_plausible(conn)),
         ("derived_symmetry", lambda: _check_derived_component_symmetry(conn, max_year=year)),
         ("sub_cent_amounts", lambda: _check_sub_cent_journal_amounts(conn)),
+        ("vat_before_books_form", lambda: _check_vat_before_books_form(conn)),
         ("entity_backfill", lambda: _check_entity_backfill_needed(conn)),
         ("entity_vat_consistency", lambda: _check_entity_vat_consistency(conn)),
         ("bs_currency_mixing", lambda: _check_bs_currency_mixing(conn)),
