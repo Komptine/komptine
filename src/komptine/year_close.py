@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime
 import json
 import logging
-from dataclasses import fields
+from dataclasses import dataclass, fields
 from decimal import Decimal
 
 from komptine.company import require_corporate
@@ -138,39 +138,107 @@ def snapshot_bs_presentation(row) -> str:
     return meta.get("bs_presentation", "raw")
 
 
-#: The metadata key of a snapshot frozen with the VAT of a document dated before the
-#: books counted on the books' first day (``journal.vat_books_start``, issue #64).
+#: The metadata key of how a snapshot's figures counted the VAT of a document dated
+#: before the books (issue #64): ``"document"``, at the document's own date, outside every
+#: year of the books; ``"payment"``, on the date of the entry that pays or links it
+#: (``journal.vat_books_start``); ``"first_day"``, on the books' first day, the form #109
+#: merged with, which recorded ``true`` for it and ``false`` for the document's date.
 VAT_BEFORE_BOOKS_KEY = "vat_before_books"
 
+#: When the payment's date reached ``master`` (#106), in UTC. A snapshot that records no
+#: form is read by its ``closed_at`` against it, to the second: one closed in a later
+#: second counted that VAT on the payment's date; one closed earlier, or within that very
+#: second, where the order cannot be told, at the document's date, the form before.
+VAT_BEFORE_BOOKS_PAYMENT_SINCE = "2027-01-02T14:30:51+00:00"
 
-def current_snapshot_metadata(conn: Connection) -> dict[int, dict]:
-    """``year -> metadata`` of every current snapshot, in one read.
+_RECORDED_FORMS = {True: "first_day", False: "document"}
+
+
+@dataclass(frozen=True)
+class CurrentSnapshot:
+    """A current snapshot as the VAT atom resolver reads it."""
+
+    year: int
+    metadata: dict
+    closed_at: str | None
+
+
+def current_snapshots(conn: Connection) -> list[CurrentSnapshot]:
+    """Every current snapshot, in one read.
 
     The VAT atom resolver asks two questions of the same rows on every call
-    (:func:`legacy_credit_note_years`, :func:`vat_before_books_in_books`).
+    (:func:`legacy_credit_note_years`, :func:`vat_before_books_forms`).
     """
     rows = conn.execute(
-        "SELECT year, metadata_json FROM year_snapshots WHERE superseded_at IS NULL"
+        "SELECT year, closed_at, metadata_json FROM year_snapshots WHERE superseded_at IS NULL"
     ).fetchall()
-    return {int(row["year"]): json.loads(row["metadata_json"] or "{}") for row in rows}
+    return [
+        CurrentSnapshot(int(r["year"]), json.loads(r["metadata_json"] or "{}"), r["closed_at"])
+        for r in rows
+    ]
 
 
-def vat_before_books_in_books(conn: Connection, *, metadata: dict[int, dict] | None = None) -> bool:
-    """Whether the VAT of a document dated before the books is counted on their first day.
+def _closed_moment(snapshot: CurrentSnapshot) -> datetime.datetime | None:
+    try:
+        return _utc(snapshot.closed_at).replace(microsecond=0) if snapshot.closed_at else None
+    except ValueError:
+        return None  # a time that cannot be read cannot tell the order either
 
-    Every snapshot frozen since the rule records it (:data:`VAT_BEFORE_BOOKS_KEY`). One
-    frozen before it computed that VAT at the document's date, outside every year of the
-    books, and the rule would move its figures: while any such snapshot is current, every
-    year keeps that earlier form. The rule moves an atom into the first year and so the
-    results of every year after it, so it cannot hold for some years and not others.
-    Reopening supersedes the snapshot, and the next close records the rule.
+
+def vat_before_books_form(snapshot: CurrentSnapshot) -> str:
+    """The form a snapshot counted the VAT of a document dated before the books in."""
+    recorded = snapshot.metadata.get(VAT_BEFORE_BOOKS_KEY)
+    if isinstance(recorded, bool):
+        return _RECORDED_FORMS[recorded]
+    if recorded is not None:
+        return str(recorded)
+    closed = _closed_moment(snapshot)
+    if closed is not None and closed > _utc(VAT_BEFORE_BOOKS_PAYMENT_SINCE):
+        return "payment"
+    return "document"
+
+
+def vat_before_books_forms(snapshots: list[CurrentSnapshot]) -> list[dict]:
+    """Each current snapshot's year and form, oldest close first (``rank``).
+
+    What the resolver's query reads to choose the form in force
+    (``journal._vat_expansion_rows``); a close whose time cannot be read ranks first.
     """
-    metadata = current_snapshot_metadata(conn) if metadata is None else metadata
-    return all(meta.get(VAT_BEFORE_BOOKS_KEY) for meta in metadata.values())
+    floor = datetime.datetime.min.replace(tzinfo=datetime.UTC)
+    ordered = sorted(snapshots, key=lambda s: (_closed_moment(s) or floor, s.year))
+    return [
+        {"year": s.year, "form": vat_before_books_form(s), "rank": rank}
+        for rank, s in enumerate(ordered)
+    ]
+
+
+def vat_before_books_in_force(
+    conn: Connection, *, snapshots: list[CurrentSnapshot] | None = None
+) -> str:
+    """The form the VAT of a document dated before the books is counted in now.
+
+    ``"payment"``, unless a current snapshot of a year of the books was frozen with
+    another: moving that VAT changes the year it is counted in and, through the result
+    brought forward, every year after it, so the form cannot differ between years, and
+    the books keep the form of their snapshots. Should they differ, the one closed last
+    decides, and the others read with differences. A snapshot of a year before the books
+    holds none of that VAT in any form and decides nothing. Reopening supersedes the
+    snapshot, and the next close records the form in force.
+    ``journal._vat_expansion_rows`` asks the same in its query.
+    """
+    snapshots = current_snapshots(conn) if snapshots is None else snapshots
+    if not snapshots:
+        return "payment"
+    first = conn.execute("SELECT MIN(entry_date) AS d FROM journal_entries").fetchone()["d"]
+    if first is None:
+        return "payment"
+    first_year = exercise_of(conn, first)
+    forms = [f for f in vat_before_books_forms(snapshots) if f["year"] >= first_year]
+    return forms[-1]["form"] if forms else "payment"
 
 
 def legacy_credit_note_years(
-    conn: Connection, *, metadata: dict[int, dict] | None = None
+    conn: Connection, *, snapshots: list[CurrentSnapshot] | None = None
 ) -> frozenset[int]:
     """Calendar years closed before credit and charge legs were reported separately.
 
@@ -179,10 +247,10 @@ def legacy_credit_note_years(
     close uses the new calculation. An older long exercise also protects its
     member years if they have no snapshot of their own.
     """
-    metadata = current_snapshot_metadata(conn) if metadata is None else metadata
-    if not metadata:
+    snapshots = current_snapshots(conn) if snapshots is None else snapshots
+    if not snapshots:
         return frozenset()
-    closed = {year: meta.get("mixed_credit_notes") for year, meta in metadata.items()}
+    closed = {s.year: s.metadata.get("mixed_credit_notes") for s in snapshots}
     legacy = {year for year, current in closed.items() if not current}
     if legacy:
         from komptine.biztax import _pnl_year_group_map
@@ -274,9 +342,8 @@ def close_year(
                     "closed_at_utc": now,
                     "bs_presentation": BS_PRESENTATION_FILED,
                     "mixed_credit_notes": True,
-                    # The form these figures were computed with: the rule holds
-                    # only once no current snapshot keeps the earlier one.
-                    VAT_BEFORE_BOOKS_KEY: vat_before_books_in_books(conn),
+                    # The form these figures were computed with.
+                    VAT_BEFORE_BOOKS_KEY: vat_before_books_in_force(conn),
                     "rules": sorted(SNAPSHOT_RULES),
                 }
             ),
