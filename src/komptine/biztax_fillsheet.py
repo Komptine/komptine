@@ -1696,7 +1696,9 @@ def _form275u_grid(result, blockers: list[str]) -> list[FillSection]:
 
     sections: list[FillSection] = []
     for column in result.columns:
-        placement = grid_placement(column, result.assessment_year)
+        placement = grid_placement(
+            column, result.assessment_year, small_company=result.small_company
+        )
         rate = _rate_text(column.rate)
         if placement is None:
             # An older relevé, or a column the EI 2026 grid was never mapped
