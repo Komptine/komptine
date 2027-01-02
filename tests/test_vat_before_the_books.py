@@ -35,6 +35,7 @@ from komptine.year_close import (
     VAT_REVERSE_CHARGE_ROUNDING_KEY,
     CurrentSnapshot,
     close_year,
+    create_integrity_waiver,
     current_snapshots,
     integrity_check,
     post_closed_year_correction,
@@ -895,6 +896,113 @@ def test_two_snapshots_that_cannot_both_hold_stay_unsettled(db_conn, monkeypatch
     db_conn.rollback()
     assert (_form_of(db_conn, 2024), _form_of(db_conn, 2026)) == (None, "payment")
     assert vat_before_books_conflicts(db_conn) != []
+
+
+def _form_errors(conn, year: int) -> list[str]:
+    return [
+        str(e["name"])
+        for e in readiness_check(conn, year)["errors"]
+        if "form to settle" in str(e["name"])
+    ]
+
+
+def test_two_snapshots_closed_by_106_are_settled_together(db_conn, monkeypatch):
+    """2024 and 2025 both closed by #106 on the payment's date: settling one settles both."""
+    _cancelling_books(db_conn)
+    _close_as(db_conn, monkeypatch, 2024, AFTER_106, "payment", recorded="payment")
+    _close_as(db_conn, monkeypatch, 2025, AFTER_106, "payment", recorded="payment")
+    db_conn.execute(  # #106 recorded no form, and closed 2025 with 2024 as it was
+        "UPDATE year_snapshots SET metadata_json = json_remove(metadata_json, '$.' || ?)",
+        (VAT_BEFORE_BOOKS_KEY,),
+    )
+    db_conn.commit()
+    assert vat_before_books_unsettled(db_conn) == [2024, 2025]
+    assert not integrity_check(db_conn, 2024)["is_clean"]
+    assert not integrity_check(db_conn, 2025)["is_clean"]
+
+    assert settle_vat_before_books_form(db_conn, 2025, username="test") == "payment"
+    db_conn.commit()
+    assert (_form_of(db_conn, 2024), _form_of(db_conn, 2025)) == ("payment", "payment")
+    assert vat_before_books_unsettled(db_conn) == []
+    assert integrity_check(db_conn, 2024)["is_clean"]
+    assert integrity_check(db_conn, 2025)["is_clean"]
+    assert _form_errors(db_conn, 2026) == []
+
+
+def test_a_year_whose_form_is_known_is_not_settled(db_conn, monkeypatch):
+    """Closed before #106 on the document's date: stating the payment's date is refused."""
+    _cancelling_books(db_conn)
+    _close_as(db_conn, monkeypatch, 2024, "2026-06-01T10:00:00+00:00", "document")
+    assert vat_before_books_unsettled(db_conn) == []
+    with pytest.raises(ValidationError, match="no form of the VAT .* to settle"):
+        settle_vat_before_books_form(
+            db_conn, 2024, username="test", form="payment", basis="closed on the payment's date"
+        )
+    db_conn.rollback()
+    assert _form_of(db_conn, 2024) is None
+    assert integrity_check(db_conn, 2024)["is_clean"]
+
+
+def test_a_stated_form_the_figures_contradict_is_refused(db_conn, monkeypatch):
+    _cancelling_books(db_conn)
+    _close_as(db_conn, monkeypatch, 2024, AFTER_106, "payment")
+    with pytest.raises(ValidationError, match="they decide"):
+        settle_vat_before_books_form(
+            db_conn, 2024, username="test", form="document", basis="closed as the old release"
+        )
+    db_conn.rollback()
+    assert _form_of(db_conn, 2024) is None
+
+
+def test_a_waived_difference_still_tells_the_form(db_conn, monkeypatch):
+    """An older release closed 2024 on the document's date after #106, and the differences
+    the payment's date showed were waived: they still tell, and the document's date is
+    recorded, not « any »."""
+    _cancelling_books(db_conn)
+    _close_as(db_conn, monkeypatch, 2024, AFTER_106, "document")
+    db_conn.execute(
+        "UPDATE year_snapshots SET metadata_json = json_set(metadata_json, '$.' || ?, 'payment')"
+        " WHERE year = 2024",
+        (VAT_BEFORE_BOOKS_KEY,),
+    )
+    diffs = integrity_check(db_conn, 2024)["diffs"]
+    assert diffs
+    for d in diffs:
+        create_integrity_waiver(
+            db_conn,
+            2024,
+            d["section"],
+            d["account_or_grid"],
+            str(d["snapshot_value"]),
+            str(d["computed_value"]),
+            str(d["delta"]),
+            "accepted",
+            "read on the payment's date",
+            "test",
+            _commit=False,
+        )
+    db_conn.execute(
+        "UPDATE year_snapshots SET metadata_json = json_remove(metadata_json, '$.' || ?)"
+        " WHERE year = 2024",
+        (VAT_BEFORE_BOOKS_KEY,),
+    )
+    db_conn.commit()
+    assert vat_before_books_unsettled(db_conn) == [2024]
+    assert settle_vat_before_books_form(db_conn, 2024, username="test") == "document"
+
+
+def test_a_document_that_holds_no_vat_leaves_nothing_to_settle(db_conn, monkeypatch):
+    """A fee outside the return and a receipt that is no invoice, both before the books."""
+    _chart(db_conn)
+    _entry(db_conn, "2024-01-01", "550", "1109", "10000")
+    _document(db_conn, "fee", "2023-12-20", "100", "0", grid="OTHER", rate="0")
+    _payment(db_conn, "fee", "2024-02-10", "-100")
+    _paid_invoice(db_conn, "receipt", "2023-12-21", "2024-02-11", "100", "21")
+    db_conn.execute("UPDATE documents SET not_invoice_or_assimilated = 1 WHERE id = 'receipt'")
+    db_conn.commit()
+    _close_as(db_conn, monkeypatch, 2024, AFTER_106, "payment")
+    assert vat_before_books_unsettled(db_conn) == []
+    assert _form_errors(db_conn, 2025) == []
 
 
 def test_the_command_settles_a_year(db_conn, monkeypatch):
