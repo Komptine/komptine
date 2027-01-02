@@ -1163,6 +1163,32 @@ def test_a_fee_credit_note_settled_later_takes_its_vat_out_of_the_slip(books):
     assert slip.amount_eur == Decimal("400.00")
 
 
+def test_a_credit_note_settled_later_names_its_whole_refund_and_its_fee_part(books):
+    """A 605.00 credit note booked unpaid, 363.00 of it on a fee account and 242.00 on another
+    cost, refunded the next year: the warning gives the 605.00 refunded and its fee part."""
+    add_account(books, "6150", "Fees", "expense")
+    add_account(books, "6160", "Other costs", "expense")
+    _doc(books, "c1", "credit_note_purchase_reversal", SUPPLIER, "2025-12-22", "605.00")
+    ((_doc_item, entry_id),) = open_items.book_unpaid(
+        books, YEAR, username=WHO, accounts={"c1": "6150"}
+    ).booked
+    books.execute(
+        "UPDATE journal_entry_lines SET credit = '363.00' WHERE entry_id = ? AND account_code = ?",
+        (entry_id, "6150"),
+    )
+    books.execute(
+        "INSERT INTO journal_entry_lines (entry_id, account_code, debit, credit)"
+        " VALUES (?, '6160', '0', '242.00')",
+        (entry_id,),
+    )
+    refund = _tx(books, "2026-01-20", "605.00", SUPPLIER)
+    open_items.settle(books, refund, "c1", username=WHO)
+
+    (warning,) = [w for w in compute_fiches(books, 2026).warnings if "reverses" in w]
+    assert "605.00 EUR refunded on 2026-01-20 (363.00 EUR of it on fee accounts)" in warning
+    assert "605.00 EUR on c1 of 2025" in warning
+
+
 def test_a_fee_closed_without_a_payment_is_named_to_the_human(books):
     add_account(books, "6150", "Fees", "expense")
     _doc(books, "p1", "purchase_invoice", SUPPLIER, "2025-12-20", "605.00")

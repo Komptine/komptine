@@ -909,6 +909,8 @@ def _settled_fees(
                 "counterparty_name": tx["counterparty_name"] or item.counterparty,
                 # Money out for an invoice, money back for a credit note.
                 "contribution": paid if item.document_type == "purchase_invoice" else -paid,
+                # What the settlement itself came to, fees or not.
+                "settled": _d(s["amount"]),
                 "vat": vat_share[item.document_id],
                 "accounts": {code for code, _ in fee},
                 "invoice": item.document_id,
@@ -1046,9 +1048,9 @@ def compute_fiches(
                 (
                     fee["tx_date"],
                     contribution,
-                    -contribution,
+                    abs(fee["settled"]),
                     fee["currency"],
-                    {fee["invoice"]: -contribution},
+                    {fee["invoice"]: abs(fee["settled"])},
                 )
             )
         bucket["accounts"].update(fee["accounts"])
