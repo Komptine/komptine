@@ -1770,6 +1770,58 @@ def test_a_reclassification_in_a_deposited_long_exercise_s_first_year_is_refused
     )
 
 
+def an_unreadable_vat_setting(conn):
+    """A VAT filing start no release can read: no VAT quarter can be computed."""
+    conn.execute(
+        "INSERT INTO company_info (key, value) VALUES ('vat_filing', 'quarter'), "
+        "('vat_filing_start', 'Q5 2024')"
+    )
+    conn.commit()
+
+
+def test_a_reclassification_is_refused_while_the_vat_cannot_be_computed(world):
+    """2023's quarters cannot be read: its accounts still can, and still hold."""
+    conn, _, _ = world
+    add_account(conn, "7400", "Other operating income", "income")
+    conn.execute(
+        "INSERT INTO company_info (key, value) VALUES ('pnl_year_groups', '[[2023, 2024]]')"
+    )
+    conn.commit()
+    document(conn, "s23", "2023-06-01", "121.00", grid="03", kind="sale_invoice")
+    receipt = movement(conn, "2023-06-10", "121.00")
+    manual_match(conn, receipt, "s23", username=WHO)
+    book_bank_transaction(conn, receipt, "7000")
+    profitable_2024(conn)
+    close(conn)
+    mark_bnb_filed(conn, 2024, WHO)
+    conn.commit()
+    an_unreadable_vat_setting(conn)
+
+    with pytest.raises(KomptineError, match="would change BNB-filed year 2023"):
+        entry(conn, "2023-12-31", [("7000", "100.00", "0"), ("7400", "0", "100.00")])
+    conn.rollback()
+    assert (
+        conn.execute("SELECT 1 FROM journal_entry_lines WHERE account_code = '7400'").fetchone()
+        is None
+    )
+
+
+def test_a_closed_year_is_judged_by_its_accounts_while_the_vat_cannot_be_computed(world):
+    """2024's integrity check cannot run: its accounts still hold."""
+    conn, client, _ = world
+    linked_by_hand(conn, entry_day="2024-12-31", vat_date="2024-12-31", doc_day="2025-01-05")
+    an_unreadable_vat_setting(conn)
+    lines = [
+        {"vat_rate": "0", "base_amount": "121.00", "vat_amount": "0.00", "vat_grid_code": "82"}
+    ]
+
+    response = client.put("/documents/d1/vat-lines", json={"vat_lines": lines})
+    assert response.status_code == 400, response.text
+    assert CLOSED in response.json()["detail"]
+    conn.commit()
+    assert conn.execute("SELECT vat_amount FROM documents WHERE id = 'd1'").fetchone()[0] == "21.00"
+
+
 def test_komptine_s_vat_filing_may_not_end_within_a_deposited_long_exercise(world):
     """2023 has no snapshot, but it was deposited with 2024: its quarters keep their engine."""
     conn, _, _ = world
