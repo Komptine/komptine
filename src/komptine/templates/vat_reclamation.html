@@ -223,6 +223,7 @@
     {{ _("States A to E correspond to documents linked to the purchase journal.") }}
     {{ _("State C cross-checks the journal figures, which also include the entries with no document found.") }}
     {{ _("In state UNKNOWN, only documents linked to a payment or an entry are counted.") }}
+    {{ _("Once an invoice is booked, VAT that no return claimed counts for the part on 411: nothing for a restaurant, for example.") }}
     {{ _("Undated documents stay in the left-hand column until checked.") }}
   </div>
   <table class="report-table">
@@ -339,10 +340,18 @@
     {{ _("<strong>Time bar {year} — booked</strong>: {amount} € ({n} documents · deductible {deductible} € · DNA {dna} €) — <a href=\"/dashboard/journal/{entry_id}\">entry #{entry_id}</a>", year=r.expiry_year, amount=r.booked.amount | euros, n=r.booked.document_count, deductible=r.booked.deductible_amount | euros, dna=r.booked.dna_amount | euros, entry_id=r.booked.entry_id) }}
     <div class="et-writeoff-detail">
       {{ _("basis: {basis} · by {user} · {date}", basis=r.booked.basis, user=r.booked.created_by, date=r.booked.created_at) }}
-      {% if r.pool and r.pool.total != r.booked.amount %}
-      <br><strong style="color:var(--warn,#92400e)">⚠️ {{ _("the pool recomputed today ({amount} €) differs from the booked amount — journals imported since have moved documents; cancel and rebook to resize.", amount=r.pool.total | euros) }}</strong>
+      {% set due = r.pool.total if r.pool else 0 %}
+      {% if due != r.booked.amount %}
+      <br><strong style="color:var(--warn,#92400e)">⚠️ {% if r.lock -%}
+        {{ _("the pool recomputed today ({amount} €) differs from the booked amount — documents have moved since, or VAT that was not on 411 was written off. Year {year} is closed: the entry stays as booked, and the difference is corrected in the open year.", amount=due | euros, year=r.lock[0]) }}
+      {%- elif due -%}
+        {{ _("the pool recomputed today ({amount} €) differs from the booked amount — documents have moved since, or VAT that was not on 411 was written off; cancel the entry and book again what is left.", amount=due | euros) }}
+      {%- else -%}
+        {{ _("nothing is left to write off today — documents have moved since, or VAT that was not on 411 was written off; cancel the entry.") }}
+      {%- endif %}</strong>
       {% endif %}
     </div>
+    {% if not r.lock %}
     <form method="post" action="/dashboard/vat/write-off/delete"
           style="margin-top:8px;display:flex;gap:8px;align-items:center">
       <input type="hidden" name="expiry_year" value="{{ r.expiry_year }}">
@@ -352,11 +361,12 @@
               onclick="return confirm({{ _("Cancel the {year} write-off and delete entry #{entry_id}?", year=r.expiry_year, entry_id=r.booked.entry_id) | tojson | forceescape }})">
         {{ _("Cancel the entry") }}</button>
     </form>
+    {% endif %}
   </div>
   {% elif r.pool %}
   <div class="et-writeoff et-writeoff-due" style="margin-bottom:10px">
     {% if r.pool.unresolved_total -%}
-    {{ _("<strong>Time bar {year} — to book: {total} €</strong> ({n} documents · chargeability {chargeable_year}) — deductible <strong>{deductible} €</strong> (6403) · DNA <strong>{dna} €</strong> (6404), of which {unresolved} € with no booked nature → DNA as a precaution", year=r.expiry_year, total=r.pool.total | euros, n=r.pool.documents | length, chargeable_year=r.expiry_year - 3, deductible=r.pool.deductible_total | euros, dna=r.pool.dna_total | euros, unresolved=r.pool.unresolved_total | euros) }}
+    {{ _("<strong>Time bar {year} — to book: {total} €</strong> ({n} documents · chargeability {chargeable_year}) — deductible <strong>{deductible} €</strong> (6403) · DNA <strong>{dna} €</strong> (6404), of which {unresolved} € the books cannot split (no booked nature, or a part of the other sign) → DNA as a precaution, unless <code>komptine vat set-lost-rate</code> records a rate", year=r.expiry_year, total=r.pool.total | euros, n=r.pool.documents | length, chargeable_year=r.expiry_year - 3, deductible=r.pool.deductible_total | euros, dna=r.pool.dna_total | euros, unresolved=r.pool.unresolved_total | euros) }}
     {%- else -%}
     {{ _("<strong>Time bar {year} — to book: {total} €</strong> ({n} documents · chargeability {chargeable_year}) — deductible <strong>{deductible} €</strong> (6403) · DNA <strong>{dna} €</strong> (6404)", year=r.expiry_year, total=r.pool.total | euros, n=r.pool.documents | length, chargeable_year=r.expiry_year - 3, deductible=r.pool.deductible_total | euros, dna=r.pool.dna_total | euros) }}
     {%- endif %}

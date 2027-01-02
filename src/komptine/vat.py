@@ -9,7 +9,7 @@ import json
 import logging
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from pathlib import Path
 
@@ -2602,6 +2602,9 @@ TIMEBAR_STATES: dict[str, str] = {
     ),
 }
 
+#: No return is known to have claimed the VAT of these.
+_UNCLAIMED_STATES = ("C", "D", "E", "UNKNOWN")
+
 
 def deduction_deadline(chargeability_year: int) -> str:
     """The deduction lapses at the end of the 3rd calendar year after chargeability."""
@@ -2622,7 +2625,12 @@ def window_status(deadline_iso: str, today) -> tuple[int, str]:
 
 @dataclass(frozen=True)
 class TimebarDocument:
-    """One document's input-VAT time-bar position."""
+    """One document's input-VAT time-bar position.
+
+    ``vat_amount`` is the document's whole VAT where a return claimed it. Otherwise it is what
+    can still be claimed or lost: the VAT its entries put on 411 (:func:`_vat_on_411`), or the
+    whole VAT when no entry says.
+    """
 
     document_id: str
     document_date: str | None
@@ -2641,7 +2649,7 @@ class TimebarDocument:
     allocated: bool  # linked to a bank tx (allocations) or an entry (entry_document_links)
 
     deducted_vat: Decimal | None = None
-    # For dated purchase decisions, the 411 amounts left to write off by nature.
+    # Its VAT on 411 per account booked, empty when no entry says.
     deductible_by_account: tuple[tuple[str, Decimal], ...] = ()
 
     @property
@@ -2988,7 +2996,8 @@ def vat_timebar_states(conn: Connection, *, today=None) -> TimebarReport:
     notes enter with their negative VAT so state totals are *net* figures.
     Documents of the payroll entity are excluded: their input VAT is claimed
     through ``wage_redistribution_vat``, never through a return line of their
-    own, so classifying them here would double-claim.
+    own, so classifying them here would double-claim.  A booked document with
+    nothing on 411 has no VAT to claim or to lose, and is left out.
     """
     import datetime
 
@@ -2996,6 +3005,7 @@ def vat_timebar_states(conn: Connection, *, today=None) -> TimebarReport:
     quarters = filed_quarters(conn)
     submitted_59 = {k: q.grid_59 for k, q in quarters.items() if q.complete}
     documents, _ = _timebar_documents(conn, today, quarters)
+    documents = [d for d in documents if d.vat_amount]
 
     # Coverage: how much of each filed period's grid 59 the archive explains.
     archive: dict[str, tuple[Decimal, int]] = {}
@@ -3026,64 +3036,63 @@ def vat_timebar_states(conn: Connection, *, today=None) -> TimebarReport:
     return TimebarReport(documents=documents, coverage=coverage)
 
 
-def _dated_input_vat(conn: Connection, document_ids: list[str]) -> dict[str, dict[str, Decimal]]:
-    """Actual 411 amounts for documents covered by a dated account decision.
+def _vat_on_411(
+    conn: Connection, document_ids: list[str], policy: VatDeductibilityPolicy
+) -> dict[str, dict[str, Decimal]]:
+    """``{document: {account booked: its VAT on 411}}``, as every report derives it.
 
-    Only the document's own bank and OD links can establish a claim. A recurring
-    payment borrowing its VAT cannot increase that document's write-off. A zero
-    decision leaves an empty result for the document because it has no 411 atom.
+    411 holds the part of the VAT each account lets the company deduct (art. 45 CTVA), for the
+    part of the document that is booked. The rest is in the cost already (art. 3:14 AR/CSA):
+    it can be neither claimed nor lost.
+
+    Only the document's own bank and OD links count. A recurring payment borrowing its VAT
+    cannot increase that document's claim. A document whose accounts allow no deduction has
+    an empty result. One that no entry takes VAT from (not booked, or an OD outside class 6/7)
+    is absent.
     """
-    from komptine.journal import (
-        _ID_BATCH,
-        _batched,
-        _vat_expansion_atoms,
-        expandable_line_entry_ids,
-        expansion_document_shares,
-    )
+    from komptine.journal import _ID_BATCH, _vat_expansion_atoms, expandable_line_entry_ids
 
     if not document_ids:
-        return {}
-    overrides = load_vat_deductibility_overrides(conn)
-    dated = [code for code, rate in overrides.items() if isinstance(rate, _VatRateSchedule)]
-    if not dated:
         return {}
     pairs = {
         (r["entry_id"], r["document_id"])
         for r in conn.execute(
-            "WITH docs AS (SELECT value AS id FROM json_each(?)) "
             "SELECT je.id AS entry_id, a.document_id FROM allocations a "
             "JOIN journal_entries je ON je.bank_transaction_id = a.bank_transaction_id "
-            "JOIN docs ON docs.id = a.document_id "
-            "UNION ALL SELECT edl.entry_id, edl.document_id FROM entry_document_links edl "
-            "JOIN docs ON docs.id = edl.document_id",
-            (json.dumps(document_ids),),
+            "WHERE a.document_id IN (SELECT value FROM json_each(?)) "
+            "UNION ALL SELECT entry_id, document_id FROM entry_document_links "
+            "WHERE document_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(document_ids),) * 2,
         )
     }
-    candidates = expandable_line_entry_ids(
-        conn, "account_code IN (SELECT value FROM json_each(?))", [json.dumps(dated)]
-    )
-    dates: dict[tuple[int, str], str] = {}
-    shares = expansion_document_shares(
-        conn, set(candidates) & {entry for entry, _ in pairs}, recognition_dates=dates
-    )
-    amounts: dict[str, dict[str, Decimal]] = {
-        key[1]: {}
-        for key, parts in shares.items()
-        if key in pairs and any(has_dated_vat_decision(a, overrides, dates[key]) for _, a in parts)
-    }
-    # Include every instalment of each affected document. Reuse the journal's
-    # rounding, split weights and asset overrides instead of scaling the gross VAT.
-    entries = sorted({entry for entry, doc in pairs if doc in amounts})
-    for batch in _batched(entries, _ID_BATCH // 3):
-        for atom in _vat_expansion_atoms(conn, None, None, True, batch):
-            if atom.vat_account != VAT_WRITE_OFF_RECEIVABLE_ACCOUNT:
-                continue
-            by_account = amounts.get(atom.document_id)
-            if by_account is None or (atom.entry_id, atom.document_id) not in pairs:
-                continue
-            debit, credit = atom.vat_columns
-            account = atom.account_code
-            by_account[account] = by_account.get(account, Decimal("0")) + debit - credit
+    if not pairs:
+        return {}
+    # Beyond one batch, reading the whole ledger once takes fewer round trips.
+    entries: list[int] | None = sorted({entry for entry, _ in pairs})
+    if len(entries) > _ID_BATCH // 3:
+        entries = None
+    amounts: dict[str, dict[str, Decimal]] = {}
+    for atom in _vat_expansion_atoms(conn, None, None, True, entries, policy=policy):
+        if (
+            atom.vat_account != VAT_WRITE_OFF_RECEIVABLE_ACCOUNT
+            or (atom.entry_id, atom.document_id) not in pairs
+        ):
+            continue
+        by_account = amounts.setdefault(atom.document_id, {})
+        debit, credit = atom.vat_columns
+        account = atom.account_code
+        by_account[account] = by_account.get(account, Decimal("0")) + debit - credit
+    without = [(entry, doc) for entry, doc in pairs if doc not in amounts]
+    if without:
+        expandable = set(
+            expandable_line_entry_ids(
+                conn,
+                "entry_id IN (SELECT value FROM json_each(?))",
+                [json.dumps([entry for entry, _ in without])],
+                owner_account=policy.owner_account,
+            )
+        )
+        amounts.update({doc: {} for entry, doc in without if entry in expandable})
     return amounts
 
 
@@ -3121,17 +3130,11 @@ def _timebar_documents(conn, today, quarters, parents=None):
     ).fetchall()
     rows, canonical_of = _canonical_copies(conn, rows, parents)
     facts = _deduction_facts(conn, canonical_of, scoped=parents is not None)
-    dated_vat = _dated_input_vat(conn, [r["id"] for r in rows if r["allocated"]])
-
     policy = load_company_vat_policy(conn)
+
     documents: list[TimebarDocument] = []
     for r in rows:
         vat = Decimal(str(r["vat"])).quantize(Decimal("0.01"))
-        by_account = dated_vat.get(r["id"])
-        if by_account is not None:
-            vat = sum(by_account.values(), Decimal("0"))
-            if not vat:
-                continue
         year = None
         date_text = (r["document_date"] or "")[:10]
         # Purchases from periods with 0% input-VAT deductibility (exempt, franchise
@@ -3196,10 +3199,21 @@ def _timebar_documents(conn, today, quarters, parents=None):
                 own_period=own_period,
                 own_period_filed=own_period_filed,
                 allocated=bool(r["allocated"]),
-                deductible_by_account=tuple((by_account or {}).items()),
             )
         )
 
+    # A claimed deduction keeps the whole VAT, so that one made out of time stays in sight
+    # even where 411 holds nothing.
+    unclaimed = [d.document_id for d in documents if d.allocated and d.state in _UNCLAIMED_STATES]
+    on_411 = _vat_on_411(conn, unclaimed, policy)
+    for i, document in enumerate(documents):
+        by_account = on_411.get(document.document_id)
+        if by_account is not None:
+            documents[i] = replace(
+                document,
+                vat_amount=sum(by_account.values(), Decimal("0")),
+                deductible_by_account=tuple(by_account.items()),
+            )
     return documents, canonical_of
 
 
@@ -3244,11 +3258,13 @@ class LostVatDocumentSplit:
     document_date: str | None
     supplier_or_customer: str | None
     vat_amount: Decimal
-    accounts: tuple[str, ...]  # underlying expense accounts, weight order
-    rate: Decimal  # blended income-deductibility applied
+    accounts: tuple[str, ...]  # underlying expense accounts, largest amount first
+    rate: Decimal  # income-deductibility applied: the accounts' own, or a decision
     deductible: Decimal
     dna: Decimal
-    resolved: bool  # False = no booked nature found → conservative full DNA
+    # False = the books give no split (no booked nature, or a part of the other
+    # sign) → conservative full DNA, until a rate decision.
+    resolved: bool
 
 
 @dataclass(frozen=True)
@@ -3381,7 +3397,7 @@ def confirm_lost_deduction(
     if doc is None:
         raise ValueError(
             f"Document {document_id} is not in the time-bar report — not a live "
-            "purchase document with input VAT, or a non-canonical duplicate copy "
+            "purchase document with input VAT to claim, or a non-canonical duplicate copy "
             "(confirm the pièce's canonical row)"
         )
     if doc.state != "UNKNOWN":
@@ -3521,7 +3537,9 @@ def set_lost_vat_rate_override(
     payment (closed-year attach requires VAT-neutral documents; cross-year
     allocation trips the filed-year guard), so its nature is underivable and
     the prudent full-DNA default would cost the ISoc deduction for lack of a
-    link.  The decision states the rate instead (1 = fully deductible → 6403,
+    link.  Nor can the nature settle a document whose accounts give a part of
+    the other sign (:func:`lost_vat_breakdown`).  The decision states the rate
+    instead (1 = fully deductible → 6403,
     0 = full DNA → 6404), with a mandatory ``basis``; it is final and wins
     over a derived nature.  Refused while the document's expiry year carries a
     booked write-off (delete it first).  Returns False without writing when
@@ -3639,34 +3657,48 @@ def clear_lost_vat_rate_override(
     return True
 
 
-def lost_vat_breakdown(conn: Connection, *, today=None) -> dict[int, LostVatPool]:
+def lost_vat_breakdown(
+    conn: Connection, *, today=None, report: TimebarReport | None = None
+) -> dict[int, LostVatPool]:
     """The write-off pool grouped by expiry year, each document split by nature.
 
     Membership is two-tier (:func:`_write_off_pool_documents`): journal-anchored
     state D, plus expired allocated UNKNOWN documents — automatically when
     their own quarter was never filed, by recorded confirmation when it was.
 
-    Per document the booked expense account(s) are resolved through its
+    Per document the VAT on 411 splits over the accounts it was booked on, into
+    a deductible and a DNA part by each account's income-deductibility (vehicle
+    CO2 override for the document's own year, else the DNA prefix, else fully
+    deductible): the deductible part is the sum of each account's amount on 411
+    at its own rate, signs kept, so a reversal takes back what its account
+    gave. When no entry says what is on 411, the accounts come from its
     allocations (bank path) and entry_document_links (OD path), weighted by
     :func:`komptine.journal.split_entry_document_weights` so a split entry binds
-    the document to ITS lines instead of all of them.  The
-    document's VAT then splits pro rata into a deductible and a DNA part by
-    each account's income-deductibility (vehicle CO2 override for the
-    document's own year, else the DNA prefix, else fully deductible).
+    the document to ITS lines instead of all of them.
+
+    Only class 2 and 6 accounts say what was bought. A supplier, a deposit or
+    the director's current account says how it was paid, and weighs nothing.
 
     A document with **no booked nature** (never allocated, or its entries
     carry no expense line) cannot demonstrate its accessory's regime, so it
     goes to the DNA slice in full — the cautious default: no deduction for a
     nature the books do not show — and is flagged ``resolved=False`` so the
-    page can list it.  A recorded
+    page can list it.  So does a document whose accounts give a part of the
+    other sign (a credit note that charges 21.00 on 411 and reverses 14.70 of
+    a hire car's: 13.65 deductible, −7.35 DNA): no entry posts a negative part,
+    and the nature cannot settle it.  A recorded
     per-document rate decision (``lost_vat_rate_overrides`` — for pièces in
-    BNB-filed years, which can never be matched) replaces both paths and is
-    final.
+    BNB-filed years, which can never be matched, and for those) replaces both
+    paths and is final.
+
+    ``report`` passes a :func:`vat_timebar_states` already read at ``today``.
     """
     from komptine.journal import split_entry_document_weights
+    from komptine.vat_filing import _states_the_purchase
     from komptine.vehicles import vehicle_income_deductibility_overrides
 
-    report = vat_timebar_states(conn, today=today)
+    if report is None:
+        report = vat_timebar_states(conn, today=today)
     lost = _write_off_pool_documents(report, load_lost_deduction_confirmations(conn))
     if not lost:
         return {}
@@ -3674,7 +3706,8 @@ def lost_vat_breakdown(conn: Connection, *, today=None) -> dict[int, LostVatPool
     ids = [d.document_id for d in lost]
     weights = split_entry_document_weights(conn)
 
-    # (document → account → weight) over both linking paths, non-55 lines only.
+    # (document → account → weight) over both linking paths, for the accounts that
+    # say what was bought.
     acct_weight: dict[str, dict[str, Decimal]] = {}
     for start in range(0, len(ids), 100):
         chunk = ids[start : start + 100]
@@ -3685,15 +3718,17 @@ def lost_vat_breakdown(conn: Connection, *, today=None) -> dict[int, LostVatPool
             "FROM allocations a "
             "JOIN journal_entries je ON je.bank_transaction_id = a.bank_transaction_id "
             "JOIN journal_entry_lines jel ON jel.entry_id = je.id "
-            f"WHERE a.document_id IN ({ph}) AND jel.account_code NOT LIKE '55%' "
+            f"WHERE a.document_id IN ({ph}) "
             "UNION ALL "
             "SELECT edl.document_id, jel.id AS line_id, jel.account_code, "
             "       ABS(CAST(jel.debit AS REAL) - CAST(jel.credit AS REAL)) AS amt "
             "FROM entry_document_links edl "
             "JOIN journal_entry_lines jel ON jel.entry_id = edl.entry_id "
-            f"WHERE edl.document_id IN ({ph}) AND jel.account_code NOT LIKE '55%'",
+            f"WHERE edl.document_id IN ({ph})",
             tuple(chunk) + tuple(chunk),
         ).fetchall():
+            if not _states_the_purchase(row["account_code"]):
+                continue
             w = weights.get((row["line_id"], row["document_id"]), Decimal("1"))
             share = Decimal(str(row["amt"])) * w
             if share == 0:
@@ -3713,65 +3748,49 @@ def lost_vat_breakdown(conn: Connection, *, today=None) -> dict[int, LostVatPool
         doc_year = d.chargeability_year
         if doc_year not in vehicle_cache:
             vehicle_cache[doc_year] = vehicle_income_deductibility_overrides(conn, doc_year)
-        by_acct = (
-            {acct: abs(amount) for acct, amount in d.deductible_by_account if amount}
-            if d.deductible_by_account
-            else acct_weight.get(d.document_id, {})
-        )
+        # Signed: a charge and a reversal on 411 keep their signs.
+        by_acct = {
+            acct: amount
+            for acct, amount in d.deductible_by_account
+            if amount and _states_the_purchase(acct)
+        } or acct_weight.get(d.document_id, {})
         total_w = sum(by_acct.values(), Decimal("0"))
         override = rate_overrides.get(d.document_id)
+        # (rate applied, deductible part), None while the books give no split.
+        split_by: tuple[Decimal, Decimal] | None = None
         if override is not None:
             # A recorded rate decision is final (mirrors recoverable_vat_override):
             # a pièce in a BNB-filed year can never be matched, so its nature is
             # underivable and the decision states it instead.
-            blended = Decimal(str(override["rate"]))
-            deductible = (d.vat_amount * blended).quantize(Decimal("0.01"))
-            split = LostVatDocumentSplit(
-                document_id=d.document_id,
-                document_date=d.document_date,
-                supplier_or_customer=d.supplier_or_customer,
-                vat_amount=d.vat_amount,
-                accounts=tuple(sorted(by_acct, key=lambda a: -by_acct[a])),
-                rate=blended.quantize(Decimal("0.0001")),
-                deductible=deductible,
-                dna=d.vat_amount - deductible,
-                resolved=True,
+            rate = Decimal(str(override["rate"]))
+            split_by = (rate, d.vat_amount * rate)
+        elif total_w:
+            # Each account's amount at its own rate. VAT on 411 outside class 2 and 6
+            # (a deposit) follows them pro rata.
+            at_rate = sum(
+                (
+                    w * _income_deductibility(acct, vehicle_cache[doc_year], income_overrides)
+                    for acct, w in by_acct.items()
+                ),
+                Decimal("0"),
             )
-        elif total_w > 0:
-            blended = (
-                sum(
-                    (
-                        w * _income_deductibility(acct, vehicle_cache[doc_year], income_overrides)
-                        for acct, w in by_acct.items()
-                    ),
-                    Decimal("0"),
-                )
-                / total_w
-            )
-            deductible = (d.vat_amount * blended).quantize(Decimal("0.01"))
-            split = LostVatDocumentSplit(
-                document_id=d.document_id,
-                document_date=d.document_date,
-                supplier_or_customer=d.supplier_or_customer,
-                vat_amount=d.vat_amount,
-                accounts=tuple(sorted(by_acct, key=lambda a: -by_acct[a])),
-                rate=blended.quantize(Decimal("0.0001")),
-                deductible=deductible,
-                dna=d.vat_amount - deductible,
-                resolved=True,
-            )
-        else:
-            split = LostVatDocumentSplit(
-                document_id=d.document_id,
-                document_date=d.document_date,
-                supplier_or_customer=d.supplier_or_customer,
-                vat_amount=d.vat_amount,
-                accounts=(),
-                rate=Decimal("0"),
-                deductible=Decimal("0"),
-                dna=d.vat_amount,
-                resolved=False,
-            )
+            # A part of the other sign (21.00 − 14.70 on 411: 13.65 and −7.35) is no
+            # split an entry can post. Unresolved, it waits for a rate decision.
+            if Decimal("0") <= at_rate / total_w <= Decimal("1"):
+                split_by = (at_rate / total_w, d.vat_amount * at_rate / total_w)
+        rate, deductible = split_by or (Decimal("0"), Decimal("0"))
+        deductible = deductible.quantize(Decimal("0.01"))
+        split = LostVatDocumentSplit(
+            document_id=d.document_id,
+            document_date=d.document_date,
+            supplier_or_customer=d.supplier_or_customer,
+            vat_amount=d.vat_amount,
+            accounts=tuple(sorted(by_acct, key=lambda a: -abs(by_acct[a]))),
+            rate=rate.quantize(Decimal("0.0001")),
+            deductible=deductible,
+            dna=d.vat_amount - deductible,
+            resolved=split_by is not None,
+        )
         pools.setdefault(expiry_year, []).append(split)
         deadlines[expiry_year] = d.deadline
 
@@ -3886,11 +3905,15 @@ def document_deduction_details(conn: Connection, document_ids: list[str], *, tod
     for doc_id in document_ids:
         if canonical.get(doc_id) in by_id and doc_id not in sales:
             doc = by_id[canonical[doc_id]]
+            write_off = write_offs.get(doc.document_id)
+            # With nothing on 411, only what was booked about its VAT is left to show.
+            if not doc.vat_amount and doc.deducted_vat is None and write_off is None:
+                continue
             result[doc_id] = {
                 "doc": doc,
                 "label": TIMEBAR_STATES[doc.state],
                 "quarter": quarters.get(doc.claimed_period),
-                "write_off": write_offs.get(doc.document_id),
+                "write_off": write_off,
             }
     return result
 

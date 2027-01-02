@@ -3562,7 +3562,7 @@ class TestVatWriteOffDashboard:
         assert "140.00" in resp.text  # pool total
         assert "100.00" in resp.text  # deductible slice (6403)
         assert "40.00" in resp.text  # DNA slice (6404), incl. the unresolved doc
-        assert "with no booked nature" in resp.text
+        assert "the books cannot split (no booked nature" in resp.text
         assert 'action="/dashboard/vat/write-off"' in resp.text
 
     def test_booking_requires_a_basis(self, vwo_client):
@@ -3627,6 +3627,61 @@ class TestVatWriteOffDashboard:
             conn.close()
         page = vwo_client.get("/dashboard/vat/reclamation").text
         assert "Time bar 2024 — to book" in page
+
+    def test_a_booked_write_off_says_what_it_would_be_today(self, vwo_client, tmp_path):
+        """Also when nothing is left to lose: the page is the only place that says it."""
+        vwo_client.post(
+            "/dashboard/vat/write-off",
+            data={"expiry_year": "2024", "basis": "expired"},
+            follow_redirects=False,
+        )
+        assert "recomputed today" not in vwo_client.get("/dashboard/vat/reclamation").text
+        conn = _make_local_get_connection(tmp_path / "vat_write_off.db")()
+        try:
+            conn.execute("UPDATE documents SET is_void = 1 WHERE id = 'wodoc2'")
+            conn.commit()
+            page = vwo_client.get("/dashboard/vat/reclamation").text
+            assert "the pool recomputed today (100.00 €) differs" in page
+            assert "cancel the entry and book again what is left" in page
+            conn.execute("UPDATE documents SET is_void = 1 WHERE id = 'wodoc1'")
+            conn.commit()
+            page = vwo_client.get("/dashboard/vat/reclamation").text
+            assert "nothing is left to write off today" in page
+            assert "book again" not in page
+            assert 'action="/dashboard/vat/write-off/delete"' in page
+        finally:
+            conn.close()
+
+    def test_a_closed_year_corrects_its_write_off_in_the_open_year(self, vwo_client, tmp_path):
+        """Its entry cannot be deleted: the page does not offer to cancel it."""
+        from komptine.exceptions import YearClosedError
+        from komptine.vat import delete_vat_write_off
+
+        vwo_client.post(
+            "/dashboard/vat/write-off",
+            data={"expiry_year": "2024", "basis": "expired"},
+            follow_redirects=False,
+        )
+        conn = _make_local_get_connection(tmp_path / "vat_write_off.db")()
+        try:
+            conn.execute(
+                "INSERT INTO year_snapshots (year, closed_at, closed_by, balance_sheet_json, "
+                "pnl_json, trial_balance_json, vat_snapshots_json) "
+                "VALUES (2024, '2025-04-01', 'tester', '{}', '{}', '{}', '{}')"
+            )
+            conn.execute("UPDATE documents SET is_void = 1 WHERE id = 'wodoc2'")
+            conn.commit()
+            with pytest.raises(YearClosedError):
+                delete_vat_write_off(conn, 2024, username="tester", reason="resize")
+            conn.rollback()
+        finally:
+            conn.close()
+        page = vwo_client.get("/dashboard/vat/reclamation").text
+        assert "the pool recomputed today (100.00 €) differs" in page
+        assert "Year 2024 is closed: the entry stays as booked" in page
+        assert "the difference is corrected in the open year" in page
+        assert "cancel the entry" not in page
+        assert 'action="/dashboard/vat/write-off/delete"' not in page
 
 
 class TestFyStartValidation:

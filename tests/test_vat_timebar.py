@@ -49,6 +49,7 @@ def _conn():
         "CREATE TABLE entry_document_links (id INTEGER PRIMARY KEY AUTOINCREMENT, "
         "entry_id INTEGER, document_id TEXT, allocated_amount TEXT)"
     )
+    conn.execute("CREATE TABLE journal_entries (id INTEGER, bank_transaction_id INTEGER)")
     return conn
 
 
