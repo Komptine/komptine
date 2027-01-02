@@ -240,9 +240,9 @@ def _base_context(
 
     return {
         "first_day": first_day,
-        # MM-DD when the company closes on another date than 31 December, else None.
-        "other_closing": None if closing.is_calendar else closing.month_day,
         "last_day": last_day,
+        # The exercise an ISO date falls in.
+        "exercise_of": closing.year_of,
         "company": _company_name(conn),
         "sole_proprietor": is_sole_proprietor(conn),
         "year": year,
@@ -1765,6 +1765,7 @@ def dashboard_biztax(request: Request):
         exercise_for_year,
         load_all_biztax_filing_data,
         nothing_to_compute,
+        va_deadline_labels,
     )
 
     conn = _conn(request)
@@ -1793,6 +1794,7 @@ def dashboard_biztax(request: Request):
                 return RedirectResponse(f"/dashboard/biztax?year={exercise[-1]}", status_code=303)
             ctx["exercise_years"] = exercise
             ctx["tax_return"] = compute_tax_return(conn, year)
+            ctx["va_deadlines"] = va_deadline_labels(load_closing(conn), year)
             ctx["fd"] = load_all_biztax_filing_data(conn, year)
             # The same check the 275U writer refuses on, so the
             # page and the form cannot tell the user different things: the
@@ -2390,6 +2392,7 @@ def dashboard_vehicles(request: Request):
         compute_vehicle_dna,
         list_expense_accounts,
         list_vehicles,
+        period_start_year,
     )
 
     conn = _conn(request)
@@ -2420,7 +2423,8 @@ def dashboard_vehicles(request: Request):
                 "expense_accounts": list_expense_accounts(conn, v.id),
             }
             if isinstance(year, int) and not ctx["sole_proprietor"]:
-                d["deductibility_pct"] = compute_vehicle_deductibility(v, year)
+                start_year = period_start_year(load_closing(conn), year)
+                d["deductibility_pct"] = compute_vehicle_deductibility(v, start_year)
             vehicle_data.append(d)
         ctx["vehicles"] = vehicle_data
         if isinstance(year, int) and not ctx["sole_proprietor"]:
@@ -6876,9 +6880,7 @@ def dashboard_export(request: Request):
         ctx["schema"] = schema
         ctx["legal_form"] = legal_form
         ctx["display_map"] = {k: d for k, d, _, _, _ in _get_sections_for_schema(schema)}
-        # The annual accounts are not computed for another closing date yet: the tab says
-        # so, and the page keeps its other exports.
-        if isinstance(year, int) and ctx["other_closing"] is None:
+        if isinstance(year, int):
             from komptine.biztax import exercise_for_year
 
             fy_start_r = _parse_fy_start(conn, request, year)

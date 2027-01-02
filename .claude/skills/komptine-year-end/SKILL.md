@@ -39,7 +39,8 @@ komptine checkout: `uv run` runs there, and git would see the files.
      <year> --applies --basis "<which criteria, on what figures>" --username agent` (or
      `--not-applies`);
    - the advance payments made (Cadre X), quarter by quarter from their proofs (for a calendar
-     year, paid by 10 April, 10 July, 10 October and 20 December):
+     year, paid by 10 April, 10 July, 10 October and 20 December; for another closing date, by
+     the dates the tax page shows):
      `PUT /biztax/filing-data/X?year=<year>` with `{"va1": "…", "va2": "…", "va3": "…", "va4": "…"}`;
    - the art. 218 CIR92 surcharge rate of the year, as published for it (`design/biztax.md`):
      `uv run compta <slug> biztax set-va-majoration --year <year> --rate-pct <rate> --basis "<the

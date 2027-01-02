@@ -3663,6 +3663,7 @@ def lost_vat_breakdown(conn: Connection, *, today=None) -> dict[int, LostVatPool
     BNB-filed years, which can never be matched) replaces both paths and is
     final.
     """
+    from komptine.exercise import load_closing
     from komptine.journal import split_entry_document_weights
     from komptine.vehicles import vehicle_income_deductibility_overrides
 
@@ -3703,6 +3704,7 @@ def lost_vat_breakdown(conn: Connection, *, today=None) -> dict[int, LostVatPool
 
     rate_overrides = load_lost_vat_rate_overrides(conn)
     income_overrides = load_income_deductibility_overrides(conn)
+    closing = load_closing(conn)
     vehicle_cache: dict[int, dict[str, Decimal]] = {}
     pools: dict[int, list[LostVatDocumentSplit]] = {}
     deadlines: dict[int, str] = {}
@@ -3710,7 +3712,7 @@ def lost_vat_breakdown(conn: Connection, *, today=None) -> dict[int, LostVatPool
         if d.deadline is None or d.chargeability_year is None:
             continue  # undated documents cannot be assigned an expiry year
         expiry_year = int(d.deadline[:4])
-        doc_year = d.chargeability_year
+        doc_year = closing.year_of(d.document_date)  # the exercise whose car rates it takes
         if doc_year not in vehicle_cache:
             vehicle_cache[doc_year] = vehicle_income_deductibility_overrides(conn, doc_year)
         by_acct = (

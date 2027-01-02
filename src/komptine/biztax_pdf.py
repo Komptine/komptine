@@ -32,9 +32,10 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from xml.sax.saxutils import escape
 
-from komptine.biztax import TaxReturn
+from komptine.biztax import TaxReturn, va_deadline_labels
 from komptine.db import Connection
 from komptine.exceptions import ValidationError
+from komptine.exercise import CALENDAR, Closing, load_closing
 from komptine.form275f import _fr_amount, _fr_date
 
 ZERO = Decimal("0")
@@ -131,15 +132,16 @@ def write_biztax_pdf(
     *,
     company: dict[str, str],
     fy_start: str | None = None,
+    closing: Closing = CALENDAR,
 ) -> None:
     """Write the French « Détail du calcul ISoc » PDF for one exercise.
 
     Portrait A4 (platypus).  Header: dénomination, numéro d'entreprise,
-    exercice d'imposition (= income year + 1) and the exercice comptable
-    window (*fy_start* overrides the default 1 January of the exercise's
-    first calendar year — the constitution-date rule for a merged long first
-    exercise).  Body: Cadres I, III, VI, VII, VIII always; IV, V, IX, XI only
-    when they carry a non-zero declared figure; Cadre X (versements anticipés
+    exercice d'imposition (the return's) and the exercice comptable window
+    (*closing* is the company's closing date; *fy_start* overrides the first day
+    of the exercise — the constitution-date rule for a first exercise).  Body:
+    Cadres I, III, VI, VII, VIII always; IV, V, IX, XI only when they carry a
+    non-zero declared figure; Cadre X (versements anticipés
     + majoration art. 218) whenever tax is due, a majoration is computed or a
     payment was declared; then a récapitulatif ending on the total dû
     (ISoc + majoration — the same figure the 450 provision carries).
@@ -179,8 +181,8 @@ def write_biztax_pdf(
 
     year = tax_return.year
     exercise_years = fiscal.exercise_years if fiscal else (year,)
-    period_from = _fr_date(fy_start) if fy_start else f"01/01/{exercise_years[0]}"
-    period_to = f"31/12/{year}"
+    period_from = _fr_date(fy_start or closing.start(exercise_years[0]))
+    period_to = _fr_date(closing.end(year))
     address = (company.get("address") or "").strip()
     denomination = f"{name} - {address}" if address else name
 
@@ -241,7 +243,8 @@ def write_biztax_pdf(
         bottomMargin=16 * mm,
         leftMargin=17 * mm,
         rightMargin=17 * mm,
-        title=f"Impôt des sociétés - Détail du calcul - exercice d'imposition {year + 1}",
+        title="Impôt des sociétés - Détail du calcul - exercice d'imposition "
+        f"{tax_return.assessment_year}",
         author=name,
     )
     story: list = []
@@ -251,7 +254,7 @@ def write_biztax_pdf(
     story.append(Paragraph(f"Numéro d'entreprise : <b>{esc(enterprise_number)}</b>", body))
     story.append(
         Paragraph(
-            f"Exercice d'imposition <b>{year + 1}</b> - exercice comptable du "
+            f"Exercice d'imposition <b>{tax_return.assessment_year}</b> - exercice comptable du "
             f"<b>{period_from}</b> au <b>{period_to}</b>",
             body,
         )
@@ -470,9 +473,12 @@ def write_biztax_pdf(
     )
     if show_cadre_x:
         story.append(Paragraph("Cadre X - Versements anticipés et majoration", section_title))
+        deadlines = va_deadline_labels(closing, year, with_year=True)
         va_rows: list[tuple] = [
-            (f"Versement anticipé VA{quarter} - {deadline} {year}", paid, False)
-            for quarter, deadline, paid, _credit_pct in vam.quarter_breakdown
+            (f"Versement anticipé VA{quarter} - {deadline}", paid, False)
+            for quarter, (deadline, paid) in enumerate(
+                zip(deadlines, vam.quarters_paid, strict=True), start=1
+            )
         ]
         if payments.unallocated > ZERO:
             va_rows.append(("Versements non ventilés par trimestre", payments.unallocated, False))
@@ -533,17 +539,16 @@ def write_biztax_pdf_file(conn: Connection, path: str | Path, year: int) -> None
         load_all_biztax_filing_data,
         load_constitution_date,
     )
-    from komptine.exercise import require_calendar_year
     from komptine.form275f import company_275f_info
 
-    require_calendar_year(conn, "the corporate tax calculation as a PDF")
+    closing = load_closing(conn)
     tax_return = compute_tax_return(conn, year)
     filing_data = load_all_biztax_filing_data(conn, year)
     company = company_275f_info(conn)
     fy_start = None
     exercise_years = tax_return.fiscal_tax.exercise_years
     constitution = load_constitution_date(conn)
-    if constitution and constitution[:4] == str(exercise_years[0]):
+    if constitution and closing.year_of(constitution) == exercise_years[0]:
         fy_start = constitution
     write_biztax_pdf(
         tax_return,
@@ -551,4 +556,5 @@ def write_biztax_pdf_file(conn: Connection, path: str | Path, year: int) -> None
         path,
         company=company,
         fy_start=fy_start,
+        closing=closing,
     )

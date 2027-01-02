@@ -5,9 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal
 
+from komptine.branding import display_name
 from komptine.db import Connection
 from komptine.exceptions import MissingRateError, ValidationError
-from komptine.exercise import exercise_of, load_closing
+from komptine.exercise import exercise_end, exercise_of, load_closing
 
 
 @dataclass(frozen=True)
@@ -28,10 +29,10 @@ REPORTING_CURRENCY = "EUR"
 def to_reporting_currency(
     amount: Decimal,
     currency: str,
-    fiscal_year: int,
+    rate_date: str,
     conn: Connection,
 ) -> Decimal:
-    """Convert an amount to the reporting currency using year-end rates.
+    """Convert an amount to the reporting currency at the rate of ``rate_date``, a closing date.
 
     This is the single conversion point for all FX operations.
     """
@@ -41,11 +42,11 @@ def to_reporting_currency(
     row = conn.execute(
         "SELECT rate FROM exchange_rates "
         "WHERE from_currency = ? AND to_currency = ? AND rate_date = ?",
-        (currency, REPORTING_CURRENCY, f"{fiscal_year}-12-31"),
+        (currency, REPORTING_CURRENCY, rate_date),
     ).fetchone()
 
     if row is None:
-        raise MissingRateError(currency, fiscal_year)
+        raise MissingRateError(currency, rate_date)
 
     rate = Decimal(row["rate"])
     return (amount * rate).quantize(Decimal("0.01"))
@@ -59,7 +60,7 @@ def get_rate(
 ) -> Decimal:
     """Exchange rate effective on ``rate_date`` (nearest published on or before).
 
-    Unlike :func:`to_reporting_currency`, which pins to the fiscal year-end rate,
+    Unlike :func:`to_reporting_currency`, which takes the rate of a closing date itself,
     this returns the most recent rate dated on or before ``rate_date`` — suitable
     for recognising a transaction at its own date (e.g. VAT at the invoice date,
     where ECB daily rates are seeded). Raises :class:`MissingRateError` when no
@@ -76,7 +77,7 @@ def get_rate(
     ).fetchone()
 
     if row is None:
-        raise MissingRateError(from_currency, int(rate_date[:4]))
+        raise MissingRateError(from_currency, rate_date)
 
     return Decimal(row["rate"])
 
@@ -167,7 +168,7 @@ def set_yearly_reporting_rates(
     btc_usd: Decimal | None = None,
     source: str = "manual",
 ) -> None:
-    """Store year-end rates for a fiscal year.
+    """Store the rates of a fiscal year's closing date.
 
     The source-of-truth rates (EUR→USD, and optionally BTC→USD) are saved
     verbatim.  Derived X→EUR rates are computed and also saved so
@@ -178,7 +179,7 @@ def set_yearly_reporting_rates(
     """
     if eur_usd <= Decimal("0"):
         raise ValidationError("eur_usd must be positive")
-    rate_date = f"{year}-12-31"
+    rate_date = exercise_end(conn, year)
 
     set_rate(conn, "EUR", "USD", rate_date, eur_usd, source)
     usd_eur = (Decimal(1) / eur_usd).quantize(_RATE_PRECISION)
@@ -228,8 +229,17 @@ def seed_known_year_end_rates(conn: Connection) -> int:
     BNB-filed year: a company's own rates are never overwritten, and a locked
     year keeps the historical rates its figures depend on.
 
-    Returns the number of years seeded; a second run seeds none.
+    Returns the number of years seeded; a second run seeds none. Those rates are of
+    31 December: a company closing on another date is refused, and told what to record.
     """
+    closing = load_closing(conn)
+    if not closing.is_calendar:
+        raise ValidationError(
+            f"the ECB year-end rates {display_name()} ships are those of 31 December: for a "
+            f"financial year closing on {closing.month_day}, record the rate of each closing "
+            "date (komptine fx set-yearly) or import the ECB's daily rates (komptine fx "
+            "import-ecb)"
+        )
     locked_year = _latest_locked_year(conn)
     seeded = 0
     for year, eur_usd in ECB_YEAR_END_EUR_USD.items():
@@ -264,7 +274,7 @@ def balance_by_currency(conn: Connection, year: int) -> list[CurrencyBalanceRow]
     Equity accounts are grouped with liabilities (standard accounting identity).
     Returns one row per currency with non-zero exposure.
     """
-    as_of = f"{year}-12-31"
+    as_of = exercise_end(conn, year)
 
     rows = conn.execute(
         "SELECT COALESCE(jel.original_currency, 'EUR') AS ccy, "
@@ -305,7 +315,7 @@ def balance_by_currency(conn: Connection, year: int) -> list[CurrencyBalanceRow]
                 (ccy, REPORTING_CURRENCY, as_of),
             ).fetchone()
             if rate_row is None:
-                raise MissingRateError(ccy, year)
+                raise MissingRateError(ccy, as_of)
             rates[ccy] = Decimal(rate_row["rate"])
 
     results: list[CurrencyBalanceRow] = []

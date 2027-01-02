@@ -656,10 +656,11 @@ _FX_STALE_DAYS = 7
 
 
 class _RateBook:
-    """Preloaded X→EUR rates; nearest on-or-before lookup, year-end fallback."""
+    """Preloaded X→EUR rates; nearest on-or-before lookup, fallback to the rate of
+    ``year_end`` (ISO), the last day of the form's year."""
 
-    def __init__(self, conn: Connection, currencies: set[str], year: int) -> None:
-        self.year = year
+    def __init__(self, conn: Connection, currencies: set[str], year_end: str) -> None:
+        self.year_end = year_end
         self._series: dict[str, tuple[list[str], list[Decimal]]] = {}
         non_eur = sorted(c for c in currencies if c != "EUR")
         if not non_eur:
@@ -669,7 +670,7 @@ class _RateBook:
             f"SELECT from_currency, rate_date, rate FROM exchange_rates "  # noqa: S608
             f"WHERE to_currency = 'EUR' AND from_currency IN ({placeholders}) "
             f"AND rate_date <= ? ORDER BY from_currency, rate_date",
-            (*non_eur, f"{year}-12-31"),
+            (*non_eur, year_end),
         ).fetchall()
         for r in rows:
             dates, rates = self._series.setdefault(r["from_currency"], ([], []))
@@ -686,7 +687,6 @@ class _RateBook:
             return None, "missing"
         dates, rates = series
         day = tx_date[:10]
-        year_end = f"{self.year}-12-31"
         idx = bisect_right(dates, day) - 1
         if idx >= 0 and dates[idx] == day:
             return (amount * rates[idx]).quantize(_CENT), "payment_date"
@@ -696,7 +696,7 @@ class _RateBook:
                 return (amount * rates[idx]).quantize(_CENT), "nearest_prior"
         # No fresh on-or-before rate (no daily series, e.g. 2024): degrade to
         # the fiche-year year-end rate; a months-stale prior rate is last.
-        if dates[-1] == year_end:
+        if dates[-1] == self.year_end:
             return (amount * rates[-1]).quantize(_CENT), "year_end"
         if idx >= 0:
             return (amount * rates[idx]).quantize(_CENT), "nearest_prior"
@@ -1061,7 +1061,8 @@ def compute_fiches(
         if len(cc) == 2 and cc.isalpha():
             vat_countries.setdefault(r["entity_id"], cc)
 
-    rate_book = _RateBook(conn, {p[2] for b in paid.values() for p in b["payments"]}, year)
+    currencies = {p[2] for b in paid.values() for p in b["payments"]}
+    rate_book = _RateBook(conn, currencies, f"{year}-12-31")
 
     # --- per-beneficiary gates ----------------------------------------------
     candidates: list[Fiche] = []

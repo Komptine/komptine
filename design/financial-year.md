@@ -27,9 +27,9 @@ year, and what is refused for now.
   too: its superseded snapshot stays), a filed year, an accepted integrity difference, recorded
   filing data (275 F included), a corporate tax write-off, tax advice, accruals, wage
   redistributions and the answers about the wages (« no staff », a waiver), a long first exercise,
-  an asset with earlier depreciation or a whole first annuity, a vehicle, a position. Those rows
-  name an exercise by its number, or are valued by it, and changing the closing date would
-  silently move them to other dates. It is a setting to make at setup.
+  an asset with earlier depreciation or a whole first annuity. Those rows name an exercise by its
+  number, or are valued by it, and changing the closing date would silently move them to other
+  dates. It is a setting to make at setup.
 - `company._HELD_PER_EXERCISE` is that list. **A new table with a `year` that names an exercise
   goes in it**; one whose `year` is a calendar year (VAT, 281.xx, the accountant's journal) does
   not. The AI review's runs are left out on purpose: a log, which nobody could delete to correct
@@ -56,7 +56,39 @@ closed-year locks, accruals, write-downs, the audit checks, the doctor and the d
 
 - **Assessment year**: the closing year for a closing before 31 December, the year after it for a
   31 December closing (`Closing.assessment_year`).
+- **Advance payments** (`biztax.va_deadlines`): the 10th day of the 4th, 7th and 10th month of the
+  exercise and the 20th of its last month (art. 218 §1 → art. 157 CIR92). Closing on 30 June:
+  10 October, 10 January, 10 April and 20 June, shown with their year because the exercise runs
+  over two.
+- **The tax forms**: the computation as a PDF, the 275 U and the 275 F cover the exercise and
+  carry its assessment year. The €100,000 of the 275 F is counted over the payments of the
+  taxable period (art. 307 §1/2 CIR92), so over the exercise; a payment without a rate near its
+  day falls back on the closing date's. An exercise closing before 31 December 2025 files the
+  275 U of EI 2025, which has codes of its own for the purchases from 1 January 2025
+  (`design/biztax.md`).
+- **The cars** (`design/biztax.md`): the costs, the depreciation and the disposals of the
+  exercise, at the rate of the calendar year the exercise starts in — the one each step of the
+  law of 25 November 2021 names. The benefit in kind (1206) is recorded for the months of the
+  exercise.
+- **The BizTax fill sheet and the facts for the tax advice**: the same figures as a 31 December
+  company with the same books, for the assessment year of the exercise. The lost VAT of an expiry
+  year is declared in the exercise that holds its 31 December. A linked company that closes on
+  another date gives, for codes 1872 to 1874, its last exercise closed by this company's closing
+  date; the sheet says so.
+- **Positions in other currencies** (`design/positions-and-fx.md`): revalued at the rate of the
+  closing date, which the company records or imports: komptine ships those of 31 December only.
+  The size check that suggests a match between two currencies keeps the last rate of the calendar
+  year; it feeds no booked figure.
+- **The SAF-T file**: the entries, the balances and the selection dates of the exercise.
+  `Period` is the month of the exercise (`Closing.month_of`: July is 1 when closing on 30 June)
+  and `PeriodYear` the year it closes in.
 - **VAT quarters in a snapshot**: the four quarters that end inside the exercise.
+- **The annual accounts for the BNB**: figures, comparatives and notes of the exercise; every fact
+  is stated at the closing date, and the taxonomy version goes by it (NBB technical guide 26.0.15,
+  2.4.1 and 3.1.4). Checked with the NBB's package 26.0.15 in Arelle: a synthetic 30 June deposit
+  gives the same messages as the same books closed on 31 December. A filed deposit is imported only
+  when it closes on the company's date: the comparatives of other months are not the year before,
+  and the opening it drafts is dated the day after the closing.
 
 ## What stays on the calendar year
 
@@ -71,28 +103,21 @@ is in exercise 2026. The handover (`design/doctor.md`) watches the pools of its 
 
 A part that was not converted calls `require_calendar_year(conn, what)` and raises. A refusal is
 better than a figure over the wrong twelve months. **What records data tied to those twelve
-months refuses too**, not only what computes them: the comparatives of a filed XBRL, the 275 F's
-filing data, `pnl_year_groups`. What only names the exercise is accepted (the BNB identity, the
-reassessed debts, the filing marks): it stays right once the part is converted. Refused today:
+months refuses too**, not only what computes them. Refused today:
 
-| Part | Why it is not a change of dates only |
-|---|---|
-| BNB annual accounts (XBRL/iXBRL), import of a filed XBRL (CLI and the export page's upload) | contexts and comparatives name calendar periods |
-| A long first exercise (`pnl_year_groups`) | it merges calendar years |
-| BizTax fill sheet and PDF, 275 U, 275 F, the tax-advice facts | advance-payment dates and per-year rates follow the exercise |
-| Vehicle register | rates are set by calendar year of use |
-| Foreign-currency positions | revalued at 31 December rates |
-| SAF-T | periods are numbered from January |
-
-Two foreign-currency helpers keep the 31 December rate of the calendar year, and feed no booked
-figure: the size check that suggests a match between two currencies, and the EUR reference column
-of `reports.compte_courant_by_currency`.
-
-Also not supported: a **transitional exercise**, shorter or longer than twelve months, when a
-company changes its closing date.
+- **A long first exercise** (`pnl_year_groups`). Merged, its figures already come out as those of
+  a 31 December company, except its cars: each member year takes the rate of its own start, where
+  the law goes by the start of the whole taxable period. A 31 December company has the same gap,
+  so it is to be settled for both.
+- **A transitional exercise**, shorter or longer than twelve months, when a company changes its
+  closing date. An exercise is named after the year it closes in, and two can then close in the
+  same year: 30 June and 31 December 2026.
 
 ## Tests
 
 `tests/test_exercise.py`: a synthetic company closing on 30 June, on both sides of the date, in
-Python, in SQL and under the raw triggers; its year end (unpaid invoices, stock, write-downs); every dashboard page answers for it as for a
-31 December company, except the refused ones.
+Python, in SQL and under the raw triggers; its year end (unpaid invoices, stock, write-downs);
+every dashboard page answers for it as for a 31 December company. The documents of a year end are
+checked on « twins »: the same books in two companies, one closing on 30 June and one on
+31 December, each date moved to the same place in its exercise. Every figure must be the same, and
+the files must differ by those dates only.

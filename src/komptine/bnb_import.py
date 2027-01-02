@@ -531,9 +531,19 @@ def _own_enterprise_number(conn: Connection) -> str:
     return own
 
 
-def _check_years(conn: Connection, source: str, filed_year: int, exercise: int | None) -> None:
+def _check_years(conn: Connection, source: str, period_end: str, exercise: int | None) -> None:
+    """The exercise a filing closes (``period_end``, ISO), against the company's own."""
+    from komptine.exercise import load_closing
     from komptine.year_close import is_bnb_filed
 
+    filed_year = int(period_end[:4])
+    closing = load_closing(conn)
+    if not closing.is_calendar and period_end != closing.end(filed_year):
+        # Its figures cover other months than exercise ``filed_year`` of these books.
+        raise ValidationError(
+            f"{source} closes on {period_end}, but the company's financial year closes on"
+            f" {closing.end(filed_year)}: a change of closing date is not supported"
+        )
     if exercise is not None and filed_year != exercise:
         raise ValidationError(
             f"{source} is the filing of {filed_year}: the comparatives of {exercise + 1} are"
@@ -556,8 +566,8 @@ def check_filing(conn: Connection, filed: FiledAccounts, *, exercise: int | None
     the balance sheet read whole (both totals 20/58 and 10/49, equal); the company's
     own enterprise number; the model (with or without capital) of
     ``company_info.legal_form``; the exercise ``exercise`` when the caller expects
-    one (None: any); and neither the filed exercise nor the next one BNB-filed in
-    komptine.
+    one (None: any), closing on the company's own closing date when that is not
+    31 December; and neither the filed exercise nor the next one BNB-filed in komptine.
     """
     _check_totals(
         filed.source,
@@ -577,7 +587,7 @@ def check_filing(conn: Connection, filed: FiledAccounts, *, exercise: int | None
             f"{filed.source} is a '{filed.legal_form}' model but company_info.legal_form is"
             f" '{legal_form}': record the right legal form first"
         )
-    _check_years(conn, filed.source, filed.year, exercise)
+    _check_years(conn, filed.source, filed.period_end, exercise)
 
 
 def _username(username: str, writer: str) -> str:
@@ -671,9 +681,7 @@ def import_prior_xbrl(
     from komptine.audit import log_audit
     from komptine.bnb_identity import refuse_change_inherited_by_filed_year
     from komptine.company import load_company, set_company
-    from komptine.exercise import require_calendar_year
 
-    require_calendar_year(conn, "the import of a previous deposit")
     who = _username(username, "import_prior_xbrl")
     filed = parse_cbso_xbrl(xbrl_path)
     check_filing(conn, filed, exercise=None)
@@ -778,13 +786,10 @@ def import_prior_comparatives(
     :func:`komptine.bnb.parse_filed_xbrl`: balance sheet and income statement only)
     through the same enterprise, exercise and totals checks — it names no model.
     Replaces a recorded ``prior_override``, audited with the old and new rows.  The
-    caller commits.  Refused, like :func:`import_prior_xbrl`, for a financial year that
-    does not close on 31 December.
+    caller commits.
     """
     from komptine.audit import log_audit
-    from komptine.exercise import require_calendar_year
 
-    require_calendar_year(conn, "the import of a previous deposit")
     who = _username(username, "import_prior_comparatives")
     path = Path(xbrl_path)
     _prefixes, root = _read_instance(path)
@@ -794,6 +799,7 @@ def import_prior_comparatives(
         data = filed.prior_override()
     else:
         data = {**bnb.parse_filed_xbrl(path), "format": "pfs"}
+        period_end = data.pop("period_end")
         _check_totals(source_name, data["assets"], data["passiva"], read=True)
         numbers = {
             re.sub(r"\D", "", identifier.text)
@@ -806,7 +812,7 @@ def import_prior_comparatives(
                 f"{source_name} belongs to enterprise {', '.join(sorted(numbers)) or '?'},"
                 f" not to this company ({own_number})"
             )
-        _check_years(conn, source_name, data["source_year"], year - 1)
+        _check_years(conn, source_name, period_end, year - 1)
     previous = bnb.load_filing_data(conn, year, "prior_override")
     kept = sorted(_recorded_by_import(conn, year, previous) - {f"{year}/prior_override"})
     data = {**data, "source_file": source_name, "recorded": [f"{year}/prior_override", *kept]}

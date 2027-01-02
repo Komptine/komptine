@@ -37,6 +37,11 @@ period), ``8333`` (spread), ``8350`` = ``8351`` navires + ``8352`` autres
 (carried in), and ``8381`` navires / ``8382`` autres (carried out). Checked
 against the official EI 2026 form (SPF Finances, « 121-275-u-2026-fr »).
 
+**The relevé of EI 2025** (« 121-275-u-2025-fr ») already has ``8315``, ``8381``
+and ``8382``: an exercise closing before 31 December 2025 can hold acquisitions
+from 01.01.2025. It has no code for a stock of them carried in, which cannot exist
+yet, keeps ``8325`` and no longer prints ``8364``.
+
 **8370 never carries a lot that has run out of periods.** The EI 2026
 explanations: the amount carried « ne prend pas en compte » the unused part of
 8324, which « ne peut plus être reportée ». So a lot whose last usable
@@ -156,6 +161,9 @@ _REFORMED_COLUMN_LABELS = {
     ),
 }
 
+#: First assessment year whose relevé declares the acquisitions from 01.01.2025 apart:
+#: on EI 2025, those of an exercise closing before 31 December 2025.
+REFORM_CODES_FROM_AY = 2025
 #: First assessment year whose relevé splits every line at 01.01.2025.
 REFORM_LAYOUT_FROM_AY = 2026
 
@@ -197,14 +205,17 @@ def _bucket(lot, year: int, reform_layout: bool) -> str:
     return "8322"
 
 
-def _out_bucket(lot, year: int, reform_layout: bool) -> str:
-    """Same axis on the carry-out side, where 'present period' replaces 'previous'."""
+def _out_bucket(lot, year: int, reform_codes: bool) -> str:
+    """Same axis on the carry-out side, where 'present period' replaces 'previous'.
+
+    8364 is gone from EI 2025 on, one relevé before 8325.
+    """
     if lot.reformed:
         return "8382"
     present = lot.origin_year == year
     if lot.column == "ordinaire" and present:
         return "8363"
-    if not reform_layout and lot.column == "digital" and lot.regime == "digital20" and present:
+    if not reform_codes and lot.column == "digital" and lot.regime == "digital20" and present:
         return "8364"
     return "8362"
 
@@ -231,13 +242,14 @@ def investment_codes(cadre_vi, year: int, assessment_year: int) -> dict[str, Dec
     without one simply reports no carried stock
     rather than guessing at it.
 
-    ``assessment_year`` picks the layout: from EI 2026 the relevé declares
-    acquisitions from 01.01.2025 on their own codes. An older layout meeting a
-    reformed acquisition (a non-calendar exercise straddling the date) raises —
-    no such form exists.
+    ``assessment_year`` picks the layout: from EI 2025 the relevé declares
+    acquisitions from 01.01.2025 on their own codes, from EI 2026 the stock of
+    them carried in too. An older layout meeting one raises: no exercise of those
+    years reaches that date.
     """
     from komptine.biztax import acquired_under_reform
 
+    reform_codes = assessment_year >= REFORM_CODES_FROM_AY
     reform_layout = assessment_year >= REFORM_LAYOUT_FROM_AY
     own_old = sum(
         (
@@ -267,12 +279,14 @@ def investment_codes(cadre_vi, year: int, assessment_year: int) -> dict[str, Dec
         "8362": ZERO,
         "8363": ZERO,
     }
-    if reform_layout:
-        codes.update(
-            {"8315": own_new, "8333": ZERO, "8351": ZERO, "8352": ZERO, "8381": ZERO, "8382": ZERO}
-        )
+    if reform_codes:
+        codes.update({"8315": own_new, "8381": ZERO, "8382": ZERO})
     else:
-        codes.update({"8325": ZERO, "8364": ZERO})
+        codes["8364"] = ZERO
+    if reform_layout:
+        codes.update({"8333": ZERO, "8351": ZERO, "8352": ZERO})
+    else:
+        codes["8325"] = ZERO
 
     stock = cadre_vi.stock
     lapsing = lapsing_lots(stock, year)
@@ -285,8 +299,8 @@ def investment_codes(cadre_vi, year: int, assessment_year: int) -> dict[str, Dec
             if lot in lapsing:
                 continue
             reformed_seen = reformed_seen or lot.reformed
-            codes[_out_bucket(lot, year, reform_layout)] += lot.amount
-    if reformed_seen and not reform_layout:
+            codes[_out_bucket(lot, year, reform_codes)] += lot.amount
+    if reformed_seen and not reform_codes:
         raise ValidationError(
             f"275U {year} (EI {assessment_year}): acquisitions from 01.01.2025 on a relevé "
             f"that predates their codes — check that form before declaring them"
@@ -295,10 +309,10 @@ def investment_codes(cadre_vi, year: int, assessment_year: int) -> dict[str, Dec
     codes["8330"] = (
         codes["8321"] + codes["8324"] + codes.get("8325", ZERO) + codes["8322"]
     ).quantize(_Q)
-    principle = codes["8310"] + codes["8311"] + codes["8330"]
+    principle = codes["8310"] + codes["8311"] + codes["8330"] + codes.get("8315", ZERO)
     if reform_layout:
         codes["8350"] = (codes["8351"] + codes["8352"]).quantize(_Q)
-        principle += codes["8315"] + codes["8333"] + codes["8350"]
+        principle += codes["8333"] + codes["8350"]
     codes["8340"] = principle.quantize(_Q)
     codes["1437.1"] = cadre_vi.deduction_used
     codes["8370"] = sum(
@@ -320,18 +334,17 @@ def compute_275u(conn: Connection, year: int, *, tax_return=None) -> Form275URes
     most expensive computation komptine has, so it is passed, never redone.
     """
     from komptine.biztax import compute_tax_return, exercise_for_year
-    from komptine.exercise import require_calendar_year
+    from komptine.exercise import exercise_end, exercise_start
 
     require_corporate(conn)
-    require_calendar_year(conn, "the 275U form")
     if tax_return is None:
         tax_return = compute_tax_return(conn, year)
     elif tax_return.year != year:
         raise ValueError(f"tax_return is for {tax_return.year}, not {year}")
     vi = tax_return.cadre_vi
     exercise = exercise_for_year(conn, year)
-    period_from = f"{exercise[0]}-01-01"
-    period_to = f"{year}-12-31"
+    period_from = exercise_start(conn, exercise[0])
+    period_to = exercise_end(conn, year)
 
     # --- the grid: one column per rate actually used -----------------------
     from komptine.biztax import acquired_under_reform
@@ -712,22 +725,19 @@ _NEW_PRESENT_SMALL = M_(
     fr="dont immobilisations neuves de la présente période imposable par des petites sociétés",
 )
 
-#: The recap as printed on the relevé up to EI 2025.
+_DIGITAL_PREVIOUS = M_(
+    "of which digital assets of the previous taxable period at the 20 % rate",
+    fr="dont actifs numériques de la période imposable précédente au taux de 20 %",
+)
+
+#: The recap as printed on the relevé up to EI 2024.
 RECAP_LINES_BEFORE_REFORM: tuple[RecapLine, ...] = (
     RecapLine(_ONE_OFF_AND_SPREAD, "8310", True),
     RecapLine(_SPREAD_PRIOR, "8311", False),
     RecapLine(_CUMULATED, "8330", True),
     RecapLine(_SHIPS_ANY, "8321", False, True),
     RecapLine(_NEW_PREVIOUS_SMALL, "8324", False, True),
-    RecapLine(
-        M_(
-            "of which digital assets of the previous taxable period at the 20 % rate",
-            fr="dont actifs numériques de la période imposable précédente au taux de 20 %",
-        ),
-        "8325",
-        False,
-        True,
-    ),
+    RecapLine(_DIGITAL_PREVIOUS, "8325", False, True),
     RecapLine(_OTHER, "8322", False, True),
     RecapLine(_IN_PRINCIPLE, "8340", True),
     RecapLine(_FOR_PERIOD, "1437.1", True),
@@ -765,6 +775,26 @@ def _from(label: str) -> str:
     )
 
 
+#: The recap as printed on the relevé of EI 2025 (« 121-275-u-2025-fr »).
+RECAP_LINES_EI2025: tuple[RecapLine, ...] = (
+    RecapLine(_before(_ONE_OFF_AND_SPREAD), "8310", True),
+    RecapLine(_before(_SPREAD_PRIOR), "8311", False),
+    RecapLine(_before(_CUMULATED), "8330", True),
+    RecapLine(_SHIPS_ANY, "8321", False, True),
+    RecapLine(_NEW_PREVIOUS_SMALL, "8324", False, True),
+    RecapLine(_DIGITAL_PREVIOUS, "8325", False, True),
+    RecapLine(_OTHER, "8322", False, True),
+    RecapLine(_from(_ONE_OFF_AND_SPREAD), "8315", True),
+    RecapLine(_IN_PRINCIPLE, "8340", True),
+    RecapLine(_FOR_PERIOD, "1437.1", True),
+    RecapLine(_TO_CARRY, "8370", True),
+    RecapLine(_before(_SHIPS), "8361", False, True),
+    RecapLine(_before(_NEW_PRESENT_SMALL), "8363", False, True),
+    RecapLine(_before(_OTHER), "8362", False, True),
+    RecapLine(_from(_SHIPS), "8381", False, True),
+    RecapLine(_from(_OTHER), "8382", False, True),
+)
+
 #: The recap as printed on the relevé from EI 2026: every line split at the
 #: acquisition date 01.01.2025, in the form's own order.
 RECAP_LINES_REFORM: tuple[RecapLine, ...] = (
@@ -794,6 +824,8 @@ def recap_lines(assessment_year: int) -> tuple[RecapLine, ...]:
     """The recap lines the relevé of ``assessment_year`` prints."""
     if assessment_year >= REFORM_LAYOUT_FROM_AY:
         return RECAP_LINES_REFORM
+    if assessment_year >= REFORM_CODES_FROM_AY:
+        return RECAP_LINES_EI2025
     return RECAP_LINES_BEFORE_REFORM
 
 

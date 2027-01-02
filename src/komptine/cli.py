@@ -3037,7 +3037,7 @@ def fx_set_yearly(
     btc_usd: str | None,
     source: str,
 ) -> None:
-    """Set year-end FX rates for EUR/USD and optionally BTC/USD.
+    """Set year-end FX rates for EUR/USD and optionally BTC/USD, at the closing date of YEAR.
 
     Stores both the source-of-truth rates and the derived X→EUR rates so
     revaluation is a single multiplication.
@@ -8003,7 +8003,13 @@ def biztax_set_small_company(
 
 
 @biztax.command("set-car-benefit")
-@click.option("--year", required=True, type=int, help="Calendar year of the pay slips.")
+@click.option(
+    "--year",
+    required=True,
+    type=int,
+    help="Calendar year of the pay slips (another closing date: the exercise, with the pay "
+    "slips of its months).",
+)
 @click.option(
     "--atn",
     "atn_amount",

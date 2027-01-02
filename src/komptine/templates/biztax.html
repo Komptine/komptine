@@ -24,14 +24,6 @@
 </div>
 {{ tax_tabs(year, 'biztax', is_superuser) }}
 
-{% if other_closing %}
-<div style="padding: 0 32px">
-  <div class="bt-exercise-banner">
-    {{ _("The company closes its financial year on {date} (month-day): the figures below cover that year. Its advance payments follow its own quarters, not the dates written here. The fill sheet, the PDF and the 275 U and 275 F forms are only available for a year closing on 31 December.", date=other_closing) }}
-  </div>
-</div>
-{% endif %}
-
 {% if tax_return and exercise_years is defined and exercise_years | length > 1 %}
 {# A merged long first exercise: every cadre below spans BOTH calendar years,
    which the figures alone do not reveal. Say it once, loudly. #}
@@ -749,18 +741,11 @@
         <input type="hidden" name="year" value="{{ year }}">
         {% set d10 = fd.get('X', {}) %}
         <div class="filing-grid">
-          <label>{{ _("VA1 — 10 April") }}
-            <input type="number" step="0.01" name="va1" value="{{ d10.get('va1', '') }}">
+          {% for deadline in va_deadlines %}
+          <label>{{ _("VA{q} — {deadline}", q=loop.index, deadline=deadline) }}
+            <input type="number" step="0.01" name="va{{ loop.index }}" value="{{ d10.get('va%d' % loop.index, '') }}">
           </label>
-          <label>{{ _("VA2 — 10 July") }}
-            <input type="number" step="0.01" name="va2" value="{{ d10.get('va2', '') }}">
-          </label>
-          <label>{{ _("VA3 — 10 October") }}
-            <input type="number" step="0.01" name="va3" value="{{ d10.get('va3', '') }}">
-          </label>
-          <label>{{ _("VA4 — 20 December") }}
-            <input type="number" step="0.01" name="va4" value="{{ d10.get('va4', '') }}">
-          </label>
+          {% endfor %}
         </div>
         <button type="submit" class="filing-save">{{ _("Save") }}</button>
       </form>

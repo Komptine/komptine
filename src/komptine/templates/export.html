@@ -80,9 +80,6 @@
 
   {% if not sole_proprietor %}
   <div data-tab-panel="bnb" class="hidden">
-  {% if other_closing %}
-  <p>{{ _("The company closes its financial year on {date} (month-day). The annual accounts for the NBB are only available for a year closing on 31 December.", date=other_closing) }}</p>
-  {% else %}
   {# ── XBRL — BNB Annual Accounts ────────────────────────── #}
   {% set fy_start = request.query_params.get("fy_start", "") %}
   {% set fy_sfx = "&fy_start=" ~ fy_start if fy_start else "" %}
@@ -1348,7 +1345,6 @@
 
   {% endif %}
   </div>{# /xbrl-section #}
-  {% endif %}{# other_closing #}
 
   </div>{# /bnb #}
   {% endif %}

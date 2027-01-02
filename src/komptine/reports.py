@@ -17,11 +17,6 @@ from komptine.i18n import M_, join_messages
 logger = logging.getLogger("komptine.reports")
 
 
-def _fx_rate_date(date_str: str) -> str:
-    """Return the year-end rate date for FX conversion (YYYY-12-31)."""
-    return f"{date_str[:4]}-12-31"
-
-
 @dataclass(frozen=True)
 class TrialBalanceRow:
     """A row in the trial balance report."""
@@ -739,7 +734,7 @@ def _vat_expansion_adjustments_cached(conn: Connection, from_date: str, to_date:
 
 
 def _position_pnl_details_cached(conn: Connection, from_date: str, to_date: str, _cache: dict):
-    """Memoised ``position_pnl_details`` for one full calendar year.
+    """Memoised ``position_pnl_details`` for one full financial year.
 
     The atoms behind :func:`_position_pnl_breakdown_cached`, kept so the DNA
     report can read the impairments and realisations of share positions
@@ -756,7 +751,7 @@ def _position_pnl_details_cached(conn: Connection, from_date: str, to_date: str,
 def _position_pnl_breakdown_cached(
     conn: Connection, from_date: str, to_date: str, _cache: dict
 ) -> dict[str, Decimal]:
-    """Memoised ``position_pnl_breakdown`` for one full calendar year.
+    """Memoised ``position_pnl_breakdown`` for one full financial year.
 
     The pre-tax P&L and the DNA report both value non-EUR class 6/7 lines at
     their settlement anchor, over the same per-year windows — one computation
@@ -2382,7 +2377,8 @@ def compte_courant_by_currency(
     Groups journal entry lines for accounts starting with 416 and returns
     the balance per original currency, plus the EUR equivalent at year-end rate.
     """
-    rate_date = _fx_rate_date(as_of_date)
+    closing = load_closing(conn)
+    rate_date = closing.end(closing.year_of(as_of_date))
     rows = conn.execute(
         "SELECT COALESCE(jel.original_currency, 'EUR') AS currency, "
         "SUM(CAST(jel.debit AS REAL)) AS total_debit, "
@@ -2441,10 +2437,10 @@ def _position_ledger_details(
     from_date: str | None,
     to_date: str | None,
 ) -> list:
-    """Position-register P&L atoms for the full calendar years inside a range.
+    """Position-register P&L atoms for the full financial years inside a range.
 
     Mirrors ``_pretax_pnl``'s year-granular injection: the position P&L of a
-    year is included only when the whole calendar year lies inside
+    year is included only when the whole financial year lies inside
     ``[from_date, to_date]``.  Returns ``[]`` when the ledger has no positions,
     so every consumer is a strict no-op on a position-free database.
     """
@@ -3542,6 +3538,7 @@ def dna_report(
             get_vehicle,
             inactive_car_rule_applies,
             is_fuel_account,
+            period_start_year,
             vehicle_account_mappings,
             year_account_vehicles,
         )
@@ -3572,7 +3569,7 @@ def dna_report(
                             other_costs += share
             red = benefit_base_reduction(
                 get_vehicle(conn, vid),
-                year,
+                period_start_year(load_closing(conn), year),
                 benefit.atn_amount,
                 fuel_costs=fuel_costs,
                 other_costs=other_costs,

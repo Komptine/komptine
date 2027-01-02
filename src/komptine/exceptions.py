@@ -37,13 +37,13 @@ class DuplicateImportError(KomptineError):
 class MissingRateError(KomptineError):
     """Raised when an exchange rate is not found."""
 
-    def __init__(self, currency: str, fiscal_year: int) -> None:
+    def __init__(self, currency: str, rate_date: str) -> None:
         super().__init__(
-            f"No exchange rate for {currency} → EUR at {fiscal_year}-12-31. "
-            f"Run: komptine fx set {currency} EUR {fiscal_year}-12-31 <rate>"
+            f"No exchange rate for {currency} → EUR at {rate_date}. "
+            f"Run: komptine fx set {currency} EUR {rate_date} <rate>"
         )
         self.currency = currency
-        self.fiscal_year = fiscal_year
+        self.rate_date = rate_date
 
 
 class AccountNotFoundError(KomptineError):

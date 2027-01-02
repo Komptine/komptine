@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING
 from komptine.branding import display_name
 from komptine.company import require_corporate
 from komptine.db import Connection, OperationalError, sql_money_sum
-from komptine.exercise import Closing, exercise_of, load_closing
+from komptine.exercise import CALENDAR, Closing, exercise_of, load_closing
 from komptine.i18n import M_
 from komptine.locked_years import FILED_PROVISION_WAY_OUT, holds
 
@@ -287,15 +287,59 @@ class CadreVIII:
 _VA_QUARTER_MULTIPLIERS = (Decimal("3.00"), Decimal("2.50"), Decimal("2.00"), Decimal("1.50"))
 _VA_MAJORATION_MULTIPLIER = Decimal("2.25")
 
-# Calendar-year deadlines, for display only — a non-calendar exercise shifts
-# them (art. 218 §1 → art. 157: the 10th day of the 4th/7th/10th month and the
-# 20th of the last month of the taxable period).
-VA_QUARTER_DEADLINES = (
-    M_("10 April", fr="10 avril"),
-    M_("10 July", fr="10 juillet"),
-    M_("10 October", fr="10 octobre"),
-    M_("20 December", fr="20 décembre"),
+#: VA1…VA4 as ``(month of the exercise, day)``.
+_VA_DEADLINES = ((4, 10), (7, 10), (10, 10), (12, 20))
+
+_MONTH_NAMES = (
+    M_("January", fr="janvier"),
+    M_("February", fr="février"),
+    M_("March", fr="mars"),
+    M_("April", fr="avril"),
+    M_("May", fr="mai"),
+    M_("June", fr="juin"),
+    M_("July", fr="juillet"),
+    M_("August", fr="août"),
+    M_("September", fr="septembre"),
+    M_("October", fr="octobre"),
+    M_("November", fr="novembre"),
+    M_("December", fr="décembre"),
 )
+
+
+def va_deadlines(closing: Closing, year: int) -> tuple[str, str, str, str]:
+    """The ISO dates by which VA1…VA4 of the exercise closing in ``year`` are paid.
+
+    Art. 218 §1 → art. 157 CIR92: the 10th day of the 4th, 7th and 10th month of the
+    taxable period and the 20th of its last month, so 10 April, 10 July, 10 October and
+    20 December for a calendar year, and 10 October, 10 January, 10 April and 20 June for
+    a closing on 30 June. A longer first exercise keeps the dates of its last twelve
+    months. For display only: a date on a weekend or a holiday moves to the next working
+    day, which is not said here.
+    """
+    first_year, first_month = (int(part) for part in closing.start(year).split("-")[:2])
+    dates = []
+    for month, day in _VA_DEADLINES:
+        years, index = divmod(first_month - 1 + month - 1, 12)
+        dates.append(f"{first_year + years}-{index + 1:02d}-{day:02d}")
+    return tuple(dates)
+
+
+def va_deadline_labels(
+    closing: Closing, year: int, *, with_year: bool = False
+) -> tuple[str, str, str, str]:
+    """:func:`va_deadlines` in words: « 10 avril », « 10 April » on an English page.
+
+    ``with_year`` adds the year of each date, which an exercise running over two calendar
+    years always shows: « 10 octobre 2025 », « 10 janvier 2026 ».
+    """
+    labels = []
+    for date in va_deadlines(closing, year):
+        in_year, month, day = (int(part) for part in date.split("-"))
+        label = M_("{day} {month}", fr="{day} {month}", day=day, month=_MONTH_NAMES[month - 1])
+        if with_year or not closing.is_calendar:
+            label = M_("{date} {year}", fr="{date} {year}", date=label, year=in_year)
+        labels.append(label)
+    return tuple(labels)
 
 
 @dataclass(frozen=True)
@@ -363,6 +407,8 @@ class VaMajoration:
     va_credit: Decimal
     amount: Decimal
     warnings: tuple[str, ...] = ()
+    #: The company's closing date, which sets the dates of the four payments.
+    closing: Closing = CALENDAR
 
     @property
     def rate_pct(self) -> Decimal | None:
@@ -390,10 +436,11 @@ class VaMajoration:
         cannot drift from the rates the computation actually used.
         """
         rates = self.quarter_rates
+        deadlines = va_deadline_labels(self.closing, self.year)
         return tuple(
             (
                 position,
-                VA_QUARTER_DEADLINES[position - 1],
+                deadlines[position - 1],
                 self.quarters_paid[position - 1],
                 (rates[position - 1] * 100).quantize(_Q) if rates else None,
             )
@@ -2111,6 +2158,7 @@ def compute_va_majoration(
         # section X.  Name the year so the row is findable.
         raise ValueError(f"stored Cadre X for {year}: {exc}") from exc
     rate = setting.rate if setting else None
+    closing = load_closing(conn)
     warnings: list[str] = []
 
     if setting is not None and setting.exempt:
@@ -2124,6 +2172,7 @@ def compute_va_majoration(
             advance_payments=payments,
             va_credit=ZERO,
             amount=ZERO,
+            closing=closing,
         )
 
     if tax <= ZERO or rate is None:
@@ -2149,6 +2198,7 @@ def compute_va_majoration(
             va_credit=ZERO,
             amount=ZERO,
             warnings=tuple(warnings),
+            closing=closing,
         )
 
     gross = (tax * rate).quantize(_Q)
@@ -2182,6 +2232,7 @@ def compute_va_majoration(
         va_credit=credit,
         amount=amount,
         warnings=tuple(warnings),
+        closing=closing,
     )
 
 

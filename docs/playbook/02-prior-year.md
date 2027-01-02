@@ -1,8 +1,8 @@
 # 02 — Last year: comparatives, opening balance, asset register
 
-**Goal:** the books start on 1 January from last year's closing position; last year's figures are
-available as comparatives for this year's annual accounts; the fixed-asset register matches the
-balance sheet.
+**Goal:** the books start on 1 January (the day after the closing date, for a company that closes
+on another one) from last year's closing position; last year's figures are available as comparatives
+for this year's annual accounts; the fixed-asset register matches the balance sheet.
 
 For **PP**, skip BNB documents and comparatives. For the first year, use the business
 start date in the command below. Otherwise carry over the previous books or load the
@@ -69,7 +69,8 @@ of year Y:
 - Y's valuation rules as Y+1's starting point (they stay the same unless the board changes them).
 
 It refuses a filing of another enterprise, a model that does not match the recorded legal form
-(fix the legal form first), amounts in another currency than the euro, a file whose balance sheet
+(fix the legal form first), for a company with another closing date than 31 December a filing that
+does not close on it, amounts in another currency than the euro, a file whose balance sheet
 it could not read whole (both totals, equal), a year already filed from komptine, and sections already
 recorded. `--replace` replaces them: the result is then the new filing's alone (a corrected filing).
 Every fact it could not read is printed as `! not read:` — copy those lines into `decisions.md`; a
@@ -85,7 +86,8 @@ identical to the filing and its export says so.
 
 ## Opening balance
 
-The opening balance is one journal entry (journal `OUV`) dated 1 January:
+The opening balance is one journal entry (journal `OUV`) dated the first day of the financial
+year, 1 January or the day after the closing date (`opening draft` prints it):
 
 ```bash
 uv run compta <slug> opening load opening.csv --date <year>-01-01

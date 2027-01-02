@@ -389,17 +389,24 @@ derived rates (USD→EUR, the asset's →EUR) are computed and stored so a looku
 reference rates komptine ships (`fx.ECB_YEAR_END_EUR_USD`), public data the same for every
 company, and their USD→EUR. It ships no market price: a company holding such an asset
 records its year-end rate itself (`komptine fx set <code> EUR <date> <rate>`).
+
+A position is revalued at the rate of the **closing date** itself, never at a nearby one:
+31 December, or the company's own closing date (`design/financial-year.md`).
+`set_yearly_reporting_rates()` stores the rates there. The ECB publishes none on a weekend: the
+last rate published before is then recorded under the closing date. The shipped rates are those of
+31 December, so the seed refuses a company that closes on another date.
+
 `MissingRateError` halts a report rather than producing wrong numbers. Positions read rates
 via `_load_rates()`; there is no SQL rate join.
 
 **A closed year keeps its rates and the history it inherits**. A rate in an
-earlier open year can still change a locked year's figures: position P&L subtracts the prior
-December's carrying; daily conversion uses the nearest prior rate; retained results and tax
+earlier open year can still change a locked year's figures: position P&L subtracts the carrying at
+the prior closing date; daily conversion uses the nearest prior rate; retained results and tax
 read earlier exercises. Change the preceding year's rate from 0,80 to 0,85, and a USD holding's
 result in the locked year can go from 100,00 to 50,00.
 
 Every rate writer therefore protects **all history through the latest closed or BNB-filed
-calendar year**, rather than trying to infer every report dependency. This deliberately
+year**, rather than trying to infer every report dependency. This deliberately
 includes earlier open years and currencies without known activity. Correcting those rates
 requires reopening the later closed years; a BNB filing must be withdrawn first. The cutoff
 uses `year_lock`: superseded snapshots do not lock, and a sanctioned closed-year correction

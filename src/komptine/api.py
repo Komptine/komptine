@@ -3075,7 +3075,7 @@ def create_app() -> FastAPI:
                 "saft_export": (
                     "GET /export/saft.xml?year=... — OECD SAF-T 2.00 audit file (XML): "
                     "GL accounts with EUR balances, suppliers, tax table, and all journal "
-                    "entries for the year. GET /export/workbook.zip?year=... bundles the "
+                    "entries of the exercise. GET /export/workbook.zip?year=... bundles the "
                     "15-sheet workbook with the SAF-T XML in one download."
                 ),
                 "fiches_export": (
@@ -3094,10 +3094,10 @@ def create_app() -> FastAPI:
                     "the ISoc return for the deduction to be granted and the stock "
                     "to be reportable. Aggregate grid (one column per rate) + the "
                     "recap on official codes 8310 / 8311 / 8330 (8321, 8324, 8322) / "
-                    "8340 / 1437.1 / 8370 (8361, 8363, 8362) — from EI 2026 "
-                    "acquisitions from 01.01.2025 on their own codes 8315 / 8333 / "
-                    "8350 (8351, 8352) / 8381 / 8382, and until EI 2025 the extra "
-                    "8325 / 8364 buckets — the "
+                    "8340 / 1437.1 / 8370 (8361, 8363, 8362) — from EI 2025 "
+                    "acquisitions from 01.01.2025 on their own codes 8315 / 8381 / "
+                    "8382, from EI 2026 also 8333 / 8350 (8351, 8352), and the extra "
+                    "buckets 8325 until EI 2025 and 8364 until EI 2024 — the "
                     "carried-forward stock lot by lot with its expiry, plus the "
                     "per-asset annex to keep at the administration's disposal. The "
                     "page and the .xlsx are ALWAYS readable and show the blockers; "
@@ -3457,8 +3457,8 @@ def create_app() -> FastAPI:
                     "to emit; mandatory basis, filed-lock enforced, audited by the "
                     "writer; CLI komptine biztax set-small-company), car_benefit ({atn_amount, "
                     "employer_pays_fuel, vehicle_id?, basis, note?} or {clear: true, "
-                    "reason} — keyed by CALENDAR year: the car benefits in kind of the year "
-                    "as the pay "
+                    "reason} — keyed by CALENDAR year (by exercise for another closing date "
+                    "than 31 December): the car benefits in kind of the year as the pay "
                     "slips carry them; 17 % of it (40 % when the employer pays private "
                     "fuel) is BizTax code 1206 (art. 198 §1 9° CIR92), a DNA that art. "
                     "206/3 §1 carves out of the result before every deduction and adds "
@@ -4040,7 +4040,8 @@ def create_app() -> FastAPI:
                     "are valued with them). POST /fx/rates/seed — superuser only: the ECB "
                     "year-end EUR/USD rates komptine ships, for the years after every "
                     "closed or BNB-filed year where the company holds neither direction; "
-                    "a company's own rates are never overwritten."
+                    "a company's own rates are never overwritten; refused (400) when the "
+                    "financial year closes on another date than 31 December."
                 ),
                 "company_info": (
                     "GET /companies — {default: <company name>}. GET /company-info/{key} — "
@@ -10114,17 +10115,23 @@ def create_app() -> FastAPI:
         separate. plugin_hybrid_diesel/plugin_hybrid_gasoline are PHEVs: fossil
         fuel on 6140 has its own cap, other costs follow the order-date regime.
         """
-        from komptine.vehicles import compute_vehicle_deductibility, list_vehicles
+        from komptine.exercise import load_closing
+        from komptine.vehicles import (
+            compute_vehicle_deductibility,
+            list_vehicles,
+            period_start_year,
+        )
 
         conn = _conn()
         try:
             vehicles = list_vehicles(conn, include_inactive=include_inactive)
             show_rate = year is not None and not is_sole_proprietor(conn)
+            start_year = period_start_year(load_closing(conn), year) if show_rate else None
             results = []
             for v in vehicles:
                 d = _dataclass_to_dict(v)
                 if show_rate:
-                    d["deductibility_pct"] = str(compute_vehicle_deductibility(v, year))
+                    d["deductibility_pct"] = str(compute_vehicle_deductibility(v, start_year))
                 results.append(d)
             return results
         finally:
@@ -10148,10 +10155,12 @@ def create_app() -> FastAPI:
     @app.get("/vehicles/{vehicle_id}", tags=["vehicles"])
     def api_get_vehicle(vehicle_id: str, year: int | None = None):
         """Fetch a vehicle and its expense accounts. PP books omit deductibility_pct."""
+        from komptine.exercise import load_closing
         from komptine.vehicles import (
             compute_vehicle_deductibility,
             get_vehicle,
             list_expense_accounts,
+            period_start_year,
         )
 
         conn = _conn()
@@ -10162,7 +10171,8 @@ def create_app() -> FastAPI:
             result = _dataclass_to_dict(v)
             result["expense_accounts"] = list_expense_accounts(conn, vehicle_id)
             if year is not None and not is_sole_proprietor(conn):
-                result["deductibility_pct"] = str(compute_vehicle_deductibility(v, year))
+                start_year = period_start_year(load_closing(conn), year)
+                result["deductibility_pct"] = str(compute_vehicle_deductibility(v, start_year))
             return result
         finally:
             conn.close()
@@ -12019,10 +12029,13 @@ def create_app() -> FastAPI:
             result = _dataclass_to_dict(pos)
             as_of: str | None = _datetime.date.today().isoformat()
             if pos.currency != "EUR":
+                # A closing date is the last day of its month: the day after is a 1st.
                 row = conn.execute(
                     "SELECT MAX(rate_date) AS d FROM exchange_rates WHERE from_currency = ? "
-                    "AND to_currency = 'EUR' AND rate_date LIKE '%-12-31' AND rate_date <= ?",
-                    (pos.currency, as_of),
+                    "AND to_currency = 'EUR' AND rate_date <= ? "
+                    "AND CAST(substr(rate_date, 6, 2) AS INTEGER) = ? "
+                    "AND strftime('%d', rate_date, '+1 day') = '01'",
+                    (pos.currency, as_of, load_closing(conn).month),
                 ).fetchone()
                 as_of = row["d"] if row else None
             values = compute_all_position_values(conn, as_of).get(position_id) if as_of else None

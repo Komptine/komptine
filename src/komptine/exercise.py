@@ -96,6 +96,10 @@ class Closing:
             return year
         return f"({year} + (SUBSTR({column}, 6, 2) > '{self.month:02d}'))"
 
+    def month_of(self, date: str) -> int:
+        """The month of its exercise an ISO date falls in, 1 to 12: July is 1 for 30 June."""
+        return (int(date[5:7]) - self.month - 1) % 12 + 1
+
     def days(self, year: int) -> int:
         start, end = (datetime.date.fromisoformat(d) for d in self.bounds(year))
         return (end - start).days + 1

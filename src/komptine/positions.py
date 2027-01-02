@@ -233,7 +233,7 @@ def _rate_for_position(pos: Position, rate: Decimal | None, rate_date: str) -> D
         return pos.cost_rate_eur  # carried at cost; market_rate is unused
     # Fail loud: a missing year-end rate must not silently blank the position
     # (which manufactures a phantom écart de conversion).
-    raise MissingRateError(pos.currency, int(rate_date[:4]))
+    raise MissingRateError(pos.currency, rate_date)
 
 
 # ---------------------------------------------------------------------------
@@ -335,9 +335,6 @@ def create_position(
     journal_entry_id: int | None = None,
 ) -> int:
     """Create a new position and return its ID."""
-    from komptine.exercise import require_calendar_year
-
-    require_calendar_year(conn, "the register of positions in other currencies")
     if revaluation_rule not in VALID_RULES:
         raise ValidationError(f"Invalid revaluation_rule: {revaluation_rule}")
 
@@ -832,9 +829,11 @@ def all_position_carrying(
     - ``totals``: ``{account_code: total_carrying_eur}``
     - ``details``: ``{account_code: [PositionCarrying, ...]}``
 
-    Computed entirely in Python Decimal — no SQL REAL arithmetic.
+    Computed entirely in Python Decimal — no SQL REAL arithmetic. Any date is valued at the
+    rate of the closing date of its exercise.
     """
-    rate_date = as_of_date[:4] + "-12-31"
+    closing = load_closing(conn)
+    rate_date = closing.end(closing.year_of(as_of_date))
 
     positions = [
         p
@@ -993,9 +992,10 @@ def position_realizations(
     pre-existed the period, else cost).  Non-monetary positions route to
     752/652, monetary to 655/755.
     """
-    year = int(from_date[:4])
-    rate_date = f"{year}-12-31"
-    prior_rate_date = f"{year - 1}-12-31"
+    closing = load_closing(conn)
+    year = closing.year_of(from_date)
+    rate_date = closing.end(year)
+    prior_rate_date = closing.end(year - 1)
     non_mon = non_monetary_currencies(conn)
 
     closures = conn.execute(
@@ -1539,7 +1539,7 @@ def position_pnl_breakdown(
     from_date: str,
     to_date: str,
 ) -> dict[str, Decimal]:
-    """Per-account non-EUR P&L for one calendar year, sourced solely from the
+    """Per-account non-EUR P&L for one financial year, sourced solely from the
     position register and settlement anchors — never the year-end FXJ rate.
 
     Returns ``{account_code: amount}`` where ``amount`` is in each account's
@@ -1590,24 +1590,25 @@ def position_yearly_pnl(
     conn: Connection,
     position_id: int,
 ) -> list[PositionYearDetail]:
-    """Compute year-by-year carrying value and P&L for a single position."""
+    """Carrying value and P&L of a single position, exercise by exercise."""
     pos = get_position(conn, position_id)
     if pos is None:
         raise KomptineError(f"Position {position_id} not found")
 
-    open_year = int(pos.open_date[:4])
+    closing = load_closing(conn)
+    open_year = closing.year_of(pos.open_date)
     if pos.closed_date is not None:
-        end_year = int(pos.closed_date[:4])
+        end_year = closing.year_of(pos.closed_date)
     else:
         import datetime
 
-        end_year = datetime.date.today().year
+        end_year = closing.year_of(datetime.date.today().isoformat())
 
     years = list(range(open_year, end_year + 1))
     if not years:
         return []
 
-    all_dates = {f"{y}-12-31" for y in years} | {f"{open_year - 1}-12-31"}
+    all_dates = {closing.end(y) for y in (open_year - 1, *years)}
     rates_by_date: dict[str, Decimal] = {}
     for rd in all_dates:
         loaded = _load_rates(conn, {pos.currency}, rd)
@@ -1618,7 +1619,7 @@ def position_yearly_pnl(
     cumulative_pnl = Decimal("0")
 
     for year in years:
-        rate_date = f"{year}-12-31"
+        rate_date = closing.end(year)
         rate = rates_by_date.get(rate_date)
 
         remaining = _remaining_at_date(conn, pos, rate_date)
@@ -1635,7 +1636,7 @@ def position_yearly_pnl(
             carrying = (remaining * pos.cost_rate_eur).quantize(Decimal("0.01"))
 
         # Prior year carrying.
-        prior_date = f"{year - 1}-12-31"
+        prior_date = closing.end(year - 1)
         prior_remaining = _remaining_at_date(conn, pos, prior_date)
         prior_rate = rates_by_date.get(prior_date)
 
@@ -1766,9 +1767,10 @@ def compute_all_position_values(
 
     Returns ``{position_id: (market, carrying, impairment, period_pnl)}``.
     """
-    rate_date = as_of_date[:4] + "-12-31"
-    period_year = int(as_of_date[:4])
-    prior_rate_date = f"{period_year - 1}-12-31"
+    closing = load_closing(conn)
+    period_year = closing.year_of(as_of_date)
+    rate_date = closing.end(period_year)
+    prior_rate_date = closing.end(period_year - 1)
 
     positions = [
         p
@@ -1807,7 +1809,7 @@ def compute_all_position_values(
         # Period P&L = carrying change from prior year-end.
         prior_remaining = _remaining_with_consumed(pos, consumed_prior, prior_rate_date)
         prior_rate = prior_rates.get(pos.currency)
-        if int(pos.open_date[:4]) >= period_year:
+        if closing.year_of(pos.open_date) >= period_year:
             prior_carrying = Decimal("0")
         elif prior_rate is not None and prior_remaining > Decimal("0"):
             prior_carrying = position_carrying_value(

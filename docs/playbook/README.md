@@ -139,8 +139,8 @@ What works today and what is still being built. Each 🚧 item says how to work 
 | Matching, rules, automatic and manual booking | ✅ |
 | Audit checks, coverage, VAT computation and reconciliation | ✅ |
 | Fixed-asset register, depreciation, vehicles, accruals | ✅ |
-| Financial year closing on another date than 31 December: books, result, balance sheet, tax computation, year-close | ✅ |
-| The same company's BNB accounts, BizTax fill sheet, 275U, 275F, SAF-T, vehicles, foreign-currency positions; a transitional year | 🚧 refused (`design/financial-year.md`) |
+| Financial year closing on another date than 31 December: books, result, balance sheet, tax return, year-close, SAF-T, positions in other currencies, BNB accounts and the import of last year's | ✅ |
+| A transitional year, shorter or longer than twelve months, when the closing date changes | 🚧 refused (`design/financial-year.md`) |
 | Stock: no module. The human gives the year-end count and the agent books its change | 🚧 by hand (step 07) |
 | Provisions and write-downs on customers: booked from the human's papers; the fill sheet leaves their tax treatment to decide | 🚧 by hand (step 07) |
 | BNB annual accounts (XBRL/iXBRL, micro and abridged, NV/SA and SRL/BV) | ✅ (download from the dashboard) |

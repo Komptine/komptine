@@ -69,9 +69,11 @@ For each topic: the figures, the test, and — when it applies — the lead, wit
      to the human's accountant.
 3. **Advance payments for next year.** Estimate next year's tax and propose advance payments that
    avoid the surcharge for insufficient advance payments (art. 218 CIR92). For a calendar year the
-   due dates are 10 April, 10 July, 10 October and 20 December: check them against today's date
-   and give only those still ahead. When only the December date is left, about 1.5 times the
-   estimated tax avoids the surcharge: a December payment earns 1.5 times the reference rate,
+   due dates are 10 April, 10 July, 10 October and 20 December; for another closing date, the
+   10th day of the 4th, 7th and 10th month of the financial year and the 20th of its last month
+   (closing on 30 June: 10 October, 10 January, 10 April and 20 June). Check them against today's
+   date and give only those still ahead. When only the last date is left, about 1.5 times the
+   estimated tax avoids the surcharge: a last payment earns 1.5 times the reference rate,
    against 2.25 times for the surcharge. These are the rules of 2025: check them for the year.
 4. **Investments.** Assets acquired this year that may qualify for the investment deduction
    (art. 68 and following CIR92; komptine's `export form-275u`), and depreciation choices.
