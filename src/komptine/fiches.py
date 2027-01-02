@@ -779,11 +779,13 @@ ORDER BY bt.tx_date, bt.id
 
 def _invoice_coverage(
     conn: Connection, year: int
-) -> dict[int, tuple[Decimal, Decimal, dict[str, Decimal]]]:
+) -> dict[int, tuple[Decimal, Decimal, dict[str, Decimal], Decimal, Decimal]]:
     """Per bank payment of ``year``: how much of it invoices cover, and how much is VAT.
 
-    ``tx_id: (covered, vat, invoices)``, the first two as fractions of the bank amount,
-    ``invoices`` each invoice with the amount allocated to it.
+    ``tx_id: (covered, vat, invoices, earlier, earlier_vat)``, the fractions of the bank
+    amount, ``invoices`` each invoice with the amount allocated to it; ``earlier`` and
+    ``earlier_vat`` are the part of ``covered`` and ``vat`` allocated to documents dated
+    before ``year`` (a refund of them is that year's).
     *covered* is the part allocated to invoices (the supplies « pour lesquelles une facture
     a été délivrée », art. 57 al. 3 CIR92); *vat* is the VAT inside that part, each
     allocation taking its invoice's own share of VAT. A payment linked to no invoice has
@@ -791,7 +793,7 @@ def _invoice_coverage(
     """
     rows = conn.execute(
         "SELECT a.bank_transaction_id AS tx_id, a.allocated_amount, a.document_id, "
-        "       bt.amount AS paid, d.vat_amount, d.amount_incl_vat "
+        "       bt.amount AS paid, d.vat_amount, d.amount_incl_vat, d.document_date "
         "FROM allocations a "
         "JOIN bank_transactions bt ON bt.id = a.bank_transaction_id "
         "JOIN documents d ON d.id = a.document_id "
@@ -807,14 +809,21 @@ def _invoice_coverage(
         allocated = abs(_d(r["allocated_amount"]))
         gross = abs(_d(r["amount_incl_vat"]))
         vat_share = abs(_d(r["vat_amount"])) / gross if gross else Decimal(0)
-        entry = sums.setdefault(r["tx_id"], [Decimal(0), Decimal(0), {}, paid])
+        entry = sums.setdefault(
+            r["tx_id"], [Decimal(0), Decimal(0), {}, paid, Decimal(0), Decimal(0)]
+        )
         entry[0] += allocated
         entry[1] += allocated * vat_share
         entry[2][r["document_id"]] = entry[2].get(r["document_id"], Decimal(0)) + allocated
+        if str(r["document_date"] or "")[:4] < str(year):
+            entry[4] += allocated
+            entry[5] += allocated * vat_share
     coverage = {}
-    for tx_id, (allocated, vat, invoices, paid) in sums.items():
+    for tx_id, (allocated, vat, invoices, paid, earlier, earlier_vat) in sums.items():
         covered = min(Decimal(1), allocated / paid)
-        coverage[tx_id] = (covered, min(covered, vat / paid), invoices)
+        vat = min(covered, vat / paid)
+        earlier = min(covered, earlier / paid)
+        coverage[tx_id] = (covered, vat, invoices, earlier, min(vat, earlier_vat / paid))
     return coverage
 
 
@@ -964,7 +973,7 @@ def compute_fiches(
     coverage = _invoice_coverage(conn, year)
     # The movements paired as a wash (``matching.create_offset``): a refund says what it
     # reverses for the amount it is paired for, and the date of the payment it returns.
-    offsets: dict[int, list[tuple[Decimal, str]]] = {}
+    offsets: dict[int, list[tuple[Decimal, str, int]]] = {}
     for r in conn.execute(
         "SELECT o.bank_transaction_id AS a, o.offset_transaction_id AS b, o.amount,"
         " ta.tx_date AS a_date, tb.tx_date AS b_date FROM bank_transaction_offsets o"
@@ -972,8 +981,16 @@ def compute_fiches(
         " JOIN bank_transactions tb ON tb.id = o.offset_transaction_id"
     ).fetchall():
         amount = abs(_d(r["amount"]))
-        offsets.setdefault(r["a"], []).append((amount, r["b_date"]))
-        offsets.setdefault(r["b"], []).append((amount, r["a_date"]))
+        offsets.setdefault(r["a"], []).append((amount, r["b_date"], r["b"]))
+        offsets.setdefault(r["b"], []).append((amount, r["a_date"], r["a"]))
+    # A pair ties a refund to a fee paid in the year only if that payment is one: booked on
+    # a fee account. Paired with a movement imported and never booked, 500.00 back cut an
+    # unrelated 600.00 fee to 100.00 with no warning.
+    fee_txs = {
+        tx_id
+        for tx_id, tx in txs.items()
+        if any(is_fee_account(code, accounts) for code, _ in tx["legs"])
+    }
     paid: dict[object, dict] = {}
     for tx_id, tx in sorted(txs.items()):
         fee_legs = [(code, net) for code, net in tx["legs"] if is_fee_account(code, accounts)]
@@ -1013,7 +1030,9 @@ def compute_fiches(
         # Excluding VAT, and the part an invoice covers. A refund (negative) takes them
         # from the credit note or the invoice it is linked to: the VAT it returns is no
         # fee, and the supply it reverses was invoiced.
-        covered, vat, invoices = coverage.get(tx_id, (Decimal(0), Decimal(0), {}))
+        covered, vat, invoices, earlier_doc, earlier_vat = coverage.get(
+            tx_id, (Decimal(0), Decimal(0), {}, Decimal(0), Decimal(0))
+        )
         tied = Decimal(1)
         if contribution < 0:
             # Money back nets only for what says which supply it reverses: the part its
@@ -1022,18 +1041,42 @@ def compute_fiches(
             # refund of an earlier year's supply (which the matcher cannot link to its
             # invoice, paid in full) took 500.00 off 600.00 paid without an invoice, and so
             # did 500.00 paired with a payment of 100.00 only. It is named in a warning.
+            # A credit note or an invoice of an earlier year, or a payment of one, is that
+            # year's supply: the refund is named for that year's slip, never taken off this
+            # year's fees (a 2024 credit note refunded in 2025 cut 600.00 paid in 2025 to
+            # 100.00 for a payee outside the exemption).
             bank = abs(tx["amount"])
             pairs = offsets.get(tx_id, ())
-            this_year = sum((a for a, day in pairs if day[:4] == str(year)), Decimal(0))
-            earlier = sum((a for a, day in pairs if day[:4] < str(year)), Decimal(0))
+            this_year = sum(
+                (a for a, day, other in pairs if day[:4] == str(year) and other in fee_txs),
+                Decimal(0),
+            )
+            earlier = sum((a for a, day, _o in pairs if day[:4] < str(year)), Decimal(0))
+            covered, vat = covered - earlier_doc, vat - earlier_vat
             tied = min(Decimal(1), covered + this_year / bank) if bank else Decimal(1)
             if tied < 1:
                 untied = -contribution * (1 - tied)
                 before = min(-contribution * earlier / bank, untied)
-                years = sorted({day[:4] for _a, day in pairs if day[:4] < str(year)})
+                documents = min(-contribution * earlier_doc, untied - before)
+                years = sorted({day[:4] for _a, day, _o in pairs if day[:4] < str(year)})
                 bucket["untied_refunds"].append(
-                    (tx_id, tx["tx_date"], tx["currency"], -contribution, untied, before, years)
+                    (
+                        tx_id,
+                        tx["tx_date"],
+                        tx["currency"],
+                        -contribution,
+                        untied,
+                        before,
+                        documents,
+                        years,
+                    )
                 )
+            bucket["invoices"].update(invoices)
+            if invoices:
+                bucket["refunds"].append(
+                    (tx["tx_date"], contribution, abs(tx["amount"]), tx["currency"], invoices)
+                )
+            bucket["accounts"].update(code for code, _ in fee_legs)
             if tied <= 0:
                 continue
         net = contribution * (tied - vat)
@@ -1041,12 +1084,9 @@ def compute_fiches(
         bucket["payments"].append(
             (tx_id, tx["tx_date"], tx["currency"], contribution * tied, net, covered_net)
         )
-        bucket["invoices"].update(invoices)
-        if contribution < 0 and invoices:
-            bucket["refunds"].append(
-                (tx["tx_date"], contribution, abs(tx["amount"]), tx["currency"], invoices)
-            )
-        bucket["accounts"].update(code for code, _ in fee_legs)
+        if contribution >= 0:
+            bucket["invoices"].update(invoices)
+            bucket["accounts"].update(code for code, _ in fee_legs)
 
     # A fee invoice booked unpaid at a closing date: its payment sits on the supplier
     # account, and counts here for what it settles, wholly linked to its invoice.
@@ -1198,9 +1238,12 @@ def compute_fiches(
         on_file = len(on_file_ids)
 
         cent = Decimal("0.01")
-        for tx_id, tx_date, ccy, total, untied, before, years in bucket["untied_refunds"]:
-            total, untied, before = (x.quantize(cent) for x in (total, untied, before))
-            rest = untied - before
+        for row in bucket["untied_refunds"]:
+            tx_id, tx_date, ccy, total, untied, before, documents, years = row
+            total, untied, before, documents = (
+                x.quantize(cent) for x in (total, untied, before, documents)
+            )
+            rest = untied - before - documents  # the documents' part is named below
             if before >= cent:
                 result.warnings.append(
                     f"{name}: {before} {ccy} refunded on {tx_date} (tx {tx_id}) returns a"
@@ -1242,6 +1285,11 @@ def compute_fiches(
                     f"{name}: {total} {ccy} refunded on {tx_date}{part} reverses {parts}: "
                     f"check the slip of {which}"
                 )
+
+        if not bucket["payments"]:
+            # Only refunds left out of the amounts, named above: nothing paid in the year, so
+            # no line « net cash paid 0.00 » under the threshold either.
+            continue
 
         # Exemption (art. 57 al. 3 CIR92): the supplies of an EEA-established payee for
         # which an invoice was issued, so payment by payment. The human's override

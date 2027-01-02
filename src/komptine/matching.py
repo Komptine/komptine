@@ -34,7 +34,7 @@ from komptine.journal import (
     detect_journal_code,
     payment_document_hold,
 )
-from komptine.locked_years import holds, years_read_through
+from komptine.locked_years import hold, holds, years_read_through
 from komptine.utils import StructuredComm
 from komptine.year_close import (
     check_year_closed_for_date,
@@ -4855,6 +4855,19 @@ def _booked_counterpart_accounts(conn: Connection, tx_id: int) -> set[str]:
     return {r["account_code"] for r in rows}
 
 
+def _offset_years(conn: Connection, first: str, second: str) -> list[int]:
+    """Refuse a pair whose later movement falls in a locked year; name the earlier one's year.
+
+    The pair moves no figure of the accounts (a wash inside one account, no VAT) and no slip
+    of the earlier year: the 281.50 of a year reads the refunds of that year. The later
+    movement's year is the one it changes, and stays open; the earlier one's may be closed
+    (the normal state when the slips are done), and the writer is held against its
+    snapshot (:func:`komptine.locked_years.hold`).
+    """
+    check_year_closed_for_date(conn, max(first, second))
+    return [load_closing(conn).year_of(min(first, second))]
+
+
 def create_offset(
     conn: Connection,
     bank_tx_id: int,
@@ -4890,8 +4903,7 @@ def create_offset(
     if tx2 is None:
         raise ValidationError(f"Bank transaction {offset_tx_id} not found")
 
-    check_year_closed_for_date(conn, tx1["tx_date"])
-    check_year_closed_for_date(conn, tx2["tx_date"])
+    reached = _offset_years(conn, tx1["tx_date"], tx2["tx_date"])
 
     if tx1["entity_id"] is None or tx2["entity_id"] is None:
         raise ValidationError("Both transactions must have an entity assigned")
@@ -4940,36 +4952,37 @@ def create_offset(
 
     # Normalize order so UNIQUE constraint catches both directions
     lo, hi = sorted([bank_tx_id, offset_tx_id])
-    try:
-        cursor = conn.execute(
-            "INSERT INTO bank_transaction_offsets "
-            "(bank_transaction_id, offset_transaction_id, amount, note) "
-            "VALUES (?, ?, ?, ?)",
-            (lo, hi, str(amount), note),
-        )
-    except IntegrityError as e:
-        raise ValidationError(
-            f"Offset between {bank_tx_id} and {offset_tx_id} already exists"
-        ) from e
-
     from komptine.audit import log_audit
 
-    snapshot = {
-        "offset_id": cursor.lastrowid,
-        "bank_transaction_id": lo,
-        "offset_transaction_id": hi,
-        "amount": str(amount),
-        "note": note,
-    }
-    for tx_id, other_id in ((lo, hi), (hi, lo)):
-        log_audit(
-            conn,
-            username,
-            "offset_create",
-            "bank_transaction",
-            tx_id,
-            {"offset": {"old": None, "new": {**snapshot, "other_transaction_id": other_id}}},
-        )
+    with hold(conn, "Pairing these movements", reached) as held:
+        try:
+            cursor = held.execute(
+                "INSERT INTO bank_transaction_offsets "
+                "(bank_transaction_id, offset_transaction_id, amount, note) "
+                "VALUES (?, ?, ?, ?)",
+                (lo, hi, str(amount), note),
+            )
+        except IntegrityError as e:
+            raise ValidationError(
+                f"Offset between {bank_tx_id} and {offset_tx_id} already exists"
+            ) from e
+
+        snapshot = {
+            "offset_id": cursor.lastrowid,
+            "bank_transaction_id": lo,
+            "offset_transaction_id": hi,
+            "amount": str(amount),
+            "note": note,
+        }
+        for tx_id, other_id in ((lo, hi), (hi, lo)):
+            log_audit(
+                held,
+                username,
+                "offset_create",
+                "bank_transaction",
+                tx_id,
+                {"offset": {"old": None, "new": {**snapshot, "other_transaction_id": other_id}}},
+            )
 
     return {
         "bank_transaction_id": lo,
@@ -4998,31 +5011,29 @@ def delete_offset(conn: Connection, offset_id: int, *, username: str) -> None:
     if row is None:
         raise ValidationError(f"Offset {offset_id} not found")
 
-    check_year_closed_for_date(conn, row["tx1_date"])
-    check_year_closed_for_date(conn, row["tx2_date"])
-
-    conn.execute("DELETE FROM bank_transaction_offsets WHERE id = ?", (offset_id,))
-
+    reached = _offset_years(conn, row["tx1_date"], row["tx2_date"])
     from komptine.audit import log_audit
 
-    lo, hi = row["bank_transaction_id"], row["offset_transaction_id"]
-    snapshot = {
-        "offset_id": row["id"],
-        "bank_transaction_id": lo,
-        "offset_transaction_id": hi,
-        "amount": row["amount"],
-        "note": row["note"],
-        "created_at": row["created_at"],
-    }
-    for tx_id, other_id in ((lo, hi), (hi, lo)):
-        log_audit(
-            conn,
-            username,
-            "offset_delete",
-            "bank_transaction",
-            tx_id,
-            {"offset": {"old": {**snapshot, "other_transaction_id": other_id}, "new": None}},
-        )
+    with hold(conn, "Removing this pair of movements", reached) as held:
+        held.execute("DELETE FROM bank_transaction_offsets WHERE id = ?", (offset_id,))
+        lo, hi = row["bank_transaction_id"], row["offset_transaction_id"]
+        snapshot = {
+            "offset_id": row["id"],
+            "bank_transaction_id": lo,
+            "offset_transaction_id": hi,
+            "amount": row["amount"],
+            "note": row["note"],
+            "created_at": row["created_at"],
+        }
+        for tx_id, other_id in ((lo, hi), (hi, lo)):
+            log_audit(
+                held,
+                username,
+                "offset_delete",
+                "bank_transaction",
+                tx_id,
+                {"offset": {"old": {**snapshot, "other_transaction_id": other_id}, "new": None}},
+            )
 
 
 def get_offsets_for_tx(conn: Connection, tx_id: int) -> list[dict]:
