@@ -104,7 +104,10 @@ once. That avoids the payment-linked engine's de-duplication key, which has no l
   amount and currency, two live copies with the same normalized number or a missing number block export.
   Correct the number and run `komptine doc detect-dupes` or mark the verified copy.
   If a correction leaves an automatic duplicate pointing to a different known number,
-  it also blocks export until reviewed. An audited manual mark still stands.
+  it also blocks export until reviewed, and so does a numbered copy of an original with no
+  number and no payment link (two unnumbered sales, one of them numbered since). A
+  payment-linked unnumbered original keeps its numbered twin without a blocker: the scan
+  preserves it on purpose (`design/documents-and-files.md`). An audited manual mark still stands.
   The preview keeps all live sales so earlier snapshots can be compared on the same
   basis. A new year close refuses unresolved sale duplicates even with `force_warnings`.
   Already filed returns continue to supply their recorded grids.
