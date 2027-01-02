@@ -2158,12 +2158,12 @@ def _reverse_charge_due(bases: Decimal, rate: Decimal) -> Decimal:
     return due - (due * rate).quantize(cent)
 
 
-def _instalment_shares(items: list, rate: Decimal) -> list[Decimal]:
-    """#110's shares of the instalments a line held, in their (sorted) order: one spread
-    when they share a day, else each instalment what it adds to the rounded running
-    total."""
+def _instalment_shares(items: list, rate: Decimal, *, several_days: bool) -> list[Decimal]:
+    """#110's shares of a line's instalments, in their (sorted) order: one spread when the
+    line had them on one day, else each instalment what it adds to the rounded running
+    total, which the instalments after it never change."""
     cent = Decimal("0.01")
-    if len({r["recognition_date"] for r, _b in items}) <= 1:
+    if not several_days:
         total = _reverse_charge_due(sum((b.quantize(cent) for _r, b in items), _ZERO), rate)
         return _spread_reverse_charge(items, rate, total, capped=True)
     shares: list[Decimal] = []
@@ -2176,23 +2176,49 @@ def _instalment_shares(items: list, rate: Decimal) -> list[Decimal]:
     return shares
 
 
+def _moment(text) -> datetime | None:
+    """A time the books wrote (``YYYY-MM-DD HH:MM:SS`` in UTC, or ISO), or None."""
+    if not text:
+        return None
+    try:
+        moment = datetime.fromisoformat(str(text).replace(" ", "T"))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
+
+
 def _held_at(row, closed_at: str | None) -> bool:
     """Whether an instalment was in the books when a year was closed at ``closed_at``.
 
     Its ``made_at`` is when its allocation or entry, the later of the two, was written.
     Without either time it is taken as held.
     """
-    made = row["made_at"]
-    if not made or closed_at is None:
-        return True
+    made, closed = _moment(row["made_at"]), _moment(closed_at)
+    return made is None or closed is None or made <= closed
+
+
+def _unlinked_instalments(conn: Connection, documents: set[str]) -> dict[str, list[tuple]]:
+    """Each allocation of ``documents`` that was unlinked, as the unlink's audit keeps it:
+    when it was made, when it was unlinked, the movement's date
+    (``matching.delete_allocation``). An unlink audited without them is left out."""
+    if not documents:
+        return {}
+    marks = ",".join("?" * len(documents))
     try:
-        moment = datetime.fromisoformat(str(made).replace(" ", "T"))
-        closed = datetime.fromisoformat(closed_at)
-    except ValueError:
-        return True
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=UTC)
-    return moment <= closed
+        rows = conn.execute(
+            "SELECT created_at, changes FROM audit_log WHERE action = 'allocation_delete' "
+            f"AND entity_type = 'document' AND entity_id IN ({marks})",
+            sorted(documents),
+        ).fetchall()
+    except OperationalError:  # a hand-built schema keeps no audit
+        return {}
+    unlinked: dict[str, list[tuple]] = {}
+    for row in rows:
+        old = json.loads(row["changes"] or "{}")["allocation"]["old"]
+        made, gone = _moment(old.get("created_at")), _moment(row["created_at"])
+        if made and gone and old.get("tx_date"):
+            unlinked.setdefault(str(old["document_id"]), []).append((made, gone, old["tx_date"]))
+    return unlinked
 
 
 def _reverse_charge_shares(
@@ -2200,6 +2226,7 @@ def _reverse_charge_shares(
     rate: Decimal,
     frozen: dict[int, tuple[str, str | None]] | None = None,
     year_of=None,
+    unlinked: dict[str, list[tuple]] | None = None,
 ) -> list[Decimal]:
     """The unrecovered self-assessed VAT of a VAT line's instalments, in ``items`` order.
 
@@ -2216,10 +2243,11 @@ def _reverse_charge_shares(
     ``frozen`` maps a year a release before this one closed to its rounding and its
     close (``year_close.vat_reverse_charge_rounding``); ``year_of`` dates an instalment.
     Such a year keeps what it froze. ``"year"``, #106's, rounded the year's instalments
-    on their own. ``"instalment"``, #110's, rounded the instalments the line held when
-    the year was closed: its own and the earlier ones, and a later one already in the
-    books; one spread when they shared a day, else instalment by instalment. The days
-    after take what they add to the line's rounded total after what those years hold.
+    on their own. ``"instalment"``, #110's, rounded the line instalment by instalment
+    when it had instalments on several days at the close, else in one spread: its own
+    and the earlier ones, a later one already in the books, or one unlinked since that
+    stood then (``unlinked``: :func:`_unlinked_instalments`). The days after take what
+    they add to the line's rounded total after what those years hold.
     """
     items.sort(
         key=lambda item: (item[0]["recognition_date"], item[0]["entry_id"], item[0]["line_id"])
@@ -2237,11 +2265,22 @@ def _reverse_charge_shares(
                 total = _reverse_charge_due(sum((b.quantize(cent) for _r, b in part), _ZERO), rate)
                 kept = _spread_reverse_charge(part, rate, total, capped=True)
             else:
-                held = [
-                    i for i, y in enumerate(years) if y <= year or _held_at(items[i][0], closed_at)
-                ]
-                every = _instalment_shares([items[i] for i in held], rate)
-                kept = [every[held.index(i)] for i in mine]
+                days = {
+                    items[i][0]["recognition_date"]
+                    for i, y in enumerate(years)
+                    if y <= year or _held_at(items[i][0], closed_at)
+                }
+                closed = _moment(closed_at)
+                days |= {
+                    day
+                    for made, gone, day in (unlinked or {}).get(items[0][0]["document_id"], ())
+                    if closed is not None and made <= closed < gone
+                }
+                upto = [i for i, y in enumerate(years) if y <= year]
+                every = _instalment_shares(
+                    [items[i] for i in upto], rate, several_days=len(days) > 1
+                )
+                kept = [every[upto.index(i)] for i in mine]
             for i, share in zip(mine, kept, strict=True):
                 shares[i] = share
     running = _ZERO
@@ -2298,6 +2337,14 @@ def _vat_expansion_atoms(
     )
     if not rows:
         return []
+    unlinked = (
+        _unlinked_instalments(
+            conn,
+            {r["document_id"] for r in rows if r["vat_grid_code"] in AUTOLIQUIDATION_GRIDS},
+        )
+        if any(rounding == "instalment" for rounding, _closed in frozen.values())
+        else {}
+    )
 
     vat_overrides = load_vat_deductibility_overrides(conn, policy=policy)
     # Split entries apportion the document between their postings. The weights
@@ -2503,7 +2550,7 @@ def _vat_expansion_atoms(
         )
 
     for (_line, _day, _implied, rate), items in rc_groups.items():
-        rounded_vats = _reverse_charge_shares(items, rate, frozen, closing.year_of)
+        rounded_vats = _reverse_charge_shares(items, rate, frozen, closing.year_of, unlinked)
         for (row, _raw_base), rc_vat_due in zip(items, rounded_vats, strict=True):
             if rc_vat_due == _ZERO or (selected and row["entry_id"] not in selected):
                 continue

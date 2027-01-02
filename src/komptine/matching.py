@@ -2528,7 +2528,7 @@ def delete_allocation(
 
     row = conn.execute(
         "SELECT a.id, a.bank_transaction_id, a.document_id, a.journal_entry_id, "
-        "a.allocated_amount, bt.tx_date "
+        "a.allocated_amount, a.created_at, bt.tx_date "
         "FROM allocations a "
         "JOIN bank_transactions bt ON bt.id = a.bank_transaction_id "
         "WHERE a.id = ?",
@@ -2579,6 +2579,10 @@ def delete_allocation(
         "document_id": document_id,
         "allocated_amount": row["allocated_amount"],
         "journal_entry_id": row["journal_entry_id"],
+        # When it was made and the movement's date: a year closed while it stood may
+        # have read it (journal._unlinked_instalments).
+        "created_at": row["created_at"],
+        "tx_date": row["tx_date"],
     }
     changes = {"allocation": {"old": snapshot, "new": None}, "reason": reason}
     log_audit(conn, username, "allocation_delete", "bank_transaction", bank_tx_id, changes)

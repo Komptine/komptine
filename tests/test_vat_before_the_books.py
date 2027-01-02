@@ -459,6 +459,45 @@ def test_a_year_closed_by_110_before_the_next_instalment_keeps_its_accounts(db_c
     assert integrity_check(db_conn, 2024)["is_clean"]
 
 
+def test_a_year_closed_by_110_keeps_its_accounts_through_an_unlink_and_a_rematch(
+    db_conn, monkeypatch
+):
+    """#110 closed 2024 with both instalments in the books: unlinking the 2025 one, then
+    matching it again, leaves 2024's two accounts as they were frozen."""
+    from komptine.matching import delete_allocation
+
+    _split_reverse_charge(db_conn)
+    second = _payment(db_conn, "rc", "2025-03-05", "-20.03")
+    _written_at(db_conn, "2027-01-02 16:00:00")
+    db_conn.commit()
+    _close_as(
+        db_conn,
+        monkeypatch,
+        2024,
+        "2027-01-02T16:10:00+00:00",
+        "payment",
+        recorded="payment",
+        rounding="instalment",
+    )
+    frozen = _by_account(db_conn, "2024-01-01", "2024-12-31")
+    assert frozen == {"613": Decimal("-1.36"), "614": Decimal("-1.38")}
+
+    allocation = db_conn.execute(
+        "SELECT id FROM allocations WHERE bank_transaction_id = ?", (second,)
+    ).fetchone()[0]
+    delete_allocation(db_conn, allocation, username="test", reason="matched again below")
+    assert _by_account(db_conn, "2024-01-01", "2024-12-31") == frozen
+
+    db_conn.execute(  # matched again: a new allocation, written now
+        "INSERT INTO allocations (bank_transaction_id, document_id, allocated_amount) "
+        "VALUES (?, 'rc', '20.03')",
+        (second,),
+    )
+    db_conn.commit()
+    assert _by_account(db_conn, "2024-01-01", "2024-12-31") == frozen
+    assert integrity_check(db_conn, 2024)["is_clean"]
+
+
 def test_a_year_closed_by_106_keeps_its_own_rounding(db_conn, monkeypatch):
     """#106 rounded each year's instalments on their own, over 613 and 614 alike."""
     _split_reverse_charge(db_conn)
