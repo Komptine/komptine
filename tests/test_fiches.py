@@ -531,6 +531,53 @@ def test_a_refund_of_an_earlier_year_leaves_this_year_s_other_payments_reportabl
     assert any("Earlier Invoice BV" in w and f"of {YEAR - 1}" in w for w in result.warnings)
 
 
+def test_a_payee_under_the_threshold_after_an_earlier_refund_shows_what_it_was_paid(fdb):
+    """500.00 back on a 2024 invoice, 249.00 paid in 2025 without one: no slip, and the
+    summaries show the 249.00 without an invoice, never the netted -251.00."""
+    _nl_payee(fdb, 1, "Small Rest BV")
+    _invoice(fdb, 1, f"{YEAR - 1}-10-01", "doc1", excl="1000")
+    back = _tx(fdb, f"{YEAR}-02-05", "500", 1, "613910")
+    _allocate(fdb, back, "doc1", "500")
+    _tx(fdb, f"{YEAR}-03-01", "-249", 1, "613910")
+    fdb.commit()
+
+    result = compute_fiches(fdb, YEAR)
+    assert not result.fiches and not result.unresolved
+    (below,) = result.below_threshold
+    assert below.amount_eur == Decimal("249.00")
+
+
+def test_an_exempt_payee_never_shows_a_negative_total(fdb):
+    """1000.00 paid on this year's invoice, 1200.00 refunded and linked to nothing: the
+    exempt payee is listed at what its invoiced and uninvoiced parts come to, at least 0."""
+    _nl_payee(fdb, 1, "Refunded BV")
+    _invoice(fdb, 1, f"{YEAR}-02-01", "doc1", excl="1000")
+    paid = _tx(fdb, f"{YEAR}-02-01", "-1000", 1, "613910")
+    _allocate(fdb, paid, "doc1", "1000")
+    _tx(fdb, f"{YEAR}-05-01", "1200", 1, "613910")
+    fdb.commit()
+
+    result = compute_fiches(fdb, YEAR)
+    (dispensed,) = result.dispensed
+    assert dispensed.amount_eur == Decimal("1000.00")
+
+
+def test_a_refund_over_two_earlier_years_names_each_year_with_its_share(fdb):
+    """One 500.00 refund on a 2023 invoice (200.00) and a 2024 invoice (300.00): both slips
+    are to check, each for its own share."""
+    _nl_payee(fdb, 1, "Two Years BV")
+    _invoice(fdb, 1, f"{YEAR - 2}-06-01", "doc23", excl="1000")
+    _invoice(fdb, 1, f"{YEAR - 1}-06-01", "doc24", excl="1000")
+    back = _tx(fdb, f"{YEAR}-02-05", "500", 1, "613910")
+    _allocate(fdb, back, "doc23", "200")
+    _allocate(fdb, back, "doc24", "300")
+    fdb.commit()
+
+    (warning,) = [w for w in compute_fiches(fdb, YEAR).warnings if "Two Years BV" in w]
+    assert f"200.00 EUR on doc23 of {YEAR - 2}" in warning
+    assert f"300.00 EUR on doc24 of {YEAR - 1}" in warning
+
+
 def test_dispense_override_and_country_from_identity(fdb):
     _entity(fdb, 1, "Forced Dispense Ltd")  # non-EEA but override=1
     _entity(fdb, 2, "Forced Fiche BV")  # EEA + invoice but override=0
