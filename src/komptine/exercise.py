@@ -77,6 +77,13 @@ class Closing:
             return f"{year}-01-01"
         return f"{year - 1}-{self.month + 1:02d}-01"
 
+    def sql_start(self, column: str) -> str:
+        """``start(year_of(column))`` as a SQL expression: the first day of its exercise."""
+        if self.is_calendar:
+            return f"(SUBSTR({column}, 1, 4) || '-01-01')"
+        day = f"printf('%04d-%02d-01', {self.sql_year(column)} - 1, {self.month % 12 + 1})"
+        return f"(CASE WHEN {column} IS NULL THEN NULL ELSE {day} END)"
+
     def end_label(self, year: int) -> str:
         """The last day of the exercise closing in ``year``, in words: ``30 June 2026``."""
         day = datetime.date.fromisoformat(self.end(year))

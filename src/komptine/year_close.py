@@ -138,7 +138,40 @@ def snapshot_bs_presentation(row) -> str:
     return meta.get("bs_presentation", "raw")
 
 
-def legacy_credit_note_years(conn: Connection) -> frozenset[int]:
+#: The metadata key of a snapshot frozen with the VAT of a document dated before the
+#: books counted on the books' first day (``journal.vat_books_start``, issue #64).
+VAT_BEFORE_BOOKS_KEY = "vat_before_books"
+
+
+def current_snapshot_metadata(conn: Connection) -> dict[int, dict]:
+    """``year -> metadata`` of every current snapshot, in one read.
+
+    The VAT atom resolver asks two questions of the same rows on every call
+    (:func:`legacy_credit_note_years`, :func:`vat_before_books_in_books`).
+    """
+    rows = conn.execute(
+        "SELECT year, metadata_json FROM year_snapshots WHERE superseded_at IS NULL"
+    ).fetchall()
+    return {int(row["year"]): json.loads(row["metadata_json"] or "{}") for row in rows}
+
+
+def vat_before_books_in_books(conn: Connection, *, metadata: dict[int, dict] | None = None) -> bool:
+    """Whether the VAT of a document dated before the books is counted on their first day.
+
+    Every snapshot frozen since the rule records it (:data:`VAT_BEFORE_BOOKS_KEY`). One
+    frozen before it computed that VAT at the document's date, outside every year of the
+    books, and the rule would move its figures: while any such snapshot is current, every
+    year keeps that earlier form. The rule moves an atom into the first year and so the
+    results of every year after it, so it cannot hold for some years and not others.
+    Reopening supersedes the snapshot, and the next close records the rule.
+    """
+    metadata = current_snapshot_metadata(conn) if metadata is None else metadata
+    return all(meta.get(VAT_BEFORE_BOOKS_KEY) for meta in metadata.values())
+
+
+def legacy_credit_note_years(
+    conn: Connection, *, metadata: dict[int, dict] | None = None
+) -> frozenset[int]:
     """Calendar years closed before credit and charge legs were reported separately.
 
     The snapshot records the rules used to compute it. A later BNB filing
@@ -146,15 +179,10 @@ def legacy_credit_note_years(conn: Connection) -> frozenset[int]:
     close uses the new calculation. An older long exercise also protects its
     member years if they have no snapshot of their own.
     """
-    rows = conn.execute(
-        "SELECT year, metadata_json FROM year_snapshots WHERE superseded_at IS NULL"
-    ).fetchall()
-    if not rows:
+    metadata = current_snapshot_metadata(conn) if metadata is None else metadata
+    if not metadata:
         return frozenset()
-    closed = {
-        int(row["year"]): json.loads(row["metadata_json"] or "{}").get("mixed_credit_notes")
-        for row in rows
-    }
+    closed = {year: meta.get("mixed_credit_notes") for year, meta in metadata.items()}
     legacy = {year for year, current in closed.items() if not current}
     if legacy:
         from komptine.biztax import _pnl_year_group_map
@@ -246,6 +274,9 @@ def close_year(
                     "closed_at_utc": now,
                     "bs_presentation": BS_PRESENTATION_FILED,
                     "mixed_credit_notes": True,
+                    # The form these figures were computed with: the rule holds
+                    # only once no current snapshot keeps the earlier one.
+                    VAT_BEFORE_BOOKS_KEY: vat_before_books_in_books(conn),
                     "rules": sorted(SNAPSHOT_RULES),
                 }
             ),
@@ -2764,6 +2795,12 @@ def post_closed_year_correction(
     among several writes nothing, so no later commit can land half a correction
     in a closed year.
 
+    An entry dated before the books' first day moves that day
+    (``journal.vat_books_start``), and with it the year that counts the VAT of
+    every document dated before the books: the correction is then judged like any
+    other write (``locked_years.hold``) over the locked years it reaches, except
+    the closed years it corrects, and refused if their figures move.
+
     When ``auto_waive`` is set, after posting the function re-runs the integrity
     check for each affected closed year and creates an integrity waiver
     (``od_correction``, ``waive_reason``) for every NEW diff these entries
@@ -2774,12 +2811,16 @@ def post_closed_year_correction(
 
     Returns ``{"entry_ids": [...], "waiver_ids": [...]}``.
     """
+    from contextlib import nullcontext
+
     from komptine.journal import (
         VALID_JOURNAL_CODES,
         JournalEntryLine,
         _validate_lines,
         create_journal_entry,
+        vat_books_start,
     )
+    from komptine.locked_years import hold
 
     if not created_by:
         raise KomptineError("post_closed_year_correction requires created_by")
@@ -2837,6 +2878,17 @@ def post_closed_year_correction(
     affected_years = sorted(
         y for y in {exercise_of(conn, p[0]) for p in prepared} if is_year_closed(conn, y)
     )
+    first_day = vat_books_start(conn)
+    guard = (
+        hold(
+            conn,
+            "Posting this correction",
+            sorted({exercise_of(conn, p[0]) for p in prepared}),
+            exempt=affected_years,
+        )
+        if first_day is not None and min(p[0] for p in prepared) < first_day
+        else nullcontext(conn)
+    )
     before: dict[int, set] = {}
     if auto_waive:
         for y in affected_years:
@@ -2850,17 +2902,20 @@ def post_closed_year_correction(
     entry_ids: list[int] = []
     waiver_ids: list[int] = []
     try:
-        conn.execute(
-            "INSERT INTO closed_year_correction_active (token) VALUES (?)",
-            (created_by,),
-        )
-        for date, journal_code, description, je_lines in prepared:
-            entry_ids.append(
-                create_journal_entry(
-                    conn, date, journal_code, description, je_lines, allow_closed=True
-                )
+        # Entered before the marker, so the closed years after the corrected ones
+        # count as locked.
+        with guard:
+            conn.execute(
+                "INSERT INTO closed_year_correction_active (token) VALUES (?)",
+                (created_by,),
             )
-        conn.execute("DELETE FROM closed_year_correction_active")
+            for date, journal_code, description, je_lines in prepared:
+                entry_ids.append(
+                    create_journal_entry(
+                        conn, date, journal_code, description, je_lines, allow_closed=True
+                    )
+                )
+            conn.execute("DELETE FROM closed_year_correction_active")
 
         if auto_waive:
             for y in affected_years:
