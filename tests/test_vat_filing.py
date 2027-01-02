@@ -1145,6 +1145,41 @@ def test_a_difference_already_there_holds_no_repair_up(db_conn, stored, accepted
             repair_vat_filing(db_conn, start="2024-Q1", end=None, basis="fix", username="t")
 
 
+@pytest.mark.parametrize("stored", ["1900-Q4", "Q3 2023"], ids=["read-as-stored", "unreadable"])
+def test_a_quarter_holding_days_of_a_deposited_year_keeps_its_engine(db_conn, stored):
+    """A company closing on 31 May: April and May 2024 are in the deposited exercise 2024,
+    and 2024-Q2, which holds them, in exercise 2025, not closed. Repaired to 2024-Q3, or the
+    mode removed, the unpaid May sale left 2024-Q2 (54 from 21.00 to 0) with 2024's snapshot
+    clean. The quarter keeps its engine, as the other writers keep it; a start that does not
+    read says nothing of it, so the repair waits while it holds the deposited year's days."""
+    from komptine.company import set_company
+    from komptine.vat_filing import repair_vat_filing
+    from komptine.year_close import close_year, mark_bnb_filed
+
+    set_company(db_conn, {"financial_year_end": "05-31"}, username="t", basis="statutes")
+    books = Books(db_conn)
+    enable_vat_filing(db_conn, start="2023-Q3", basis="test company", username="t")
+    books.doc("sale_invoice", [("0.21", "100.00", "21.00", "03")], on="2024-05-10")
+    db_conn.commit()
+    close_year(db_conn, 2024, closed_by="t", force_warnings=True)
+    mark_bnb_filed(db_conn, 2024, "t")
+    _stored(db_conn, vat_filing_start=stored)
+
+    for start, disable in (("2024-Q3", False), (None, True)):
+        with pytest.raises(ValidationError, match="2024-Q2 holds days of BNB-filed year 2024"):
+            repair_vat_filing(
+                db_conn, start=start, end=None, basis="fix", username="t", disable=disable
+            )
+        db_conn.rollback()
+    if stored == "1900-Q4":
+        repair_vat_filing(db_conn, start="2023-Q3", end=None, basis="fix", username="t")
+        db_conn.commit()
+        assert compute_vat_return(db_conn, 2024, 2).grids["54"] == Decimal("21.00")
+    else:
+        with pytest.raises(ValidationError, match="Withdraw the BNB filing first"):
+            repair_vat_filing(db_conn, start="2023-Q3", end=None, basis="fix", username="t")
+
+
 def test_the_cli_removes_a_mode_that_does_not_read(connect):
     conn = connect()
     _stored(conn, vat_filing_start="Q1 2026")

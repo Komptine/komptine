@@ -599,6 +599,34 @@ def disable_vat_filing(conn: Connection, *, basis: str, username: str) -> Filing
     return current
 
 
+def _straddled_quarters(conn: Connection) -> list[tuple[tuple[int, int], str, int, str, str]]:
+    """The quarters that hold days of a locked exercise but no snapshot holds.
+
+    A snapshot holds the returns of the quarters that end within its exercise. A company
+    closing on 31 May puts April and May in the deposited exercise, and the quarter that
+    holds them in the next one: while that one is not closed, nothing frozen shows the
+    quarter. Each comes as ``(quarter, lock, year, first day, last locked day)``.
+    """
+    from komptine.year_close import locked_years
+
+    closing = load_closing(conn)
+    snapshots = {
+        row[0]
+        for row in conn.execute(
+            "SELECT year FROM year_snapshots WHERE superseded_at IS NULL"
+        ).fetchall()
+    }
+    straddled = []
+    for year, lock in sorted(locked_years(conn).items()):
+        end = closing.bounds(year)[1]
+        quarter = (int(end[:4]), (int(end[5:7]) - 1) // 3 + 1)
+        first, last = _quarter_dates(*quarter)
+        if last == end or closing.year_of(last) in snapshots:
+            continue  # the quarter ends within a closed exercise: its snapshot holds it
+        straddled.append((quarter, lock, year, first, end))
+    return straddled
+
+
 def repair_vat_filing(
     conn: Connection,
     *,
@@ -701,6 +729,38 @@ def repair_vat_filing(
         ).fetchall()
     }
     from komptine.locked_years import frozen_differences, refuse_unless_as_frozen
+    from komptine.year_close import lock_way_out
+
+    action = "Removing the VAT filing mode" if disable else "Repairing the VAT filing mode"
+    # A quarter that holds days of a locked exercise, and that no snapshot holds, keeps the
+    # engine it had, as the other writers keep it (``_closed_year_among``): a May sale of a
+    # company closing on 31 May left its quarter, the deposit unchanged on paper.
+    old_start = _well_formed_quarter(stored.get("vat_filing_start"))
+    old_end = _well_formed_quarter(stored.get("vat_filing_end"))
+    known = old_start is not None and ("vat_filing_end" not in stored or old_end is not None)
+    for quarter, lock, year, first, last in _straddled_quarters(conn):
+        was = known and FilingMode(start=old_start, end=old_end).covers(*quarter, "quarter")
+        will = new_start is not None and FilingMode(start=new_start, end=new_end).covers(
+            *quarter, "quarter"
+        )
+        if known:
+            moves = was != will
+        else:  # what the stored value meant cannot be read: any of its days could move
+            moves = (
+                conn.execute(
+                    "SELECT 1 FROM documents WHERE is_void = 0 AND document_date BETWEEN ? AND ?"
+                    " UNION ALL SELECT 1 FROM journal_entries WHERE entry_date BETWEEN ? AND ?"
+                    " LIMIT 1",
+                    (first, last, first, last),
+                ).fetchone()
+                is not None
+            )
+        if moves:
+            raise ValidationError(
+                f"{action}: {_quarter_label(quarter)} holds days of {lock} year {year}, which"
+                f" ends on {last}, and no snapshot holds that quarter, so its engine stays as"
+                f" it was. {lock_way_out(lock, year)}"
+            )
 
     as_stored = _AS_STORED.set(True)
     try:
@@ -709,7 +769,6 @@ def repair_vat_filing(
         _AS_STORED.reset(as_stored)
 
     label = None if new_start is None else _quarter_label(new_start)
-    action = "Removing the VAT filing mode" if disable else "Repairing the VAT filing mode"
     conn.execute("SAVEPOINT repair_vat_filing")
     try:
         if disable:

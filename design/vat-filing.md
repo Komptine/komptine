@@ -79,7 +79,12 @@ figures can be read before the repair (the stored quarter read as written, 1900-
 quarter from 1900 on) may keep a difference it already had: only what the repair moves refuses it.
 An end before its start reads no more (both quarters stored as given), and points to the repair.
 `--disable` removes a mode under which nothing was recorded (a monthly or exempt company whose
-setting was stored as given), under the same judgment. The setting, that check and the audit row,
+setting was stored as given), under the same judgment. A quarter that holds days of a locked
+exercise but ends in one no snapshot holds (April and May of a company closing on 31 May, whose
+quarter belongs to the next, open exercise) keeps its engine, as the other writers keep it: the
+repair or removal that would change it is refused, and so is any while the stored value does not
+read and that quarter holds documents or entries of the locked days (an unpaid May sale left
+2024-Q2, 54 from 21.00 to 0, with 2024's snapshot clean). The setting, that check and the audit row,
 which keeps the values replaced, are one write: any failure undoes all of it.
 
 **Which year a quarter belongs to.** A snapshot names an exercise, a quarter a calendar year.
