@@ -160,3 +160,88 @@ def test_a_benefit_over_the_whole_share_cancels_its_rounded_add_back(db_conn):
     sheet = compute_fill_sheet(db_conn, 2024)
     assert [line for s in sheet.sections for line in s.lines if line.code == "1205"] == []
     assert compute_vehicle_dna(db_conn, 2024).total_non_deductible == Decimal("0.00")
+
+
+def _plugin_hybrid(conn) -> str:
+    """A plug-in hybrid bought in April 2024: in 2025 its fuel (6140) at 50 %, its other
+    costs (6141) at 75 %."""
+    for code, label, kind in (
+        ("100", "Capital", "equity"),
+        ("550", "Banque", "asset"),
+        ("6140", "Carburant", "expense"),
+        ("6141", "Entretien voitures", "expense"),
+        ("700", "Ventes", "income"),
+    ):
+        add_account(conn, code, label, kind)
+    car = add_vehicle(
+        conn,
+        description="Hybride rechargeable",
+        fuel_type="plugin_hybrid_gasoline",
+        co2_gkm=32,
+        acquisition_date="2024-04-01",
+    )
+    add_expense_account(conn, car, "6140")
+    add_expense_account(conn, car, "6141")
+    _book(conn, "2025-01-01", "550", "100", "50000", journal="OUV")
+    _book(conn, "2025-06-01", "550", "700", "20000")
+    return car
+
+
+def test_a_fuel_refund_leaves_the_benefit_on_the_other_costs(db_conn):
+    """A fuel refund of 500 (fuel adds back −250) and 400 of maintenance (100 added back):
+    a 1,000 benefit comes off the maintenance in full, its 100 with it. Each category is
+    capped by its own add-back, and the refund stays (review of #107)."""
+    car = _plugin_hybrid(db_conn)
+    _book(db_conn, "2025-03-01", "550", "6140", "500")  # the refund
+    _book(db_conn, "2025-04-01", "6141", "550", "400")
+    save_car_benefit(
+        db_conn,
+        2025,
+        atn_amount="1000",
+        employer_pays_fuel=False,
+        basis="les fiches de paie",
+        username="t",
+        vehicle_id=car,
+    )
+    db_conn.commit()
+
+    (benefit,) = [r for r in dna_report(db_conn, 2025).rows if r.vehicle_id == car]
+    assert benefit.non_deductible_amount == Decimal("-100.00")
+    assert compute_vehicle_dna(db_conn, 2025).total_non_deductible == Decimal("-250.00")
+
+
+def test_a_car_with_depreciation_alone_cancels_its_rounded_add_back(db_conn):
+    """No expense account mapped: the car's own depreciation, 2,000.15 at 90 % in 2024,
+    adds back 200.01; a benefit over it cancels 200.01, not 200.02 (review of #107)."""
+    from komptine.fixed_assets import add_asset
+    from komptine.vehicles import set_asset_vehicle
+
+    for code, label, kind in (
+        ("100", "Capital", "equity"),
+        ("241", "Matériel roulant", "asset"),
+        ("2419", "Amortissements matériel roulant", "asset"),
+        ("550", "Banque", "asset"),
+        ("6302", "Dotations aux amortissements", "expense"),
+        ("700", "Ventes", "income"),
+    ):
+        add_account(db_conn, code, label, kind)
+    diesel = add_vehicle(
+        db_conn, description="Diesel", fuel_type="diesel", co2_gkm=60, acquisition_date="2024-01-01"
+    )
+    asset_id = add_asset(db_conn, "Diesel", "241", "6302", "2419", "2024-01-01", "10000.75", 5)
+    set_asset_vehicle(db_conn, asset_id, diesel, username="t", reason="the car itself")
+    _book(db_conn, "2024-01-01", "550", "100", "50000", journal="OUV")
+    _book(db_conn, "2024-06-01", "550", "700", "20000")
+    save_car_benefit(
+        db_conn,
+        2024,
+        atn_amount="2000.15",
+        employer_pays_fuel=False,
+        basis="les fiches de paie",
+        username="t",
+        vehicle_id=diesel,
+    )
+    db_conn.commit()
+
+    rows = [r for r in dna_report(db_conn, 2024).rows if r.vehicle_id == diesel]
+    assert sorted(r.non_deductible_amount for r in rows) == [Decimal("-200.01"), Decimal("200.01")]

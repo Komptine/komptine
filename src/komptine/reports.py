@@ -3572,7 +3572,9 @@ def dna_report(
         if benefit is not None and benefit.vehicle_id:
             vid = benefit.vehicle_id
             added_back = None  # a return filed before the shares keeps its form
-            if by_car:
+            # The rule, whether or not the car has an account mapped: a car with its own
+            # depreciation alone has no share, and its add-back is capped all the same.
+            if by_car or car_costs_by_car_apply(conn, year):
                 # The car's own shares and its depreciation, as the vehicle detail reads them.
                 own_depreciation = [r for r in rows if r.vehicle_id == vid]
                 costs = car_costs_of(
@@ -3583,7 +3585,8 @@ def dna_report(
                         (r.non_deductible_amount for r in own_depreciation), Decimal("0")
                     ),
                 )
-                fuel_costs, other_costs, added_back = costs.fuel, costs.other, costs.added_back
+                fuel_costs, other_costs = costs.fuel, costs.other
+                added_back = (costs.fuel_added_back, costs.other_added_back)
             else:  # a return filed before the shares: the account's cost divided, unrounded
                 if inactive_car_rule_applies(conn, year):
                     # A shared account is split among the cars taking its costs that

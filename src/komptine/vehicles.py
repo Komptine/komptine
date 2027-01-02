@@ -759,7 +759,7 @@ def benefit_base_reduction(
     *,
     fuel_costs: Decimal,
     other_costs: Decimal,
-    added_back: Decimal | None = None,
+    added_back: tuple[Decimal, Decimal] | None = None,
 ) -> BenefitReduction:
     """How much of ``vehicle``'s art. 66 add-back the user's benefit removes, in the tax
     period whose rates ``start_year`` reads (:func:`car_rate_year`).
@@ -770,10 +770,13 @@ def benefit_base_reduction(
     part is capped at the costs it is allocated to: the base cannot go below
     zero.
 
-    ``added_back`` is what those costs add back, each rounded as the return rounds it
-    (:func:`car_costs_of`): a benefit over all of them cancels exactly that, and no benefit
-    removes more, so the car's 1205 never goes below zero by a cent of rounding. None for a
-    return filed before the shares (``car_costs_shared_by_car``), which keeps its form.
+    ``added_back`` is what the fuel costs and the other costs add back, each rounded as the
+    return rounds it (:func:`car_costs_of`). Each category is capped by its own: a benefit
+    over the whole of a category cancels exactly its add-back, and never more, so no cent of
+    rounding takes 1205 below zero; a category whose costs are a refund (below zero) takes
+    no part of the benefit, and its refund stays on 1205, whatever the other category
+    takes. None for a return filed before the shares (``car_costs_shared_by_car``), which
+    keeps its form.
     """
     r_fuel = compute_vehicle_deductibility(vehicle, start_year, fuel=True)
     r_other = compute_vehicle_deductibility(vehicle, start_year)
@@ -785,11 +788,29 @@ def benefit_base_reduction(
         to_other = min(atn_amount, max(ZERO, fuel_costs + other_costs))
     non_deductible = (to_fuel * (_ONE - r_fuel) + to_other * (_ONE - r_other)).quantize(_Q)
     base = to_fuel + to_other
-    if added_back is not None and base > ZERO:
-        added = max(ZERO, added_back)
-        covers_all = base >= max(ZERO, fuel_costs) + max(ZERO, other_costs)
-        non_deductible = added if covers_all else min(non_deductible, added)
+    if added_back is None or base == ZERO:
+        return BenefitReduction(base=base, non_deductible=non_deductible)
+    fuel_added, other_added = added_back
+    if fuel_share == ZERO:
+        # One rate: one base, the costs as a whole, capped by what they add back together.
+        cap = max(ZERO, fuel_added + other_added)
+        whole = fuel_costs + other_costs
+        non_deductible = cap if to_other >= whole else min(non_deductible, cap)
+    else:
+        non_deductible = _benefit_part(to_fuel, fuel_costs, r_fuel, fuel_added) + _benefit_part(
+            to_other, other_costs, r_other, other_added
+        )
     return BenefitReduction(base=base, non_deductible=non_deductible)
+
+
+def _benefit_part(taken: Decimal, costs: Decimal, rate: Decimal, added_back: Decimal) -> Decimal:
+    """The add-back a benefit removes from one category of a car's costs (fuel, other)."""
+    if taken == ZERO:
+        return ZERO
+    cap = max(ZERO, added_back)
+    if taken >= costs:  # the whole category: exactly what it adds back
+        return cap
+    return min((taken * (_ONE - rate)).quantize(_Q), cap)
 
 
 # ---------------------------------------------------------------------------
@@ -839,21 +860,37 @@ def period_start_year(conn: Connection, year: int) -> int:
 def car_rate_year(conn: Connection, year: int, *, read_by: int) -> int:
     """The year the art. 66 rate of calendar ``year`` is read by, in the return of ``read_by``.
 
-    :func:`period_start_year`, unless the return being computed was filed without the rule:
-    a return that lacks ``car_rate_by_period`` in its record (every return marked filed
+    :func:`period_start_year`, unless the return whose form applies was filed without the
+    rule: a return lacking ``car_rate_by_period`` in its record (every return marked filed
     before the rules were recorded, whatever its date:
     :func:`komptine.year_close.biztax_old_form_years`) reads each calendar year's own rate,
-    ``year`` itself, as it was filed. The return computed decides, never the return of the
-    year it reads: ``read_by`` is ``year`` for a year's own costs, and the disposal's year
-    for the earlier years whose depreciation a disposal's ratio reads. So a filed return's
-    figures depend on its own record alone, and withdrawing and filing an earlier year
-    again, or an earlier year whose return is still open, moves none of them.
+    ``year`` itself, as it was filed.
+
+    Whose form applies: ``year``'s own return once it is filed — what a filed return
+    accepted is what a later return reads, the ratio of a disposal first (art. 66 §1 CIR92:
+    the depreciation fiscally accepted) — and otherwise the return being computed,
+    ``read_by``: ``year`` for a year's own costs, the disposal's year for the earlier years
+    its ratio reads, the write-off's year for the lost VAT of a document. A filed return
+    that reads a year whose return is still open keeps its own form; a change to another
+    year's filing that would make a filed return read differently is refused by the
+    filed-return judge (``locked_years.hold``).
     """
     from komptine.year_close import biztax_old_form_years
 
-    if read_by in biztax_old_form_years(conn, "car_rate_by_period"):
+    if form_year(conn, year, read_by=read_by) in biztax_old_form_years(conn, "car_rate_by_period"):
         return year
     return period_start_year(conn, year)
+
+
+def form_year(conn: Connection, year: int, *, read_by: int) -> int:
+    """The year whose return's recorded rules say how calendar ``year`` is read.
+
+    ``year`` itself once its return is filed, else ``read_by``, the return being computed
+    (:func:`car_rate_year`).
+    """
+    from komptine.year_close import biztax_filed_calendar_years
+
+    return year if year in biztax_filed_calendar_years(conn, filed_before=None) else read_by
 
 
 def compute_vehicle_deductibility(
@@ -994,7 +1031,7 @@ def vehicle_income_deductibility_overrides(
         return overrides
     reader = year if read_by is None else read_by
     start_year = car_rate_year(conn, year, read_by=reader)
-    by_car = car_costs_by_car_apply(conn, reader)
+    by_car = car_costs_by_car_apply(conn, form_year(conn, year, read_by=reader))
     for acct, cars in takers.items():
         if cars:
             fuel = is_fuel_account(acct)
@@ -1079,8 +1116,9 @@ class CarCosts:
 
     fuel: Decimal
     other: Decimal
-    #: What those costs add back, each share and depreciation rounded as the return does.
-    added_back: Decimal
+    #: What each category adds back, each share and depreciation rounded as the return does.
+    fuel_added_back: Decimal
+    other_added_back: Decimal
 
 
 def car_costs_of(
@@ -1095,12 +1133,16 @@ def car_costs_of(
     What its user's benefit in kind comes off (:func:`benefit_base_reduction`), read from the
     same shares in the DNA report and the vehicle detail.
     """
-    own = [s for s in shares if s.vehicle.id == vehicle_id]
+    fuel = [s for s in shares if s.vehicle.id == vehicle_id and is_fuel_account(s.account_code)]
+    other = [
+        s for s in shares if s.vehicle.id == vehicle_id and not is_fuel_account(s.account_code)
+    ]
     return CarCosts(
-        fuel=sum((s.amount for s in own if is_fuel_account(s.account_code)), ZERO),
-        other=sum((s.amount for s in own if not is_fuel_account(s.account_code)), ZERO)
-        + depreciation,
-        added_back=sum((s.non_deductible_amount for s in own), ZERO) + depreciation_added_back,
+        fuel=sum((s.amount for s in fuel), ZERO),
+        other=sum((s.amount for s in other), ZERO) + depreciation,
+        fuel_added_back=sum((s.non_deductible_amount for s in fuel), ZERO),
+        other_added_back=sum((s.non_deductible_amount for s in other), ZERO)
+        + depreciation_added_back,
     )
 
 
@@ -1207,7 +1249,7 @@ def compute_vehicle_dna(conn: Connection, year: int, *, _cache: dict | None = No
             benefit.atn_amount,
             fuel_costs=costs.fuel,
             other_costs=costs.other,
-            added_back=costs.added_back,
+            added_back=(costs.fuel_added_back, costs.other_added_back),
         )
         if red.base != ZERO:
             rows.append(

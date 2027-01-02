@@ -981,6 +981,7 @@ def _mark_approved_without_deposit(
     }
 
 
+@holds("Filing this ISoc return")
 def mark_biztax_filed(
     conn: Connection,
     year: int,
@@ -993,7 +994,9 @@ def mark_biztax_filed(
 
     Requires the BNB annual accounts to be filed first and the ISoc not already
     filed. Locks the BizTax filing data until withdrawn via
-    :func:`withdraw_biztax_filing`.
+    :func:`withdraw_biztax_filing`. Judged like any write on a locked year
+    (``locked_years.hold``): filed with the rules in force, the return changes how a later
+    filed return reads this year, and that is refused until the later return is withdrawn.
 
     A year whose stage 1 is the partners' approval (no deposit, art. 3:9 CSA) has
     its ground read again here (``bnb.no_deposit_contradiction``): the size

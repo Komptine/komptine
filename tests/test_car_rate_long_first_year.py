@@ -40,6 +40,7 @@ from komptine.vehicles import (
     compute_vehicle_dna,
     period_start_year,
     set_asset_vehicle,
+    update_vehicle,
     vehicle_depreciation_charges,
     vehicle_disposals,
     vehicle_income_deductibility_overrides,
@@ -640,19 +641,22 @@ def _filed_figures(conn, year: int) -> tuple:
 
 
 def test_refiling_an_earlier_year_moves_no_later_filed_return(db_conn):
-    """Both returns filed before the rules were recorded; 2025 is withdrawn and filed again.
-    The 2026 return's disposal still reads 2025 as it was filed with it (review of #107)."""
+    """Both returns filed before the rules were recorded. Withdrawn, 2025 would read the
+    rule, and the filed 2026 return reads 2025 (its reserves at the start, its disposal's
+    ratio): refused, and nothing moves (reviews of #107)."""
+    from komptine.exceptions import ValidationError
+
     car = _long_first_year(db_conn, 2024, 2025)
     _car_sold_in_2026(db_conn, car)
     _file(db_conn, 2025, bnb="2026-06-30", biztax="2026-09-30T09:00:00+00:00")
     _file(db_conn, 2026, bnb="2027-06-30", biztax="2027-09-30T09:00:00+00:00")
     filed = _filed_figures(db_conn, 2026)
 
-    withdraw_biztax_filing(db_conn, 2025, "t")
-    mark_biztax_filed(db_conn, 2025, "t", reference="BIZTAX bis")
+    with pytest.raises(ValidationError, match="ISoc return of 2026"):
+        withdraw_biztax_filing(db_conn, 2025, "t")
 
     assert _filed_figures(db_conn, 2026) == filed
-    assert _added_back(db_conn, 2025) == Decimal("500.00")  # 2025 itself takes the rule
+    assert _added_back(db_conn, 2025) == Decimal("1100.00")  # 2025 still as filed
 
 
 def test_an_earlier_year_with_its_deposit_only_moves_no_later_filed_return(db_conn):
@@ -669,9 +673,11 @@ def test_an_earlier_year_with_its_deposit_only_moves_no_later_filed_return(db_co
 
 
 def test_refiling_an_earlier_year_keeps_a_later_snapshot_clean(db_conn):
-    """Closed, deposited and filed without the rules. Withdrawing 2025 would give it the
-    rules and move the provision it was deposited with, so it is refused until that
-    provision is recorded; then 2025 and 2026 both read as their snapshots (review of #107)."""
+    """Closed, deposited and filed without the rules. Withdrawing 2025 would move the
+    provision it was deposited with, so it waits for that provision to be recorded; filing
+    it again would change how the filed 2026 return reads it, so 2026 is withdrawn first.
+    Both deposits recorded, the returns withdrawn later first and filed again earlier
+    first, both years read as their snapshots (reviews of #107)."""
     from komptine.exceptions import ValidationError
 
     car = _long_first_year(db_conn, 2024, 2025)
@@ -684,16 +690,21 @@ def test_refiling_an_earlier_year_keeps_a_later_snapshot_clean(db_conn):
     db_conn.execute("UPDATE annual_filings SET bnb_filed_at = '2027-06-30' WHERE year = 2026")
     db_conn.commit()
     assert integrity_check(db_conn, 2026)["is_clean"]
-    deposited = compute_fiscal_tax(db_conn, 2025).total_with_majoration
 
     with pytest.raises(ValidationError, match="set-filed-provision"):
         withdraw_biztax_filing(db_conn, 2025, "t")
     assert integrity_check(db_conn, 2025)["is_clean"]  # nothing moved
 
-    save_filed_provision(db_conn, 2025, amount=deposited, basis="dépôt BNB de l'exercice 2025")
-    db_conn.commit()
+    for year in (2025, 2026):
+        deposited = compute_fiscal_tax(db_conn, year).total_with_majoration
+        save_filed_provision(db_conn, year, amount=deposited, basis=f"dépôt BNB {year}")
+        db_conn.commit()
     withdraw_biztax_filing(db_conn, 2025, "t")
-    mark_biztax_filed(db_conn, 2025, "t", reference="BIZTAX bis")
+    with pytest.raises(ValidationError, match="ISoc return of 2026"):
+        mark_biztax_filed(db_conn, 2025, "t", reference="BIZTAX bis")
+    withdraw_biztax_filing(db_conn, 2026, "t")
+    mark_biztax_filed(db_conn, 2025, "t", reference="BIZTAX 2025 bis")
+    mark_biztax_filed(db_conn, 2026, "t", reference="BIZTAX 2026 bis")
 
     assert _added_back(db_conn, 2025) == Decimal("500.00")  # the return takes the rule
     assert integrity_check(db_conn, 2025)["is_clean"]  # the deposit keeps its provision
@@ -880,3 +891,64 @@ def test_the_recovery_command_is_complete_and_parses(db_conn):
     cmd = sub.get_command(parent, name)
     params = cmd.make_context(name, args).params  # raises on a missing or unknown option
     assert params["year"] == 2025 and params["basis"] == "BNB-2025" and params["username"] == "t"
+
+
+# ---------------------------------------------------------------------------
+# Third review of #107
+# ---------------------------------------------------------------------------
+
+
+def test_a_new_disposal_reads_what_the_earlier_filed_returns_accepted(db_conn):
+    """2025 filed before the rules (its 2025 depreciation accepted at 75 %), the 2026
+    return open: the 2026 disposal's ratio reads the 75 % the 2025 return accepted, not
+    the 90 % the rule would give 2025 today (review of #107)."""
+    car = _long_first_year(db_conn, 2024, 2025)
+    _car_sold_in_2026(db_conn, car)
+    _file(db_conn, 2025, bnb="2026-06-30", biztax="2026-09-30T09:00:00+00:00")
+    _file(db_conn, 2026, bnb="2027-06-30", biztax="2027-09-30T09:00:00+00:00")
+    (as_filed,) = vehicle_disposals(db_conn, 2026).computed  # everything in the old form
+    db_conn.execute("UPDATE annual_filings SET biztax_filed_at = NULL WHERE year = 2026")
+    db_conn.commit()
+
+    (sale,) = vehicle_disposals(db_conn, 2026).computed
+
+    assert sale.accepted_depreciation == as_filed.accepted_depreciation
+    assert car_rate_year(db_conn, 2025, read_by=2026) == 2025  # 2025's own filed form
+
+
+def test_a_write_off_booked_before_the_order_date_was_corrected_blocks(db_conn):
+    """Booked with the car ordered in December 2025 (75 %: 18.38 added back), the order
+    date then corrected to March 2026: today's split adds back all 73.50. The open return
+    of the write-off's year blocks until the write-off is booked again (review of #107)."""
+    from komptine.vat import (
+        VAT_WRITE_OFF_DEDUCTIBLE_ACCOUNT,
+        VAT_WRITE_OFF_DNA_ACCOUNT,
+        VAT_WRITE_OFF_RECEIVABLE_ACCOUNT,
+        delete_vat_write_off,
+        load_vat_write_off,
+        post_vat_write_off,
+    )
+
+    _long_first_year(db_conn, 2025, 2026)
+    car = _ordered_in_2026(db_conn, cost=None)
+    update_vehicle(db_conn, car, order_date="2025-12-15")
+    for code, label, kind in (
+        (VAT_WRITE_OFF_DEDUCTIBLE_ACCOUNT, "TVA irrécupérable", "expense"),
+        (VAT_WRITE_OFF_DNA_ACCOUNT, "TVA irrécupérable DNA", "expense"),
+        (VAT_WRITE_OFF_RECEIVABLE_ACCOUNT, "TVA à récupérer", "asset"),
+    ):
+        add_account(db_conn, code, label, kind)
+    _lost_invoice(db_conn, "doc-car-2026", account="6142", vat="73.50")
+    _book(db_conn, "2029-03-01", "550", "700", "1000")
+    today = datetime.date(2030, 3, 1)
+    post_vat_write_off(db_conn, 2029, username="t", basis="délai expiré", today=today)
+    assert load_vat_write_off(db_conn, 2029).dna_amount == Decimal("18.38")
+    assert not [b for b in compute_fill_sheet(db_conn, 2029).blockers if "doc-car-" in b]
+
+    update_vehicle(db_conn, car, order_date="2026-03-10")
+
+    (blocker,) = [b for b in compute_fill_sheet(db_conn, 2029).blockers if "doc-car-" in b]
+    assert "18,38" in blocker and "73,50" in blocker
+    delete_vat_write_off(db_conn, 2029, username="t", reason="date de commande corrigée")
+    post_vat_write_off(db_conn, 2029, username="t", basis="délai expiré", today=today)
+    assert not [b for b in compute_fill_sheet(db_conn, 2029).blockers if "18,38" in b]
