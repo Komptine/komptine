@@ -2786,7 +2786,15 @@ def _match_manually(
 
     if allow_filed_year:
         from komptine.audit import log_audit
+        from komptine.journal import filed_year_stamp
 
+        # The decision stands for this filing of this exercise (journal.override_matched_documents).
+        doc_day = conn.execute(
+            "SELECT document_date FROM documents WHERE id = ?", (document_id,)
+        ).fetchone()["document_date"]
+        doc_year = (
+            load_closing(conn).year_of(doc_day) if doc_day and doc_day[:4].isdigit() else None
+        )
         log_audit(
             conn,
             username=username,
@@ -2796,6 +2804,11 @@ def _match_manually(
             changes={
                 "document_id": {"old": None, "new": document_id},
                 "allocated_amount": {"old": None, "new": str(amount)},
+                "filed_year": {"old": None, "new": doc_year},
+                "filing": {
+                    "old": None,
+                    "new": None if doc_year is None else filed_year_stamp(conn, doc_year),
+                },
                 "reason": reason,
             },
         )

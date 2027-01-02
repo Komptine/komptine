@@ -144,24 +144,70 @@ class DocumentHold:
         )
 
 
+def filed_year_stamp(conn: Connection, year: int) -> str | None:
+    """When the BNB filing that locks exercise ``year`` was recorded, or None if none does.
+
+    A member year of a long first exercise is filed with its end year.
+    """
+    from komptine.biztax import _pnl_year_group_map
+
+    years = sorted({year, max(_pnl_year_group_map(conn).get(year, (year,)))})
+    marks = ",".join("?" * len(years))
+    row = conn.execute(
+        f"SELECT bnb_filed_at FROM annual_filings WHERE bnb_filed_at IS NOT NULL "
+        f"AND year IN ({marks}) ORDER BY year DESC LIMIT 1",
+        years,
+    ).fetchone()
+    return None if row is None else str(row["bnb_filed_at"])
+
+
+def _second(stamp: str) -> str:
+    """A UTC timestamp to the second, in one spelling (``YYYY-MM-DD HH:MM:SS``)."""
+    return str(stamp)[:19].replace("T", " ")
+
+
 def override_matched_documents(conn: Connection, bank_tx_id: int) -> frozenset[str]:
-    """The documents the ``allow_filed_year`` override matched to ``bank_tx_id``.
+    """The documents the ``allow_filed_year`` override matched to ``bank_tx_id``, still in force.
 
     That match is a superuser's audited decision (action ``filed_year_override`` on the
     bank transaction, ``matching._match_manually``): booking its payment completes the
-    correction of the filed year it stands for. A document matched while its year was
-    still open carries no such decision, and its filed year stays held.
+    correction of the filed year it stands for. It stands for one filing: the override
+    records the exercise of the document and when that exercise's filing was recorded,
+    and answers only while the document is still dated in that exercise and that filing
+    still stands. A withdrawn and recorded again filing, or a document dated since into
+    another exercise, needs a new decision. An override recorded before it kept those
+    two answers only for a filing recorded before it. A document matched while its year
+    was open carries no decision at all.
     """
     rows = conn.execute(
-        "SELECT changes FROM audit_log WHERE entity_type = 'bank_transaction' "
-        "AND entity_id = ? AND action = 'filed_year_override'",
+        "SELECT a.created_at, a.changes, d.document_date FROM audit_log a "
+        "JOIN documents d ON d.id = json_extract(a.changes, '$.document_id.new') "
+        "WHERE a.entity_type = 'bank_transaction' AND a.entity_id = ? "
+        "AND a.action = 'filed_year_override'",
         (str(bank_tx_id),),
     ).fetchall()
+    if not rows:
+        return frozenset()
+    closing = load_closing(conn)
     documents = set()
     for row in rows:
-        change = json.loads(row["changes"] or "{}").get("document_id") or {}
-        if change.get("new"):
-            documents.add(str(change["new"]))
+        changes = json.loads(row["changes"] or "{}")
+        document_id = (changes.get("document_id") or {}).get("new")
+        day = row["document_date"] or ""
+        if not document_id or not day[:4].isdigit():
+            continue
+        year = closing.year_of(day)
+        stamp = filed_year_stamp(conn, year)
+        if stamp is None:
+            continue  # not filed now: nothing to answer for
+        if "filing" in changes:
+            decided = (changes.get("filed_year") or {}).get("new") == year and (
+                changes["filing"] or {}
+            ).get("new") == stamp
+        else:
+            decided = _second(row["created_at"]) >= _second(stamp)
+        if decided:
+            documents.add(str(document_id))
     return frozenset(documents)
 
 

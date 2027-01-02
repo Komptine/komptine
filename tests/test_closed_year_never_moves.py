@@ -69,6 +69,8 @@ from komptine.year_close import (
     integrity_check,
     locked_years,
     mark_bnb_filed,
+    reopen_year,
+    withdraw_bnb_filing,
     year_lock,
 )
 from tests.synthetic import fake_iban
@@ -868,6 +870,63 @@ def test_a_filed_year_correction_goes_through_while_no_later_year_is_locked(worl
 
     moved = {d["account_or_grid"] for d in integrity_check(conn, 2024)["diffs"]}
     assert "grid_59" in moved  # the superuser's decision: the deposited year now deducts it
+
+
+def an_override_of_2024_then_a_filed_2025(conn, client):
+    """The override corrects filed 2024; then 2024 is withdrawn, the invoice redated into
+    2025, and 2025 closed and filed. Returns the payment, still unbooked."""
+    profitable_2024(conn)
+    close(conn)
+    mark_bnb_filed(conn, 2024, WHO)
+    document(conn, "late", "2024-12-15", "121.00")
+    payment = movement(conn, "2026-01-15", "-121.00")
+    manual_match(conn, payment, "late", allow_filed_year=True, username=WHO, reason="late invoice")
+    conn.commit()
+    withdraw_bnb_filing(conn, 2024, WHO)
+    reopen_year(conn, 2024, reopened_by=WHO, reason="the invoice is of December 2025")
+    conn.commit()
+    moved = client.patch("/documents/late", json={"document_date": "2025-12-15"})
+    assert moved.status_code == 200, moved.text
+    conn.commit()
+    close(conn, 2025)
+    mark_bnb_filed(conn, 2025, WHO)
+    return payment
+
+
+def test_an_override_answers_for_its_own_filing_only(world):
+    """Granted for filed 2024, it does not answer for filed 2025."""
+    conn, client, _ = world
+    payment = an_override_of_2024_then_a_filed_2025(conn, client)
+
+    refused(
+        conn,
+        lambda: book_bank_transaction(conn, payment, "6120"),
+        says="BNB-filed year 2025 reads that document's VAT",
+        year=2025,
+    )
+
+
+def test_an_override_recorded_before_its_filing_was_named_answers_for_none_after(world):
+    """An override row without its filing answers only for a filing recorded before it."""
+    conn, client, _ = world
+    payment = an_override_of_2024_then_a_filed_2025(conn, client)
+    (row,) = conn.execute("SELECT id, changes FROM audit_log WHERE action = 'filed_year_override'")
+    older = {
+        k: v for k, v in json.loads(row["changes"]).items() if k not in ("filed_year", "filing")
+    }
+    # Recorded, as such a row was, before today's filing of 2025.
+    conn.execute(
+        "UPDATE audit_log SET changes = ?, created_at = '2026-06-01 10:00:00' WHERE id = ?",
+        (json.dumps(older), row["id"]),
+    )
+    conn.commit()
+
+    refused(
+        conn,
+        lambda: book_bank_transaction(conn, payment, "6120"),
+        says="BNB-filed year 2025 reads that document's VAT",
+        year=2025,
+    )
 
 
 def test_a_payment_matched_before_the_filing_is_not_booked_into_the_filed_year(world):
