@@ -3618,8 +3618,8 @@ def create_app() -> FastAPI:
                     "DELETE /journal/entries/{entry_id}/link-document/{document_id} — unlink "
                     "with {reason}, audited on the entry link and document (400 on absent or blank "
                     "reason, 409 when the vat_date falls in a closed or BNB-filed year, and for "
-                    "an invoice booked unpaid on its closing entry: delete that entry instead, "
-                    "after its settlements, as the 409 says). "
+                    "an invoice on the closing entry book-unpaid wrote for it or on an entry a "
+                    "settlement rests on: delete that entry instead, as the 409 says). "
                     "GET /journal/entries/{entry_id}/linked-documents — list linked documents."
                 ),
                 "void_document": (
@@ -7981,8 +7981,9 @@ def create_app() -> FastAPI:
         year: unlinking withdraws the document's VAT from that year's figures as
         much as linking recognised it. Reopen the year first (a filed one:
         withdraw its filing first). Refused (409) too for the link of an invoice
-        booked unpaid to its closing entry (``open_items.closing_link_hold``): the
-        closing entry is deleted instead, after its settlement or write-down.
+        to the closing entry ``book_unpaid`` wrote for it, and to any entry booking it
+        on its trade account while a settlement or a write-down rests on it
+        (``open_items.closing_link_hold``): that entry is deleted instead, after them.
         """
         from komptine.audit import log_audit, require_audit_identity
         from komptine.auth import require_authenticated_user
