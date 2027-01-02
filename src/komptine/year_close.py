@@ -261,19 +261,6 @@ def vat_before_books_in_force(
     return forms[-1]["form"] if forms else "payment"
 
 
-def vat_reverse_charge_rounding_in_force(
-    conn: Connection, *, snapshots: list[CurrentSnapshot] | None = None
-) -> str:
-    """The rounding the books read, by the rule of :func:`vat_before_books_in_force`."""
-    snapshots = current_snapshots(conn) if snapshots is None else snapshots
-    first = conn.execute("SELECT MIN(entry_date) AS d FROM journal_entries").fetchone()["d"]
-    if not snapshots or first is None:
-        return "day"
-    first_year = exercise_of(conn, first)
-    forms = [f for f in vat_before_books_forms(snapshots) if f["year"] >= first_year]
-    return forms[-1]["rounding"] if forms else "day"
-
-
 def legacy_credit_note_years(
     conn: Connection, *, snapshots: list[CurrentSnapshot] | None = None
 ) -> frozenset[int]:
@@ -381,7 +368,7 @@ def close_year(
                     "mixed_credit_notes": True,
                     # The form these figures were computed with.
                     VAT_BEFORE_BOOKS_KEY: vat_before_books_in_force(conn),
-                    VAT_REVERSE_CHARGE_ROUNDING_KEY: vat_reverse_charge_rounding_in_force(conn),
+                    VAT_REVERSE_CHARGE_ROUNDING_KEY: "day",
                     "rules": sorted(SNAPSHOT_RULES),
                 }
             ),

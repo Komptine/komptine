@@ -1979,15 +1979,13 @@ def _vat_expansion_rows(
     start = closing.sql_start("MIN(entry_date)") if closing else "NULL"
     snaps_sql = (
         "SELECT json_extract(value, '$.year') AS year, json_extract(value, '$.form') AS form, "
-        "json_extract(value, '$.rounding') AS rounding, json_extract(value, '$.rank') AS rank "
+        "json_extract(value, '$.rank') AS rank "
         "FROM json_each(?)"
     )
     books_sql = (
         "SELECT f.first_year, f.start, "
         "COALESCE((SELECT s.form FROM snaps s WHERE s.year >= f.first_year "
-        "ORDER BY s.rank DESC LIMIT 1), 'payment') AS form, "
-        "COALESCE((SELECT s.rounding FROM snaps s WHERE s.year >= f.first_year "
-        "ORDER BY s.rank DESC LIMIT 1), 'day') AS rounding "
+        "ORDER BY s.rank DESC LIMIT 1), 'payment') AS form "
         f"FROM (SELECT {first_year} AS first_year, {start} AS start FROM journal_entries) f"
     )
     year_of = closing.sql_year if closing else (lambda column: "NULL")
@@ -2046,8 +2044,7 @@ def _vat_expansion_rows(
         "SELECT line_id, entry_id, entry_date, recognition_date, rule_date, implied_entry, "
         "document_id, dvl_id, account_code, base_amount, vat_amount, vat_grid_code, debit, credit, "
         "document_type, "
-        "account_type, allocated_amount, amount_incl_vat, vat_rate, "
-        "(SELECT rounding FROM books) AS rc_rounding FROM ("
+        "account_type, allocated_amount, amount_incl_vat, vat_rate FROM ("
         "SELECT jel.id AS line_id, je.id AS entry_id, je.entry_date AS entry_date, "
         f"{direct_day} AS recognition_date, d.document_date AS rule_date, NULL AS implied_entry, "
         "d.id AS document_id, dvl.id AS dvl_id, jel.account_code, dvl.base_amount, dvl.vat_amount, "
@@ -2159,9 +2156,10 @@ def _reverse_charge_shares(items: list, rate: Decimal, rounding: str = "day") ->
     year may hold. Sorts ``items`` in place: the input order can differ between a full
     scan and a selected entry.
 
-    ``rounding`` is the form the books read (``year_close.vat_reverse_charge_rounding``):
-    ``"instalment"``, #110's, took the running total instalment by instalment on a line
-    paid on several days, and the years it froze keep it.
+    ``rounding`` is ``"instalment"`` for a line with an instalment in a year #110 froze
+    (``year_close.vat_reverse_charge_rounding``): #110 took the running total instalment
+    by instalment on a line paid on several days, and those years keep it. Every other
+    line is rounded by day.
     """
     items.sort(
         key=lambda item: (item[0]["recognition_date"], item[0]["entry_id"], item[0]["line_id"])
@@ -2206,7 +2204,9 @@ def _vat_expansion_atoms(
     # One read of the snapshots answers both rules they keep an earlier form of.
     snapshots = current_snapshots(conn)
     closing = load_closing(conn)
-    dated = {"closing": closing, "before_books_forms": vat_before_books_forms(snapshots)}
+    forms = vat_before_books_forms(snapshots)
+    dated = {"closing": closing, "before_books_forms": forms}
+    instalment_years = {f["year"] for f in forms if f["rounding"] == "instalment"}
     rows = _vat_expansion_rows(
         conn, from_date, to_date, exclude_ouv, entry_ids, owner_account=owner, **dated
     )
@@ -2417,7 +2417,11 @@ def _vat_expansion_atoms(
         )
 
     for (_line, _day, _implied, rate), items in rc_groups.items():
-        rounded_vats = _reverse_charge_shares(items, rate, items[0][0]["rc_rounding"])
+        # #110's years keep its rounding, for the lines they hold an instalment of.
+        by_instalment = any(
+            closing.year_of(r["recognition_date"]) in instalment_years for r, _b in items
+        )
+        rounded_vats = _reverse_charge_shares(items, rate, "instalment" if by_instalment else "day")
         for (row, _raw_base), rc_vat_due in zip(items, rounded_vats, strict=True):
             if rc_vat_due == _ZERO or (selected and row["entry_id"] not in selected):
                 continue
