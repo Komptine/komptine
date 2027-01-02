@@ -987,10 +987,11 @@ def compute_fiches(
                 "invoices": set(),
             },
         )
-        # Excluding VAT, and the part an invoice covers: a refund (negative) has neither.
+        # Excluding VAT, and the part an invoice covers. A refund (negative) takes them
+        # from the credit note or the invoice it is linked to: the VAT it returns is no
+        # fee, and the supply it reverses was invoiced. A refund linked to nothing stays
+        # whole and covers nothing.
         covered, vat, invoices = coverage.get(tx_id, (Decimal(0), Decimal(0), set()))
-        if contribution <= 0:
-            covered = vat = Decimal(0)
         net = contribution * (1 - vat)
         covered_net = contribution * (covered - vat)
         bucket["payments"].append(
@@ -1024,8 +1025,9 @@ def compute_fiches(
             },
         )
         contribution = fee["contribution"]
-        net = contribution * (1 - fee["vat"]) if contribution > 0 else contribution
-        covered_net = net if contribution > 0 else Decimal(0)
+        # Wholly linked to its invoice or credit note, either way.
+        net = contribution * (1 - fee["vat"])
+        covered_net = net
         bucket["payments"].append(
             (fee["tx_id"], fee["tx_date"], fee["currency"], contribution, net, covered_net)
         )

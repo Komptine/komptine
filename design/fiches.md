@@ -52,7 +52,12 @@ read it as a fee.
 administration's « avis aux débiteurs »). Entries are stored gross, so the VAT comes
 from the invoices: `_invoice_coverage` reads each payment's allocations and takes out
 each invoice's own share of VAT. A payment linked to no invoice shows no VAT and
-stands whole. `Fiche.native_totals` keeps what left the bank.
+stands whole. `Fiche.native_totals` keeps what left the bank. A refund is read the same
+way, with its sign: linked to a credit note (or to the invoice it reverses), it takes that
+document's VAT out and reduces the part invoices cover, since the supply it reverses was
+invoiced; a refund linked to nothing stays whole and covers nothing. Until January 2027 a
+refund kept its VAT and covered nothing: a credit note of 100.00 + 21.00 took 121.00 off the
+fees, and for a payee in the EEA took it off the part with no invoice (#77).
 
 **The exemption is per supply.** Art. 57 al. 3 CIR92 (law of 21 January 2022, for
 sums attributed from 2021) exempts the supplies of a taxable person established in

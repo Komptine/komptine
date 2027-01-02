@@ -460,6 +460,59 @@ def test_the_amounts_are_excluding_vat(fdb):
     assert fiche.native_totals == {"EUR": Decimal("1710")}  # what left the bank
 
 
+def _credit_note(conn, entity_id: int, date: str, doc_id: str, *, excl: str, vat: str) -> None:
+    conn.execute(
+        "INSERT INTO documents (id, composite_hash, document_type, supplier_or_customer, "
+        "document_number, document_date, amount_excl_vat, vat_amount, amount_incl_vat, "
+        "source_file, entity_id) "
+        "VALUES (?, ?, 'credit_note_purchase_reversal', 'x', 'CN-1', ?, ?, ?, ?, 'f.pdf', ?)",
+        (doc_id, doc_id, date, excl, vat, str(Decimal(excl) + Decimal(vat)), entity_id),
+    )
+
+
+def test_a_refund_takes_the_vat_of_its_credit_note_out(fdb):
+    """1,000.00 + 210.00 paid, a credit note of 100.00 + 21.00 refunded: 900.00 of fees."""
+    _entity(fdb, 1, "Forced Fiche SRL")
+    _identity(
+        fdb,
+        1,
+        last_name="Forced Fiche SRL",
+        address="a",
+        city="c",
+        nis_country_code=ISO_TO_NIS["BE"],
+        dispense_override=0,
+    )
+    _invoice(fdb, 1, f"{YEAR}-02-01", "doc1", excl="1000", vat="210")
+    paid = _tx(fdb, f"{YEAR}-02-01", "-1210", 1, "613910")
+    _allocate(fdb, paid, "doc1", "1210")
+    _credit_note(fdb, 1, f"{YEAR}-03-01", "cn1", excl="100", vat="21")
+    back = _tx(fdb, f"{YEAR}-03-05", "121", 1, "613910")
+    _allocate(fdb, back, "cn1", "121")
+    fdb.commit()
+
+    (fiche,) = compute_fiches(fdb, YEAR).fiches
+    assert fiche.amount_eur == Decimal("900.00")
+    assert fiche.native_totals == {"EUR": Decimal("1089")}  # what left the bank, net
+
+
+def test_a_refund_of_an_invoiced_supply_leaves_the_uninvoiced_part_reportable(fdb):
+    """Art. 57 al. 3: the refund reduces the invoiced supplies, not the others."""
+    _nl_payee(fdb, 1, "Half Invoiced BV")
+    _invoice(fdb, 1, f"{YEAR}-02-01", "doc1", excl="1000")
+    paid = _tx(fdb, f"{YEAR}-02-01", "-1000", 1, "613910")
+    _allocate(fdb, paid, "doc1", "1000")
+    _tx(fdb, f"{YEAR}-03-01", "-1000", 1, "613910")  # no invoice for this one
+    _credit_note(fdb, 1, f"{YEAR}-04-01", "cn1", excl="100", vat="0")
+    back = _tx(fdb, f"{YEAR}-04-05", "100", 1, "613910")
+    _allocate(fdb, back, "cn1", "100")
+    _tx(fdb, f"{YEAR}-05-05", "50", 1, "613910")  # money back with no document: stays whole
+    fdb.commit()
+
+    (fiche,) = compute_fiches(fdb, YEAR).unresolved
+    assert fiche.covered_eur == Decimal("900.00")
+    assert fiche.amount_eur == Decimal("950.00")  # 1,000 - 50 without an invoice
+
+
 def test_dispense_override_and_country_from_identity(fdb):
     _entity(fdb, 1, "Forced Dispense Ltd")  # non-EEA but override=1
     _entity(fdb, 2, "Forced Fiche BV")  # EEA + invoice but override=0

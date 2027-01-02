@@ -1008,6 +1008,21 @@ def test_a_fee_booked_unpaid_is_in_the_slips_of_the_year_it_is_paid(books):
     assert slip.payments == 1
 
 
+def test_a_fee_credit_note_settled_later_takes_its_vat_out_of_the_slip(books):
+    """605.00 paid (500.00 + VAT), a credit note of 121.00 (100.00 + VAT) refunded: 400.00."""
+    add_account(books, "6150", "Fees", "expense")
+    _doc(books, "p1", "purchase_invoice", SUPPLIER, "2025-12-20", "605.00")
+    _doc(books, "c1", "credit_note_purchase_reversal", SUPPLIER, "2025-12-22", "121.00")
+    open_items.book_unpaid(books, YEAR, username=WHO, accounts={"p1": "6150", "c1": "6150"})
+    paid = _tx(books, "2026-01-15", "-605.00", SUPPLIER)
+    open_items.settle(books, paid, "p1", username=WHO)
+    refund = _tx(books, "2026-01-20", "121.00", SUPPLIER)
+    open_items.settle(books, refund, "c1", username=WHO)
+
+    (slip,) = compute_fiches(books, 2026).unresolved
+    assert slip.amount_eur == Decimal("400.00")
+
+
 def test_a_fee_closed_without_a_payment_is_named_to_the_human(books):
     add_account(books, "6150", "Fees", "expense")
     _doc(books, "p1", "purchase_invoice", SUPPLIER, "2025-12-20", "605.00")
