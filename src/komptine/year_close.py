@@ -842,14 +842,14 @@ def old_form_years(conn: Connection, rule: str) -> frozenset[int]:
     """Calendar years of the BNB-filed exercises whose snapshot was frozen without ``rule``.
 
     Such a year keeps the form it was deposited with. One frozen with the rule keeps the
-    rule, so recording its filing moves none of its figures. A year its own snapshot
-    cannot tell (none, or a P&L both forms read the same) is read from its exercise: the
-    other years of a long first exercise, the latest first, then, where none can tell
-    either, the time the latest of them was closed. One deposit holds the whole exercise,
-    and its window nets the years together: 300.00 on 752 in 2023 and 100.00 on 652 in
-    2024 read 200.00 / 0.00 in the net form, whichever form each year alone reads. A
-    single-year exercise its snapshot cannot tell reads the same either way; with no
-    snapshot at all it keeps the old form.
+    rule, so recording its filing moves none of its figures. A snapshot whose own figures
+    cannot tell (a P&L both forms read the same, a trial balance without the lines the
+    positions derive) is read by when it was closed: before the rule no P&L was shown in
+    its form, after it every one was, until snapshots recorded their rules. That matters
+    beyond the year: a window over several filed years nets them together when all of them
+    keep the old form (300.00 on 752 in 2024 and 100.00 on 652 in 2025 read 200.00 on 752),
+    and a long first exercise is one deposit. A filed year with no snapshot of its own
+    reads the latest snapshot of its exercise; with none at all it keeps the old form.
     """
     if rule not in SNAPSHOT_RULES:
         raise ValueError(f"unknown rule {rule!r}")
@@ -863,18 +863,20 @@ def old_form_years(conn: Connection, rule: str) -> frozenset[int]:
             " FROM year_snapshots WHERE superseded_at IS NULL"
         ).fetchall()
     }
-    frozen_with = {year: _frozen_with(rule, row) for year, row in snapshots.items()}
+    frozen_with = {}
+    for year, row in snapshots.items():
+        told = _frozen_with(rule, row)
+        frozen_with[year] = _closed_after(rule, row) if told is None else told
     from komptine.biztax import _pnl_year_group_map
 
     groups = _pnl_year_group_map(conn)
     old = set()
     for year in filed:
-        with_rule = frozen_with.get(year)
-        if with_rule is None:
-            members = sorted((y for y in groups.get(year, (year,)) if y in snapshots), reverse=True)
-            with_rule = next((frozen_with[y] for y in members if frozen_with[y] is not None), None)
-            if with_rule is None and len(groups.get(year, (year,))) > 1 and members:
-                with_rule = _closed_after(rule, snapshots[members[0]])
+        if year in frozen_with:
+            with_rule = frozen_with[year]
+        else:
+            members = [y for y in groups.get(year, (year,)) if y in frozen_with]
+            with_rule = frozen_with[max(members)] if members else False
         if not with_rule:
             old.add(year)
     return frozenset(old)
