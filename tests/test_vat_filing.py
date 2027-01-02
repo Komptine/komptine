@@ -918,12 +918,14 @@ def test_a_stored_quarter_that_no_longer_reads_is_repaired(db_conn, stored):
 
 
 def test_the_repair_never_moves_a_closed_year_or_a_quarter_komptine_prepared(db_conn):
-    """1900-Q4 covered every quarter: a closed 2024 keeps its engine, and so does a quarter
-    komptine regularised. A start that leaves both as they were is taken."""
+    """1900-Q4 covered every quarter: a closed 2024 keeps its figures, and a quarter
+    komptine regularised stays its own. A start that leaves both as they were is taken."""
     from komptine.vat_filing import repair_vat_filing
     from komptine.year_close import close_year
 
+    books = Books(db_conn)
     enable_vat_filing(db_conn, start="2024-Q1", basis="test company", username="t")
+    books.doc("sale_invoice", [("0.21", "100.00", "21.00", "03")], on="2024-05-10")
     db_conn.commit()
     close_year(db_conn, 2024, closed_by="t", force_warnings=True)
     reg = add_regularisation(
@@ -932,14 +934,45 @@ def test_the_repair_never_moves_a_closed_year_or_a_quarter_komptine_prepared(db_
     db_conn.commit()
     _stored(db_conn, vat_filing_start="1900-Q4")
 
-    with pytest.raises(ValidationError, match="2024 is closed"):
+    with pytest.raises(ValidationError, match="would change closed year 2024"):
         repair_vat_filing(db_conn, start="2025-Q1", end=None, basis="fix", username="t")
+    db_conn.rollback()
     with pytest.raises(ValidationError, match="regularised 2025-Q3"):
         repair_vat_filing(db_conn, start="2024-Q1", end="2025-Q3", basis="fix", username="t")
     repair_vat_filing(db_conn, start="2024-Q1", end=None, basis="fix", username="t")
     db_conn.commit()
     assert filing_mode(db_conn).start == (2024, 1)
     assert reg.id
+
+
+def test_the_repair_never_moves_a_year_closed_under_the_value_it_replaces(db_conn):
+    """2024 filed on the invoice basis from 2024-Q1, closed and deposited; its start then
+    overwritten with a value that does not read. Repaired to 2025-Q1, the unpaid May sale
+    left 2024-Q2 (54 from 21.00 to 0): the repair is judged against every closed year's
+    snapshot and undone; repaired to 2024-Q1, 2024 reads as frozen and it goes through."""
+    from komptine.vat_filing import repair_vat_filing
+    from komptine.year_close import close_year, integrity_check, mark_bnb_filed
+
+    books = Books(db_conn)
+    enable_vat_filing(db_conn, start="2024-Q1", basis="test company", username="t")
+    books.doc("sale_invoice", [("0.21", "100.00", "21.00", "03")], on="2024-05-10")
+    db_conn.commit()
+    close_year(db_conn, 2024, closed_by="t", force_warnings=True)
+    mark_bnb_filed(db_conn, 2024, "t")
+    _stored(db_conn, vat_filing_start="Q1 2024")
+
+    with pytest.raises(ValidationError, match="BNB-filed year 2024"):
+        repair_vat_filing(db_conn, start="2025-Q1", end=None, basis="fix", username="t")
+    db_conn.rollback()
+    stored = db_conn.execute(
+        "SELECT value FROM company_info WHERE key = 'vat_filing_start'"
+    ).fetchone()["value"]
+    assert stored == "Q1 2024"
+
+    repair_vat_filing(db_conn, start="2024-Q1", end=None, basis="fix", username="t")
+    db_conn.commit()
+    assert compute_vat_return(db_conn, 2024, 2).grids["54"] == Decimal("21.00")
+    assert integrity_check(db_conn, 2024)["is_clean"]
 
 
 def test_the_cli_repairs_the_filing(connect):

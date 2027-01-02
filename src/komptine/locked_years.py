@@ -307,6 +307,46 @@ def _figure(section: str, key: str) -> str:
     return f"{section.replace('_', ' ')} {key}"
 
 
+def refuse_unless_as_frozen(conn: Connection, action: str) -> None:
+    """Refuse (``ValidationError``) when a locked year no longer reads as its snapshot.
+
+    :func:`hold` compares a year before and after a write, and leaves out a year whose
+    figures cannot be computed before it: refusing every write for it would refuse the one
+    that repairs it. Such a repair is judged here instead, once written, against the
+    snapshot itself: every closed or deposited year with a snapshot must be clean, its
+    waived differences apart (``year_close.integrity_check``). The caller undoes its write.
+    """
+    from komptine.year_close import integrity_check, locked_years
+
+    snapshots = {
+        row[0]
+        for row in conn.execute(
+            "SELECT year FROM year_snapshots WHERE superseded_at IS NULL"
+        ).fetchall()
+    }
+    for year, lock in sorted(locked_years(conn).items()):
+        if year not in snapshots:
+            continue
+        try:
+            diffs = integrity_check(conn, year)["diffs"]
+        except KomptineError as exc:
+            raise ValidationError(
+                f"{action} would leave {lock} year {year} with figures that cannot be "
+                f"computed ({exc}). {_way_out(lock, year, None)}"
+            ) from exc
+        if not diffs:
+            continue
+        moved = sorted(diffs, key=lambda d: _telling_first((d["section"], d["account_or_grid"])))
+        first = moved[0]
+        more = f" ({len(moved) - 1} more figures move with it)" if len(moved) > 1 else ""
+        raise ValidationError(
+            f"{action} would change {lock} year {year}:"
+            f" {_figure(first['section'], first['account_or_grid'])} would read"
+            f" {first['computed_value']} where its snapshot has {first['snapshot_value']}{more}."
+            f" {_way_out(lock, year, None)}"
+        )
+
+
 def _way_out(lock: str, year: int, filed_way_out: str | None) -> str:
     from komptine.year_close import lock_way_out
 

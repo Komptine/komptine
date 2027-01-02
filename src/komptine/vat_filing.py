@@ -591,10 +591,12 @@ def repair_vat_filing(
     :func:`end_vat_filing` and :func:`disable_vat_filing` change it then), and checks the
     replacement on its own: each quarter well formed and a VAT year, the end after the start,
     the company quarterly; every quarter komptine exported, filed or regularised still its
-    own; no return filed outside komptine among the quarters it will prepare; and no closed
-    exercise among the quarters whose engine changes. The stored quarters count there where
-    they are written like a quarter (1900-Q4 covered every quarter from 1900 on); an
-    unreadable one counts from the new start on. The caller commits.
+    own; no return filed outside komptine among the quarters it will prepare. What the stored
+    value meant cannot be read, and it may have replaced the one a closed year was computed
+    with (2024 filed from 2024-Q1, its start overwritten since): once the repair is written,
+    every closed or deposited exercise is read against its snapshot
+    (:func:`komptine.locked_years.refuse_unless_as_frozen`), and a repair that moves one is
+    undone. The caller commits.
     """
     if not username.strip():
         raise ValidationError("repairing VAT filing needs a username (audited)")
@@ -646,36 +648,28 @@ def repair_vat_filing(
             " WHERE key IN ('vat_filing_start', 'vat_filing_end')"
         ).fetchall()
     }
-    old_start = _well_formed_quarter(stored.get("vat_filing_start"))
-    old_end = _well_formed_quarter(stored.get("vat_filing_end"))
-    if "vat_filing_end" in stored and old_end is None:
-        old_end = new_start  # unreadable: whatever it meant, read from the new start on
-    changing: list[tuple[tuple[int, int], tuple[int, int] | None]] = []
-    if old_start is None:
-        changing.append((new_start, None))
-    elif old_start != new_start:
-        changing.append((min(old_start, new_start), _previous_quarter(max(old_start, new_start))))
-    if old_end != new_end:
-        ends = [q for q in (old_end, new_end) if q is not None]
-        upper = None if None in (old_end, new_end) else _previous_quarter(max(ends))
-        changing.append((min(ends), upper))
-    for first, upto in changing:
-        closed = _closed_year_among(conn, first, upto)
-        if closed is not None:
-            raise ValidationError(
-                f"{closed} is closed: its quarters keep the engine they were closed with, so"
-                f" {display_name()}'s filing cannot change over them until it is reopened"
-            )
+    from komptine.locked_years import refuse_unless_as_frozen
+
     label = _quarter_label(new_start)
-    for key, value in (("vat_filing", "quarter"), ("vat_filing_start", label)):
-        conn.execute("INSERT OR REPLACE INTO company_info (key, value) VALUES (?, ?)", (key, value))
-    if new_end is None:
-        conn.execute("DELETE FROM company_info WHERE key = 'vat_filing_end'")
-    else:
-        conn.execute(
-            "INSERT OR REPLACE INTO company_info (key, value) VALUES ('vat_filing_end', ?)",
-            (_quarter_label(new_end),),
-        )
+    conn.execute("SAVEPOINT repair_vat_filing")
+    try:
+        for key, value in (("vat_filing", "quarter"), ("vat_filing_start", label)):
+            conn.execute(
+                "INSERT OR REPLACE INTO company_info (key, value) VALUES (?, ?)", (key, value)
+            )
+        if new_end is None:
+            conn.execute("DELETE FROM company_info WHERE key = 'vat_filing_end'")
+        else:
+            conn.execute(
+                "INSERT OR REPLACE INTO company_info (key, value) VALUES ('vat_filing_end', ?)",
+                (_quarter_label(new_end),),
+            )
+        refuse_unless_as_frozen(conn, "Repairing the VAT filing mode")
+    except BaseException:
+        conn.execute("ROLLBACK TO repair_vat_filing")
+        conn.execute("RELEASE repair_vat_filing")
+        raise
+    conn.execute("RELEASE repair_vat_filing")
     log_audit(
         conn,
         username,
