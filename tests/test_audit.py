@@ -2600,9 +2600,11 @@ def test_bank_entry_amount_flags_a_missing_bank_line_of_one_cent(fx_db, amount):
     assert f"5500: statement {Decimal(amount):.2f} USD vs booked 0.00" in check.details
 
 
-def test_bank_entry_amount_needs_no_line_for_a_movement_of_nothing(fx_db):
-    """A movement of 0.00 moves no account: a booking without the bank line books it."""
-    fx_db.execute("UPDATE bank_transactions SET amount = '0' WHERE id = 1")
+@pytest.mark.parametrize("zero", ["0", "0.0", "0.00", "-0.00"])
+def test_bank_entry_amount_needs_no_line_for_a_movement_of_nothing(fx_db, zero):
+    """A movement of 0.00 moves no account, however the statement wrote it: a booking
+    without the bank line books it."""
+    fx_db.execute("UPDATE bank_transactions SET amount = ? WHERE id = 1", (zero,))
     create_journal_entry(
         fx_db,
         "2025-03-11",

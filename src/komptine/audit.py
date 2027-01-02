@@ -466,7 +466,9 @@ def _check_bank_entry_amount_consistency(conn: Connection, year: int | None = No
         "  AND jel.account_code = bt.account_code "
         f"WHERE bt.account_code IS NOT NULL{yc} "
         "GROUP BY je.id "
-        "HAVING ABS(leg - amount) > 0.01 OR (COUNT(jel.id) = 0 AND amount != 0) "
+        # The stored amount is text: '0.00' is no movement, as '0' is.
+        "HAVING ABS(leg - amount) > 0.01 "
+        "  OR (COUNT(jel.id) = 0 AND CAST(bt.amount AS REAL) != 0) "
         "ORDER BY ABS(leg - amount) DESC",
         yp,
     ).fetchall()
