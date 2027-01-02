@@ -160,6 +160,24 @@ def test_the_numbered_twin_of_a_paid_unnumbered_sale_blocks_nothing(books, conne
     assert result.grids["54"] == Decimal("210.00")
 
 
+def test_two_numbers_on_the_copies_of_a_paid_unnumbered_sale_block_the_return(
+    books, connect, client
+):
+    """The payment proves one sale. Copies carrying two numbers are two sales, or one wrong."""
+    third = "c" * 32
+    _post(books, connect, client, FIRST, None)
+    _pay(books, FIRST)
+    _post(books, connect, client, SECOND, "A")
+    _post(books, connect, client, third, "A")
+    assert get_document(books, SECOND).duplicate_of == FIRST
+    assert get_document(books, third).duplicate_of == FIRST
+
+    _patch(client, third, document_number="B")
+    result = prepare_return(books, 2026, 3)
+    assert "ambiguous_numbered_sale_duplicate" in {b.code for b in result.blockers}
+    assert {b.document_id for b in result.blockers} == {SECOND, third}
+
+
 def test_two_linked_copies_require_review_before_export(books, connect, client):
     _post(books, connect, client, FIRST, None)
     _post(books, connect, client, SECOND, "A")
